@@ -184,6 +184,11 @@ fn a_flyout_across_the_canvas_closes_once_both_are_drawn() {
     let show_brushes: Step = |h| {
         reveal_panel(&mut h.app, "brushes").unwrap();
     };
+    // The Control bar takes its height in the pass that draws the change, so that pass draws the dock more than once.
+    let show_bar_and_brushes: Step = |h| {
+        h.app.ui.control_bar = !h.app.ui.control_bar;
+        reveal_panel(&mut h.app, "brushes").unwrap();
+    };
     let show_color: Step = |h| {
         h.app.run("window.panel.activate", json!({"panel": "color"})).unwrap();
     };
@@ -203,9 +208,10 @@ fn a_flyout_across_the_canvas_closes_once_both_are_drawn() {
         let ctx = h.ctx.clone();
         apply(&mut h.app, Some(&ctx), vec![Action::resize_flyout_width("color".to_owned(), Some(width))]).unwrap();
     };
-    let cases: [(&str, f32, [Step; 2], Option<&str>); 5] = [
+    let cases: [(&str, f32, [Step; 2], Option<&str>); 6] = [
         ("a flyout not drawn yet", 40.0, [show_color, show_brushes], None),
         ("a flyout not drawn at its new width yet", -10.0, [widen_color, show_brushes], None),
+        ("a flyout that gets wider as the Control bar changes", -10.0, [widen_color, show_bar_and_brushes], None),
         ("a closed panel", 40.0, [close_brushes, show_brushes], None),
         ("hidden panels", 40.0, [hide_panels, show_brushes], None),
         ("a flyout asked for last", 40.0, [show_brushes, show_color], Some("color")),
@@ -579,7 +585,8 @@ fn the_last_command_of_a_pass_has_its_tab_in_front() {
         h.frames(4);
         assert_eq!(front_of_group(&h.layout(), "character").as_deref(), Some("character"), "the tab beside {other}");
         assert!(h.named("character", Role::TabPanel).is_some(), "Character is drawn beside {other}");
-        assert!(h.app.character_focus.is_none(), "the field beside {other} takes the keyboard");
+        let focused = h.focused_node().and_then(|node| node.label()).map(str::to_lowercase);
+        assert_eq!(focused.as_deref(), Some("font size"), "the field beside {other} takes the keyboard");
     }
 }
 

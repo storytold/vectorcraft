@@ -98,6 +98,9 @@ pub(crate) struct Runtime {
     columns: Vec<(String, egui::Rect)>,
     /// The revision of the workspace that the last pass drew.
     drawn: Option<Revision>,
+    /// The number of the last pass that drew another workspace, other column places or other panel layers than the drawing
+    /// before it.
+    changed_in: Option<u64>,
     /// The OS windows the floating windows showed in last pass, each named by its first panel.
     windows: Vec<(String, egui::ViewportId)>,
     /// Whether the shell allowed floating windows last pass, and the screen mode it read.
@@ -1406,11 +1409,24 @@ fn flyout_covers(app: &VectorcraftApp, panel: &str) -> bool {
     }
 }
 
+/// Records what the pass numbered `pass` drew: the workspace at `revision` with its dock columns at `columns`, and the
+/// layers of the panels. Returns whether all of it is as the last pass drew it ([`close_flyout_over_panel`]). A pass can
+/// draw the dock several times, so once one of its drawings differs from the one before, the pass counts as changed.
+fn note_drawing(runtime: &mut Runtime, pass: u64, revision: Revision, columns: &[(String, egui::Rect)]) -> bool {
+    let layers = std::mem::take(&mut runtime.drawing_layers);
+    let same_workspace = runtime.drawn.replace(revision) == Some(revision);
+    if !same_workspace || runtime.columns != columns || runtime.panel_layers != layers {
+        runtime.changed_in = Some(pass);
+    }
+    runtime.panel_layers = layers;
+    runtime.changed_in != Some(pass)
+}
+
 /// Closes the open flyout when it lies over the column of the docked panel that a command showed last
 /// ([`BesideFlyout`]), as it does in a window too narrow for both. `columns` is where this pass placed the dock columns.
 /// `settled` tells that this pass drew the same workspace as the last one, with the columns in the same places and the
-/// panels in the same layers, so the place the last pass gave the flyout still holds. The answer waits for such a pass, and while the panel or the flyout is hidden. A panel
-/// that is docked no more and a flyout that closed end the wait.
+/// panels in the same layers, so the place the last pass gave the flyout still holds. The answer waits for such a pass, and
+/// while the panel or the flyout is hidden. A panel that is docked no more and a flyout that closed end the wait.
 fn close_flyout_over_panel(app: &mut VectorcraftApp, ctx: &egui::Context, columns: &[(String, egui::Rect)], settled: bool) {
     let Some(shown) = app.dock_rt.beside_flyout.take() else { return };
     let layout = layout_of(&app.ui);
@@ -2782,10 +2798,7 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui, shell: Option<&S
     app.dock_rt.specs = specs;
     app.dock_rt.rails = rails;
     app.dock_rt.kept_panels = kept_panels;
-    let layers = std::mem::take(&mut app.dock_rt.drawing_layers);
-    let same_workspace = app.dock_rt.drawn.replace(revision) == Some(revision);
-    let settled = same_workspace && app.dock_rt.columns == output.columns && app.dock_rt.panel_layers == layers;
-    app.dock_rt.panel_layers = layers;
+    let settled = note_drawing(&mut app.dock_rt, ctx.cumulative_pass_nr(), revision, &output.columns);
     // A workspace a command switched to or changed in this pass (`Workspace::replace`) stays; the
     // pass's edits were to the one it replaced. Installing them acknowledges the floating windows'
     // native placement reports, so a pass whose edits are dropped leaves its reports for the next
