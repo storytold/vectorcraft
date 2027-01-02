@@ -867,6 +867,10 @@ impl Interp<'_> {
             },
         };
         let Some(used) = used else { return Ok(None) };
+        // Data that fails to decode leaves the file empty: a program that catches the error can't read it again.
+        if matches!(&used, Err(e) if !matches!(e, PsError::Limit(_))) {
+            *f.borrow_mut() = Stream::Buf { data: vec![], pos: 0, rgb: None };
+        }
         // What was decoded is charged whether or not the data decoded to its end.
         self.spend_bytes(rows.seen)?;
         used?;

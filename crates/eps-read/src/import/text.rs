@@ -97,19 +97,23 @@ pub fn document_font_kept(
     version: Option<&str>,
     widths: Option<&vectorcraft_pdf::FontWidths>,
 ) -> (String, String, Option<String>, Option<String>) {
-    document_font_with_fallback(name, version, widths, name)
+    document_font_with_fallback(name, version, widths, name).0
 }
 
-/// Resolves the full PostScript name and uses `fallback_name` when no installed face has it.
+/// The family, style, version and PostScript name of a font, as [`document_font_kept`] gives them.
+pub(super) type KeptFont = (String, String, Option<String>, Option<String>);
+
+/// Resolves the full PostScript name and uses `fallback_name` when no installed face has it. → the font, and
+/// whether `fallback_name` gave it.
 pub(super) fn document_font_with_fallback(
     name: &str,
     version: Option<&str>,
     widths: Option<&vectorcraft_pdf::FontWidths>,
     fallback_name: &str,
-) -> (String, String, Option<String>, Option<String>) {
+) -> (KeptFont, bool) {
     match named_font(name, version, widths) {
-        Some((family, style, version)) => (family, style, version, None),
-        None => fallback_font(fallback_name),
+        Some((family, style, version)) => ((family, style, version, None), false),
+        None => (fallback_font(fallback_name), true),
     }
 }
 
@@ -829,8 +833,8 @@ impl Interp<'_> {
     }
 
     /// The objects drawn since `start` (one show's glyphs) as one group named `text`, when they
-    /// are several under the same clips. A clip at the ends of the gradient some of them are painted
-    /// with goes around the group.
+    /// are several under the same clips and the group is within what the file may draw. A clip at the
+    /// ends of the gradient some of them are painted with goes around the group.
     fn group_glyphs(&mut self, start: usize, text: &str) {
         let here = self.out.chain(&self.g.clips);
         let ends = self.out.ends_clip();
@@ -845,11 +849,15 @@ impl Interp<'_> {
         if around.is_some() && !drawn.iter().all(|(_, n)| painted_with(n, &self.g.paint)) {
             return;
         }
+        let mut clips = self.g.clips.clone();
+        clips.extend(around);
+        // Glyphs that were drawn stay when the group around them would be past what the file may draw.
+        if !self.out.group_fits(&clips) {
+            return;
+        }
         let children: Vec<Arc<Node>> = self.out.drawn.drain(start..).map(|(_, n)| Arc::new(n)).collect();
         let mut group = Node::group(NodeId(0), children);
         group.name = Some(text.chars().take(64).collect());
-        let mut clips = self.g.clips.clone();
-        clips.extend(around);
         self.out.push(group, &clips);
     }
 

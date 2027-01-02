@@ -16,6 +16,7 @@ use vectorcraft_doc::{CharStyle, Document, FILE_FONT_MIME, FileFont, FileFonts, 
 use vectorcraft_text::embed::stricter_fs_type;
 use vectorcraft_text::{
     FileFontInfo, FileGlyph, FontDb, FontFace, GlyphNeeds, MAX_FILE_GLYPHS, build_file_font, can_write_file_advance, can_write_file_glyph,
+    composing_characters,
 };
 
 /// The most glyphs gathered from one file, in all its fonts (an outline is some hundreds of bytes).
@@ -41,6 +42,8 @@ struct Gathered {
     chars: HashMap<char, usize>,
     /// Characters that type in it shows in the fallback font ([`FileFontGlyphs::leave_out`]).
     left_out: HashSet<char>,
+    /// The letters and marks that `left_out` is made of.
+    left_out_parts: HashSet<char>,
     /// Whether the font built from it has glyphs of a program: one that can't be written stays in `glyphs`, for
     /// [`FileFontGlyphs::fits`], and isn't in the font.
     writes: bool,
@@ -50,6 +53,18 @@ struct Gathered {
 thread_local! {
     /// How many glyphs [`FileFontGlyphs::fits`] has compared with another glyph on this thread.
     static COMPARED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+impl Gathered {
+    /// Would a glyph for `ch` be drawn in place of a letter and its marks that show in the fallback font? The shaper
+    /// composes them where the font has the composed letter.
+    fn composes_left_out(&self, ch: char) -> bool {
+        if self.left_out.is_empty() {
+            return false;
+        }
+        let parts = composing_characters(ch);
+        parts.iter().skip(1).any(|part| self.left_out.contains(part)) && parts.iter().all(|part| self.left_out_parts.contains(part))
+    }
 }
 
 impl FileFontGlyphs {
@@ -67,6 +82,7 @@ impl FileFontGlyphs {
             glyphs: vec![],
             chars: HashMap::new(),
             left_out: HashSet::new(),
+            left_out_parts: HashSet::new(),
             writes: false,
         });
         self.index.insert((family.to_string(), style.to_string()), i);
@@ -92,7 +108,7 @@ impl FileFontGlyphs {
     /// character), and the font has room for the characters it doesn't have yet and can be written
     /// with their outlines and advances ([`can_write_file_glyph`], [`can_write_file_advance`])? Each
     /// glyph is compared with the one its character has, once, as PDF import does. A character left
-    /// out of the font ([`Self::leave_out`]) can't be drawn in it.
+    /// out of the font ([`Self::leave_out`]) can't be drawn in it, nor one composed of a letter and marks left out.
     pub fn fits(&self, font: usize, glyphs: &[FileGlyph]) -> bool {
         let Some(f) = self.fonts.get(font) else { return false };
         if glyphs.iter().any(|g| f.left_out.contains(&g.ch)) {
@@ -109,6 +125,7 @@ impl FileFontGlyphs {
                 Some(k) if k.outline != g.outline || k.advance != g.advance => return false,
                 Some(_) => {}
                 None if !can_write_file_glyph(&g.outline) || !can_write_file_advance(g.advance) => return false,
+                None if f.composes_left_out(g.ch) => return false,
                 None => {
                     new.insert(g.ch, g);
                 }
@@ -141,6 +158,10 @@ impl FileFontGlyphs {
         let Some(f) = self.fonts.get_mut(font) else { return false };
         let free = !chars.iter().any(|ch| f.chars.contains_key(ch));
         if free {
+            for &ch in &chars {
+                f.left_out_parts.insert(ch);
+                f.left_out_parts.extend(composing_characters(ch));
+            }
             f.left_out.extend(chars);
         }
         free
@@ -606,6 +627,25 @@ mod tests {
 
     fn glyph(ch: char) -> FileGlyph {
         FileGlyph { ch, outline: kurbo::Rect::new(0.0, 0.0, 400.0, 500.0).to_path(0.1), advance: 600.0 }
+    }
+
+    /// A composed letter doesn't fit a font that leaves out its letter and mark. One without such a mark, or whose letter
+    /// isn't left out, does.
+    #[test]
+    fn a_composed_letter_of_characters_left_out_does_not_fit() {
+        for (left_out, ch, fits) in [
+            (vec!['e', '\u{301}'], 'é', false),
+            (vec!['ê', '\u{301}'], 'ế', false),
+            (vec!['e', '\u{301}'], 'è', true),
+            (vec!['a', '\u{301}'], 'é', true),
+            (vec!['e', 'á'], 'é', true),
+            (vec![], 'é', true),
+        ] {
+            let mut fonts = FileFontGlyphs::default();
+            let font = fonts.font("Page Font", "Regular", FileFontInfo::default);
+            assert!(fonts.leave_out(font, left_out.iter().copied().collect()));
+            assert_eq!(fonts.fits(font, &[glyph(ch)]), fits, "{ch} beside {left_out:?}");
+        }
     }
 
     #[test]

@@ -7400,10 +7400,13 @@ fn editing_data_keeps_named_character_styles_and_local_overrides() {
     }
     assert!(text[1].runs[0].style.style_name.is_none());
 
-    let long = "x".repeat(300);
-    let with_long_font = doc.replacen("(Helvetica) >> >> >>", &format!("(Helvetica) >> >> >> << /0 << /0 << /0 ({long}) >> >> >>"), 1);
-    for (character, paragraph) in [(false, false), (true, false), (false, true), (true, true)] {
-        let mut doc = with_long_font.clone();
+    // An installed font is found by the whole name, so its styles aren't cut short.
+    let installed = vectorcraft_text::test_fonts::named_copy(false, ("Longtail Sans", "Regular", "1.0", "LongtailSans-Regular")).unwrap();
+    assert_eq!(vectorcraft_text::FontDb::global().add_font(installed), 1);
+    let (missing, found) = ("x".repeat(300), format!("LongtailSans-Regular*{}", "1".repeat(300)));
+    let cases = [(false, false), (true, false), (false, true), (true, true)].map(|used| (used, missing.as_str(), "x".repeat(256)));
+    for ((character, paragraph), long, family) in cases.into_iter().chain([((true, true), found.as_str(), "Longtail Sans".to_string())]) {
+        let mut doc = doc.replacen("(Helvetica) >> >> >>", &format!("(Helvetica) >> >> >> << /0 << /0 << /0 ({long}) >> >> >>"), 1);
         if character {
             doc = doc.replacen("(Title) /5 0 /6 << /0 0", "(Title) /5 0 /6 << /0 1", 1);
         }
@@ -7418,13 +7421,13 @@ fn editing_data_keeps_named_character_styles_and_local_overrides() {
         let runs: Vec<_> =
             text_of(&result.document.layers[1]).into_iter().flat_map(|text| text.runs.iter().map(|run| run.style.font_family.as_str())).collect();
         assert_eq!(runs, [text[0].runs[0].style.font_family.as_str(), text[1].runs[0].style.font_family.as_str()]);
-        let kept = serde_json::json!("x".repeat(256));
+        let kept = serde_json::json!(family);
         let title = result.document.char_styles.iter().find(|style| style.name == "Title").unwrap();
         assert_eq!(title.attrs.get("font_family") == Some(&kept), character);
         let heading = result.document.para_styles.iter().find(|style| style.name == "Heading");
         assert_eq!(heading.and_then(|style| style.char_attrs.get("font_family")), paragraph.then_some(&kept));
         let notes = result.warnings.iter().filter(|w| w.as_str() == super::ai::FONT_NAMES_CUT).count();
-        assert_eq!(notes, usize::from(character || paragraph), "{:?}", result.warnings);
+        assert_eq!(notes, usize::from((character || paragraph) && long == missing), "{:?}", result.warnings);
     }
 }
 

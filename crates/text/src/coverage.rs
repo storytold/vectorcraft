@@ -3,6 +3,7 @@
 //! glyph for the mark.
 
 use icu_normalizer::properties::{CanonicalDecomposition, Decomposed};
+use unicode_normalization::UnicodeNormalization;
 use unicode_normalization::char::is_combining_mark;
 use vectorcraft_doc::Digits;
 
@@ -56,6 +57,14 @@ fn is_joining_jamo(c: char, next: Option<char>) -> bool {
 /// lacks one of them, and for a single character.
 pub(crate) fn composed(cluster: &str, rules: ShaperRules, has: impl Fn(char) -> bool) -> Option<Vec<char>> {
     composed_in_steps(cluster, rules, has, &mut vec![])
+}
+
+/// The letter and the marks that compose `c`, in canonical order: `e` and U+0301 for `é`. Empty for a character that
+/// isn't composed.
+pub fn composing_characters(c: char) -> Vec<char> {
+    let mut parts = vec![];
+    unicode_normalization::char::decompose_canonical(c, |part| parts.push(part));
+    if parts.len() > 1 && parts.iter().copied().nfc().eq([c]) { parts } else { vec![] }
 }
 
 /// The most marks after one letter that the shaper puts in canonical order.
@@ -247,6 +256,17 @@ mod tests {
     /// What a font with the characters `font` draws `cluster` with.
     fn drawn(font: &str, cluster: &str) -> Option<String> {
         composed(cluster, ShaperRules::default(), |c| font.contains(c)).map(|drawn| drawn.into_iter().collect())
+    }
+
+    /// Only characters that text in composed form keeps have composing characters: not a letter without marks, a
+    /// character of the same look (Å as the unit Angstrom), or one that stays apart when text is composed.
+    #[test]
+    fn composing_characters_are_those_of_composed_letters() {
+        for (c, parts) in
+            [('é', "e\u{301}"), ('ệ', "e\u{323}\u{302}"), ('한', "\u{1112}\u{1161}\u{11AB}"), ('e', ""), ('\u{212B}', ""), ('\u{958}', "")]
+        {
+            assert_eq!(composing_characters(c).into_iter().collect::<String>(), parts, "{c}");
+        }
     }
 
     #[test]

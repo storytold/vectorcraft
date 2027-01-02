@@ -2143,16 +2143,19 @@ fn a_repeated_glyph_clip_warns_for_the_characters_of_both() {
     }
 }
 
-/// A glyph clip nested too deep to be kept warns of the character differences at once.
+/// A glyph clip nested too deep to be kept warns of the character differences at once. On the null device nothing is
+/// drawn in it, so it doesn't.
 #[test]
 fn a_glyph_clip_past_the_nesting_limit_warns() {
     let set = "/X /78-RKSJ-H [/Ryumin-Light] composefont 20 scalefont setfont 0 0 5 5 rectfill";
-    let r = super::tests::read(&format!(
-        "{set} gsave {} {{0 0 50 50 rectclip}} repeat 10 20 moveto <93fa> false charpath clip newpath 0 0 90 90 rectfill grestore",
-        vectorcraft_doc::clipnest::MAX_NEST
-    ));
     let deep = vectorcraft_doc::clipnest::deep_clips();
-    assert_eq!(super::tests::program_warnings(&r.warnings), [deep.as_str(), super::text::NEAR_CMAP], "{:?}", r.warnings);
+    for (device, warnings) in [("", vec![deep.as_str(), super::text::NEAR_CMAP]), ("nulldevice", vec![super::text::UNSHOWN_CMAP])] {
+        let r = super::tests::read(&format!(
+            "{set} gsave {device} {} {{0 0 50 50 rectclip}} repeat 10 20 moveto <93fa> false charpath clip newpath 0 0 90 90 rectfill grestore",
+            vectorcraft_doc::clipnest::MAX_NEST
+        ));
+        assert_eq!(super::tests::program_warnings(&r.warnings), warnings, "{device}: {:?}", r.warnings);
+    }
 }
 
 /// Discarded glyph clips warn about character differences once the clip tracking limit is exceeded.

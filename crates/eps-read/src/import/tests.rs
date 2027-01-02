@@ -2485,4 +2485,15 @@ fn a_failed_filter_decode_is_not_tried_again() {
     let mut paths = 0;
     r.document.walk(|n| paths += usize::from(matches!(n.kind, NodeKind::Path { .. })));
     assert_eq!(paths, 1, "{:?}", r.warnings);
+    // A large image reads the data itself, to come in at a lower resolution.
+    for source in ["currentfile", "(not packed)"] {
+        let body = format!(
+            "/f {source} /FlateDecode filter def {{ 9000 8000 true [100 0 0 -100 0 100] f imagemask }} stopped\n\
+             {{ f read {{ pop }} {{ 0 0 10 10 rectfill }} ifelse }} if\n"
+        );
+        let r = import(&eps(&body)).unwrap();
+        let mut paths = 0;
+        r.document.walk(|n| paths += usize::from(matches!(n.kind, NodeKind::Path { .. })));
+        assert_eq!(paths, 1, "{source}: {:?}", r.warnings);
+    }
 }
