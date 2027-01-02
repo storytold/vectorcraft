@@ -2490,7 +2490,10 @@ fn side_by_side(shapes: &[(BezPath, FillRule)]) -> BezPath {
         if path.subpaths.is_empty() {
             return Some(BezPath::new());
         }
-        let mut forward = direction(path.to_bezpath().elements(), &mut checks);
+        // Measured at the origin: far from it, the areas of small contours are lost to rounding.
+        let corner = craft_geom::Shape::bounding_box(bp).origin().to_vec2();
+        let near = craft_geom::Affine::translate(-corner) * path.to_bezpath();
+        let mut forward = direction(near.elements(), &mut checks);
         if (forward.is_none() || (*rule == FillRule::EvenOdd && path.subpaths.len() > 1))
             && spend_union_work(&[&path])
             && let Ok(resolved) = craft_pathops::try_normalize(&path, *rule)
@@ -2516,7 +2519,7 @@ fn is_flat(subpath: &craft_geom::SubPath) -> bool {
     let segments = (0..subpath.segment_count()).map(|i| subpath.segment(i));
     let steps: Vec<craft_geom::Vec2> = segments.flat_map(|c| [c.p1, c.p2, c.p3]).map(|p| p - from).collect();
     let farthest = steps.iter().copied().max_by(|a, b| a.hypot2().total_cmp(&b.hypot2())).unwrap_or_default();
-    steps.iter().all(|step| farthest.cross(*step).abs() <= farthest.hypot2() * 1e-9)
+    steps.iter().all(|step| farthest.cross(*step).abs() <= farthest.hypot2() * 1e-12)
 }
 
 /// What every one of `regions` covers, each under its own fill rule, as a path and the rule it is
@@ -2656,6 +2659,13 @@ mod tests {
         for line in ["M0 90 H40", "M0 50 L40 90", "M0 50 L40 90 L20 70 Z"] {
             assert_eq!(covers(&[(line, FillRule::NonZero), square, beside_back], at, 0), [true; 4], "{line}");
         }
+
+        // A small square far from the origin in a larger one, and a long, thin strip.
+        let tiny = ("M3000000 3000000 H3000000.01 V3000000.01 H3000000 Z", FillRule::NonZero);
+        let around = ("M2999999 2999999 H3000001 V3000001 H2999999 Z", FillRule::NonZero);
+        assert_eq!(covers(&[tiny, around], [(3000000.005, 3000000.005); 4], 0), [true; 4]);
+        let strip = ("M0 0 H2000000 V0.001 H0 Z", FillRule::NonZero);
+        assert_eq!(covers(&[strip, small], [(50.0, 0.0005); 4], 0), [true; 4]);
     }
 
     /// 1,100 bars `across` or down: 4,840,000 pairs of the edges of both cross.
