@@ -1319,8 +1319,9 @@ fn envelope_work(kind: &EnvelopeKind) -> usize {
 
 /// The work of `n` without its members: its anchors, those of the grid or outline of an envelope
 /// ([`envelope_work`]) or of the spine of a blend, its type, the lists of its fills and strokes
-/// ([`look_work`]), its changes to a symbol's art ([`overrides_work`]) and its opacity mask.
-fn own_work(n: &Node) -> usize {
+/// ([`look_work`]), its changes to a symbol's art ([`overrides_work`]) and its opacity mask, whose work
+/// `masks` holds once it is counted ([`MaskWork`]).
+fn own_work(n: &Node, masks: &mut MaskWork) -> usize {
     let own = match &n.kind {
         NodeKind::Path { path, .. } => MEMBER_WORK.saturating_add(path_work(path)),
         NodeKind::Envelope { kind, .. } => MEMBER_WORK.saturating_add(envelope_work(kind)),
@@ -1329,14 +1330,31 @@ fn own_work(n: &Node) -> usize {
         NodeKind::Text(t) => text_work(t),
         _ => MEMBER_WORK,
     };
-    let mask = n.extras().mask.as_ref().map_or(0, |m| object_work(&m.art));
+    let mask = n.extras().mask.as_ref().map_or(0, |m| {
+        let art = Arc::as_ptr(&m.art);
+        masks.get(&art).copied().unwrap_or_else(|| {
+            let work = object_work_with(&m.art, masks);
+            masks.insert(art, work);
+            work
+        })
+    });
     own.saturating_add(look_work(n, 1)).saturating_add(overrides_work(n)).saturating_add(mask)
 }
 
-/// The work of laying out `n` once: its own and that of everything in it.
+/// The work of the art of each opacity mask that one count has met, by the address of the art. It holds while
+/// the objects counted stay in memory and unchanged, as they do during one [`object_work`].
+type MaskWork = HashMap<*const Node, usize>;
+
+/// The work of laying out `n` once: its own and that of everything in it. The art of a mask that several
+/// objects share is gone through once and counts for each of them.
 fn object_work(n: &Node) -> usize {
+    object_work_with(n, &mut MaskWork::new())
+}
+
+/// [`object_work`] of `n`, with the work of the masks counted so far.
+fn object_work_with(n: &Node, masks: &mut MaskWork) -> usize {
     let mut work = 0usize;
-    n.walk(&mut |n| work = work.saturating_add(own_work(n)));
+    n.walk(&mut |n| work = work.saturating_add(own_work(n, masks)));
     work
 }
 
@@ -1363,7 +1381,8 @@ fn step_work(a: &Node, b: &Node) -> usize {
         };
         return object_work(a).max(object_work(b)).saturating_add(runs).saturating_add(looks);
     };
-    let group = own_work(a).max(own_work(b)).saturating_add(looks);
+    let mut masks = MaskWork::new();
+    let group = own_work(a, &mut masks).max(own_work(b, &mut masks)).saturating_add(looks);
     pairs
         .into_iter()
         .map(|pair| match pair {
