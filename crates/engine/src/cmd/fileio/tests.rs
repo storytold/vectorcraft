@@ -1806,7 +1806,7 @@ fn with_print_off(mut doc: vectorcraft_doc::Document) -> vectorcraft_doc::Docume
 #[test]
 fn pdf_page_thumbnails_leave_out_the_layers_that_do_not_print_in_art_the_page_uses() {
     type Made = fn(&str, Sublayer) -> vectorcraft_doc::Document;
-    let places: [(&str, Made); 4] = [
+    let places: [(&str, Made); _] = [
         ("a layer", |look, sublayer| dressed_layer(look, sublayer).0),
         ("a symbol", |look, sublayer| dressed_instance(look, sublayer).0),
         ("a pattern tile", |_, sublayer| patterned_doc(sublayer)),
