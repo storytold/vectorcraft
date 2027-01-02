@@ -827,7 +827,7 @@ impl Clipboard {
 
     /// How many more objects the symbols, patterns and graph designs added to `d` hold once each object in
     /// their art has an opacity mask of its own, as in a file. `same_doc`: `d` is the document the objects
-    /// came from, which gets only the definitions it no longer has. Once the clipboard gives each object a
+    /// came from, which gets only the definitions that it lacks. Once the clipboard gives each object a
     /// mask of its own, the share of each definition is not known: all of [`Self::shared_definition_masks`]
     /// counts when one is added.
     fn added_definition_masks(&self, d: &Document, same_doc: bool) -> usize {

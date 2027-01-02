@@ -182,7 +182,7 @@ fn at_mut<'a>(mut n: &'a mut Arc<Node>, steps: &[Step]) -> Option<&'a mut Node> 
 }
 
 /// `n` with the art of each opacity mask in it as `change` makes it, once for the objects that share the art: `masks`
-/// has what was changed so far, and `change` gets it for the masks in that art. `None` when nothing changes. Only the
+/// holds the masks changed so far, and `change` gets it for the masks in that art. `None` when nothing changes. Only the
 /// nodes on the way to a change are copied.
 fn map_masks(
     n: &Arc<Node>,

@@ -4873,7 +4873,7 @@ mod separated_tests {
     fn paste_inks(clip: &Clipboard, used: &Used, d: &mut Document) -> Imported {
         let mut out = Imported::default();
         clip.import_swatches(d, used, &SwatchChoices::add_all(), false, &mut out);
-        clip.import_images(d, used, false, &mut out).unwrap();
+        clip.import_images(d, used, false, &NamesInArt::default(), &LackingNames::default(), &mut out).unwrap();
         out
     }
 
@@ -5028,7 +5028,7 @@ mod separated_tests {
                 }
                 let mut out = Imported::default();
                 clip.import_swatches(&mut d, &used, &SwatchChoices::add_all(), false, &mut out);
-                clip.import_images(&mut d, &used, false, &mut out).unwrap();
+                clip.import_images(&mut d, &used, false, &NamesInArt::default(), &LackingNames::default(), &mut out).unwrap();
                 let pasted = d.images[&out.relink.renamed(Res::Image, "ink")].separated().unwrap();
                 let ink = &pasted.plates[0];
                 assert_eq!(ink.name != name, conflict);
@@ -5051,7 +5051,7 @@ mod separated_tests {
                 let (swatches, images) = (d.swatches.len(), d.images.len());
                 let mut repeated = Imported::default();
                 clip.import_swatches(&mut d, &used, &SwatchChoices::add_all(), false, &mut repeated);
-                clip.import_images(&mut d, &used, false, &mut repeated).unwrap();
+                clip.import_images(&mut d, &used, false, &NamesInArt::default(), &LackingNames::default(), &mut repeated).unwrap();
                 assert_eq!(repeated.relink.renamed(Res::Swatch, &name), ink.name);
                 assert_eq!(d.swatches.len(), swatches);
                 assert_eq!(d.images.len(), images);
@@ -5071,11 +5071,11 @@ mod separated_tests {
         let mut out = Imported::default();
         out.relink.renames.entry(Res::Swatch).or_default().insert(name.clone(), format!("{name} 2"));
         let mut d = Document::new(10.0, 10.0);
-        let error = clip.import_images(&mut d, &used, false, &mut out).unwrap_err();
+        let error = clip.import_images(&mut d, &used, false, &NamesInArt::default(), &LackingNames::default(), &mut out).unwrap_err();
         assert!(error.to_string().contains("plate names cannot be stored"), "{error}");
         assert!(d.images.is_empty());
         assert_eq!(blob.separated().unwrap().plates[0].name, name);
-        let error = clip.import_images(&mut d, &used, true, &mut out).unwrap_err();
+        let error = clip.import_images(&mut d, &used, true, &NamesInArt::default(), &LackingNames::default(), &mut out).unwrap_err();
         assert!(error.to_string().contains("plate names cannot be stored"), "{error}");
         assert!(d.images.is_empty());
     }
@@ -5099,7 +5099,7 @@ mod separated_tests {
         let mut d = Document::new(10.0, 10.0);
         // A shared existing blob cannot be rewritten in place.
         d.images.insert("ink".into(), blob.clone());
-        clip.import_images(&mut d, &used, true, &mut out).unwrap();
+        clip.import_images(&mut d, &used, true, &NamesInArt::default(), &LackingNames::default(), &mut out).unwrap();
         let key = out.relink.renamed(Res::Image, "ink");
         let pasted = &d.images[&key];
         assert_eq!(pasted.spot_plates()[0].0, "SpotRed 2");
@@ -5132,7 +5132,7 @@ mod separated_tests {
         let mut out = Imported::default();
         out.relink.renames.entry(Res::Swatch).or_default().insert("SpotRed".into(), "SpotRed 2".into());
         let mut d = Document::new(10.0, 10.0);
-        let error = clip.import_images(&mut d, &used, false, &mut out).unwrap_err();
+        let error = clip.import_images(&mut d, &used, false, &NamesInArt::default(), &LackingNames::default(), &mut out).unwrap_err();
         assert!(error.to_string().contains("could not read image plates"), "{error}");
         assert!(d.images.is_empty());
     }
