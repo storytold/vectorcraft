@@ -480,9 +480,18 @@ After it, the job *Download sizes* (`.github/scripts/release_sizes.py`) compares
 more with the same one of two releases: the one before it, which can be a release candidate and a draft,
 and the last published one that is not a pre-release. "Before" and "last" follow the version numbers, and
 nightly builds are left out. The job's summary has the sizes and the growth. The job fails when a download
-is more than 10 % (`LIMIT_PERCENT` in `release.yml`) larger than in the release before it. When the last
+is normally more than 10 % (`LIMIT_PERCENT` in `release.yml`) larger than in the release before it. When the last
 published release is another one, the job warns when a download is that much larger than in it. The draft
 stays, and can be published when the growth is expected.
+
+The limit is 10 % everywhere except for the 0.28.0 pre-release, which `release.yml` allows 50 %: a waiver
+recorded against v0.27.0 for the shipped-code growth of that cycle (+31 % to +49.4 %), for that pre-release
+only. The size job runs while the draft is built, before the pre-release flag is set at publication, so the
+waiver is bound in `release.yml` to version 0.28.0 built by 2027-01-16: that build is to be published as a
+pre-release only, the waiver lapses on its own after that date so a later stable 0.28.0 build is back at
+10 % and needs its own size decision, and later releases get 10 %. A pre-release promoted to stable is the
+same assets the waiver covered and gets no new size check. The limit and the size budget are to be revisited before 0.29.0, in follow-ups
+#17340, #17341 and #17342.
 
 Between releases, `download-sizes.yml` watches the size of `main`. Each night `release.yml` builds the installers
 of `main`, without those for macOS, and makes no release. `.github/scripts/nightly_sizes.py` then compares them,

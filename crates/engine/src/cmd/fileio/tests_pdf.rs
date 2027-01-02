@@ -240,17 +240,17 @@ fn a_canceled_pdf_does_not_write_its_editing_data() {
     let s = session(2);
     let doc = &s.doc().unwrap().doc;
     let token = cancel::CancelToken::new();
-    let wrote = std::cell::Cell::new(false);
+    let wrote = std::sync::atomic::AtomicBool::new(false);
     let encode = || {
         let native = || {
-            wrote.set(true);
+            wrote.store(true, std::sync::atomic::Ordering::Relaxed);
             Ok(vectorcraft_format::save(doc, false))
         };
         cancel::scope(&token, None, || pdf::encode_carrying("document.exportPdf", doc, &json!({}), native, || Ok(None)))
     };
     encode().unwrap();
-    assert!(wrote.replace(false), "the default preset embeds the editing data");
+    assert!(wrote.swap(false, std::sync::atomic::Ordering::Relaxed), "the default preset embeds the editing data");
     token.cancel();
     assert!(matches!(encode(), Err(EngineError::Cancelled)));
-    assert!(!wrote.get(), "the editing data is not written");
+    assert!(!wrote.load(std::sync::atomic::Ordering::Relaxed), "the editing data is not written");
 }
