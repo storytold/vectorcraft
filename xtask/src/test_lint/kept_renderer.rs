@@ -9,8 +9,8 @@
 //! It finds the renderer inside other types (`RefCell<Option<Renderer>>`) and through the type aliases,
 //! structs, and enums that the file declares. It follows names through at most eight imports. A `Weak`
 //! keeps nothing, and neither does the type of a function that takes a renderer. The arguments of a type
-//! of the file count as held, whatever the type does with them. The rule does not read a default type
-//! argument (`struct Cache<T = Renderer>`).
+//! of the file count as held, whatever the type does with them. The length of an array and a constant in
+//! braces do not. The rule does not read a default type argument (`struct Cache<T = Renderer>`).
 //!
 //! It does not find a renderer in a type that another file declares or exports again, one that a path leads
 //! to through an inline module (`preview::Cache`, `super::Cache`), or one in a value that is no `static`,
@@ -24,7 +24,10 @@ use super::loops::shipped;
 use super::random_source::{in_scope, visible_import};
 use super::thread_spawn::{Import, builds, imports};
 use super::types::{declared, fields, name_len, type_at};
-use super::{CfgSpan, File, Hit, Rule, angle_end, blank, cfg_spans_of, contains, enclosing_block, skip_ws, stringify_args, words};
+use super::{
+    CfgSpan, File, Hit, Rule, angle_end, blank, cfg_spans_of, contains, enclosing_block, enclosing_open, generic_place, generic_span, matching,
+    skip_ws, stringify_args, words,
+};
 
 /// The crate and the name of the renderer.
 const RENDERER: [&str; 2] = ["vectorcraft_render", "Renderer"];
@@ -34,6 +37,14 @@ const STEPS: usize = 8;
 
 /// The name of a type that a file declares, and the brace of the block or the module that declares it.
 type OwnName = (String, Option<usize>);
+
+/// A type that a value of a type of the file holds.
+#[derive(Clone, Copy)]
+struct Held {
+    ty: Span,
+    /// The angle brackets of the generic parameters that the type of the file declares.
+    generics: Option<Span>,
+}
 
 /// Returns one hit for each `static` that ships and holds a renderer in some build, using the `cfg`s the module inherits.
 pub(super) fn hits(file: &File, module_cfgs: &[String]) -> Vec<Hit> {
@@ -51,7 +62,7 @@ pub(super) fn hits(file: &File, module_cfgs: &[String]) -> Vec<Hit> {
     let mut found = BTreeMap::new();
     for code in builds(&m, &cfgs) {
         let types = Types::new(&code);
-        let kept = statics(&code).into_iter().filter(|&(_, _, ty)| types.holds(ty, &mut BTreeSet::new()));
+        let kept = statics(&code).into_iter().filter(|&(_, _, ty)| types.holds(Held { ty, generics: None }, &mut BTreeSet::new()));
         found.extend(kept.map(|(at, name, _)| (at, name)));
     }
     found
@@ -87,9 +98,19 @@ fn statics(m: &[u8]) -> Vec<(usize, String, Span)> {
 }
 
 /// The type aliases, the structs and the enums that `m` declares, each with the types that a value of it holds.
-fn own_types(m: &[u8]) -> BTreeMap<OwnName, Vec<Span>> {
+fn own_types(m: &[u8]) -> BTreeMap<OwnName, Vec<Held>> {
     let around = |at: usize| enclosing_block(m, at).map(|(open, _)| open);
-    let mut own: BTreeMap<OwnName, Vec<Span>> = BTreeMap::new();
+    let mut lists: BTreeMap<OwnName, Span> = BTreeMap::new();
+    for keyword in [&b"struct"[..], b"enum"] {
+        for at in words(m, keyword, 0, m.len()) {
+            let from = skip_ws(m, at + keyword.len());
+            let end = from + name_len(m, from);
+            if let Some(list) = generic_span(m, end, m.len()) {
+                lists.insert((String::from_utf8_lossy(&m[from..end]).into_owned(), around(at)), list);
+            }
+        }
+    }
+    let mut own: BTreeMap<OwnName, Vec<Held>> = BTreeMap::new();
     for (name, open) in declared(m) {
         // The variants of an enum are `Kind::Variant`, inside the block of the enum.
         let (name, block) = match name.split_once("::") {
@@ -97,7 +118,9 @@ fn own_types(m: &[u8]) -> BTreeMap<OwnName, Vec<Span>> {
             None => (name, around(open)),
         };
         let held = fields(m, open).unwrap_or_default();
-        own.entry((name, block)).or_default().extend(held.iter().map(|field| (field.ty.at, field.ty.end)));
+        let name = (name, block);
+        let generics = lists.get(&name).copied();
+        own.entry(name).or_default().extend(held.iter().map(|field| Held { ty: (field.ty.at, field.ty.end), generics }));
     }
     for at in words(m, b"type", 0, m.len()) {
         let from = skip_ws(m, at + "type".len());
@@ -109,7 +132,8 @@ fn own_types(m: &[u8]) -> BTreeMap<OwnName, Vec<Span>> {
         if m.get(next) == Some(&b'=')
             && let Some(ty) = type_at(m, next + 1)
         {
-            own.entry((String::from_utf8_lossy(&m[from..end]).into_owned(), around(at))).or_default().push((ty.at, ty.end));
+            let held = Held { ty: (ty.at, ty.end), generics: generic_span(m, end, m.len()) };
+            own.entry((String::from_utf8_lossy(&m[from..end]).into_owned(), around(at))).or_default().push(held);
         }
     }
     own
@@ -130,33 +154,47 @@ struct Types<'a> {
     /// The imports, without the `*` ones of other crates than the renderer's.
     imports: Vec<Import>,
     /// The types of the file ([`own_types`]).
-    own: BTreeMap<OwnName, Vec<Span>>,
+    own: BTreeMap<OwnName, Vec<Held>>,
 }
 
 impl<'a> Types<'a> {
     fn new(m: &'a [u8]) -> Self {
-        let mut imports = imports(m);
-        imports.retain(|import| import.name != "*" || import.path == RENDERER[..1]);
-        Self { m, imports, own: own_types(m) }
+        let (every, named): (Vec<Import>, Vec<Import>) = imports(m).into_iter().partition(|import| import.name == "*");
+        let mut types = Self { m, imports: named, own: own_types(m) };
+        let of_renderer = |import: &Import| {
+            // The first name of a path with a leading `::` is a crate.
+            let path = if import.absolute { Named::Path(import.path.clone()) } else { types.named(import.path.clone(), import.span.0) };
+            matches!(path, Named::Path(path) if path == RENDERER[..1])
+        };
+        let every: Vec<Import> = every.into_iter().filter(of_renderer).collect();
+        types.imports.extend(every);
+        types
     }
 
-    /// Whether a value of the type at `span` holds a renderer. `seen` has the types of the file that were read
-    /// already.
-    fn holds(&self, (from, to): Span, seen: &mut BTreeSet<OwnName>) -> bool {
+    /// Whether a value of the type `held` holds a renderer. `seen` has the types of the file that were read already.
+    fn holds(&self, held: Held, seen: &mut BTreeSet<OwnName>) -> bool {
         let m = self.m;
-        let mut at = from;
+        let (mut at, to) = held.ty;
         while at < to {
             let word = &m[at..at + name_len(m, at)];
             match word {
                 b"" if m[at] == b'\'' => at += 1 + name_len(m, at + 1),
+                // The length of an array and a constant in braces are values, which the type does not hold.
+                b"" if m[at] == b';' => at = enclosing_open(m, at).and_then(|open| matching(m, open)).unwrap_or(to),
+                b"" if m[at] == b'{' => at = matching(m, at).unwrap_or(to),
                 b"" => at += 1,
                 // What a function takes or returns is not held.
                 b"fn" | b"dyn" | b"for" | b"unsafe" | b"extern" => at = type_at(m, at).map_or(to, |ty| ty.end),
                 _ => {
                     let (path, end) = path_at(m, at);
+                    // A parameter stands for an argument, which is read where the type is used.
+                    if held.generics.is_some_and(|list| generic_place(m, list, path[0].as_bytes(), false).is_some()) {
+                        at = end;
+                        continue;
+                    }
                     let named = self.named(path, at);
                     let holds = match &named {
-                        Named::Own(own) => seen.insert(own.clone()) && self.own[own].iter().any(|&span| self.holds(span, seen)),
+                        Named::Own(own) => seen.insert(own.clone()) && self.own[own].iter().any(|&held| self.holds(held, seen)),
                         Named::Path(path) => *path == RENDERER,
                     };
                     if holds {
@@ -264,11 +302,14 @@ mod tests {
             ("vectorcraft_render::{self as render}", "render::Renderer"),
             ("vectorcraft_render", "vectorcraft_render::Renderer"),
             ("vectorcraft_render::*", "Renderer"),
+            ("::vectorcraft_render::*", "Renderer"),
+            ("vectorcraft_render as render; use render::*", "Renderer"),
+            ("vectorcraft_render as render; use self::render::*", "Renderer"),
         ] {
             let src = format!("use {import};\nfn f() {{\n    thread_local! {{\n        static R: RefCell<{name}> = make();\n    }}\n}}\n");
             assert_eq!(lines(&src), [4], "{src}");
         }
-        for import in ["eframe::Renderer", "egui_wgpu::*", "vectorcraft_render::KeptRenderer as Renderer"] {
+        for import in ["eframe::Renderer", "egui_wgpu::*", "egui_wgpu as render; use render::*", "vectorcraft_render::KeptRenderer as Renderer"] {
             let src = format!("use {import};\nthread_local! {{\n    static R: RefCell<Renderer> = make();\n}}\n");
             assert_eq!(lines(&src), [0; 0], "{src}");
         }
@@ -294,6 +335,39 @@ mod tests {
         ] {
             let src = format!("{declared}\nthread_local! {{\n    static H: Held = make();\n}}\n");
             assert_eq!(lines(&src), [0; 0], "{src}");
+        }
+    }
+
+    #[test]
+    fn a_generic_parameter_is_read_with_its_argument() {
+        for declared in [
+            "struct Cache<Renderer> { value: Renderer }",
+            "struct Cache<'a, const N: usize, Renderer: Draw>(&'a [Renderer; N]);",
+            "enum Cache<Renderer> { None, Some(Box<Renderer>) }",
+            "type Cache<Renderer> = RefCell<Option<Renderer>>;",
+        ] {
+            for (argument, found) in [("u8", vec![]), ("Renderer", vec![3])] {
+                let src = format!("use vectorcraft_render::Renderer;\n{declared}\nstatic A: Cache<{argument}> = make();\n");
+                assert_eq!(lines(&src), found, "{src}");
+            }
+        }
+        // The parameter of one type is a plain name in another.
+        let src =
+            "use vectorcraft_render::Renderer;\nstruct Cache<Renderer>(Renderer, Inner);\nstruct Inner(Renderer);\nstatic A: Cache<u8> = make();\n";
+        assert_eq!(lines(src), [4]);
+    }
+
+    #[test]
+    fn a_constant_in_a_type_is_not_held() {
+        for (ty, found) in [
+            ("[u8; std::mem::size_of::<Renderer>()]", vec![]),
+            ("([[u8; size_of::<Renderer>()]; 2], u8)", vec![]),
+            ("Bytes<{ size_of::<Renderer>() }>", vec![]),
+            ("[Option<Renderer>; 2]", vec![2]),
+            ("([u8; size_of::<Renderer>()], Renderer)", vec![2]),
+        ] {
+            let src = format!("use vectorcraft_render::Renderer;\nstatic A: {ty} = make();\n");
+            assert_eq!(lines(&src), found, "{src}");
         }
     }
 

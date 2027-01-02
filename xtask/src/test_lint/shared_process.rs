@@ -25,7 +25,8 @@
 //! `if var_os(CHILD).is_none()`, or the `else` of `if var_os(CHILD).is_some()`. An `else if` can be
 //! passed over, and a condition whose value there the rule cannot work out does not count. A test
 //! whose `in_own_process` names another test does nothing in either process, so each rule says that
-//! of it and counts it for no other test.
+//! of it and counts it for no other test. A second guard that names another test has the same effect,
+//! except in the engine crates, whose helper lets a process that a guard started go on at each guard.
 //!
 //! Two tests that hold the lock of one mutex from before they name the folder, and two that never
 //! build for the same target, may share a folder. The rule follows the modules and the `use`
@@ -42,6 +43,7 @@
 use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet};
 
+use super::thread_spawn::ends_with_word;
 use super::{
     CI_TARGETS, File, Hit, Rule, Target, TestFn, WINDOWS_TARGET, angle_end, block_close, bound_at, calls_at, cfg_spans_of, cfg_value, cfgs_at,
     enclosing_open, find, in_regions, inline_module_name, is_ident, item_at, let_binding, let_pattern_end, matching, name_at, norm, norm_words,
@@ -1009,7 +1011,10 @@ fn owner(m: &[u8], f: usize) -> Option<String> {
     let open = enclosing_open(m, f)?;
     let start = m[..open].iter().rposition(|&c| matches!(c, b';' | b'{' | b'}')).map_or(0, |p| p + 1);
     let at = words(m, b"impl", start, open).into_iter().next()?;
-    let from = words(m, b"for", at, open).last().map_or(at + 4, |p| p + 3);
+    // `impl<T> Type<T>` declares its parameters before the type.
+    let declared = skip_ws(m, at + "impl".len());
+    let declared = if m.get(declared) == Some(&b'<') { angle_end(m, declared).min(open) } else { declared };
+    let from = words(m, b"for", declared, open).last().map_or(declared, |p| p + "for".len());
     let name = norm(&m[from..open]);
     Some(name.split('<').next().unwrap_or_default().rsplit("::").next().unwrap_or_default().to_owned())
 }
@@ -1018,11 +1023,18 @@ fn owner(m: &[u8], f: usize) -> Option<String> {
 fn calls(m: &[u8], call: usize, owner: Option<&str>) -> bool {
     let before = m[..call].trim_ascii_end();
     match (owner, before.strip_suffix(b"::").map(<[u8]>::trim_ascii_end)) {
-        (Some(owner), Some(path)) => path.ends_with(owner.as_bytes()) && !path[..path.len() - owner.len()].last().copied().is_some_and(is_ident),
-        (None, Some(path)) => path.ends_with(b"super") || path.ends_with(b"self"),
+        (Some(owner), Some(path)) if ends_with_word(path, "Self") => self_type(m, call).is_some_and(|own| own == owner),
+        (Some(owner), Some(path)) => ends_with_word(path, owner),
+        (None, Some(path)) => ends_with_word(path, "super") || ends_with_word(path, "self"),
         (Some(_), None) => false,
         (None, None) => !before.ends_with(b".") && !before.ends_with(b"fn"),
     }
+}
+
+/// The type that `Self` is at `at`: that of the `impl` block around it. `None` in a trait, whose `Self` can be each type.
+fn self_type(m: &[u8], at: usize) -> Option<String> {
+    let around = std::iter::successors(enclosing_brace(m, at), |&open| enclosing_brace(m, open));
+    around.map(|open| open + 1).find(|&inside| type_head(m, inside).is_some()).and_then(|inside| owner(m, inside))
 }
 
 /// The plain name a `let` gives the value that the expression at `at` starts.
@@ -1066,7 +1078,7 @@ fn shared_colors(file: &File) -> Vec<Hit> {
         let direct = color_changes(file, &code, (t.open, t.close)).into_iter().filter(|&at| !runs_alone(file, t, t, at)).min();
         let below = changes_below(file, &code, &helpers, t);
         let Some(at) = direct.or(below.call) else { continue };
-        let other = below.path.iter().find(|h| first_guarded(file, &h.run).is_some_and(|path| !names_test(file, &path, t)));
+        let other = below.path.iter().find(|h| guards_another(file, &code, &h.run, t));
         let note = if isolated(file, t, at) {
             STARTS_ANOTHER.to_owned()
         } else if direct.is_some() {
@@ -1226,13 +1238,17 @@ fn imports_another(file: &File, name: &str, at: usize, declared: usize) -> bool 
 /// a place with `depth` of them around it: `Some(None)` for one outside the file, and `None` for a
 /// call without such a path.
 fn written_depth(m: &[u8], at: usize, depth: usize) -> Option<Option<usize>> {
-    let mut path = &m[..at];
-    let mut up = 0;
-    while let Some(before) = path.strip_suffix(b"super::") {
-        path = before;
+    // The code before the path's part `name` and the `::` after it, with whitespace around each or without.
+    let before = |path: &[u8], name: &str| {
+        let part = path.trim_ascii_end().strip_suffix(b"::")?.trim_ascii_end();
+        ends_with_word(part, name).then(|| part.len() - name.len())
+    };
+    let (mut from, mut up) = (at, 0);
+    while let Some(start) = before(&m[..from], "super") {
+        from = start;
         up += 1;
     }
-    (up > 0 || path.ends_with(b"self::")).then(|| depth.checked_sub(up))
+    (up > 0 || before(&m[..from], "self").is_some()).then(|| depth.checked_sub(up))
 }
 
 /// Whether a local name hides the helper at this call.
@@ -1272,11 +1288,27 @@ pub(super) fn starts_another(file: &File, t: &TestFn, at: usize) -> bool {
 }
 
 /// Whether the guards between the start of a body and a use start `t`. Returns `None` if the
-/// shared process reaches the use. The shared process returns at the first guard, and in a process
-/// that a guard started, every other one lets the code go on. So the first one decides.
+/// shared process reaches the use.
 pub(super) fn starts_itself(file: &File, t: &TestFn, span: Span) -> Option<bool> {
-    let first = isolating(file, span)?.into_iter().min();
-    Some(first.and_then(|guard| guarded_test(file, guard)).is_none_or(|path| names_test(file, &path, t)))
+    isolating(file, span).map(|guards| all_start(file, t, guards))
+}
+
+/// Whether the code after the `guards` runs in the process that they start for `t`. The shared process returns
+/// at the first guard, so that one has to name `t`. In the process that it started, a later guard lets the code go
+/// on when it names `t` too, or when the crate's helper takes each started process for its own.
+fn all_start(file: &File, t: &TestFn, mut guards: Vec<usize>) -> bool {
+    guards.sort_unstable();
+    if any_process_goes_on(file) {
+        guards.truncate(1);
+    }
+    guards.into_iter().all(|guard| guarded_test(file, guard).is_none_or(|path| names_test(file, &path, t)))
+}
+
+/// Whether the `in_own_process` of the file lets each started process go on, whatever test it was started for. That of
+/// the engine only reads whether the variable of a started process is there. Those of the other crates compare its value
+/// with the name of the test.
+fn any_process_goes_on(file: &File) -> bool {
+    file.path.starts_with("crates/engine")
 }
 
 /// What a guard for another test does.
@@ -1322,10 +1354,10 @@ fn names_test(file: &File, path: &str, t: &TestFn) -> bool {
     path.rsplit_once("::").is_none_or(|(of_test, _)| of_test.split("::").eq(own))
 }
 
-/// The path of the test that the first `in_own_process` call of `run` names with a literal.
-fn first_guarded(file: &File, run: &TestFn) -> Option<String> {
-    let calls = GUARDS.iter().flat_map(|name| words(&file.m, name, run.open, run.close));
-    calls.min().and_then(|guard| guarded_test(file, guard))
+/// Whether the `in_own_process` calls in `run`, a helper that the test `t` calls, keep `t` from going on. `code` is what
+/// runs of the file.
+fn guards_another(file: &File, code: &[u8], run: &TestFn, t: &TestFn) -> bool {
+    !all_start(file, t, GUARDS.iter().flat_map(|name| words(code, name, run.open, run.close)).collect())
 }
 
 /// The path of the test that the call of one of [`GUARDS`] at `guard` names with a literal.
@@ -1943,6 +1975,53 @@ mod tests {
     }
 
     #[test]
+    fn the_path_of_a_color_helper_is_read_whatever_space_is_in_it() {
+        for (path, count) in
+            [("super:: ", 1), ("super ::", 1), ("super /* outer */ :: ", 1), ("self :: super :: ", 1), ("self:: ", 0), ("super :: super :: ", 0)]
+        {
+            let src = format!(
+                "fn tagged() {{ cms::set_active(profile()); }}\nmod inner {{\n    fn tagged() {{}}\n    #[test]\n    fn one() {{ {path}tagged(); }}\n}}\n"
+            );
+            assert_eq!(colors(&src).len(), count, "{path}");
+        }
+    }
+
+    #[test]
+    fn self_names_the_type_of_the_block_around_the_call() {
+        let tagged = "fn tagged() { cms::set_active(profile()); }";
+        for (types, count) in [
+            (format!("impl Type {{ fn outer() {{ Self::tagged(); }} {tagged} }}"), 1),
+            (format!("impl Type {{ fn outer() {{ if ready() {{ Self :: tagged(); }} }} }}\nimpl Type {{ {tagged} }}"), 1),
+            (format!("impl<T: Draw> Type<T> {{ fn outer() {{ Self::tagged(); }} {tagged} }}"), 1),
+            (format!("impl Type {{ fn outer() {{ Self::tagged(); }} }}\nimpl Other {{ {tagged} }}"), 0),
+            (format!("impl<T> Type<T> {{ fn outer() {{ Self::tagged(); }} }}\nimpl<T> Other<T> {{ {tagged} }}"), 0),
+        ] {
+            let src = format!("#[test]\nfn one() {{\n    Type::outer();\n}}\n{types}\n");
+            assert_eq!(colors(&src).len(), count, "{types}");
+        }
+    }
+
+    /// The engine's helper lets a started process go on at every guard, and those of the other crates only at a guard for
+    /// the test that the process was started for.
+    #[test]
+    fn a_later_guard_for_another_test_counts_by_the_helper_of_the_crate() {
+        let guard = |name: &str| format!("    if !in_own_process(\"tests::{name}\") {{ return; }}\n");
+        let (one, two) = (guard("one"), guard("two"));
+        for (guards, in_engine, in_app) in
+            [(one.clone(), 0, 0), (format!("{one}{one}"), 0, 0), (format!("{one}{two}"), 0, 1), (format!("{two}{one}"), 1, 1)]
+        {
+            let src = format!(
+                "#[test]\nfn one() {{\n{guards}    cms::set_active(profile());\n    assert_eq!(value(), expected());\n}}\n#[test]\nfn two() {{}}\n"
+            );
+            for (path, count) in
+                [("crates/engine/src/tests.rs", in_engine), ("crates/ui-egui/src/tests.rs", in_app), ("crates/render/src/tests.rs", in_app)]
+            {
+                assert_eq!(found(path, &src, "shared-color").len(), count, "{path}: {guards}");
+            }
+        }
+    }
+
+    #[test]
     fn local_color_helper_names_follow_block_scope() {
         for (before, after, expected) in [
             ("", "let tagged = || ();", 1),
@@ -2009,6 +2088,11 @@ mod tests {
         };
         for (earlier, bridge, expected) in [
             (guard, "", "`tagged` changes the color settings that the tests beside this one read"),
+            (
+                "",
+                "fn unused() { if !in_own_process(\"tests::other\") { return; } }",
+                "`tagged` changes the color settings that the tests beside this one read",
+            ),
             ("", guard, "`bridge` starts another test in a process of its own, and nothing after that runs for this one"),
             (
                 "",

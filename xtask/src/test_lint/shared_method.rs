@@ -23,7 +23,7 @@ use std::path::Path;
 
 use super::counted_rows::impl_head;
 use super::double_borrow::has_left;
-use super::flow::{Callable, KEYWORDS, arguments, callables, type_path};
+use super::flow::{Callable, KEYWORDS, arguments, callables, path_start, receiver, type_path};
 use super::hand_caption::captions;
 use super::loops::shipped;
 use super::name_scopes::binders;
@@ -51,8 +51,8 @@ struct Row {
     /// - `.name(_, _)`: such a call with as many arguments as there are `_`;
     /// - `a.b`: any use of that field, and not a call of a method of that name;
     /// - `.b`: a use of that field of any value, and not an assignment to it;
-    /// - `a.b =`: an assignment to that field, also one such as `+=`. `.b =` is an assignment to that field of
-    ///   any value;
+    /// - `a.b =`: an assignment to that field, also one such as `+=` or one to a tuple, an array or a struct that
+    ///   has the field as a part. `.b =` is an assignment to that field of any value;
     /// - `Type::new(caption) before its control`: a caption that a widget of that name draws right before the
     ///   control with the same caption ([`captions`]).
     ///
@@ -1140,9 +1140,11 @@ fn is_filled(m: &[u8], at: usize) -> bool {
     })
 }
 
-/// The code before `at` up to the dot of a field or a method; `None` when no dot is before `at`.
+/// The code before `at` up to the dot of a field or a method, also one with a raw name (`r#type`); `None` when no dot
+/// is before `at`.
 fn before_dot(m: &[u8], at: usize) -> Option<&[u8]> {
-    m[..at].trim_ascii_end().strip_suffix(b".").filter(|before| !before.ends_with(b"."))
+    let head = m[..at].strip_suffix(b"r#").unwrap_or(&m[..at]);
+    head.trim_ascii_end().strip_suffix(b".").filter(|before| !before.ends_with(b"."))
 }
 
 fn is_method_call(m: &[u8], name: &str, at: usize) -> bool {
@@ -1163,39 +1165,57 @@ fn is_field(m: &[u8], fields: &[&str], at: usize) -> bool {
 
 /// [`is_field`] without an assignment to the field. `&mut` of it counts.
 fn is_read(m: &[u8], fields: &[&str], at: usize) -> bool {
-    let Some(last) = fields.last() else { return false };
-    // An `=` after a bracket is for what the brackets hold.
-    let closes = matches!(m.get(skip_ws(m, at + last.len())), Some(b')' | b']'));
-    is_field(m, fields, at) && (closes || !is_assigned(m, fields, at)) && !in_assigned_brackets(m, at)
+    is_field(m, fields, at) && !is_assigned(m, fields, at)
 }
 
-/// Whether `at` is in parentheses, a tuple or an array that is assigned to: `(d.a, [d.b, d.c]) = value;`.
-fn in_assigned_brackets(m: &[u8], at: usize) -> bool {
-    let mut inside = at;
-    while let Some(open) = enclosing_open(m, inside).filter(|&open| matches!(m[open], b'(' | b'[')) {
-        // The arguments of a call and an index are read: `*slot(d.a) = 1;`. A tuple can follow a block.
-        let head = m[..open].trim_ascii_end();
-        if has_left(m, open) && !head.ends_with(b"}") || ends_in_angles(m, head.len()) {
+/// Whether the field from `at` to `end` is a part of a tuple, an array or a struct that is assigned to, or is in
+/// parentheses that are: `(d.a, [d.b, d.c]) = value;`, `Flags { on: d.a } = value;`. What only leads to the target is
+/// read, such as the arguments of a call and the condition of `*(if d.a { &mut b } else { &mut c }) = value;`.
+fn in_assigned_brackets(m: &[u8], at: usize, end: usize) -> bool {
+    let mut part = (receiver(m, at).0, end);
+    while let Some(open) = enclosing_open(m, part.0) {
+        let Some(close) = matching(m, open) else { return false };
+        if !is_whole_entry(m, (open, close), part) {
             return false;
         }
-        let Some(close) = matching(m, open) else { return false };
+        let head = m[..open].trim_ascii_end();
+        // A tuple can follow a block.
+        let named = m[open] == b'{' || has_left(m, open) && !head.ends_with(b"}") || ends_in_angles(m, head.len());
+        let start = if named {
+            // A type is taken apart, and the arguments of a function and an index are read.
+            let name = head.len() - head.iter().rev().take_while(|&&c| is_ident(c)).count();
+            let start = path_start(m, name);
+            if m[open] == b'[' || !head.get(name).is_some_and(u8::is_ascii_uppercase) || m[..start].trim_ascii_end().ends_with(b"*") {
+                return false;
+            }
+            start
+        } else {
+            open
+        };
         if assigns(m, skip_ws(m, close + 1)) {
             return true;
         }
-        inside = open;
+        part = (start, close + 1);
     }
     false
+}
+
+/// Whether `from..to` is all of an entry of the brackets, without the name of its field and a `*` in front of it.
+fn is_whole_entry(m: &[u8], (open, close): (usize, usize), (from, to): (usize, usize)) -> bool {
+    let mut before = m[open + 1..from].trim_ascii_end();
+    while let Some(rest) = before.strip_suffix(b"*") {
+        before = rest.trim_ascii_end();
+    }
+    let starts = if m[open] == b'{' { before.ends_with(b":") && !before.ends_with(b"::") } else { before.is_empty() || before.ends_with(b",") };
+    let next = skip_ws(m, to);
+    starts && (next == close || m.get(next) == Some(&b','))
 }
 
 /// Whether the last of `fields`, at `at`, is assigned.
 fn is_assigned(m: &[u8], fields: &[&str], at: usize) -> bool {
     let Some((last, owners)) = fields.split_last() else { return false };
-    let mut next = skip_ws(m, at + last.len());
-    // `(app.ui.status) = text;`
-    while m.get(next) == Some(&b')') {
-        next = skip_ws(m, next + 1);
-    }
-    assigns(m, next) && is_of_owners(m, owners, at)
+    let end = at + last.len();
+    is_of_owners(m, owners, at) && (assigns(m, skip_ws(m, end)) || in_assigned_brackets(m, at, end))
 }
 
 /// Whether an assignment starts at `at`: `=`, or `+=`, `|=` and the like.
@@ -1213,7 +1233,7 @@ fn is_of_owners(m: &[u8], owners: &[&str], at: usize) -> bool {
         if owner.is_empty() {
             return before_dot(m, own).is_some();
         }
-        let Some(mut before) = before_dot(m, own).map(<[u8]>::trim_ascii_end) else { return false };
+        let Some(mut before) = before_dot(m, own).map(|before| ungrouped(m, before)) else { return false };
         if let Some(method) = owner.strip_suffix("()") {
             let close = before.len().saturating_sub(1);
             let Some(open) = before.ends_with(b")").then(|| enclosing_open(before, close)).flatten() else { return false };
@@ -1224,21 +1244,28 @@ fn is_of_owners(m: &[u8], owners: &[&str], at: usize) -> bool {
             own = before.len() - method.len();
             return true;
         }
-        while before.ends_with(b")") {
-            let close = before.len() - 1;
-            let Some(open) = enclosing_open(before, close).filter(|&open| m[open] == b'(') else { return false };
-            let head = m[..open].trim_ascii_end();
-            if has_left(m, open) || head.ends_with(b"!") || ends_in_angles(m, head.len()) {
-                return false;
-            }
-            before = m[..close].trim_ascii_end();
-        }
         if !ends_with_word(before, owner) {
             return false;
         }
         own = before.len() - owner.len();
         true
     })
+}
+
+/// The start `before` of the code `m` up to the end of what the parentheses at its end group: `n.extras()` of
+/// `(n.extras())`. The parentheses of a call stay.
+fn ungrouped<'a>(m: &'a [u8], before: &[u8]) -> &'a [u8] {
+    let mut code = m[..before.len()].trim_ascii_end();
+    while code.ends_with(b")") {
+        let close = code.len() - 1;
+        let Some(open) = enclosing_open(code, close).filter(|&open| m[open] == b'(') else { break };
+        let head = m[..open].trim_ascii_end();
+        if has_left(m, open) || head.ends_with(b"!") || ends_in_angles(m, head.len()) {
+            break;
+        }
+        code = m[..close].trim_ascii_end();
+    }
+    code
 }
 
 /// The names that a file imports and the module that the file is.
@@ -1888,6 +1915,8 @@ mod tests {
         let reads = "fn f(app: &App) -> bool {\n    let status = &app.ui.status;\n    app.job.status = 1;\n    app.gui.status = 1;\n    // app.ui.status = 1;\n    app.ui.status == \"ui.status = \" || app.ui.status <= a\n}\n";
         assert_eq!(lines("crates/ui-egui/src/a.rs", reads), [0; 0]);
         assert_eq!(lines("crates/ui-dialogs/src/a.rs", src), [0; 0], "the row is for another crate");
+        let parts = "fn f(app: &mut App) {\n    (app.ui.status, on) = pair();\n    *slot(app.ui.status) = 1;\n    Shown { text: app.ui.status } = shown;\n}\n";
+        assert_eq!(lines("crates/ui-egui/src/a.rs", parts), [2, 4], "a part of the target, and no argument");
     }
 
     #[test]
@@ -1914,6 +1943,16 @@ mod tests {
         assert_eq!(told(file, calls), [(2, READ), (3, READ), (4, READ), (5, READ)]);
         let grouped = "fn f(d: &mut Document) {\n    (d.page_knockout) = true;\n    (d.page_knockout) |= true;\n    ((d.page_knockout)) &= on;\n    d.page_knockout |= true;\n}\n";
         assert_eq!(told(file, grouped), [(0, ""); 0]);
+        let raw = "fn f(doc: &mut Document) {\n    let on = doc.r#page_knockout;\n    doc.r#page_knockout = true;\n}\n";
+        assert_eq!(told(file, raw), [(2, READ)]);
+        let parts = "fn f(doc: &mut Document) {\n    Flags { on: doc.page_knockout } = flags;\n    Flags(doc.page_knockout) = flags;\n    \
+                     art::Flags { off, on: (doc.page_knockout, _) } = flags;\n    (Flags(doc.page_knockout), on) = pair;\n}\n";
+        assert_eq!(told(file, parts), [(0, ""); 0]);
+        // What only leads to the target of an assignment is read.
+        let leads = "fn f(doc: &mut Document) {\n    *(if doc.page_knockout { &mut a } else { &mut b }) = true;\n    *(&mut doc.page_knockout) = true;\n    \
+                     *Slot(doc.page_knockout) = true;\n    (rows[doc.page_knockout as usize], on) = flags;\n    \
+                     Flags { on: *slot(doc.page_knockout) } = flags;\n}\n";
+        assert_eq!(told(file, leads), [(2, READ), (3, READ), (4, READ), (5, READ), (6, READ)]);
         let others = "fn f(doc: &mut Document, page_knockout: bool) {\n    doc.page_knockout = page_knockout;\n    (doc.page_isolate, doc.page_knockout) = (false, false);\n    (doc.page_knockout, [doc.page_isolate, on]) = flags;\n    [doc.page_knockout, on] = flags;\n    let on = doc.in_knockout_page(id);\n    doc.page_knockout();\n    Self { page_knockout, on }\n}\n";
         assert_eq!(told(file, others), [(0, ""); 0]);
         let kept = "impl TypeOutliner {\n    fn objects(&mut self, doc: &mut Document) {\n        let was = std::mem::take(&mut doc.page_knockout);\n    }\n    fn document(&mut self, doc: &Document) {\n        self.masks(doc.page_knockout);\n    }\n}\n";
@@ -1953,6 +1992,8 @@ mod tests {
         let own = "fn measured(clip: &Node) -> bool {\n    clip.extras().clip_intersect\n        || clip\n            .extras()\n            .clip_intersect\n        || clip.clips_by_overlap()\n}\n";
         let hits = [(2, ".extras().clip_intersect"), (5, ".extras().clip_intersect"), (6, ".clips_by_overlap()")];
         assert_eq!(told("crates/doc/src/pattern.rs", own), hits);
+        let grouped = "fn measured(n: &Node) -> bool {\n    (n.extras()).clip_intersect\n        || ((n.r#extras())).clip_intersect\n}\n";
+        assert_eq!(told("crates/doc/src/pattern.rs", grouped), [(2, ".extras().clip_intersect"), (3, ".extras().clip_intersect")]);
         let kept = "impl Node {\n    pub fn clip_box(&self) -> bool {\n        self.clips_by_overlap()\n    }\n}\n";
         assert_eq!(told("crates/doc/src/node/ops.rs", kept), [(0, ""); 0]);
         assert_eq!(told("crates/doc/src/pattern.rs", kept), [(3, ".clips_by_overlap()")]);

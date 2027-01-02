@@ -12,7 +12,8 @@
 //!
 //! - A comparison after a wait for the fonts. The wait is a call of `wait_for_installed`, a read of the
 //!   list of families, a function of the file that does one of these, or a function of another file with
-//!   `settle` or `steady` in its name. It has to come before the frame that gives the delay.
+//!   `settle` or `steady` in its name. It has to come before the frame that gives the delay, also where
+//!   a function draws more frames after that one, or waits after it has called its closure.
 //!   A wait inside an `if` still counts.
 //! - A comparison that only ends a loop or picks a branch: in the condition of an `if` or a `while`, or
 //!   in a closure of `any`, `all`, `find` or `position`.
@@ -21,9 +22,11 @@ use std::collections::{HashMap, HashSet};
 
 use super::document_date::{Code, Source, Span};
 use super::flow::{arguments, receiver};
+use super::reach::param_spans;
+use super::thread_spawn::ends_with_word;
 use super::{
-    File, Hit, Rule, calls_at, contains, enclosing_open, is_assignment, is_ident, macro_calls, matching, norm, skip_ws, statement_end,
-    statement_start, words,
+    File, Hit, Rule, calls_at, contains, enclosing_open, is_assignment, is_ident, let_binding, macro_calls, matching, norm, norm_words, skip_ws,
+    statement_end, statement_start, words,
 };
 
 /// The calls that return when the fonts are listed.
@@ -32,7 +35,7 @@ const WAITS: [&str; 4] = ["wait_for_installed", "family_list", "families", "list
 /// The calls whose closure asks about each of several frames.
 const SEARCHES: [&str; 4] = ["any", "all", "find", "position"];
 
-/// How many locals a delay is followed through.
+/// How many locals a delay is followed through, and how many functions.
 const STEPS: usize = 4;
 
 pub(super) fn hits(file: &File) -> Vec<Hit> {
@@ -48,8 +51,8 @@ pub(super) fn hits(file: &File) -> Vec<Hit> {
         let Some(draws) = reached.iter().find_map(|code| draws_in(source.m, code.body)) else { continue };
         for code in &reached {
             for (at, delay) in comparisons(source.m, code.body) {
-                let Some(end) = frame_end(&source, code.body, delay) else { continue };
-                if waited(&source, test, *code, end) {
+                let Some(frame) = frame_of(&source, code.body, delay).filter(|frame| frame.delay) else { continue };
+                if waited(&source, test, *code, frame.span) {
                     continue;
                 }
                 let place = if code.body == test.body { at } else { t.fn_at };
@@ -75,43 +78,63 @@ fn anywhere(source: &Source, code: Span, is: impl Fn(Span) -> bool) -> bool {
     is(code) || source.reached(Code { params: (code.0, code.0), body: code }).iter().any(|called| is(called.body))
 }
 
-/// Where the expression that draws the frame of `delay` ends, in the function with `body`: `delay`
-/// itself, or the value of the local it comes from. `None` when `delay` is no repaint delay.
-fn frame_end(source: &Source, body: Span, delay: Span) -> Option<usize> {
-    let m = source.m;
-    let (mut span, mut read) = (delay, false);
-    for _ in 0..STEPS {
-        read |= anywhere(source, span, |(from, to)| !words(m, b"repaint_delay", from, to).is_empty());
-        if anywhere(source, span, |code| draws_in(m, code).is_some()) {
-            break;
-        }
-        let Some(value) = assigned(m, body.0, span) else { break };
-        span = value;
-    }
-    read.then_some(span.1)
+/// The frame that a value comes from.
+struct Frame {
+    /// The expression that the value leads to: itself, or the value of the local it comes from.
+    span: Span,
+    /// Whether the value is a repaint delay.
+    delay: bool,
+    /// Whether the expression draws the app.
+    drawn: bool,
 }
 
-/// The last value given to the local that the expression starts with.
-fn assigned(m: &[u8], body: usize, (from, to): Span) -> Option<Span> {
+/// The frame that `value` comes from, in the function with `body`. `None` for a value without one.
+fn frame_of(source: &Source, body: Span, value: Span) -> Option<Frame> {
+    let m = source.m;
+    let mut frame = Frame { span: value, delay: false, drawn: false };
+    for _ in 0..STEPS {
+        frame.delay |= anywhere(source, frame.span, |(from, to)| !words(m, b"repaint_delay", from, to).is_empty());
+        frame.drawn = anywhere(source, frame.span, |code| draws_in(m, code).is_some());
+        if frame.drawn {
+            break;
+        }
+        let Some(value) = assigned(m, body, frame.span) else { break };
+        frame.span = value;
+    }
+    (frame.delay || frame.drawn).then_some(frame)
+}
+
+/// The last value given to the local that the expression starts with, in the function with `body`.
+fn assigned(m: &[u8], body: Span, (from, to): Span) -> Option<Span> {
     let from = from + m[from..to].iter().take_while(|c| c.is_ascii_whitespace() || matches!(c, b'&' | b'*' | b'(')).count();
     let name = &m[from..from + m[from..to].iter().take_while(|&&c| is_ident(c)).count()];
     if name.is_empty() {
         return None;
     }
+    // The `let` of the name that the code at a place sees.
+    let bound = |at: usize| let_binding(&m[body.0..body.1], name, at - body.0).map(|at| body.0 + at);
+    let own = bound(from);
     let value = |at: usize| {
         let after = skip_ws(m, at + name.len());
         // `let delay: Duration = …`.
         let eq = if m.get(after) == Some(&b':') { after + m[after..].iter().position(|c| matches!(c, b'=' | b';' | b'{'))? } else { after };
-        let field = m[..at].trim_ascii_end().ends_with(b".");
-        (!field && is_assignment(m, eq)).then(|| (eq + 1, statement_end(m, eq + 1)))
+        let head = m[..at].trim_ascii_end();
+        if head.ends_with(b".") || !is_assignment(m, eq) {
+            return None;
+        }
+        // Another local of the name, in a block that has ended or around this one, has other values.
+        let head = if ends_with_word(head, "mut") { head[..head.len() - "mut".len()].trim_ascii_end() } else { head };
+        let is_own = if ends_with_word(head, "let") { own == Some(head.len() - "let".len()) } else { bound(at) == own };
+        is_own.then(|| (eq + 1, statement_end(m, eq + 1)))
     };
-    words(m, name, body, from).into_iter().rev().find_map(value).filter(|&(_, end)| end <= from)
+    words(m, name, body.0, from).into_iter().rev().find_map(value).filter(|&(_, end)| end <= from)
 }
 
-/// Whether the fonts are listed when the last frame before `end` in `code`, which `test` runs, is drawn.
-fn waited(source: &Source, test: Code, code: Code, end: usize) -> bool {
+/// Whether the fonts are listed when the frame that the value at `span` in `code`, which `test` runs, comes from is
+/// drawn.
+fn waited(source: &Source, test: Code, code: Code, span: Span) -> bool {
     let mut runs = Runs { source, known: HashMap::new(), left: HashSet::new() };
-    runs.until(test.body, code.body, end).is_some_and(|run| run.frame.unwrap_or(run.waits))
+    runs.until(test.body, code.body, span).is_some_and(|run| run.frame.unwrap_or(run.waits))
 }
 
 /// What a run of some code does.
@@ -131,56 +154,91 @@ impl Run {
     }
 }
 
+/// The part of a call that runs at one place. A call with a closure runs in two parts, around what the closure does.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Part {
+    Whole,
+    /// Up to where the function calls its argument with this index, a closure.
+    Before(usize),
+    /// From there on.
+    After(usize),
+}
+
 struct Runs<'s, 'm> {
     source: &'s Source<'m>,
-    /// The runs of the functions of the file. A function that calls itself has an empty one inside it.
-    known: HashMap<Span, Run>,
+    /// The runs of the functions of the file, by their bodies. A function that calls itself has an empty one inside it.
+    known: HashMap<(Span, Part), Run>,
     /// The functions that [`Runs::until`] went through.
     left: HashSet<Span>,
 }
 
 impl Runs<'_, '_> {
-    /// The run of `body` up to `end` in the function with the body `target`. `None` when it does not get there.
-    fn until(&mut self, body: Span, target: Span, end: usize) -> Option<Run> {
+    /// The run of `body` up to the frame of the value at `span` in the function with the body `target`. `None` when it
+    /// does not get there.
+    fn until(&mut self, body: Span, target: Span, span: Span) -> Option<Run> {
         if body == target {
-            return Some(self.of((body.0, end)));
+            return Some(self.to_frame(body, span, STEPS));
         }
         if !self.left.insert(body) {
             return None;
         }
         let mut run = Run::default();
-        for call in calls_in_order(self.source.m, body) {
+        for (call, part) in calls_in_order(self.source.m, body) {
             for called in self.bodies(&call) {
-                if let Some(last) = self.until(called, target, end) {
+                if let Some(last) = self.until(called.body, target, span) {
                     return Some(run.then(last));
                 }
             }
-            run = run.then(self.call(&call));
+            run = run.then(self.call(&call, part));
         }
         None
     }
 
-    fn of(&mut self, code: Span) -> Run {
-        calls_in_order(self.source.m, code).iter().fold(Run::default(), |run, call| run.then(self.call(call)))
+    /// The run of `body` up to the frame that the value at `span` comes from. A function that gives the value is
+    /// followed through at most `steps` others to its frame, which need not be the last one that it draws.
+    fn to_frame(&mut self, body: Span, span: Span, steps: usize) -> Run {
+        let calls = calls_in_order(self.source.m, (body.0, span.1));
+        let mut whole = calls.iter().enumerate().rev().filter(|(_, (call, part))| span.0 <= call.0 && *part == Part::Whole);
+        let given = if steps > 0 { whole.find_map(|(at, (call, _))| Some((at, self.given(call)?))) } else { None };
+        match given {
+            Some((at, (called, value))) => self.of(&calls[..at]).then(self.to_frame(called, value, steps - 1)),
+            None => self.of(&calls),
+        }
     }
 
-    /// The run of a call.
-    fn call(&mut self, call: &Call) -> Run {
+    /// The body of the function of the file that the call runs, and the expression in it that draws the frame of the value
+    /// that it gives. `None` when this is no single function or its value leads to no frame.
+    fn given(&self, call: &Call) -> Option<(Span, Span)> {
+        if waits(self.source, &call.1) || draws(&call.1, call.2) {
+            return None;
+        }
+        let [code] = self.bodies(call)[..] else { return None };
+        let frame = frame_of(self.source, code.body, self.source.tail(code)?).filter(|frame| frame.drawn)?;
+        Some((code.body, frame.span))
+    }
+
+    fn of(&mut self, calls: &[(Call, Part)]) -> Run {
+        calls.iter().fold(Run::default(), |run, (call, part)| run.then(self.call(call, *part)))
+    }
+
+    /// The run of a part of a call.
+    fn call(&mut self, call: &Call, part: Part) -> Run {
         let (_, ref name, method) = *call;
+        let ends = matches!(part, Part::After(_));
         if waits(self.source, name) {
-            return Run { waits: true, frame: None };
+            return Run { waits: !ends, frame: None };
         }
         if draws(name, method) {
-            return Run { waits: false, frame: Some(false) };
+            return Run { waits: false, frame: (!ends).then_some(false) };
         }
         let mut run = Run::default();
-        for body in self.bodies(call) {
-            let called = if let Some(&known) = self.known.get(&body) {
+        for code in self.bodies(call) {
+            let called = if let Some(&known) = self.known.get(&(code.body, part)) {
                 known
             } else {
-                self.known.insert(body, Run::default());
-                let called = self.of(body);
-                self.known.insert(body, called);
+                self.known.insert((code.body, part), Run::default());
+                let called = self.part(code, method, part);
+                self.known.insert((code.body, part), called);
                 called
             };
             run = run.then(called);
@@ -188,39 +246,69 @@ impl Runs<'_, '_> {
         run
     }
 
-    /// The bodies of the functions of the file that the call can run. A name alone runs the function of
+    /// The run of a part of the function `code`, called as a `method` or by its name. All of it comes before a closure
+    /// that it does not call by the name of its parameter.
+    fn part(&mut self, code: Code, method: bool, part: Part) -> Run {
+        let m = self.source.m;
+        let calls = calls_in_order(m, code.body);
+        let calls_back = |index: usize| {
+            let name = parameter(m, code, method, index)?;
+            calls.iter().position(|((_, called, method), _)| !method && *called == name)
+        };
+        match part {
+            Part::Before(index) => self.of(&calls[..calls_back(index).unwrap_or(calls.len())]),
+            Part::After(index) => calls_back(index).map_or_else(Run::default, |at| self.of(&calls[at + 1..])),
+            Part::Whole => self.of(&calls),
+        }
+    }
+
+    /// The functions of the file that the call can run. A name alone runs the function of
     /// the innermost block around the call that has one. A method, a call through a path and a name
     /// that no block around the call has can run each function with the name.
-    fn bodies(&self, (at, name, method): &Call) -> Vec<Span> {
+    fn bodies(&self, (at, name, method): &Call) -> Vec<Code> {
         let named = self.source.functions.get(name).map_or(&[][..], Vec::as_slice);
         let bare = !method && !self.source.m[..*at].trim_ascii_end().ends_with(b"::");
         let around = |scope: Span| bare && scope.0 <= *at && *at < scope.1;
         let innermost = named.iter().filter(|(_, scope)| around(*scope)).map(|(_, scope)| scope.0).max();
         let called = named.iter().filter(|(_, scope)| innermost.is_none_or(|start| around(*scope) && scope.0 == start));
-        called.map(|(code, _)| code.body).collect()
+        called.map(|&(code, _)| code).collect()
     }
+}
+
+/// The name of the parameter of the function `code` that takes the argument `index`. A `method` takes its `self` without
+/// an argument.
+fn parameter(m: &[u8], code: Code, method: bool, index: usize) -> Option<String> {
+    let names: Vec<String> = param_spans(m, code.params).into_iter().map(|(from, to)| norm_words(&m[from..to])).collect();
+    let is_self = |name: &String| name.split(':').next().is_some_and(|name| ends_with_word(name.trim_end().as_bytes(), "self"));
+    let skipped = usize::from(method && names.first().is_some_and(is_self));
+    let name = names.get(index + skipped)?.split(':').next()?.trim();
+    Some(name.strip_prefix("mut ").unwrap_or(name).to_owned())
 }
 
 /// A call: where its name starts, the name, and whether it is a method.
 type Call = (usize, String, bool);
 
 /// The calls of the code in the order they run: the arguments of a call run before it. A closure among
-/// them runs inside the call, so such a call comes before its first closure. A call that ends after the
+/// them runs inside the call, so such a call has a part before its first closure and one after it. What ends after the
 /// code is left out.
-fn calls_in_order(m: &[u8], (from, to): Span) -> Vec<Call> {
+fn calls_in_order(m: &[u8], (from, to): Span) -> Vec<(Call, Part)> {
     let is_closure = |start: usize, end: usize| {
         let argument = m[start..end].trim_ascii_start();
         argument.starts_with(b"|") || argument.strip_prefix(b"move").is_some_and(|rest| rest.trim_ascii_start().starts_with(b"|"))
     };
-    let runs_at = |at: usize| {
-        let args = arguments(m, at);
-        let closure = args.iter().find(|(start, end)| is_closure(*start, *end)).map(|(start, _)| *start);
-        closure.or_else(|| args.last().map(|(_, end)| *end)).unwrap_or(at)
-    };
-    let mut calls: Vec<(usize, Call)> = calls_at(m, from, to).into_iter().map(|call| (runs_at(call.0), call)).collect();
-    calls.retain(|&(runs, _)| runs < to);
-    calls.sort_by_key(|&(runs, _)| runs);
-    calls.into_iter().map(|(_, call)| call).collect()
+    let mut calls: Vec<(usize, Call, Part)> = vec![];
+    for call in calls_at(m, from, to) {
+        let args = arguments(m, call.0);
+        if let Some(index) = args.iter().position(|(start, end)| is_closure(*start, *end)) {
+            calls.push((args[index].0, call.clone(), Part::Before(index)));
+            calls.push((args[index].1, call, Part::After(index)));
+        } else {
+            calls.push((args.last().map_or(call.0, |(_, end)| *end), call, Part::Whole));
+        }
+    }
+    calls.retain(|&(runs, ..)| runs < to);
+    calls.sort_by_key(|&(runs, ..)| runs);
+    calls.into_iter().map(|(_, call, part)| (call, part)).collect()
 }
 
 /// Whether a call of `name` draws the app.
@@ -330,6 +418,11 @@ mod tests {
         let late = alone.replace("    assert_eq!", "    FontDb::global().wait_for_installed();\n    assert_eq!");
         assert_ne!(alone, late);
         assert_eq!(hits(&late).len(), 1, "a wait between the frame and its comparison");
+        // A local of a block that has ended is another one.
+        for inner in ["let delay = Duration::ZERO;", "let mut delay = tick(&mut app); delay = Duration::ZERO;"] {
+            let body = format!("    let delay = tick(&mut app);\n    {{\n        {inner}\n    }}\n    assert_eq!(delay, Duration::MAX);");
+            assert_eq!(hits(&with_tick(&body)).len(), 1, "{inner}");
+        }
         let src = with_tick("    assert_eq!(tick(&mut app), Duration::MAX);");
         let late = src.replace("    out.viewport", "    FontDb::global().wait_for_installed();\n    out.viewport");
         assert_ne!(src, late);
@@ -393,6 +486,38 @@ mod tests {
         for body in ["    with_app(|app| assert_eq!(tick(app), Duration::MAX));", "    with_app(move |app| assert_eq!(tick(app), Duration::MAX));"] {
             assert_eq!(hits(&(with_tick(body) + &with_app)), [], "{body}");
         }
+        // A wait after the closure, in a function or a method, comes too late for the frame in it.
+        let body = "    with_app(|app| assert_eq!(tick(app), Duration::MAX));";
+        let late = format!("\nfn with_app(mut run: impl FnMut(&mut App)) {{\n    run(&mut app());\n{wait}}}\n");
+        assert_eq!(hits(&(with_tick(body) + &late)).len(), 1);
+        let method = format!("\nimpl Kit {{\n    fn with_app(&self, run: impl Fn(&mut App)) {{\n        run(&mut app());\n    {wait}    }}\n}}\n");
+        assert_eq!(hits(&(with_tick("    kit.with_app(|app| assert_eq!(tick(app), Duration::MAX));") + &method)).len(), 1);
+        let inner = format!(
+            "\nfn with_app(run: impl Fn(&mut App)) {{\n    inner(|app| run(app));\n}}\nfn inner(go: impl Fn(&mut App)) {{\n    go(&mut app());\n{wait}}}\n"
+        );
+        assert_eq!(hits(&(with_tick(body) + &inner)).len(), 1, "through a second function");
+        // The wait after the closure counts for what comes after the call.
+        let next = "    with_app(|app| app.clear());\n    assert_eq!(tick(&mut app), Duration::MAX);";
+        assert_eq!(hits(&(with_tick(next) + &late)), []);
+    }
+
+    /// A function can draw more frames after the one whose delay it gives.
+    #[test]
+    fn a_wait_counts_for_the_frame_that_gives_the_delay() {
+        let wait = "FontDb::global().wait_for_installed();";
+        let body = "    assert_eq!(saved_delay(&mut app), Duration::MAX);";
+        let saved = |lines: &str| format!("\nfn saved_delay(app: &mut App) -> Duration {{\n{lines}\n}}\n");
+        for (lines, count) in [
+            (format!("let saved = tick(app);\n{wait}\ntick(app);\nsaved"), 1),
+            (format!("{wait}\nlet saved = tick(app);\ntick(app);\nsaved"), 0),
+            (format!("tick(app);\n{wait}\nlet saved = tick(app);\nsaved"), 0),
+            (format!("let first = tick(app);\n{wait}\ntick(app)"), 0),
+        ] {
+            assert_eq!(hits(&(with_tick(body) + &saved(&lines))).len(), count, "{lines}");
+        }
+        let through = saved(&format!("let saved = earlier(app);\n{wait}\ntick(app);\nsaved"));
+        let earlier = format!("\nfn earlier(app: &mut App) -> Duration {{\nlet saved = tick(app);\n{wait}\ntick(app);\nsaved\n}}\n");
+        assert_eq!(hits(&(with_tick(body) + &through + &earlier)).len(), 1, "through a second function");
     }
 
     /// A function of another module with the same name does not wait for the test.
