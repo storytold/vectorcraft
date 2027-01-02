@@ -242,8 +242,10 @@ pub(super) fn encode(doc: &Document, p: &Value, use_artboards: Option<bool>) -> 
         enc.add_setting_notes(out.setting_notes);
     }
     let regions: Vec<craft_geom::Rect> = enc.files.iter().filter_map(|(b, _)| b.and_then(|b| doc.artboards.get(b))).map(|a| a.rect).collect();
-    enc.warnings.extend(crate::cmd::fonts::export_type_warnings(doc, &doc.layers, Some(&regions)));
+    enc.held = super::HeldArt { hidden: super::HiddenArtwork::Omitted, masks: false, tiles: false, non_printing: false, unclipped: false };
+    // The file holds no images.
+    let held = (enc.held, crate::cmd::fonts::EffectImages::Never);
+    enc.warnings.extend(crate::cmd::fonts::export_type_warnings_of(doc, &doc.layers, Some(&regions), held));
     enc.areas = Some(regions);
-    enc.held = super::HeldArt { hidden: super::HiddenArtwork::Omitted, masks: false, tiles: false, non_printing: false };
     Ok(enc)
 }

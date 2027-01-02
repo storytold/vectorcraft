@@ -2055,6 +2055,7 @@ fn apply_placed_file(
     previews: &mut BTreeSet<String>,
 ) {
     let out = out.to_mut();
+    out.keep_image_notes(file.art.0.image_notes());
     out.keep_placed_read(p, file.blob.bytes.clone(), file.art);
     out.images.insert(p.key.clone(), file.blob);
     recovered.insert(p.key.clone(), file.link);

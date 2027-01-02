@@ -1715,18 +1715,23 @@ fn layers_past_the_wrap_limit_warn_when_the_fonts_change() {
 }
 
 /// A warning about kept wrap shapes waits while other type changes. It goes once the type is wrapped again,
-/// and with the art when a Revert replaces the document, unless the batch of the Revert fails.
+/// and with the art when a Revert replaces the document, unless the batch of the Revert fails. It also waits when a
+/// new fonts folder causes it, which the reply does not tell of.
 #[test]
 fn a_wrap_warning_waits_until_its_shapes_or_its_document_change() {
     if !crate::tests::in_own_process("tests::library_type::a_wrap_warning_waits_until_its_shapes_or_its_document_change") {
         return;
     }
-    let pending = || {
+    let unmeasured = || {
         let mut s = session();
         let d = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
         Arc::make_mut(&mut d.layers[0]).children_mut().unwrap().clone_from(&art_past_the_wrap_limit());
         d.drop_lookup_cache();
         d.type_measured.set(0);
+        s
+    };
+    let pending = || {
+        let mut s = unmeasured();
         assert_eq!(s.poll_fonts_with_warning().1, None, "no selection was lost");
         s
     };
@@ -1764,6 +1769,13 @@ fn a_wrap_warning_waits_until_its_shapes_or_its_document_change() {
         assert_eq!(batch.unwrap_or_default()["warning"], Value::Null, "fails: {fails}");
         assert_eq!(s.take_type_wrap_warning(), warning, "fails: {fails}");
     }
+
+    // The folder is scanned at once only after the first scan of the installed fonts.
+    vectorcraft_text::FontDb::global().load_system_fonts();
+    let mut s = unmeasured();
+    let fonts = vectorcraft_testkit::TempDir::new("wrap-warning-fonts");
+    let reply = run(&mut s, "prefs.set", json!({"key": "fontsFolder", "value": fonts.to_string_lossy()}));
+    assert_eq!((&reply["warning"], s.take_type_wrap_warning()), (&Value::Null, kept), "a new fonts folder");
 }
 
 #[test]

@@ -337,15 +337,21 @@ fn encode_flattening(
     let hidden = if opts.hidden_layers { super::export::HiddenArtwork::Included } else { super::export::HiddenArtwork::Omitted };
     let _written = crate::cmd::rasterfx::WrittenHidden::enter(hidden);
     let held = super::HeldArt { masks: opts.profile != vectorcraft_svg::Profile::Tiny12, ..super::HeldArt::with_hidden(hidden) };
-    // Linked images written as links are checked where they are written.
-    if !links && !warnings.is_empty() {
+    // Linked images written as links are checked where they are written, apart from their color.
+    if !warnings.is_empty() {
         let over = regions.as_deref().map(|regions| super::export::art_over_any(doc, regions));
         let written = over.as_ref().unwrap_or(doc);
-        warnings = crate::cmd::fonts::drawn_preview_warnings(&warnings, written, &[], None, (held, crate::cmd::fonts::EffectImages::SvgTiny));
+        let images = crate::cmd::fonts::EffectImages::SvgTiny;
+        warnings = if links {
+            crate::cmd::fonts::drawn_color_warnings(warnings, written, (held, images))
+        } else {
+            crate::cmd::fonts::drawn_preview_warnings(&warnings, written, &[], None, (held, images))
+        };
     }
     // Inspect the original text that the file holds before effects are flattened. Some SVG export
     // paths turn type into pixels, bypassing the lower-level text writer's omission warning.
-    let text_warnings = crate::cmd::fonts::export_text_warnings_in(doc, &doc.layers, regions.as_deref(), hidden);
+    let written = (held, crate::cmd::fonts::EffectImages::SvgTiny);
+    let text_warnings = crate::cmd::fonts::export_text_warnings_in(doc, &doc.layers, regions.as_deref(), written);
     use crate::cmd::rasterfx::{BLENDS_LOST, contour_counts, contour_warnings, cut_brush_warning, rasterize_band_warning};
     use vectorcraft_render::effects::stroke::{STROKE_OUTLINE_LOBES, note_lobe_fallback, with_lobe_fallback, without_lobe_fallback};
     use vectorcraft_render::{rasterize_band_fallbacks, without_rasterize_band_fallbacks};

@@ -1016,6 +1016,19 @@ impl Session {
         self.type_wrap_warnings.remove(&key)
     }
 
+    /// Keeps `warnings` of [`cmd::fonts::measure_again`] about the active document, which the reply of a
+    /// command can't give. They wait for the window's status bar or the reply of a later edit.
+    pub(crate) fn keep_reflow_warnings(&mut self, warnings: &[&'static str]) {
+        let Some(key) = self.active().map(document_of) else { return };
+        for &warning in warnings {
+            if warning == cmd::FONT_REFLOW_SELECTION_WARNING {
+                self.font_reflow_selection_lost.insert(key.0);
+            } else {
+                self.type_wrap_warnings.insert(key, warning);
+            }
+        }
+    }
+
     /// [`Session::poll_fonts`] without telling the active tool → (whether the type of the
     /// active document changed, whether some document still waits).
     pub(crate) fn poll_fonts_quietly(&mut self) -> (bool, bool) {
