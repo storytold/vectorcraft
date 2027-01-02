@@ -158,20 +158,25 @@ impl PaintOverprint {
         (ex.inkless_covers, ex.inkless_blends) = outer_inkless;
     }
 
-    /// The contour writer selects overprint after it knows which paint it will emit.
+    /// [`Self::draw`] for a fill or stroke of `paint` at `opacity` and `mode`. The contour writer selects
+    /// overprint after it knows which paint it will emit. A clear paint shows nothing, so nothing is noted of
+    /// it ([`Exporter::unseen_art`]). In opacity mask art it is written in the colors of the other paints there.
     pub(super) fn draw_non_contour<'a>(
         self,
         ex: &mut Exporter<'a>,
         s: &mut Surface,
         paint: &Paint,
-        mode: BlendMode,
+        (opacity, mode): (f32, BlendMode),
         draw: impl FnOnce(&mut Exporter<'a>, &mut Surface),
     ) {
-        if matches!(paint, Paint::Gradient(g) if g.contour().is_some()) {
-            draw(ex, s);
-        } else {
-            self.draw(ex, s, paint, mode, draw);
-        }
+        let clear = opacity <= 0.0 && ex.image_left_out.is_none();
+        ex.with_unseen(clear, |ex| {
+            if matches!(paint, Paint::Gradient(g) if g.contour().is_some()) {
+                draw(ex, s);
+            } else {
+                self.draw(ex, s, paint, mode, draw);
+            }
+        });
     }
 }
 
@@ -2670,7 +2675,7 @@ impl Exporter<'_> {
 
     /// Whether `n` draws a placed document, whose art can paint past its frame, itself or in the symbols
     /// it shows.
-    fn places_document(&self, n: &Node) -> bool {
+    pub(super) fn places_document(&self, n: &Node) -> bool {
         let (placed, symbols) = placed_art(n);
         placed || symbols.iter().any(|name| self.symbols_placing.get_or_init(|| symbols_placing(self.doc)).contains(name))
     }
@@ -3163,7 +3168,7 @@ impl Exporter<'_> {
                     }
                     self.warn_raster(&fl.effects, || "fills".into());
                     let overprint = PaintOverprint::object(fl.overprint, fl.opacity);
-                    overprint.draw_non_contour(self, s, &fl.paint, fl.blend, |ex, s| {
+                    overprint.draw_non_contour(self, s, &fl.paint, (fl.opacity, fl.blend), |ex, s| {
                         ex.without_ink(
                             s,
                             &fl.paint,
@@ -3683,7 +3688,13 @@ impl Exporter<'_> {
         // Opacity mask art on a plate keeps its own colors.
         let plate = self.brush_plate.is_some();
         let found = match def.stand_in_paint(plate, &|st| self.brushes.stroke(doc, st).is_some()) {
-            Some(found) if found.paint.is_none() => return,
+            Some(found) if found.paint.is_none() => {
+                // On a plate the first item can be one without its ink, above others that have some.
+                if plate && !self.unseen_art && def.stand_in_draws(&|st| self.brushes.stroke(doc, st).is_some()) {
+                    self.warn(written);
+                }
+                return;
+            }
             Some(found) => found,
             // Gray on a plate is the plate's own ink, which the art may not use.
             None if plate => {
@@ -3925,12 +3936,8 @@ impl Exporter<'_> {
         if !stroke::is_plain(st) && self.brush_art(s, (bp, source), st, page, overprint, transform) {
             return;
         }
-        // What the page shows, in the space of the path. A transform that draws nothing has none.
-        let page = transform
-            .map(|t| crate::surface::affine(*t))
-            .filter(|t| t.determinant().abs() > 0.0)
-            .map_or(page, |t| t.inverse().transform_rect_bbox(page));
-        overprint.draw_non_contour(self, s, &st.paint, st.blend, |ex, s| {
+        let page = page_under(page, transform);
+        overprint.draw_non_contour(self, s, &st.paint, (st.opacity, st.blend), |ex, s| {
             if let Some(transform) = transform {
                 s.push_transform(transform);
             }
@@ -3999,7 +4006,7 @@ impl Exporter<'_> {
         // The page in the enlarged space. A transform that draws nothing has none.
         let page = if space.determinant().abs() > 0.0 { space.inverse().transform_rect_bbox(page) } else { page };
         self.tile_placement = placement * back;
-        overprint.draw_non_contour(self, s, &st.paint, st.blend, |ex, s| {
+        overprint.draw_non_contour(self, s, &st.paint, (st.opacity, st.blend), |ex, s| {
             s.push_transform(&transform);
             ex.stroke_area(s, bp, FillRule::NonZero, st, bounds, overprint, page, Some(region));
             s.pop();
@@ -4040,7 +4047,7 @@ impl Exporter<'_> {
         let geometry = craft_geom::PathData::from_bezpath(bp);
         let region = stroke::with_enlarged_lobe_cutoff(stretch, || stroke::outline_region_placed(&geometry, FillRule::NonZero, st, placement));
         let page = if text_xf.determinant().abs() > 0.0 { text_xf.inverse().transform_rect_bbox(page) } else { page };
-        overprint.draw_non_contour(self, s, &st.paint, st.blend, |ex, s| {
+        overprint.draw_non_contour(self, s, &st.paint, (st.opacity, st.blend), |ex, s| {
             s.push_transform(&transform);
             ex.stroke_area(s, bp, FillRule::NonZero, st, bounds, overprint, page, Some(region));
             s.pop();
@@ -4340,7 +4347,7 @@ impl Exporter<'_> {
         if keeps_below && covers(s, page) {
             self.push_constant_mask(s, page, 1.0);
         } else {
-            if keeps_below {
+            if keeps_below && !self.unseen_art {
                 self.warn(BLEND_KNOCKS_OUT);
             }
             s.push_isolated();
@@ -4364,7 +4371,7 @@ impl Exporter<'_> {
             self.push_constant_mask(s, page, opacity);
             true
         } else {
-            if overprints {
+            if overprints && !self.unseen_art {
                 self.warn(OPACITY_KNOCKS_OUT);
             }
             s.push_opacity(norm(opacity));
@@ -4527,13 +4534,14 @@ impl Exporter<'_> {
             if masked {
                 ex.push_constant_mask(s, page, st.opacity);
                 pushes += 1;
-            } else if overprints {
+            } else if overprints && !unseen {
                 ex.warn(OPACITY_KNOCKS_OUT);
             }
             if let Some(transform) = transform {
                 s.push_transform(transform);
                 pushes += 1;
             }
+            let page = page_under(page, transform);
             if blend_mode != BlendMode::Normal {
                 s.push_blend_mode(blend(blend_mode));
                 pushes += 1;
@@ -4548,7 +4556,7 @@ impl Exporter<'_> {
                     // The individual brush paints blend with what is below the stroke.
                     ex.push_constant_mask(s, page, st.opacity);
                 } else {
-                    if darkens {
+                    if darkens && !unseen {
                         ex.warn(OPACITY_KNOCKS_OUT);
                     }
                     s.push_opacity(norm(st.opacity));
@@ -4610,6 +4618,13 @@ impl Exporter<'_> {
         }
         pushes
     }
+}
+
+/// What `page` shows, in the space of art that `transform` places. A transform that draws nothing has no such
+/// space.
+fn page_under(page: Rect, transform: Option<&Transform>) -> Rect {
+    let placed = transform.map(|t| crate::surface::affine(*t)).filter(|t| t.determinant().abs() > 0.0);
+    placed.map_or(page, |t| t.inverse().transform_rect_bbox(page))
 }
 
 /// How often [`ink_mixed_mesh`] halves the patches of a mesh.
@@ -5929,6 +5944,71 @@ mod tests {
         written.finish();
     }
 
+    /// On a plate, an overprinting fill without ink in a pattern can stand for other tile art that has some,
+    /// which the plate then lacks. Only that gives a warning, and not for a pattern that paints nothing.
+    #[test]
+    fn a_plate_that_lacks_the_ink_of_tiles_written_as_one_color_gives_a_warning() {
+        let inkless = || {
+            let area = Rect::new(0.0, 0.0, 6_000.0, 6_000.0);
+            let mut n = Node::path(NodeId(0), shapes::rectangle(area), Appearance::basic(Paint::None, Paint::None, 0.0));
+            n.appearance.items = vec![AppearanceItem::Fill(FillLayer::new(Paint::None))];
+            n.appearance.fill_mut().unwrap().overprint = true;
+            Arc::new(n)
+        };
+        for (case, inked, unseen, warns) in
+            [("other tile art has ink", true, false, true), ("the fill is unseen", true, true, false), ("no tile art paints", false, false, false)]
+        {
+            let (mut doc, fill) = period_fill("Refused", Affine::IDENTITY);
+            doc.brush_plate = Some(vectorcraft_doc::BrushPlate::new(|_| {}, None));
+            let def = doc.patterns.iter_mut().find(|p| p.name == "Refused").unwrap();
+            let painted = def.art[0].clone();
+            def.art = if inked { vec![inkless(), painted, inkless()] } else { vec![inkless()] };
+            let settings = crate::PdfSettings::default();
+            let mut exporter = Exporter::new(&doc, &settings);
+            exporter.tile_work = vectorcraft_effects::TileWork::with_limit(0);
+            let mut pdf = krilla::Document::new();
+            let mut written = pdf.start_page_with(krilla::page::PageSettings::from_wh(100.0, 100.0).unwrap());
+            let mut surface = Surface::page(written.surface(), 100.0);
+            exporter.with_unseen(unseen, |ex| ex.node(&mut surface, &fill, Rect::new(0.0, 0.0, 100.0, 100.0), false));
+            surface.finish();
+            written.finish();
+            let given = exporter.warnings.iter().any(|w| [PATTERN_TILES[0], TILES_TOO_DETAILED].contains(&w.as_str()));
+            assert_eq!(given, warns, "{case}: {:?}", exporter.warnings);
+        }
+    }
+
+    /// Brush art that a transform places keeps its group's mask over all of the page: a stroke in a blending
+    /// object shows above the origin of its own space too.
+    #[test]
+    fn the_mask_around_placed_brush_art_covers_the_page() {
+        use vectorcraft_brush::{Brush, BrushKind, Scatter, store};
+        let black = || Paint::solid(vectorcraft_color::Color::BLACK);
+        let mut doc = Document::new(100.0, 100.0);
+        let stamp = shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0));
+        let art = Node::path(doc.alloc_id(), stamp, Appearance::basic(black(), Paint::None, 0.0));
+        store(&mut doc, &[Brush { name: "Stamp".into(), kind: BrushKind::Scatter(Scatter { art, ..Default::default() }) }]);
+        let stroke = StrokeLayer { brush: Some("Stamp".into()), overprint: true, ..StrokeLayer::new(black(), 1.0) };
+        let line = shapes::line((0.0, 0.0).into(), (60.0, 0.0).into()).to_bezpath();
+        let settings = crate::PdfSettings::default();
+        let mut exporter = Exporter::new(&doc, &settings);
+        exporter.overprint = true;
+        let mut pdf = krilla::Document::new();
+        let mut written = pdf.start_page_with(krilla::page::PageSettings::from_wh(100.0, 100.0).unwrap());
+        let mut surface = Surface::page(written.surface(), 100.0);
+        surface.push_blend_mode(blend(BlendMode::Multiply));
+        let (page, placed) = (Rect::new(0.0, 0.0, 100.0, 100.0), xf(Affine::translate((20.0, 50.0))));
+        assert!(exporter.brush_art(&mut surface, (&line, None), &stroke, page, PaintOverprint::Object(true), Some(&placed)));
+        surface.pop();
+        surface.finish();
+        written.finish();
+        let bytes = pdf.finish().unwrap();
+        assert!(String::from_utf8_lossy(&bytes).split_ascii_whitespace().collect::<String>().contains("/S/Alpha"), "the group has a mask");
+        let pixels = vectorcraft_testkit::raster::render_artboard(&crate::import(&bytes).unwrap());
+        for y in [47, 53] {
+            vectorcraft_testkit::raster::assert_rgb(&pixels, 50, y, [0; 3], 40);
+        }
+    }
+
     /// A pattern written as one color gives its warning only where the fill shows.
     #[test]
     fn one_color_in_place_of_the_tiles_of_unseen_art_gives_no_warning() {
@@ -6641,9 +6721,16 @@ mod tests {
         let mut stroked = blending(0.0);
         let stroke = StrokeLayer { overprint: true, ..StrokeLayer::new(cyan(), 0.1) };
         stroked.appearance.items.push(AppearanceItem::Stroke(stroke));
+        let mut clear = object.clone();
+        clear.opacity = 0.0;
+        // The fill only blends with the art below, whatever its overprint.
+        let mut multiplied = blending(1.0);
+        multiplied.appearance.fill_mut().unwrap().overprint = true;
         let settings = crate::PdfSettings::default();
         for (case, n, warning, sheared) in [
             ("the object", object, OPACITY_KNOCKS_OUT, 1),
+            ("the object at 0%", clear, OPACITY_KNOCKS_OUT, 0),
+            ("an overprinting fill that blends in an object", multiplied, OPACITY_KNOCKS_OUT, 0),
             ("the pattern fill", tiled, OPACITY_KNOCKS_OUT, 1),
             ("a fill that blends in an object", blending(1.0), BLENDING_STAYS_INSIDE, 1),
             ("a fill that blends in an opaque object", opaque, BLENDING_STAYS_INSIDE, 0),

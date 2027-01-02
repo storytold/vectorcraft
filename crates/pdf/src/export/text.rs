@@ -221,7 +221,7 @@ impl Exporter<'_> {
                 self.color_glyphs(s, run, glyphs.of(i).map(|(_, g)| g), &text_space, text_page, shown);
             }
             let overprint = PaintOverprint::character(run.style.overprint_fill, opacity);
-            overprint.draw_non_contour(self, s, fill, BlendMode::Normal, |ex, s| {
+            overprint.draw_non_contour(self, s, fill, (opacity, BlendMode::Normal), |ex, s| {
                 s.push_transform(&text_space);
                 let page = text_page.unwrap_or(page);
                 as_outlines = ex.fills_outlines(&run.style, (&glyphs, i), &layout, &markers, plain.as_deref());
@@ -586,7 +586,7 @@ impl Exporter<'_> {
             match item {
                 AppearanceItem::Fill(fl) if fl.visible => {
                     let overprint = PaintOverprint::object(fl.overprint, fl.opacity);
-                    overprint.draw_non_contour(self, s, &fl.paint, fl.blend, |ex, s| {
+                    overprint.draw_non_contour(self, s, &fl.paint, (fl.opacity, fl.blend), |ex, s| {
                         ex.without_ink(
                             s,
                             &fl.paint,

@@ -883,6 +883,16 @@ impl Brush {
         self.numbered_art().into_iter().filter(|(i, _)| drawn[*i]).collect()
     }
 
+    /// Whether `stroke` of `n` can draw marks of this brush. False for a Scatter brush that places no copy of its
+    /// art along the path of `n`, because the path ends before the first copy ([`scatter_places_copy`]) or the art has no
+    /// size. True for other brushes, and where the path of the stroke is not known: type, a mounted path, and an
+    /// object or stroke with effects.
+    pub fn places_art(&self, doc: &Document, n: &Node, stroke: &StrokeLayer) -> bool {
+        let BrushKind::Scatter(scatter) = &self.kind else { return true };
+        let Some(path) = n.stroke_path().filter(|_| follows_own_path(n, stroke)) else { return true };
+        warp::scatter_art_width_in(doc, scatter).is_some_and(|width| scatter_places_copy(self, width, &path, stroke))
+    }
+
     /// Does the brush draw art of its own, which a stroke painted with a gradient or a pattern
     /// leaves in its own colors? Calligraphic and Bristle brushes draw with the stroke's paint.
     pub fn has_art(&self) -> bool {
@@ -893,8 +903,12 @@ impl Brush {
     /// Discard White Overprint knocks out (`discards_white`): whether the art that the stroke can draw
     /// ([`Self::drawn_art`], [`drawn_tile`], or its copies as [`Self::copies_have_ink`] tells) has ink in the colors the
     /// stroke gives it ([`has_ink`]). Each paint of the art then overprints or knocks out by itself. A brush that draws in
-    /// the paint of the stroke, or only such whites, knocks out with the stroke.
+    /// the paint of the stroke, or only such whites, knocks out with the stroke. A brush that places no art
+    /// ([`Self::places_art`]) has no ink.
     pub fn marks_overprint(&self, doc: &Document, n: &Node, stroke: &StrokeLayer, discards_white: &mut dyn FnMut(&Paint) -> bool) -> bool {
+        if !self.places_art(doc, n, stroke) {
+            return false;
+        }
         if let Some(inked) = self.copies_have_ink(doc, n, stroke, discards_white) {
             return inked;
         }

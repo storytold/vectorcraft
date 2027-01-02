@@ -199,7 +199,9 @@ impl Exporter<'_> {
         let grouped = n.opacity < 1.0 || (whole == Whole::Isolated && (n.blend != BlendMode::Normal || (marked && n.isolate)));
         let masked = !n.isolate && covers(s, page);
         let isolates_without_mask = n.opacity < 1.0 || (whole != Whole::No && !(knockout && n.blend == BlendMode::Normal));
-        if !n.isolate && !masked && isolates_without_mask && (whole == Whole::Open || n.blends_through_in(&self.symbols)) {
+        // A clear object shows no ink, so nothing of it blends with or overprints the art below.
+        let shown = n.opacity > 0.0 && !self.unseen_art;
+        if shown && !n.isolate && !masked && isolates_without_mask && (whole == Whole::Open || n.blends_through_in(&self.symbols)) {
             let mut open = n.clone();
             (open.opacity, open.blend, open.visible) = (1.0, BlendMode::Normal, true);
             if self.search_below(&open, Sought::Blending) {
@@ -213,7 +215,7 @@ impl Exporter<'_> {
         if overprints && masked {
             return Whole::Open;
         }
-        if overprints {
+        if overprints && shown {
             self.warn(OPACITY_KNOCKS_OUT);
         }
         if whole == Whole::Open { Whole::Isolated } else { whole }
@@ -753,12 +755,13 @@ impl<'s, 'a> Search<'s, 'a> {
     }
 
     /// Whether the overprinting fill or stroke `row` of `n` overprints where it is drawn
-    /// ([`Exporter::overprinting`]). A brushed stroke does so on a plate through its brush art, in the
-    /// inks of its own paint and not in the plate's gray, which can be white. Under a white stroke, the marks of
-    /// the brush can decide ([`super::nodes::art_overprint_paint`]).
+    /// ([`Exporter::overprinting`]), which one that only blends does not ([`mode_overprints`]). A brushed
+    /// stroke does so on a plate through its brush art, in the inks of its own paint and not in the plate's
+    /// gray, which can be white. Under a white stroke, the marks of the brush can decide
+    /// ([`super::nodes::art_overprint_paint`]).
     fn row_overprints(&mut self, n: &Node, row: &AppearanceItem) -> bool {
         let ex = self.ex;
-        if !row.visible() || row.opacity() <= 0.0 {
+        if !row.visible() || row.opacity() <= 0.0 || !mode_overprints(row.blend()) {
             return false;
         }
         let mut paint = Cow::Borrowed(row.paint());
