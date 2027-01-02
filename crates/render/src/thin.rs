@@ -264,14 +264,19 @@ fn bend(from: Point, el: PathEl) -> f64 {
 /// need more than [`MAX_LINES`], those that need more than [`CURVE_LINES`] get fewer: all of them get twice the
 /// limit at most.
 fn in_lines(path: &BezPath, tolerances: &[f64]) -> Option<BezPath> {
+    const MOST: f64 = craft_geom::MAX_FLATTEN_PER_CURVE;
     let edges = || {
         let tolerances = tolerances.iter().copied().chain(std::iter::repeat(FINE));
-        path.elements().iter().zip(starts(path)).zip(tolerances).map(|((el, from), tolerance)| (*el, from, bend(from, *el), tolerance))
+        path.elements().iter().zip(starts(path)).zip(tolerances).map(|((el, from), tolerance)| {
+            let bend = bend(from, *el);
+            // No curve gets more lines than the most for one.
+            (*el, from, bend, tolerance.max(bend / (MOST * MOST)))
+        })
     };
     let (mut curves, mut lines) = (0_usize, 0.0_f64);
     for (_, _, bend, tolerance) in edges().filter(|(_, _, bend, _)| *bend > 0.0) {
         curves += 1;
-        lines += (bend / tolerance).sqrt().ceil().min(craft_geom::MAX_FLATTEN_PER_CURVE);
+        lines += (bend / tolerance).sqrt().ceil().min(MOST);
     }
     // The number of lines changes with the root of the tolerance.
     let wider = (lines / curves.saturating_mul(CURVE_LINES as usize).max(MAX_LINES) as f64).powi(2);
@@ -1969,6 +1974,19 @@ mod tests {
                 assert!(lines.contains(&count), "{count} lines for a point {far} away");
             }
         }
+    }
+
+    /// Many curves with far control points share the limit for a path.
+    #[test]
+    fn many_curves_with_far_control_points_get_few_lines_each() {
+        let mut path = BezPath::new();
+        path.move_to((0.0, 0.0));
+        for _ in 0..10_000 {
+            path.curve_to((1e9, 1e9), (-1e9, 1e9), (1.0, 0.0));
+        }
+        let drawn = in_lines(&path, &[]).expect("they are made into lines");
+        let each = drawn.elements().len() / 10_000;
+        assert!(curves(&drawn) == 0 && each > 1 && each < 50, "{each} lines for each curve");
     }
 
     /// Two bands of different widths that share a curved edge get the same lines along it.

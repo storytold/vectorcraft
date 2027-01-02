@@ -1273,8 +1273,8 @@ struct Place {
     clear: f64,
     /// How far the edge goes out there.
     depth: f64,
-    /// The line that sets `depth` or meets the edge, where the way to it changes evenly along an edge
-    /// that is straight or almost so ([`Own::way`]).
+    /// The line that sets `depth` or meets the edge, where the way to it changes evenly along a
+    /// straight edge ([`Own::way`]).
     by: Option<Own>,
     /// Whether the edge meets a side of its own contour there.
     met: bool,
@@ -1291,17 +1291,10 @@ struct Ahead {
 
 impl Ahead {
     /// Whether an edge goes out evenly from `a` to `b`. One line sets the depth at both, or the edge goes
-    /// as far as [`REACH`] at both and that line is no nearer. No other line is nearer between them. The edge
-    /// can be a part of a curve that turns so little that the line between the two stands for it.
+    /// as far as [`REACH`] at both and that line is no nearer. No other line is nearer between them.
     fn evenly(&self, a: &Place, b: &Place, work: &mut usize) -> bool {
         /// The part of how far the edge goes that the end of another line can take from it.
         const OFF: f64 = 0.01;
-        /// The least cosine of the angle that the edge turns by. What it gains on the way is then within
-        /// 1/100 of a point of even.
-        const TURN: f64 = 0.98;
-        if a.out.dot(b.out) < TURN {
-            return false;
-        }
         let limits = |o: &Own| {
             let (first, even_a) = o.way(a.p, a.out);
             let (last, even_b) = o.way(b.p, b.out);
@@ -1323,10 +1316,6 @@ impl Ahead {
         // One that is in a circle by a part of how far it is from the edge takes about that part from
         // the radius there.
         let inside = |q: Point| {
-            // The ends of the stretch are on all of the circles that touch it there.
-            if [a.p, b.p].iter().any(|end| (q - *end).hypot2() < 1e-18) {
-                return false;
-            }
             let v = q - from;
             // The place of the circle that `q` is furthest in.
             let s = ((v.dot(along) + more * v.cross(along).abs() / length) / along.hypot2()).clamp(0.0, 1.0);
@@ -1490,8 +1479,9 @@ impl Outline {
         spend(work, near.walls.len() + near.own.len());
         let (p, out) = self.side(curve, t);
         let clear = walls.clear(p, out, REACH, &near.walls);
+        let straight = self.curves.get(curve).is_some_and(|c| c.straight);
         let (depth, set, met) = goes(&near.own, p, out, clear);
-        let by = set.filter(|(_, even)| *even).map(|(o, _)| *o);
+        let by = set.filter(|(_, even)| *even && straight).map(|(o, _)| *o);
         Place { t, p, out, clear, depth, by, met }
     }
 
@@ -1911,30 +1901,6 @@ mod tests {
             let ahead = places(0.8);
             assert!(ahead.len() > 8 && ahead.iter().all(|p| (p.depth - 0.55).abs() < 0.02), "{what}: {} places", ahead.len());
         }
-    }
-
-    /// The parts of a gentle curve that a straight line ahead limits get few places, and go as far between
-    /// them as when they are looked at closely.
-    #[test]
-    fn a_gentle_curve_before_a_straight_line_is_looked_at_in_few_places() {
-        let [a, b, c, d] = [(0.0, 0.0), (40.0, 0.0), (40.0, -5.0), (0.0, -5.0)].map(Point::from);
-        let [left, right] = [(13.0, 1.0), (27.0, 1.0)].map(Point::from);
-        let corners = vec![Anchor::with_handles(a, a, left), Anchor::with_handles(b, right, b), Anchor::corner(c), Anchor::corner(d)];
-        let bar = shapes::rectangle(Rect::new(-10.0, 1.6, 50.0, 5.0)).subpaths;
-        let outline = Outline::new(&PathData::new([SubPath::new(corners, true)].into_iter().chain(bar).collect()), MAX_LINES).unwrap();
-        let curved = outline.contours[0].clone().filter(|&i| !outline.curves[outline.lines[i].curve].straight);
-        let (mut few, mut many) = (0, 0);
-        for line in curved {
-            let [(sparse, _), (close, _)] = [true, false].map(|sparse| measured_edge(&outline, 0, line, sparse));
-            (few, many) = (few + sparse.len(), many + close.len());
-            for place in &close {
-                let next = sparse.partition_point(|p| p.t < place.t).max(1);
-                let (a, b) = (&sparse[next - 1], &sparse[next]);
-                let depth = a.depth + (b.depth - a.depth) * ((place.t - a.t) / (b.t - a.t));
-                assert!((depth - place.depth).abs() < 0.011, "line {line} at {:?}: {depth} for {}", place.p, place.depth);
-            }
-        }
-        assert!(few > 0 && 3 * few < many, "{few} places of {many}");
     }
 
     /// A line that crosses an edge limits its ends from two sides. The edge doesn't go out where they
