@@ -364,21 +364,26 @@ impl EditedParts {
     }
 
     /// Puts the changed parts of `dash` that are still as in `last`, the gesture's last dashes, back to those in `held`, the
-    /// dashes from before it. A length that the gesture added stays when another one was added after it.
+    /// dashes from before it. A length that the gesture added stays when another one was added after it. Dashed lengths stay
+    /// as they are when the lengths put back would mix with a command's to a pattern that draws solid.
     fn restore_dash(&self, dash: &mut Dash, last: &Dash, held: &Dash) {
+        let mut mixed = Dash { pattern: dash.pattern.clone(), ..*dash };
         if let Some(at) = self.resized
             && let Some(tail) = dash.pattern.get(at..)
             && last.pattern.get(at..) == Some(tail)
         {
-            dash.pattern.truncate(at);
-            dash.pattern.extend(held.pattern.iter().skip(at));
+            mixed.pattern.truncate(at);
+            mixed.pattern.extend(held.pattern.iter().skip(at));
         }
         for &at in &self.lengths {
-            if let (Some(length), Some(last), Some(held)) = (dash.pattern.get_mut(at), last.pattern.get(at), held.pattern.get(at))
+            if let (Some(length), Some(last), Some(held)) = (mixed.pattern.get_mut(at), last.pattern.get(at), held.pattern.get(at))
                 && *length == *last
             {
                 *length = *held;
             }
+        }
+        if mixed.is_drawn() || !dash.is_drawn() || mixed.pattern == held.pattern {
+            dash.pattern = mixed.pattern;
         }
         if self.offset && dash.offset == last.offset {
             dash.offset = held.offset;
@@ -1835,7 +1840,7 @@ mod tests {
 
     /// A canceled gesture puts back the arrowhead scales and the dash lengths that it changed, added or removed. The ones
     /// that a command changed between or after the gesture's edits stay, and so does a length that the gesture added when a
-    /// command added another one after it.
+    /// command added another one after it. A dashed pattern stays when the lengths put back would leave only zeros.
     #[test]
     fn a_canceled_gesture_puts_back_the_scales_and_lengths_it_changed() {
         let (own, other, scales) = (true, false, (100.0, 100.0));
@@ -1856,10 +1861,10 @@ mod tests {
             ("dash", vec![12.0, 12.0, 5.0, 5.0], vec![(own, scales, vec![12.0]), (other, scales, vec![20.0])], (scales, vec![20.0, 12.0, 5.0, 5.0])),
             ("dash", vec![12.0], vec![(own, scales, vec![12.0, 3.0]), (other, scales, vec![20.0, 3.0])], (scales, vec![20.0])),
             ("dash", vec![12.0], vec![(own, scales, vec![12.0, 3.0]), (other, scales, vec![12.0, 3.0, 9.0])], (scales, vec![12.0, 3.0, 9.0])),
+            ("dash", vec![0.0, 12.0], vec![(own, scales, vec![25.0, 12.0]), (other, scales, vec![25.0, 0.0])], (scales, vec![25.0, 0.0])),
         ] {
             let case = format!("{control} {start:?}, then {edits:?}");
-            let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
-            app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+            let mut app = crate::testing::labels::app();
             app.run("stroke.set", json!({ "dash": start })).unwrap();
             let mut paint = app.session.paint.clone();
             let mut gesture = ControlGesture {

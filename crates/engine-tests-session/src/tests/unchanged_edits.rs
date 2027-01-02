@@ -1111,6 +1111,35 @@ fn a_step_taken_back_by_a_command_that_records_none_is_dropped_from_a_batch() {
     }
 }
 
+/// A batch takes back its own edits and then moves the square in an undo group that it leaves open. A cancel of the group
+/// brings back the step to redo from before the batch.
+#[test]
+fn canceling_a_group_after_edits_that_take_each_other_back_keeps_redo() {
+    let hide = json!({"command": "perspective.grid.set", "params": {"visible": false}});
+    let show = json!({"command": "perspective.grid.show", "params": {"visible": true}});
+    // The steps before an Undo step are undo steps of their own until the batch ends.
+    let grouped = [
+        json!({"command": "edit.undoGroup.begin", "params": {}}),
+        move_by(4),
+        json!({"command": "edit.undo", "params": {}}),
+        json!({"command": "edit.redo", "params": {}}),
+    ];
+    for edits in [[move_by(1), move_by(-1)], [hide, show]] {
+        let (mut s, square) = moved_square();
+        run(&mut s, "perspective.grid.preset", json!({"kind": 2}));
+        run(&mut s, "object.move", json!({"dx": 1, "dy": 0}));
+        run(&mut s, "edit.undo", json!({}));
+        let count = steps(&s);
+        let commands: Vec<&Value> = edits.iter().chain(&grouped).collect();
+        run(&mut s, "command.batch", json!({ "commands": commands }));
+        assert_eq!((left_edge(&s, square), steps(&s)), (Some(19.0), (count.0 + 1, 0)), "{edits:?}");
+        run(&mut s, "edit.undoGroup.end", json!({"cancel": true}));
+        assert_eq!((left_edge(&s, square), steps(&s)), (Some(15.0), count), "{edits:?}: canceled");
+        run(&mut s, "edit.redo", json!({}));
+        assert_eq!(left_edge(&s, square), Some(16.0), "{edits:?}: Redo");
+    }
+}
+
 /// A batch that changes the cell size of the perspective grid and hides the grid: Undo brings back the cell size and leaves
 /// the grid hidden.
 #[test]
