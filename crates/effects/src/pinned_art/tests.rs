@@ -233,6 +233,23 @@ fn the_gradients_of_many_merged_shapes_get_the_places_of_their_own_shapes() {
     }
 }
 
+/// In a group with Merge, a gradient that would equal the placed one of another shape once it is pinned stays fitted,
+/// because Merge would then join the two shapes.
+#[test]
+fn a_gradient_stays_fitted_where_merge_would_join_its_shape_to_another() {
+    let doc = Document::new(400.0, 200.0);
+    let grown_left = || with(left(), vec![offset(15.0)]);
+    let pinned = pinned_as_drawn(&doc, &merged(vec![black(2, RIGHT), grown_left()])).unwrap();
+    assert_eq!(vectors(&pinned), [GROWN], "beside a black shape");
+    let placed = pinned.children().unwrap()[1].appearance.items[0].paint().clone();
+
+    let art = merged(vec![filled(2, RIGHT, placed.clone()), grown_left()]);
+    assert_eq!(drawn_rows(&doc, art.clone()).len(), 2);
+    let both_placed = merged(vec![filled(2, RIGHT, placed.clone()), with(filled(1, LEFT, placed), vec![offset(15.0)])]);
+    assert_eq!(drawn_rows(&doc, both_placed).len(), 1, "equal fills are joined");
+    assert_eq!(pinned_as_drawn(&doc, &art), None);
+}
+
 /// The fill of a group without effects of its own paints its members' shapes without their effects, so its gradient fits
 /// the box of the group.
 #[test]

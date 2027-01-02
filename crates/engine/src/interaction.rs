@@ -192,6 +192,8 @@ pub struct Interaction {
     /// A transform or a perspective edit with `copy` keeps the copies it made of the snapshot here
     /// ([`PreviewCopies`]).
     pub(crate) copies: Option<Arc<PreviewCopies>>,
+    /// A transform keeps the gradients that it pinned on the objects of the snapshot here for the next preview.
+    pub(crate) drawn_gradients: crate::cmd::DrawnGradients,
     /// Whether the last preview made a copy. One that failed, or that asked for a copy and changed
     /// nothing, made none.
     pub(crate) preview_copied: bool,

@@ -20,24 +20,56 @@ use crate::placement::{finite_placement, gradient, missing_placement};
 ///
 /// A gradient stays fitted where the box of its object gives it the same place. In a group with Merge, which joins
 /// the shapes of equal fills, it is pinned there too when an equal one is. A gradient also stays fitted where the
-/// pieces of its fill or stroke show it at different places, where nothing is drawn with it, and in an object whose
-/// effects are drawn with a 3D effect or a plug-in effect. So does the paint of type, symbol instances, blends,
-/// envelopes and repeats.
+/// pieces of its fill or stroke show it at different places, where nothing is drawn with it, where Merge would join
+/// other shapes with it, and in an object whose effects are drawn with a 3D effect or a plug-in effect. So does the
+/// paint of type, symbol instances, blends, envelopes and repeats.
 pub fn pinned_as_drawn(doc: &Document, art: &Node) -> Option<Node> {
     pinned_tree(doc, art, &mut MaskArt::default())
 }
 
+/// [`pinned_as_drawn`] for several objects of one document. Each object is evaluated once, and the objects that share
+/// an opacity mask go on sharing it.
+#[derive(Clone, Debug, Default)]
+pub struct PinnedArt {
+    /// Each object that was asked for, by its address, with what was made of it. An object that is held here keeps its
+    /// address and those of its masks.
+    made: HashMap<usize, (Arc<Node>, Option<Arc<Node>>)>,
+    masks: MaskArt,
+}
+
+impl PinnedArt {
+    /// [`pinned_as_drawn`] of `art`, an object of `doc`.
+    pub fn pinned(&mut self, doc: &Document, art: &Arc<Node>) -> Option<Arc<Node>> {
+        if let Some((_, known)) = self.made.get(&address(art)) {
+            return known.clone();
+        }
+        let pinned = pinned_tree(doc, art, &mut self.masks).map(Arc::new);
+        self.made.insert(address(art), (art.clone(), pinned.clone()));
+        pinned
+    }
+
+    /// How many objects were evaluated.
+    pub fn evaluated(&self) -> usize {
+        self.made.len()
+    }
+}
+
 /// The art that [`pinned_as_drawn`] has made for opacity masks, by the address of the art that they had: the objects
 /// that share a mask go on sharing it.
-#[derive(Default)]
+#[derive(Clone, Debug, Default)]
 struct MaskArt {
     /// What [`pinned_tree`] gives for the art, `None` where it stays as it is.
-    alone: HashMap<*const Node, Option<Arc<Node>>>,
+    alone: HashMap<usize, Option<Arc<Node>>>,
     /// The last art that [`with_items`] made, which the next object takes when its own is equal.
     last: LastArt,
 }
 
-type LastArt = HashMap<*const Node, Arc<Node>>;
+type LastArt = HashMap<usize, Arc<Node>>;
+
+/// The address of `art`, which tells it from all other art for as long as it is held.
+fn address(art: &Arc<Node>) -> usize {
+    Arc::as_ptr(art) as usize
+}
 
 fn pinned_tree(doc: &Document, n: &Node, masks: &mut MaskArt) -> Option<Node> {
     if reshapes_paint(n) {
@@ -50,11 +82,11 @@ fn pinned_tree(doc: &Document, n: &Node, masks: &mut MaskArt) -> Option<Node> {
         if !is_mask {
             return pinned_tree(doc, art, masks).map(Arc::new);
         }
-        if let Some(known) = masks.alone.get(&Arc::as_ptr(art)) {
+        if let Some(known) = masks.alone.get(&address(art)) {
             return known.clone();
         }
         let pinned = pinned_tree(doc, art, masks).map(Arc::new);
-        masks.alone.insert(Arc::as_ptr(art), pinned.clone());
+        masks.alone.insert(address(art), pinned.clone());
         pinned
     })
 }
@@ -101,7 +133,14 @@ fn pinned_by_probes(doc: &Document, n: &Node, masks: &mut LastArt) -> Option<Nod
         }
     }
     let mut placements = found.into_iter().map(agreed);
-    with_items(n, masks, &mut |_, item, own| placements.next()?.filter(|pinned| lies_elsewhere(pinned, item, own)))
+    let pinned = with_items(n, masks, &mut |_, item, own| placements.next()?.filter(|pinned| lies_elsewhere(pinned, item, own)))?;
+    (!joins_fills(n) || draw_alike(&drawn, &drawn_rows(doc, pinned.clone()))).then_some(pinned)
+}
+
+/// Does a Pathfinder effect run on `n` or on a group in it? Merge joins the shapes of equal fills, and a pinned gradient
+/// can equal one that was placed there before.
+fn joins_fills(n: &Node) -> bool {
+    crate::has_pathfinder(n) || n.children().into_iter().flatten().any(|c| joins_fills(c))
 }
 
 /// [`pinned_by_probes`] for an `n` in which Merge joins the shapes of equal fills. `drawn` has the joined shapes, and
@@ -391,7 +430,7 @@ fn with_items(n: &Node, masks: &mut LastArt, change: &mut ChangeItem<'_>) -> Opt
         if !is_mask {
             return Some(made);
         }
-        let last = masks.entry(Arc::as_ptr(art)).or_insert_with(|| made.clone());
+        let last = masks.entry(address(art)).or_insert_with(|| made.clone());
         if *last != made {
             *last = made;
         }

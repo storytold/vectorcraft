@@ -1485,8 +1485,8 @@ fn apply_path_changes(n: &mut Node, spec: &ReplaceSpec) {
 }
 
 /// Turns and scales `n` as `spec` says about the center of its box, in which symbol instances have the size of their art in
-/// `symbols`. `placement` is where blends draw it ([`Node::start_corner_axes`]).
-fn apply_transform(n: &mut Node, placement: Affine, spec: &ReplaceSpec, symbols: &SymbolBoxes) {
+/// `symbols`. `placement` is where blends draw it ([`Node::start_corner_axes`]). `orig` is the document of `n`.
+fn apply_transform(n: &mut Node, placement: Affine, spec: &ReplaceSpec, symbols: &SymbolBoxes, orig: &Document) {
     let rot = spec.rotate_deg.unwrap_or(0.0);
     let sx = spec.scale_x.map_or(1.0, |v| v / 100.0);
     let sy = spec.scale_y.map_or(1.0, |v| v / 100.0);
@@ -1495,6 +1495,7 @@ fn apply_transform(n: &mut Node, placement: Affine, spec: &ReplaceSpec, symbols:
         let v = Vec2::new(c.x, c.y);
         let xf = Affine::translate(v) * craft_geom::rotate_deg(rot) * Affine::scale_non_uniform(sx, sy) * Affine::translate(-v);
         let sc = Scaling::default().for_edit();
+        super::object::DrawnGradients::default().pin(orig, n, xf, sc);
         n.start_corner_axes(placement, Some((xf, sc.repeater_extent)));
         n.transform(xf, sc);
     }
@@ -1701,7 +1702,7 @@ fn change_hits(orig: &Document, doc: &mut Document, found: &[Hit], change: &Chan
             for id in moving.iter().filter(|id| !has_matched_ancestor(orig, **id, &moving)) {
                 let placement = placements.get(id).copied().unwrap_or(Affine::IDENTITY);
                 if let Some(node) = doc.node_mut(*id) {
-                    apply_transform(node, placement, change.spec, &symbols);
+                    apply_transform(node, placement, change.spec, &symbols, orig);
                 }
             }
         }

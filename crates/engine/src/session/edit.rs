@@ -2031,6 +2031,7 @@ impl Session {
         drop_lost_targets(&mut it, &began, &dragged);
         it.keep_preview_on_canvas();
         it.copies = None;
+        it.drawn_gradients = Default::default();
         it.move_box = std::sync::OnceLock::new();
         // With Real-time Drawing off a queued preview waits for the commit, as it did before the command. A field's
         // preview is applied again even when it left the document unchanged, since the command can change what it sets.
@@ -2425,6 +2426,7 @@ impl Session {
             caps_lock: None,
             repeater_last: None,
             copies: None,
+            drawn_gradients: Default::default(),
             preview_copied: false,
             copy_shown: false,
             move_box: std::sync::OnceLock::new(),

@@ -606,11 +606,12 @@ fn distort(s: &mut Session, p: &Value) -> Result<Value> {
         n.geometric_bounds().map(|b| (pr.affine_near(b.center()), Scaling::default()))
     };
     let measure = |n: &Node, pr: &Projective| bounds_for_warp(n, pr, &symbols);
-    holding(s, ids.iter().copied().filter(|_| drawn), |s| {
+    let mut gradients = super::object::DrawnGradients::of(s);
+    let distorted = holding(s, ids.iter().copied().filter(|_| drawn), |s| {
         s.edit_with_mesh_effect("Free Distort", super::globaledit::MeshEffect::Distort(&transform_mesh), |d, _| {
             let corners = d.corner_placements(warps.iter().map(|(id, _)| *id));
             for (id, pr) in &warps {
-                if let Some(n) = d.node_mut(*id) {
+                if let Some(n) = gradients.node_for_warp(d, *id) {
                     // The warp of a whole blend goes to each key alone, so a blend starts its keys here.
                     let placement = corners.get(id).copied().unwrap_or(Affine::IDENTITY);
                     n.start_corner_axes(placement, affine_of(&pr.homography()).map(|a| (a, RepeaterExtent::Whole)));
@@ -619,7 +620,9 @@ fn distort(s: &mut Session, p: &Value) -> Result<Value> {
             }
             Ok(())
         })
-    })?;
+    });
+    gradients.keep(s);
+    distorted?;
     Ok(ids_json)
 }
 

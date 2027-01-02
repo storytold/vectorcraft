@@ -1998,7 +1998,7 @@ fn execute_replace_with_shape(s: &mut Session, matches: &[NodeMatchInfo], templa
     if matched == 0 {
         return Ok(SearchReplaceResult::default());
     }
-    let template = template.clone();
+    let template = std::sync::Arc::new(template.clone());
     let is_plain_path_template = matches!(template.kind, NodeKind::Path { guide: false, .. });
 
     if exceeds_shape_replacement_limit(template.count_with_masks(), matched) {
@@ -2013,7 +2013,8 @@ fn execute_replace_with_shape(s: &mut Session, matches: &[NodeMatchInfo], templa
         let mut ordered_matches: Vec<&NodeMatchInfo> = matches.iter().collect();
         ordered_matches.sort_by_key(|info| ancestries.get(&info.id).map_or(0, Vec::len));
         let mut replaced_ancestors = HashSet::new();
-        let densities = d.set_densities_of(std::slice::from_ref(&template));
+        let mut gradients = super::object::DrawnGradients::default();
+        let densities = d.set_densities_of(std::slice::from_ref(&*template));
         let shared_masks = shared_mask_art(d);
         for info in ordered_matches {
             if info.id.0 == template_id {
@@ -2037,7 +2038,8 @@ fn execute_replace_with_shape(s: &mut Session, matches: &[NodeMatchInfo], templa
                 skipped += 1;
                 continue;
             };
-            let mut replacement = d.reid_with_connectors(&template);
+            let source = gradients.source(d, &template, xf, Scaling::default());
+            let mut replacement = d.reid_with_connectors(&source);
             let mut masks = TransformedMasks::default();
             transform_node(&mut replacement, xf, Scaling::default(), true, &mut masks);
             replaced_ancestors.insert(info.id);

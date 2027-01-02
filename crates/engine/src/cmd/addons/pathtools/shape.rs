@@ -110,8 +110,9 @@ fn carry(old: &ParametricShape, new: &ParametricShape) -> Option<Affine> {
 fn reshape(d: &mut Document, id: NodeId, (old, new): (&DrawnShape, &DrawnShape), sc: Scaling, cmd: &str) -> Result<()> {
     let path = outline(new, cmd)?;
     let carried = carry(&old.shape, &new.shape);
-    if carried.is_some() {
-        d.start_corner_axes([id], carried.map(|xf| (xf, sc.repeater_extent)));
+    if let Some(xf) = carried {
+        object::DrawnGradients::default().node(d, id, xf, sc, true);
+        d.start_corner_axes([id], Some((xf, sc.repeater_extent)));
     }
     let n = d.node_mut(id).ok_or(EngineError::NoNode(id))?;
     if let Some(xf) = carried {
@@ -189,7 +190,7 @@ fn create(s: &mut Session, p: &Value) -> Result<Value> {
                 Node::new(id, NodeKind::Path { path: PathData::default(), rule: FillRule::NonZero, live: None, clipping: false, guide: false });
             shape_node(&mut n, &shape, path);
             look.apply(d, &mut n);
-            art.store(&mut n);
+            art.store(d, &mut n);
             d.insert(parent, usize::MAX, n)?;
             sel.set([id]);
             Ok(id)

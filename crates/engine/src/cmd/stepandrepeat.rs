@@ -713,6 +713,7 @@ fn step_and_repeat(s: &mut Session, p: &Value) -> Result<Value> {
             cuts.push((**node).clone());
             originals.push(Arc::clone(node));
         }
+        let mut gradients = super::object::DrawnGradients::default();
         let mut copied: Vec<NodeId> = vec![];
         let mut copied_on_area: Vec<NodeId> = vec![];
         for c in &cells {
@@ -720,8 +721,9 @@ fn step_and_repeat(s: &mut Session, p: &Value) -> Result<Value> {
                 continue;
             }
             let m = place(c);
+            let sources: Vec<Arc<Node>> = originals.iter().map(|n| gradients.source(d, n, m, sc)).collect();
             // The artwork and cut share one ID map even when they go on separate layers.
-            let mut parts = d.reid_connector_parts(&originals);
+            let mut parts = d.reid_connector_parts(&sources);
             if cut.is_some() {
                 cuts.extend(parts.pop());
             }

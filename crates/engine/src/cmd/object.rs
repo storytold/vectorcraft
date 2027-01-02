@@ -28,6 +28,7 @@ mod commands;
 mod compound;
 mod contact;
 mod directions;
+mod drawn_gradients;
 mod length;
 mod optical_center;
 mod pixelgrid;
@@ -50,6 +51,9 @@ pub(super) use compound::{
     check_shared_masks, compound_look, copy_transparency, drop_masks_around, give_compound_look, in_compound, is_clipping_path_kind,
     is_masked_compound, make_clipping_path, release_clip, shared_mask_objects, take_compound_look, taken_mask_objects, unmark_but,
 };
+pub(crate) use drawn_gradients::DrawnGradients;
+#[cfg(test)]
+pub(crate) use drawn_gradients::drawn_gradients_evaluated;
 #[cfg(test)]
 pub(crate) use length::lengths_measured;
 pub(super) use length::paths_length;

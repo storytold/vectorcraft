@@ -1096,6 +1096,7 @@ fn transform_selected_in_frame(
     let delta = craft_geom::Vec2::new(c[4], c[5]);
     let mut snapped = false;
     let mut masks = vectorcraft_doc::TransformedMasks::default();
+    let mut gradients = super::object::DrawnGradients::default();
     for id in &ids {
         match sel.anchors.get(id) {
             Some(set)
@@ -1126,7 +1127,7 @@ fn transform_selected_in_frame(
             }
             None => {
                 let frame = motion.frames.get(id).copied().unwrap_or(Affine::IDENTITY);
-                if let Some(n) = doc.node_mut(*id) {
+                if let Some(n) = gradients.node(doc, *id, xf, sc, true) {
                     if let Some(placement) = motion.corners.get(id) {
                         n.start_corner_axes(*placement, Some((xf, sc.repeater_extent)));
                     }

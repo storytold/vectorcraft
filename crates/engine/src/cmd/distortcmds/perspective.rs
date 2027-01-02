@@ -3,6 +3,7 @@ use std::collections::HashMap;
 use vectorcraft_doc::hit::drawn_transform;
 use vectorcraft_tools::distort::start_warp_corner_axes;
 
+use crate::cmd::DrawnGradients;
 use crate::cmd::edit::{check_editable, not_editable};
 use crate::cmd::oncanvas::holding;
 use crate::history::Holds;
@@ -323,7 +324,7 @@ type Corners = HashMap<NodeId, Affine>;
 /// `symbols` measures the symbol instances, and `corners` are the [`Document::corner_placements`] of the
 /// edit's objects before it changes the first.
 fn warp_checked(d: &mut Document, symbols: &SymbolBoxes, corners: &Corners, id: NodeId, h: &Homography, planes: Planes) -> Result<()> {
-    let n = d.node_mut(id).ok_or(EngineError::NoNode(id))?;
+    let n = DrawnGradients::default().node_for_warp(d, id).ok_or(EngineError::NoNode(id))?;
     if let Some(placement) = corners.get(&id) {
         start_warp_corner_axes(n, *placement, Some(h));
     }
@@ -1080,7 +1081,7 @@ fn draw_on_plane(s: &mut Session, req: DrawRequest) -> Result<Value> {
     };
     let place = |d: &mut Document, m: Affine| {
         if m != Affine::IDENTITY
-            && let Some(n) = d.node_mut(id)
+            && let Some(n) = DrawnGradients::default().node(d, id, m, false.into(), true)
         {
             n.transform(m, false);
         }

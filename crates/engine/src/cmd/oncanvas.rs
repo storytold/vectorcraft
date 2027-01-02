@@ -233,10 +233,12 @@ pub(crate) struct CanvasArt(Affine);
 
 impl CanvasArt {
     /// Takes `n`, drawn on the canvas, to where the container stores it, so that the canvas shows it
-    /// where it was drawn.
-    pub(crate) fn store(self, n: &mut Node) {
+    /// where it was drawn. `d` is the document that it goes into.
+    pub(crate) fn store(self, d: &Document, n: &mut Node) {
         if self.0 != Affine::IDENTITY {
-            n.transform(self.0.inverse(), false);
+            let xf = self.0.inverse();
+            super::object::DrawnGradients::default().pin(d, n, xf, Scaling::default());
+            n.transform(xf, false);
         }
     }
 }
