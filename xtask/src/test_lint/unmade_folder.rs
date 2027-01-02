@@ -380,6 +380,7 @@ mod tests {
             ("let mut tag = \"a\";", "\"b\"", "for _ in [0u8; 0] { tag = \"b\"; }", "tag", 1),
             ("let mut tag = \"a\";", "\"b\"", "for _ in [0u8; COUNT] { tag = \"b\"; }", "tag", 1),
             ("let mut tag = \"a\";", "\"b\"", "for _ in [] as [u8; 0] { tag = \"b\"; }", "tag", 1),
+            ("let mut tag = \"a\";", "\"b\"", "for _ in [1, 2].iter().take(1) { tag = \"b\"; }", "tag", 0),
             ("let mut tag = \"a\";", "\"b\"", "for _ in [0u8; 2] { tag = \"b\"; }", "tag", 0),
             ("let mut tag = \"a\";", "\"b\"", "for _ in [1, 2].iter().rev().map(|n| n.pow(2)) { tag = \"b\"; }", "tag", 0),
             ("let mut tag = \"a\"; if other { tag = \"b\"; }", "tag", "", "tag", 0),

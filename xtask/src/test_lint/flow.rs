@@ -817,16 +817,17 @@ fn can_have_no_turn(m: &[u8], open: usize) -> bool {
     }
     let Some(list) = written_items(m, (from, open)) else { return false };
     let Some(close) = matching(m, list) else { return true };
-    let count = (list + 1..close).rfind(|&at| m[at] == b';' && enclosing_open(m, at) == Some(list)).map(|at| m[at + 1..close].trim_ascii());
-    let has_items = match count {
-        Some(count) => std::str::from_utf8(count).ok().and_then(int_literal).is_some_and(|count| count > 0),
-        None => !m[list + 1..close].trim_ascii().is_empty(),
-    };
+    let count = (list + 1..close).rfind(|&at| m[at] == b';' && enclosing_open(m, at) == Some(list)).map(|at| &m[at + 1..close]);
+    let above_zero = |count: &[u8]| std::str::from_utf8(count.trim_ascii()).ok().and_then(int_literal).is_some_and(|count| count > 0);
+    let has_items = count.map_or(!m[list + 1..close].trim_ascii().is_empty(), above_zero);
     let after = m[close + 1..open].trim_ascii();
     let around = enclosing_open(m, list);
     let mut calls = calls_at(m, close + 1, open).into_iter().filter(|&(at, ..)| enclosing_open(m, at) == around);
-    let gives_all = |name: &str| IN_ORDER.contains(&name) || matches!(name, "chain" | "iter_mut" | "map" | "rev");
-    !has_items || !(after.is_empty() || after.starts_with(b".")) || calls.any(|(_, name, _)| !gives_all(&name))
+    let gives_one = |at: usize, name: &str| {
+        let takes_one = || matches!(arguments(m, at)[..], [(from, to)] if above_zero(&m[from..to]));
+        IN_ORDER.contains(&name) || matches!(name, "chain" | "iter_mut" | "map" | "rev") || name == "take" && takes_one()
+    };
+    !has_items || !(after.is_empty() || after.starts_with(b".")) || calls.any(|(at, name, _)| !gives_one(at, &name))
 }
 
 /// Whether an operand before the expression at `from` can leave it out: `known && { … }` and `known || check({ … })`. A

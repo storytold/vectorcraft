@@ -494,11 +494,11 @@ fn closure_params(m: &[u8], (from, to): Span) -> Option<Span> {
     closure_params_end(m, pipe, to).filter(|_| m[pipe] == b'|').map(|list| (pipe, list))
 }
 
-/// Whether the closure that is the argument `m[from..to]` does not use its item: `|_| "big"`.
+/// Whether the closure that is the argument `m[from..to]` binds no name to its item: `|_| "big"`.
 fn ignores_item(m: &[u8], (from, to): Span) -> bool {
     closure_params(m, (from, to)).is_some_and(|(pipe, list)| {
-        let name = m[pipe + 1..list].split(|&c| c == b':').next().unwrap_or_default().trim_ascii();
-        name.starts_with(b"_") && name.iter().all(|&c| is_ident(c))
+        let name = m[pipe + 1..list].split(|&c| c == b':').next().unwrap_or_default();
+        name.trim_ascii() == b"_"
     })
 }
 
@@ -514,7 +514,7 @@ fn leaves_out_key(m: &[u8], (from, list_end): Span, key: usize, object: &str) ->
     for (call, name, _) in calls {
         let open = skip_turbofish(m, skip_ws(m, call + name.len()));
         let close = matching(m, open)?;
-        if matches!(name.as_str(), "flat_map" | "map") && ignores_item(m, (open + 1, close)) {
+        if name == "map" && ignores_item(m, (open + 1, close)) {
             return Some(close);
         }
         let number = std::str::from_utf8(&m[open + 1..close]).ok().and_then(|number| int_literal(number.trim()));
@@ -717,7 +717,7 @@ mod tests {
             "    check_switches(p, [\"copy\"].iter().take(0), C)?;\n    let copy = bool_or(p, \"copy\", false);",
             // A `map` that gives the same text for each key.
             "    for key in [\"copy\", \"big\"].into_iter().take(1).map(|_| \"big\") {\n        switch_or(p, key, false, C)?;\n    }\n    let copy = bool_or(p, \"copy\", false);",
-            "    for key in [\"copy\"].into_iter().map(move |_key: &str| \"big\") {\n        switch_or(p, key, false, C)?;\n    }\n    let copy = bool_or(p, \"copy\", false);",
+            "    for key in [\"copy\"].into_iter().map(move |_: &str| \"big\") {\n        switch_or(p, key, false, C)?;\n    }\n    let copy = bool_or(p, \"copy\", false);",
             "    [\"copy\"].iter().map(|_| \"big\").try_for_each(|key| check(p, key))?;\n    let copy = bool_or(p, \"copy\", false);",
             // The default arm comes after a bitwise or whose first operand is a raw name.
             "    let axis = match str_param(p, \"axis\") {\n        Some(\"x\") => r#return | a,\n        None | Some(_) => 3,\n    };",
@@ -817,6 +817,7 @@ mod tests {
             "    for key in [\"big\", \"copy\"].iter().nth(1) {\n        switch_or(p, key, false, C)?;\n    }\n    let copy = bool_or(p, \"copy\", false);",
             // A `map` that gives the key on, and one that checks it.
             "    for (key, at) in [\"copy\", \"big\"].into_iter().map(|key| (key, 1)) {\n        switch_or(p, key, at, C)?;\n    }\n    let copy = bool_or(p, \"copy\", false);",
+            "    for key in [\"copy\"].into_iter().map(|_key| _key) {\n        switch_or(p, key, false, C)?;\n    }\n    let copy = bool_or(p, \"copy\", false);",
             "    [\"copy\"].iter().map(|key| check(p, key)).map(|_| 1).sum::<usize>();\n    let copy = bool_or(p, \"copy\", false);",
             // A check in a block that always runs, or that runs when the param was given or with the read.
             "    { if let None = str_param(p, \"axis\") { return Err(bad(C, \"axis\")); } }\n    let axis = str_param(p, \"axis\").unwrap_or(\"vertical\");",
