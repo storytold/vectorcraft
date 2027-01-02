@@ -39,7 +39,7 @@ pub fn regions_made() -> u64 {
 pub fn kept_region(outline: &BezPath) -> PathData {
     let key = key_of(outline);
     match AHEAD.with_borrow(Clone::clone) {
-        Some(Ahead { regions, adds }) => regions.region(key, outline, adds),
+        Some(Ahead { regions, adding_threads }) => regions.region(key, outline, adding_threads.is_some()),
         None => stored_region(key, outline),
     }
 }
@@ -78,17 +78,18 @@ impl RegionsAhead {
     }
 
     /// Runs `f`, in which [`kept_region`] adds the areas it gives on this thread to these until they are full.
+    /// `threads` is how many threads add at once, which share the processors for work that they divide further.
     /// Of several threads that ask for the same area at once, one makes it and the others wait for it.
-    pub fn adding<T>(self: &Arc<Self>, f: impl FnOnce() -> T) -> T {
+    pub fn adding<T>(self: &Arc<Self>, threads: usize, f: impl FnOnce() -> T) -> T {
         let before = regions_made();
-        let result = Ahead { regions: self.clone(), adds: true }.during(f);
+        let result = Ahead { regions: self.clone(), adding_threads: Some(threads.max(1)) }.during(f);
         self.made.fetch_add(regions_made() - before, Ordering::Relaxed);
         result
     }
 
     /// Runs `f`, in which [`kept_region`] looks for areas in these first on this thread, and adds none.
     pub fn reading<T>(self: &Arc<Self>, f: impl FnOnce() -> T) -> T {
-        Ahead { regions: self.clone(), adds: false }.during(f)
+        Ahead { regions: self.clone(), adding_threads: None }.during(f)
     }
 
     /// Whether the areas take all the bytes they may. Each thread that was making one then may have gone past
@@ -131,8 +132,8 @@ impl RegionsAhead {
 #[derive(Clone)]
 struct Ahead {
     regions: Arc<RegionsAhead>,
-    /// Whether the thread adds the areas that are not among them.
-    adds: bool,
+    /// The number of threads adding areas, if this thread adds them.
+    adding_threads: Option<usize>,
 }
 
 impl Ahead {
@@ -147,6 +148,31 @@ impl Ahead {
         }
         let _restore = Restore(AHEAD.replace(Some(self)));
         f()
+    }
+}
+
+/// The areas that [`kept_region`] looks in first on one thread, for the threads that work for it.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) struct RegionLookup(Option<Ahead>);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl RegionLookup {
+    pub(super) fn capture() -> Self {
+        Self(AHEAD.with_borrow(Clone::clone))
+    }
+
+    /// How many of the `available` threads the thread may use. Threads that add areas at once share them.
+    pub(super) fn threads(&self, available: usize) -> usize {
+        self.0.as_ref().and_then(|ahead| ahead.adding_threads).map_or(available, |threads| (available / threads).max(1))
+    }
+
+    /// Runs `f` on another thread with the same areas to look in. Those that it adds are counted.
+    pub(super) fn run<T>(&self, f: impl FnOnce() -> T) -> T {
+        match &self.0 {
+            Some(Ahead { regions, adding_threads: Some(threads) }) => regions.adding(*threads, f),
+            Some(Ahead { regions, adding_threads: None }) => regions.reading(f),
+            None => f(),
+        }
     }
 }
 
@@ -229,7 +255,7 @@ mod tests {
         std::thread::scope(|scope| {
             for _ in 0..4 {
                 scope.spawn(|| {
-                    ahead.adding(|| {
+                    ahead.adding(4, || {
                         barrier.wait();
                         kept_region(&shape)
                     })
@@ -251,6 +277,49 @@ mod tests {
         assert_eq!(regions_made() - before, 3, "the store let go of it");
     }
 
+    #[test]
+    fn united_keeps_each_piece_made_ahead() {
+        use super::super::outline::united;
+
+        let ahead = RegionsAhead::new(usize::MAX);
+        let pieces = ["M8012 9023h6v8h-6Z", "M8051 9047h9v5h-9Z", "M8093 9084h4v7h-4Z", "M8136 9127h5v6h-5Z"].map(outline);
+        let replacement = outline("M8181 9166h7v5h-7Z");
+        let before = regions_made();
+        let made = std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    let region = ahead.adding(1, || united(pieces.to_vec())).unwrap();
+                    // Each replacement takes the place of a piece in the shared store.
+                    for piece in &pieces {
+                        stored_region(key_of(piece), &replacement);
+                    }
+                    region
+                })
+                .join()
+                .unwrap()
+        });
+        ahead.count_made();
+        assert_eq!(regions_made() - before, pieces.len() as u64);
+        assert_eq!(ahead.locked().len(), pieces.len());
+        assert_eq!(ahead.reading(|| united(pieces.to_vec())).unwrap(), made);
+        ahead.count_made();
+        // Reading from the areas made ahead leaves the replacements in the shared store.
+        for piece in &pieces {
+            stored_region(key_of(piece), &replacement);
+        }
+        assert_eq!(regions_made() - before, pieces.len() as u64);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn adding_threads_share_the_available_threads() {
+        let ahead = RegionsAhead::new(usize::MAX);
+        assert_eq!(ahead.adding(3, || RegionLookup::capture().threads(8)), 2);
+        assert_eq!(ahead.adding(8, || RegionLookup::capture().threads(2)), 1);
+        assert_eq!(ahead.reading(|| RegionLookup::capture().threads(8)), 8);
+        assert_eq!(RegionLookup::capture().threads(8), 8);
+    }
+
     /// The areas stay until they are cleared, and none is added once they are full. A thread that only reads
     /// adds none.
     #[test]
@@ -259,7 +328,7 @@ mod tests {
         let shapes = ["M0 10H42V14H0ZM18 0H22V30H18Z", "M0 10H43V14H0ZM18 0H22V30H18Z"].map(outline);
         assert_eq!(ahead.reading(|| kept_region(&shapes[0])), kept_region(&shapes[0]));
         assert!(ahead.locked().is_empty() && !ahead.is_full());
-        ahead.adding(|| shapes.iter().for_each(|shape| assert!(!kept_region(shape).is_empty())));
+        ahead.adding(1, || shapes.iter().for_each(|shape| assert!(!kept_region(shape).is_empty())));
         assert_eq!(ahead.locked().keys().copied().collect::<Vec<_>>(), [key_of(&shapes[0])]);
         assert!(ahead.is_full());
         ahead.clear();
@@ -279,7 +348,7 @@ mod tests {
     #[test]
     fn a_panic_ends_the_use_of_areas_made_ahead() {
         let ahead = RegionsAhead::new(usize::MAX);
-        let stopped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| ahead.adding::<()>(|| panic!("stop"))));
+        let stopped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| ahead.adding::<()>(1, || panic!("stop"))));
         assert!(stopped.is_err());
         assert!(AHEAD.with_borrow(Option::is_none));
     }

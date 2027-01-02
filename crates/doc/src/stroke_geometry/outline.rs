@@ -19,6 +19,8 @@ use craft_pathops::{BoolOp, DEFAULT_PRECISION, PathOpsError, stroke_region, try_
 use kurbo::{Affine, BezPath, Line, ParamCurve, ParamCurveNearest, PathEl, PathSeg, Rect, Shape, Vec2};
 
 use super::expand::expand_lobes;
+#[cfg(not(target_arch = "wasm32"))]
+use super::kept_region::RegionLookup;
 use super::kept_region::kept_region;
 use super::width::{corner_outline, flatten, starts_along};
 use super::{
@@ -1146,15 +1148,22 @@ pub(super) fn bounds(subpaths: &[SubPath]) -> Option<Rect> {
 fn each<T: Sync, U: Send>(items: &[T], f: impl Fn(&T) -> Result<U, TooComplex> + Sync) -> Result<Vec<U>, TooComplex> {
     #[cfg(not(target_arch = "wasm32"))]
     {
-        let threads = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+        let lookup = RegionLookup::capture();
+        let available = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+        let threads = lookup.threads(available);
         if threads > 1 && items.len() > 1 {
             let f = &f;
+            let lookup = &lookup;
             let per = items.len().div_ceil(threads);
             return std::thread::scope(|s| {
                 // A run whose thread does not start is done on this thread.
                 let runs: Vec<_> = items
                     .chunks(per)
-                    .map(|run| (run, std::thread::Builder::new().spawn_scoped(s, move || run.iter().map(f).collect::<Result<Vec<U>, _>>()).ok()))
+                    .map(|run| {
+                        let thread =
+                            std::thread::Builder::new().spawn_scoped(s, move || lookup.run(|| run.iter().map(f).collect::<Result<Vec<U>, _>>()));
+                        (run, thread.ok())
+                    })
                     .collect();
                 // Join every started thread even when an earlier run failed.
                 let results: Vec<_> = runs

@@ -18,12 +18,26 @@ use vectorcraft_render::effects::try_whole_effects;
 
 use super::{Result, StaysStroked, outlinable, outline_strokes_under, stroked_objects, try_outline_strokes};
 use crate::cmd::effectcmd::Around;
+use crate::cmd::faces::KeptFaces;
 
 /// The most threads that make areas at once.
 const MAX_THREADS: usize = 8;
 
+/// The fewest anchors that the objects to outline have together when their areas are made ahead.
+const MIN_ANCHORS: usize = 256;
+
 /// The stack of a thread that makes areas: the art of an object's effects nests.
 const STACK: usize = 16 << 20;
+
+/// How much work is done ahead.
+struct Limits {
+    /// The most threads that make areas at once.
+    threads: usize,
+    /// The bytes of areas that end a batch.
+    budget: usize,
+    /// The fewest anchors that the objects have together.
+    min_anchors: usize,
+}
 
 /// The objects that one Outline Stroke outlines, and the areas of their strokes made so far.
 pub(super) struct Ahead<'a> {
@@ -43,17 +57,20 @@ impl<'a> Ahead<'a> {
     /// The strokes under `roots`, without those of the objects that `keeps` lists as keeping them.
     pub(super) fn new(d: &Document, brushes: &'a [Brush], roots: &[NodeId], keeps: &HashMap<NodeId, bool>) -> Self {
         let threads = vectorcraft_render::usable_threads().min(MAX_THREADS);
-        Self::with(d, brushes, || objects_to_outline(d, roots, keeps), (threads, RegionsAhead::BUDGET))
+        let limits = Limits { threads, budget: RegionsAhead::BUDGET, min_anchors: MIN_ANCHORS };
+        Self::with(d, brushes, || objects_to_outline(d, roots, keeps), limits)
     }
 
     /// The strokes of `objects`, made by `threads` threads until their areas take `budget` bytes, then again
     /// when the edit is past those. One thread makes none ahead and does not ask for the objects. None are made
-    /// ahead either for a single object, or in a document that draws plug-in effects, which run on the thread
-    /// of the edit.
-    fn with(d: &Document, brushes: &'a [Brush], objects: impl FnOnce() -> Vec<Node>, (threads, budget): (usize, usize)) -> Self {
+    /// ahead for a single object, for a selection with fewer than `min_anchors` anchors, or in a document that
+    /// draws plug-in effects, which run on the thread of the edit.
+    fn with(d: &Document, brushes: &'a [Brush], objects: impl FnOnce() -> Vec<Node>, limits: Limits) -> Self {
+        let Limits { threads, budget, min_anchors } = limits;
         let objects = if threads < 2 { vec![] } else { objects() };
+        let enough = objects.len() >= 2 && objects.iter().map(anchor_count).sum::<usize>() >= min_anchors;
         // The search for plug-in effects goes through the whole document, so it comes last.
-        let threads = if objects.len() < 2 || vectorcraft_render::draws_plugin_effects(d) { 0 } else { threads };
+        let threads = if enough && !vectorcraft_render::draws_plugin_effects(d) { threads } else { 0 };
         let places = objects.iter().enumerate().map(|(i, n)| (n.id, i)).collect();
         Self { brushes, objects, places, end: 0, threads, regions: RegionsAhead::new(budget), around: Around::current() }
     }
@@ -94,6 +111,7 @@ impl<'a> Ahead<'a> {
     /// cannot be outlined, which the edit reports. Returns how many objects that are.
     fn make(&self, d: &Document, at: usize) -> usize {
         let objects = self.objects.get(at..).unwrap_or_default();
+        let threads = self.threads.min(objects.len());
         let (next, failed) = (AtomicUsize::new(0), AtomicUsize::new(objects.len()));
         let work = || {
             let mut d = d.clone();
@@ -101,15 +119,16 @@ impl<'a> Ahead<'a> {
                 let i = next.fetch_add(1, Ordering::Relaxed);
                 let Some(object) = objects.get(i).filter(|_| i < failed.load(Ordering::Relaxed)) else { break };
                 // The edit meets the same panic when it outlines the object.
-                let outlined =
-                    crate::guard::catch_panic(|| self.regions.adding(|| try_whole_effects(|| try_outline_strokes(&mut d, self.brushes, object))));
+                let outlined = crate::guard::catch_panic(|| {
+                    self.regions.adding(threads, || try_whole_effects(|| try_outline_strokes(&mut d, self.brushes, object)))
+                });
                 if !matches!(outlined, Ok(Ok(Ok(_)))) {
                     failed.fetch_min(i, Ordering::Relaxed);
                 }
             }
         };
         std::thread::scope(|scope| {
-            for _ in 0..self.threads.min(objects.len()) {
+            for _ in 0..threads {
                 let around = self.around.clone();
                 let thread = std::thread::Builder::new().name("vectorcraft-outlines".into()).stack_size(STACK);
                 // Where no more threads start, the ones that did make the rest.
@@ -126,7 +145,8 @@ impl<'a> Ahead<'a> {
 /// The objects under `roots` with strokes whose areas can be made ahead, in the order the edit outlines them.
 /// Left out are compound shapes, whose area the edit makes first, the strokes of brushes, which are outlined
 /// without areas, objects with a gradient along or across a stroke, whose art is large, and the objects that
-/// `keeps` lists as keeping their strokes.
+/// `keeps` lists as keeping their strokes. Objects that keep their strokes because of a 3D effect are also
+/// left out.
 fn objects_to_outline(d: &Document, roots: &[NodeId], keeps: &HashMap<NodeId, bool>) -> Vec<Node> {
     let mut objects = vec![];
     for root in roots {
@@ -139,8 +159,23 @@ fn objects_to_outline(d: &Document, roots: &[NodeId], keeps: &HashMap<NodeId, bo
             || n.appearance.items.iter().filter_map(|i| if let AppearanceItem::Stroke(st) = i { Some(st) } else { None }).filter(|st| outlinable(st));
         strokes().any(|st| st.brush.is_none()) && strokes().all(|st| st.path_gradient().is_none())
     };
-    objects.retain(|n| matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) && stroked(n) && keeps.get(&n.id) != Some(&true));
+    let mut faces = KeptFaces::default();
+    objects.retain(|n| {
+        matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. })
+            && stroked(n)
+            && keeps.get(&n.id) != Some(&true)
+            && !faces.keeps_strokes(d, n, n.id)
+    });
     objects
+}
+
+/// Counts the anchors of a path or the member paths of a compound path.
+fn anchor_count(n: &Node) -> usize {
+    match &n.kind {
+        NodeKind::Path { path, .. } => path.anchor_count(),
+        NodeKind::Compound { children, .. } => children.iter().map(|child| anchor_count(child)).sum(),
+        _ => 0,
+    }
 }
 
 #[cfg(test)]
@@ -178,7 +213,8 @@ mod tests {
         let (mut d, before) = (doc.clone(), regions_made());
         let brushes = vectorcraft_brush::library(&d);
         let objects = || objects_to_outline(doc, ids, &HashMap::new());
-        let result = Ahead::with(doc, &brushes, objects, (threads, budget)).outline(&mut d, ids, &mut |_, _| false);
+        let limits = Limits { threads, budget, min_anchors: 0 };
+        let result = Ahead::with(doc, &brushes, objects, limits).outline(&mut d, ids, &mut |_, _| false);
         (d, result.err().map(|e| e.to_string()), regions_made() - before)
     }
 
@@ -221,25 +257,26 @@ mod tests {
         let (s, ids) = zigzags(&heights);
         let doc = document(&s);
         let objects = || objects_to_outline(&doc, &ids, &HashMap::new());
-        let mut all = Ahead::with(&doc, &[], objects, (3, usize::MAX));
+        let mut all = Ahead::with(&doc, &[], objects, Limits { threads: 3, budget: usize::MAX, min_anchors: 0 });
         all.reach(&doc, ids[0]);
         assert_eq!(all.end, 8);
-        let mut batches = Ahead::with(&doc, &[], objects, (3, 1));
+        let mut batches = Ahead::with(&doc, &[], objects, Limits { threads: 3, budget: 1, min_anchors: 0 });
         batches.reach(&doc, ids[0]);
         let first = batches.end;
         assert!((1..=3).contains(&first), "{first}");
         batches.reach(&doc, ids[first]);
         assert!((first + 1..=first + 3).contains(&batches.end), "{first}, {}", batches.end);
-        let mut alone = Ahead::with(&doc, &[], || panic!("one thread does not ask for the objects"), (1, usize::MAX));
+        let limits = Limits { threads: 1, budget: usize::MAX, min_anchors: 0 };
+        let mut alone = Ahead::with(&doc, &[], || panic!("one thread does not ask for the objects"), limits);
         alone.reach(&doc, ids[0]);
         assert_eq!(alone.end, 0, "one thread makes none ahead");
     }
 
-    /// Objects that `keeps` lists, strokes of a brush, gradients along or across a stroke and objects without
-    /// a stroke have no areas to make ahead.
+    /// The work done ahead skips objects that keep their strokes, brushed strokes, strokes with gradients
+    /// along or across them, and objects without strokes.
     #[test]
     fn only_strokes_that_the_edit_outlines_are_made_ahead() {
-        let (mut s, ids) = zigzags(&[130.0, 131.0, 132.0, 133.0, 134.0, 135.0, 136.0]);
+        let (mut s, mut ids) = zigzags(&[130.0, 131.0, 132.0, 133.0, 134.0, 135.0, 136.0]);
         let gradient = json!({"kind": "linear", "stops": [{"offset": 0, "color": "#ff0000"}, {"offset": 1, "color": "#0000ff"}]});
         for (id, mode) in ids[4..].iter().zip(["along", "across", "within"]) {
             s.execute("paint.setStroke", &json!({"ids": [id.0], "gradient": gradient})).unwrap();
@@ -247,8 +284,29 @@ mod tests {
         }
         s.execute("brush.apply", &json!({"name": "3 pt. Round", "ids": [ids[1].0]})).unwrap();
         s.execute("paint.setStroke", &json!({"none": true, "ids": [ids[2].0]})).unwrap();
-        let objects = objects_to_outline(&document(&s), &ids, &HashMap::from([(ids[0], false), (ids[3], true)]));
+        let member = made(&mut s, "path.create", json!({"d": "M100 100H140V140H100Z"}));
+        s.execute("stroke.set", &json!({"ids": [member.0], "weight": 4})).unwrap();
+        let group = made(&mut s, "object.group", json!({"ids": [member.0]}));
+        let mut doc = document(&s);
+        let revolve = vectorcraft_render::effects::new_effect(vectorcraft_render::effects::REVOLVE, &json!({"segments": 8})).unwrap();
+        doc.node_mut(group).unwrap().appearance.effects.push(revolve);
+        ids.push(group);
+        let objects = objects_to_outline(&doc, &ids, &HashMap::from([(ids[0], false), (ids[3], true)]));
         assert_eq!(objects.iter().map(|n| n.id).collect::<Vec<_>>(), [ids[0], ids[6]]);
+    }
+
+    #[test]
+    fn areas_are_made_ahead_at_the_anchor_limit() {
+        let (s, ids) = zigzags(&[138.0; MIN_ANCHORS / 4]);
+        let mut doc = document(&s);
+        let threads = |doc: &Document| {
+            let limits = Limits { threads: 2, budget: usize::MAX, min_anchors: MIN_ANCHORS };
+            Ahead::with(doc, &[], || objects_to_outline(doc, &ids, &HashMap::new()), limits).threads
+        };
+        assert_eq!(threads(&doc), 2);
+        let NodeKind::Path { path, .. } = &mut doc.node_mut(ids[0]).unwrap().kind else { panic!("a zigzag is a path") };
+        assert!(path.subpaths[0].anchors.pop().is_some());
+        assert_eq!(threads(&doc), 0);
     }
 
     /// Strokes of every kind become the same art, with the same IDs, on one thread and on several.
@@ -300,7 +358,8 @@ mod tests {
         let mut doc = document(&s);
         node.id = ids[2];
         *doc.node_mut(ids[2]).unwrap() = node;
-        let mut ahead = Ahead::with(&doc, &[], || objects_to_outline(&doc, &ids, &HashMap::new()), (2, usize::MAX));
+        let limits = Limits { threads: 2, budget: usize::MAX, min_anchors: 0 };
+        let mut ahead = Ahead::with(&doc, &[], || objects_to_outline(&doc, &ids, &HashMap::new()), limits);
         ahead.reach(&doc, ids[0]);
         assert_eq!(ahead.end, 3);
         for threads in [1, 2] {
@@ -309,14 +368,15 @@ mod tests {
         }
     }
 
-    /// The command outlines the selection in one undo step.
+    /// The command outlines a selection with enough anchors for several threads in one undo step.
     #[test]
     fn a_selection_is_outlined_in_one_undo_step() {
-        let (mut s, ids) = zigzags(&[160.0, 161.0, 162.0, 163.0]);
+        let heights: Vec<f64> = (0..MIN_ANCHORS / 4).map(|i| 160.0 + i as f64 / 128.0).collect();
+        let (mut s, ids) = zigzags(&heights);
         let (before, steps, areas) = (document(&s), s.doc().unwrap().history.undo.len(), regions_made());
         let reply = s.execute("object.path.outlineStroke", &json!({})).unwrap();
         assert_eq!(reply["ids"].as_array().map(Vec::len), Some(ids.len()));
-        assert!(regions_made() - areas >= 4);
+        assert!(regions_made() - areas >= ids.len() as u64);
         assert_eq!(s.doc().unwrap().history.undo.len(), steps + 1);
         s.execute("edit.undo", &json!({})).unwrap();
         assert_eq!(document(&s).layers, before.layers);
