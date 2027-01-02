@@ -7,6 +7,7 @@ use craft::behavior::{IconId, Proposal};
 use craft::keymap::CommandRef;
 use craft::ui::bars::{BarItem, BarItems};
 use craft::ui::buttons::{IconButton, PopupMark, ToggleButton};
+use craft::ui::choice::Checkbox;
 use craft::ui::contract::{Bind, Gap, PopupKind, Props as _, Show as _, ShowContainer as _, Sizing, Trigger};
 use craft::ui::display::Divider;
 use craft::ui::layout_components::Row;
@@ -211,6 +212,11 @@ pub(crate) fn artboards_distribute(app: &VectorcraftApp) -> bool {
     artboards_selected(app) >= if app.ui.align_to == AlignTo::Artboard { 2 } else { 3 }
 }
 
+/// Whether the spacing option can be applied without an explicit spacing or artboard reference.
+fn between_locked_available(app: &VectorcraftApp) -> bool {
+    on_artboards(app) && app.ui.align_to == AlignTo::Selection && spacing_sent(app).is_none()
+}
+
 /// Runs what a click on button `b` runs with the Artboard tool chosen: the artboard command on
 /// the artboards the tool has selected. With Align to Artboard chosen, it sends `to: "artboard"`,
 /// which keeps the tool's active artboard in place, and the Distribute buttons send the
@@ -226,6 +232,8 @@ fn run_on_artboards(app: &mut VectorcraftApp, b: Button) -> Result<Value, String
     p["to"] = json!(if to_artboard { "artboard" } else { "selection" });
     if to_artboard && matches!(b, Button::Distribute(..) | Button::Spacing(_)) {
         p["spacing"] = json!(app.ui.align_spacing);
+    } else if matches!(b, Button::Spacing(_)) && between_locked_available(app) && app.ui.align_between_locked {
+        p["betweenLocked"] = json!(true);
     }
     app.run(command, p)
 }
@@ -592,6 +600,10 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     let lengths = crate::canvas::general_lengths(app);
     let min_spacing = spacing_min(app);
     let mut edited = None;
+    let artboards = on_artboards(app);
+    let between_locked = app.ui.align_between_locked;
+    let between_available = between_locked_available(app);
+    let mut edited_between_locked = None;
     // With one object selected the buttons align it to the artboard, and Align To shows Artboard.
     let anchor = key_is_anchor(app);
     // Distribute Spacing and Align To share a line, a rule between them, as the reference app had them. In a panel
@@ -611,6 +623,15 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
                     .enabled(sent);
                 edited = field.show(ui).edit.events.landed().cloned().flatten();
             });
+            if artboards {
+                edited_between_locked = Checkbox::new(Bind::given(between_locked))
+                    .label(tl!("Between Locked Artboards"))
+                    .enabled(between_available)
+                    .show(ui)
+                    .events
+                    .landed()
+                    .copied();
+            }
         });
         if ruled {
             Divider::vertical().show(ui);
@@ -633,6 +654,9 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     Row::new().gap(Gap::Section).wrap(!fits).show(ui, |ui, _| groups(ui, fits));
     if let Some(v) = edited {
         app.ui.align_spacing = v;
+    }
+    if let Some(on) = edited_between_locked {
+        app.ui.align_between_locked = on;
     }
 }
 

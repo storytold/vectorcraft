@@ -1223,6 +1223,9 @@ pub struct UiState {
     /// guide ([`crate::panels::align::run_button`]). Not saved.
     #[serde(skip)]
     pub align_spacing: f64,
+    /// Align panel: distribute spacing separately between locked artboards. Not saved.
+    #[serde(skip)]
+    pub align_between_locked: bool,
     /// Color panel: its layout, ramp, Hide Options, Show Recent Colors and RGB in percent
     /// (`ui.colorPanel`); a value that does not read gives the defaults
     /// ([`crate::panels::color::deserialize_panel_state`]).
@@ -2084,6 +2087,7 @@ impl Default for UiState {
             color_guide_spot: None,
             align_to: Default::default(),
             align_spacing: 0.0,
+            align_between_locked: false,
             color_panel: Default::default(),
             color_popup: Default::default(),
             color_mode_view: None,
