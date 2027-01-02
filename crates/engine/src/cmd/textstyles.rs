@@ -173,7 +173,7 @@ macro_rules! style_cmds {
                 concat!($p, ".apply"),
                 concat!("Apply ", $what, " Style"),
                 &[],
-                concat!("{name, clearOverrides?, ids?|id?, start?, end? (id with start and end: a Type tool range; character styles style it, paragraph styles apply to the paragraphs it touches), typeSelection?: bool = false (as text.setFormat)} → {count}", $apply),
+                concat!("{name, clearOverrides?, ids?|id?, start?, end? (id with start and end: a Type tool range; character styles style it, paragraph styles apply to the paragraphs it touches; without: all the text, and paragraph styles apply to the paragraphs that text.setFormat would change), typeSelection?: bool = false (as text.setFormat)} → {count}", $apply),
                 |s, p| apply(s, p, $kind),
                 true,
             ),
@@ -1762,6 +1762,7 @@ fn apply(s: &mut Session, p: &Value, kind: Kind) -> Result<Value> {
         let mut changes = TypeChanges::new(styles.clone(), styles.clone());
         // The frames whose first and whose last paragraph get the style.
         let mut ends: HashMap<NodeId, (bool, bool)> = HashMap::new();
+        let spans = super::typecmd::ParaSpans::new(d, &ids, text_range.filter(|_| range.is_some()));
         for id in &ids {
             let Some(t) = text_mut(d, *id) else { continue };
             let label_runs = labels.contains_key(id).then(|| t.runs.clone());
@@ -1808,10 +1809,7 @@ fn apply(s: &mut Session, p: &Value, kind: Kind) -> Result<Value> {
                 }
                 Kind::Para => {
                     let mut v = t.paragraph_styles();
-                    let span = match (range, text_range) {
-                        (Some(_), Some(r)) => r.paras(t),
-                        _ => 0..v.len(),
-                    };
+                    let span = spans.of(*id, t).unwrap_or(0..v.len());
                     ends.insert(*id, (span.start == 0, span.end >= v.len()));
                     let names = para_names(t);
                     let mut moves: Vec<Option<StyleMove>> = vec![None; v.len()];

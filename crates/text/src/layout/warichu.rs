@@ -137,7 +137,8 @@ impl WariStyle {
 ///
 /// The text is split between the lines where the line lengths come nearest an even share of the
 /// whole, at places where a line may break when there are enough of them (after a space or a CJK
-/// character), and between any two characters otherwise. The Line Breaking Options set the fewest
+/// character), and between any two characters otherwise, next to a word joiner only when the other
+/// places are too few. The Line Breaking Options set the fewest
 /// characters a line holds before a split and after one; a block too short for its Lines with
 /// them is set on fewer lines, and a block has at most as many lines as characters. The lines are
 /// stacked one em of the warichu size apart plus the Line Gap, the stack
@@ -184,18 +185,20 @@ fn clusters(g: &[SGlyph]) -> Vec<std::ops::Range<usize>> {
 
 /// Where the block's text is split into at most `lines` lines: the cluster indices each later line
 /// starts at, nearest an even share of the whole length (`ends` holds the length up to the end of
-/// each cluster), at places where a line may break when they can give every line its share, and
-/// between any two clusters otherwise. `chars` holds the number of characters before each cluster
+/// each cluster), at places where a line may break when they can give every line its share, between
+/// any two clusters that no character joins ([`SGlyph::joins_next`]) otherwise, and between any two
+/// clusters when those places are too few. `chars` holds the number of characters before each cluster
 /// and after the last. Each line before a split holds at least `room.0` characters and each line
 /// after one at least `room.1` (the Line Breaking Options); when no split gives `lines` lines
 /// that, the block is set on the most lines one does.
 fn splits(g: &[SGlyph], clusters: &[std::ops::Range<usize>], (ends, chars): (&[f64], &[usize]), lines: usize, room: (usize, usize)) -> Vec<usize> {
     let count = clusters.len();
-    let may_break = |c: usize| clusters.get(c - 1).and_then(|r| g.get(r.end - 1)).is_some_and(SGlyph::break_after);
-    let preferred: Vec<usize> = (1..count).filter(|&c| may_break(c)).collect();
+    let last_before = |c: usize| clusters.get(c - 1).and_then(|r| g.get(r.end - 1));
     let every: Vec<usize> = (1..count).collect();
+    let apart: Vec<usize> = every.iter().copied().filter(|&c| last_before(c).is_some_and(|last| !last.joins_next)).collect();
+    let preferred: Vec<usize> = apart.iter().copied().filter(|&c| last_before(c).is_some_and(SGlyph::break_after)).collect();
     for n in (2..=lines.min(count)).rev() {
-        for candidates in [&preferred, &every] {
+        for candidates in [&preferred, &apart, &every] {
             let split = Splits { candidates, chars, lines: n, room };
             if split.rest_fits(0, 0) {
                 return split.nearest(ends);
