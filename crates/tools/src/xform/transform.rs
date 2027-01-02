@@ -288,6 +288,14 @@ struct Axis {
     revision: (u64, u64),
 }
 
+/// The selection (objects and anchors) whose bounding box stays shown after a `B`-toggle Rotate
+/// drag commits.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ShownBox {
+    objects: Vec<NodeId>,
+    anchors: BTreeMap<NodeId, BTreeSet<AnchorRef>>,
+}
+
 pub struct TransformTool {
     kind: TransformKind,
     /// Custom reference point and the selection it was set for.
@@ -321,8 +329,8 @@ pub struct TransformTool {
     /// With anchors selected with Direct Selection, the levels of the whole objects, which an Alt
     /// drag copies and turns.
     copy_level: Option<LevelSnap>,
-    /// Selected object IDs whose bounding box stays shown after a `B`-toggle Rotate drag commits.
-    shown_box: Option<Vec<NodeId>>,
+    /// Selected objects and anchors whose bounding box stays shown after a `B`-toggle Rotate drag commits.
+    shown_box: Option<ShownBox>,
 }
 
 /// The options a dragged reference point's targets are gathered with
@@ -904,9 +912,16 @@ impl TransformTool {
         actions
     }
 
+    /// Whether the kept post-release bounding box belongs to the current selection (objects and anchors).
+    fn shown_box_matches(&self, cx: &ToolContext) -> bool {
+        self.shown_box
+            .as_ref()
+            .is_some_and(|shown| !shown.objects.is_empty() && shown.objects == box_ids(cx) && shown.anchors == cx.selection.anchors)
+    }
+
     /// Forgets the kept post-release bounding box once the selection differs from it.
     fn drop_stale_shown_box(&mut self, cx: &ToolContext) {
-        if self.shown_box.as_deref().is_some_and(|ids| ids != box_ids(cx).as_slice()) {
+        if self.shown_box.is_some() && !self.shown_box_matches(cx) {
             self.shown_box = None;
         }
     }
@@ -954,7 +969,7 @@ impl TransformTool {
         } else if d.began && d.box_only {
             // Alt makes no copy of a bounding box, and a box that did not turn records no undo step.
             if d.turned.abs() > NO_TURN {
-                self.shown_box = Some(box_ids(cx));
+                self.shown_box = Some(ShownBox { objects: box_ids(cx), anchors: cx.selection.anchors.clone() });
                 vec![preview_box(cx, d.turned), Action::Commit]
             } else {
                 vec![Action::Cancel]
@@ -1300,9 +1315,7 @@ impl Tool for TransformTool {
             if let Some(r) = reference {
                 o.extend(target_overlays(r, cx.tol(8.0)));
             }
-            if !self.drag.is_some_and(|d| d.transforming())
-                && self.shown_box.as_deref().is_some_and(|ids| !ids.is_empty() && ids == box_ids(cx).as_slice())
-            {
+            if !self.drag.is_some_and(|d| d.transforming()) && self.shown_box_matches(cx) {
                 o.extend(crate::select::shown_box(cx).map(box_overlays).unwrap_or_default());
             }
         }
@@ -1380,6 +1393,10 @@ impl Tool for TransformTool {
         }
         let point = value.as_array().is_some_and(|a| a.len() == 2 && a.iter().all(|n| n.as_f64().is_some_and(f64::is_finite)));
         if point || value.is_null() { Ok(()) } else { Err("`origin` must be [x, y] with finite numbers, or null".into()) }
+    }
+
+    fn holds_shown_box(&self) -> bool {
+        self.shown_box.is_some()
     }
 
     fn after_command(&mut self, cx: &ToolContext) -> Vec<Action> {
@@ -4286,8 +4303,21 @@ mod tests {
             "re-selecting the object after a selection change does not bring the box back"
         );
 
+        // Selecting an anchor of the same path counts as a selection change too.
+        let mut anchor_sel = Selection::default();
+        anchor_sel.add(id);
+        anchor_sel.anchors.insert(id, [(0, 0)].into());
+        let anchor_cx = cx(&d, &anchor_sel, &p);
+        t.shown_box = Some(ShownBox { objects: vec![id], anchors: BTreeMap::new() });
+        assert!(t.overlays(&anchor_cx).iter().all(|o| !matches!(o, Overlay::Path { dashed: true, .. })), "selecting an anchor hides the box");
+        t.after_command(&anchor_cx);
+        assert!(
+            t.overlays(&after_cx).iter().all(|o| !matches!(o, Overlay::Path { dashed: true, .. })),
+            "re-selecting the whole path after an anchor selection does not bring the box back"
+        );
+
         // Deactivate also clears it.
-        t.shown_box = Some(vec![id]);
+        t.shown_box = Some(ShownBox { objects: vec![id], anchors: BTreeMap::new() });
         t.deactivate(&after_cx);
         assert!(t.overlays(&after_cx).iter().all(|o| !matches!(o, Overlay::Path { dashed: true, .. })), "deactivate hides the box");
     }

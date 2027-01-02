@@ -508,6 +508,11 @@ pub trait Tool: Send {
     fn holds_numbered_points(&self) -> bool {
         false
     }
+    /// Does the tool keep showing a bounding box after a drag commits, so it needs
+    /// [`Self::after_command`] when a command changes the selection?
+    fn holds_shown_box(&self) -> bool {
+        false
+    }
     /// The undo history moved outside the tool (an edit, Undo or Redo the tool did not make), or
     /// another document became active. The Blend tool drops its first pick and stops adding to the
     /// blend it just made.

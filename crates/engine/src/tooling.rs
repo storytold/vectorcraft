@@ -3447,6 +3447,7 @@ impl Session {
     pub(crate) fn tool_hears_commits(&self) -> bool {
         self.tool.id() == vectorcraft_tools::curvature_circle::ID
             || self.tool.holds_numbered_points()
+            || self.tool.holds_shown_box()
             || (self.depth == 0 && self.tool.holds_loaded_text())
     }
 

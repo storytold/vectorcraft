@@ -3142,3 +3142,27 @@ fn recorded_steps_along_the_box_do_not_depend_on_keeping_it_square() {
     assert_eq!(off, on);
     assert!(near(on.1, 45.0), "{}", on.1);
 }
+
+/// After a `B`-toggle Rotate drag commits, deselecting and re-selecting the same object from the
+/// Layers panel (`select.none` then `select.set`) with no pointer event in between must reach the
+/// Rotate tool's `after_command` and forget the kept bounding box.
+#[test]
+fn rotate_box_drag_forgets_shown_box_after_deselect_and_reselect() {
+    use vectorcraft_tools::{Overlay, ToolKey};
+
+    let has_dashed_box = |s: &mut Session, v: ViewInfo| s.overlays(v).iter().any(|o| matches!(o, Overlay::Path { dashed: true, .. }));
+    let mut s = session();
+    let a = rect(&mut s, 100.0, 100.0, 100.0, 50.0);
+    sel(&mut s, &[a]);
+    let v = ViewInfo::default();
+    s.select_tool("rotate", v).unwrap();
+    s.pointer(&PointerEvent::new(PointerKind::Down, 250.0, 150.0), v).unwrap();
+    s.pointer(&PointerEvent::new(PointerKind::Drag, 200.0, 200.0), v).unwrap();
+    s.tool_key(ToolKey::Letter('b'), Mods::default(), v).unwrap();
+    s.pointer(&PointerEvent::new(PointerKind::Up, 200.0, 200.0), v).unwrap();
+    assert!(has_dashed_box(&mut s, v), "the turned bounding box stays visible right after release");
+
+    s.execute("select.none", &json!({})).unwrap();
+    s.execute("select.set", &json!({"ids": [a.0]})).unwrap();
+    assert!(!has_dashed_box(&mut s, v), "re-selecting after select.none without a pointer event must not bring the box back");
+}
