@@ -285,7 +285,7 @@ mod tests {
         let left = tip(8192.0) + 0.07;
         let beyond = path(2, &format!("M{left} -5 H{} V5 H{left} Z", left + 10.0), false);
         // The second width is 8192 in single precision, and its tip is 0.118 points further out.
-        for (width, overlap) in [(8192.0, false), (8192.000_48, true)] {
+        for (width, overlap) in [(8_192.0, false), (8_192.000_48, true)] {
             let mut corner = path(1, "M-1000 -2.04 L0 0 L-1000 2.04", true);
             for item in &mut corner.appearance.items {
                 if let AppearanceItem::Stroke(st) = item {
