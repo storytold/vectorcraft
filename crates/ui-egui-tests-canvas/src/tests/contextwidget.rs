@@ -82,6 +82,8 @@ fn a_hold_elsewhere_opens_the_context_menu() {
 fn a_hold_beside_an_open_flyout_opens_what_the_workspace_has_for_it() {
     for (workspace, widget) in [(TOUCH, true), (ESSENTIALS, false)] {
         let (mut app, id) = app(workspace);
+        // With it on, the first touch in the window switches to the Touch workspace.
+        app.session.prefs.touch_workspace = false;
         app.select_tool("selection");
         let (mut app, _frame) = crate::opening::tests::panel_in_flyout(app);
         let ctx = app.ui_ctx().clone().expect("the app has a window");
