@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """The macOS Nightly signing and verification scripts, run on any POSIX host against generated
 fixtures and stand-in Apple tools (codesign, notarytool, stapler, spctl, security, ditto, plutil,
-lipo) that log their arguments. The unsigned producer also runs with a stub GUI build. These
+lipo, sysctl) that log their arguments. The unsigned producer also runs with a stub GUI build. These
 check the scripts and bundle layout, not native signing, notarization or Mac execution."""
 import base64
 import importlib.util
@@ -55,6 +55,10 @@ with open(os.environ["SHIM_LOG"], "a") as log:
 team = os.environ.get("SHIM_TEAM", "")
 if name == "uname":
     print({"-s": "Darwin", "-m": "arm64"}.get(args[0], "Darwin"))
+elif name == "sysctl":
+    if args != ["-in", "sysctl.proc_translated"]:
+        sys.exit(1)
+    print(os.environ.get("SHIM_TRANSLATED", "0"))
 elif name == "lipo":
     print("arm64")
 elif name == "ditto":
@@ -125,7 +129,7 @@ elif name == "cargo":
 # sleep: the retry waits pass at once.
 """
 
-TOOLS = ("uname", "lipo", "ditto", "plutil", "security", "codesign", "xcrun", "spctl", "cargo", "sleep")
+TOOLS = ("uname", "sysctl", "lipo", "ditto", "plutil", "security", "codesign", "xcrun", "spctl", "cargo", "sleep")
 
 
 class Fixture:
@@ -471,6 +475,14 @@ class Verify(unittest.TestCase):
         self.assertEqual(self.verify("--expect", "signed", "--team", TEAM).returncode, 0)
         self.assertNotEqual(self.verify("--expect", "signed", "--team", TEAM, SHIM_TEAM="ZZZZZ99999").returncode, 0)
 
+    def test_refuses_a_translated_shell_before_running_the_payload(self):
+        self.f.bundle()
+        result = self.verify("--expect", "unsigned", SHIM_TRANSLATED="1")
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("use a native Mac matching the nightly architecture", result.stdout)
+        self.assertIn(["sysctl", "-in", "sysctl.proc_translated"], self.f.calls())
+        self.assertFalse(self.f.ran.exists(), "the payload must not run in a translated shell")
+
     def test_refuses_to_run_the_payload_beside_signing_material(self):
         self.f.bundle()
         for name in ("APPLE_PASSWORD", "APPLE_CERTIFICATE", "MACOS_KEYCHAIN"):
@@ -527,6 +539,32 @@ class Build(unittest.TestCase):
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn(name, result.stdout)
                 self.assertNotIn("cargo", [call[0] for call in f.calls()])
+
+
+
+class SplitMacArchitecture(unittest.TestCase):
+    def test_each_asset_maps_to_its_exact_cpu(self):
+        lib = Path(__file__).with_name("nightly-lib.sh")
+        for arch, cpu in (("aarch64", "arm64"), ("x86_64", "x86_64")):
+            with self.subTest(arch=arch):
+                asset = f"vectorcraft-{VERSION}-macos-{arch}-nightly.zip"
+                result = subprocess.run(
+                    ["bash", "-c", 'source "$1"; mac_nightly_version_from_asset "$2"; mac_nightly_cpu "$3"',
+                     "bash", str(lib), asset, arch], check=True, capture_output=True, text=True,
+                )
+                self.assertEqual(result.stdout.splitlines(), [VERSION, cpu])
+
+    def test_signer_rejects_crossed_archive_and_requested_architecture(self):
+        sign = Path(__file__).with_name("nightly-sign.sh")
+        for requested, actual in (("aarch64", "x86_64"), ("x86_64", "aarch64")):
+            with self.subTest(requested=requested), tempfile.TemporaryDirectory() as work:
+                asset = f"/vectorcraft-{VERSION}-macos-{actual}-nightly.zip"
+                result = subprocess.run(
+                    ["bash", str(sign), "--arch", requested, "--input", asset,
+                     "--output", work + asset], capture_output=True, text=True,
+                )
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("archive architecture differs from --arch", result.stderr)
 
 
 if __name__ == "__main__":
