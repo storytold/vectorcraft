@@ -2023,7 +2023,7 @@ pub(crate) fn write_data_to(app: &mut VectorcraftApp, path: &str, bytes: &[u8]) 
     if is_web(app) {
         return write_to(&mut app.services, path, bytes);
     }
-    fileio::write_data_file_with(&app.session, path, bytes, || write_to(&mut app.services, path, bytes))
+    fileio::write_data_file_with(&app.session, path, || write_to(&mut app.services, path, bytes))
 }
 
 /// Runs `write` to write the file `path`, then `then` with what it returned. When the writer finds that

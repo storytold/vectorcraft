@@ -2566,7 +2566,7 @@ fn write_text_file(
     match path {
         Some(path) => {
             let write = || app.services.write.as_mut().ok_or("no file writer")?(&path, &bytes);
-            vectorcraft_engine::cmd::fileio::write_data_file_with(&app.session, &path, &bytes, write)?;
+            vectorcraft_engine::cmd::fileio::write_data_file_with(&app.session, &path, write)?;
             Ok(json!({"path": path}))
         }
         None => match app.services.download.as_mut() {

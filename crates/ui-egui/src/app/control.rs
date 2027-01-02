@@ -28,7 +28,7 @@ fn write_automation_file(
 ) -> Result<(), String> {
     file_access::confine(roots, || {
         let written = match write {
-            Some(write) => write_data_file_with(session, path, png, || write(path, png)),
+            Some(write) => write_data_file_with(session, path, || write(path, png)),
             None => Err("no writer configured".to_owned()),
         };
         written.map_err(|error| hiding.hide_error(&error, &json!({"path": path})))

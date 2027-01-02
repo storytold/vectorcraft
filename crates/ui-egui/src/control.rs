@@ -1898,7 +1898,7 @@ fn dispatch(app: &mut VectorcraftApp, ctx: &egui::Context, method: &str, p: &Val
             }
             match s("path") {
                 Some(path) => match app.services.write.as_mut() {
-                    Some(w) => wrap(write_data_file_with(&app.session, path, &png, || w(path, &png)).map(|()| {
+                    Some(w) => wrap(write_data_file_with(&app.session, path, || w(path, &png)).map(|()| {
                         out["path"] = json!(path);
                         with_data(out, data.then_some(png.as_slice()))
                     })),

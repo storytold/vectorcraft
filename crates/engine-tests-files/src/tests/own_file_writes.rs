@@ -162,6 +162,36 @@ fn an_export_of_several_files_keeps_another_programs_version_of_an_open_document
     }
 }
 
+/// Two documents whose files are hard links to one file, and a package that replaces one of the links: the document
+/// of that link knows the new version, and the other one still knows its file, whichever of them was opened first.
+#[test]
+fn a_package_over_one_hard_link_keeps_the_version_known_of_the_other() {
+    for first_is_replaced in [true, false] {
+        let dir = TempDir::new("own-file-hard-links");
+        let out = dir.join("out");
+        let replaced = out.join("package").join("poster.vectorcraft");
+        let other = dir.join("other.vectorcraft");
+        std::fs::create_dir_all(replaced.parent().unwrap()).unwrap();
+        let mut s = session_with_assets();
+        exec(&mut s, "document.save", json!({"path": dir.join("poster.vectorcraft")}));
+
+        let (first, second) = if first_is_replaced { (&replaced, &other) } else { (&other, &replaced) };
+        exec(&mut s, "file.new", json!({"width": 50, "height": 50}));
+        save_as(&mut s, 1, first);
+        std::fs::hard_link(first, second).unwrap();
+        exec(&mut s, "document.open", json!({"path": second}));
+        exec(&mut s, "document.activate", json!({"index": 0}));
+        assert_eq!(s.documents().len(), 3, "both links are open beside the poster");
+        assert_eq!([1, 2].map(|owner| is_changed(&s, owner)), [false, false], "first replaced: {first_is_replaced}");
+        let saved = std::fs::read(&other).unwrap();
+
+        exec(&mut s, "file.package", json!({"name": "package", "folder": out}));
+        assert_ne!(std::fs::read(&replaced).unwrap(), saved, "first replaced: {first_is_replaced}");
+        assert_eq!(std::fs::read(&other).unwrap(), saved, "first replaced: {first_is_replaced}");
+        assert_eq!([1, 2].map(|owner| is_changed(&s, owner)), [false, false], "first replaced: {first_is_replaced}");
+    }
+}
+
 /// Two documents of one file, one of which saved it after the other one had read it: the file holds a version of the
 /// app, and both documents know the one that is written over it.
 #[test]

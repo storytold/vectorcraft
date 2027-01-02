@@ -428,7 +428,7 @@ impl Headless {
             Some(path) => {
                 file_access::check_write(path)?;
                 let write = || write_file_with(path, &mut |file| file.write_all(&png)).map_err(|e| e.to_string());
-                write_data_file_with(&self.session, path, &png, write)?;
+                write_data_file_with(&self.session, path, write)?;
                 out["path"] = json!(path);
                 // `data: true` asks for the image as well as the file.
                 if data {

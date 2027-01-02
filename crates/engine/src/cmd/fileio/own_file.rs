@@ -170,6 +170,11 @@ impl OwnFile {
         &self.path
     }
 
+    /// This version of the file under the name `path`, another path that leads to it.
+    pub(super) fn named(&self, path: &str) -> Self {
+        Self { path: path.to_string(), ..self.clone() }
+    }
+
     /// Whether `target` names this file, also through `..` or a link.
     pub fn is_at(&self, target: &str) -> bool {
         self.path == target || same_file(&self.path, target)
@@ -192,7 +197,7 @@ impl OwnFile {
     /// [`Self::check`] for a write to `path`, which led to this file before: another program may have put
     /// another file there since, for example in the place of a hard link.
     pub fn check_at(&self, path: &str) -> Result<()> {
-        Self { path: path.to_string(), ..self.clone() }.check()
+        self.named(path).check()
     }
 
     /// Whether another program changed the file since this version. A file that is gone, or that has

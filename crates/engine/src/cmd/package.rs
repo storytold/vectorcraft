@@ -702,7 +702,7 @@ fn package(s: &mut Session, p: &Value) -> Result<Value> {
         }
         None => {
             let own = OwnFiles::of(s);
-            package.write_over(&own, &mut |path, bytes| own.replacing(path, bytes, || write_file(path, bytes))).map(|(reply, _)| reply)
+            package.write_over(&own, &mut |path, bytes| own.replacing(path, || write_file(path, bytes))).map(|(reply, _)| reply)
         }
     }
 }

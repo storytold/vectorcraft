@@ -30,27 +30,22 @@ impl OwnFiles {
         if own.is_empty() || own.iter().any(|(_, file)| file.check_at(path).is_ok()) { Ok(()) } else { Err(EngineError::ChangedOnDisk) }
     }
 
-    /// Runs `write`, which writes `bytes` to `path`. When `path` leads to the own file of an open document, the
+    /// Runs `write`, which writes the file at `path`. When `path` leads to the own file of an open document, the
     /// writers of this module compare that file just before they replace it, and refuse when another
-    /// program changed it since the app read or wrote it ([`comparing_own_file`]). Every document of that file then
-    /// knows the version written, so its next save replaces it.
-    pub(crate) fn replacing<T>(&self, path: &str, bytes: &[u8], write: impl FnOnce() -> T) -> T {
-        let mut own = self.at(path);
+    /// program changed it since the app read or wrote it ([`comparing_own_file`]). Every document whose own file
+    /// `path` leads to after the write then knows the version written, so its next save replaces it. A document
+    /// whose file was another hard link to the replaced one keeps the version it knows: the write leaves that
+    /// file as it is.
+    pub(crate) fn replacing<T>(&self, path: &str, write: impl FnOnce() -> T) -> T {
+        let own = self.at(path);
         // Documents can share a file, and one of them can have written it since another one read it.
-        if own.len() > 1
-            && let Some(known) = own.iter().position(|(_, file)| file.check_at(path).is_ok())
-        {
-            own.swap(0, known);
-        }
-        let Some(((cell, file), others)) = own.split_first() else { return write() };
-        let (out, written) = comparing_own_file(Some(file.clone()), path, write);
+        let known = if own.len() > 1 { own.iter().position(|(_, file)| file.check_at(path).is_ok()) } else { None };
+        let Some((_, file)) = own.get(known.unwrap_or(0)) else { return write() };
+        // Compared as the file at `path`, the version written comes back whichever document the file is from.
+        let (out, written) = comparing_own_file(Some(file.named(path)), path, write);
         if let Some(written) = written {
-            cell.set(written);
-            for (cell, file) in others {
-                let digest = <sha2::Sha256 as sha2::Digest>::digest(bytes).into();
-                if let Some(written) = OwnFile::just_written(file.path(), digest) {
-                    cell.set(written);
-                }
+            for (cell, file) in own.iter().filter(|(_, file)| file.is_at(path)) {
+                cell.set(written.named(file.path()));
             }
         }
         out
@@ -86,7 +81,7 @@ impl<'a> DataFiles<'a> {
             super::may_write(path)?;
             return Err(bad(self.cmd, refusal));
         }
-        self.own.replacing(path, bytes, || write_file(path, bytes))
+        self.own.replacing(path, || write_file(path, bytes))
     }
 }
 
@@ -96,17 +91,12 @@ pub(crate) fn write_data_file(s: &Session, path: &str, bytes: &[u8], cmd: &str) 
     DataFiles::of(s, cmd).write(path, bytes)
 }
 
-/// Runs `write`, the app's own writer of the data file `bytes` to `path`, unless that replaces the file of a
+/// Runs `write`, the app's own writer of a data file to `path`, unless that replaces the file of a
 /// document open in `s`: a link to it, a file that reading into the document left something out of, or a
 /// version of its file that another program wrote since the app read or wrote it. A refused path that the file
 /// access in force does not let the app write gets the refusal of the access. The writer checks the access of
 /// every other path. With a writer of this module the document then knows the version written.
-pub fn write_data_file_with(
-    s: &Session,
-    path: &str,
-    bytes: &[u8],
-    write: impl FnOnce() -> std::result::Result<(), String>,
-) -> std::result::Result<(), String> {
+pub fn write_data_file_with(s: &Session, path: &str, write: impl FnOnce() -> std::result::Result<(), String>) -> std::result::Result<(), String> {
     if let Some(refusal) = refusal(&kept_files(s), path) {
         #[cfg(not(target_arch = "wasm32"))]
         super::may_write(path).map_err(|e| e.to_string())?;
@@ -115,7 +105,7 @@ pub fn write_data_file_with(
     let own = OwnFiles::of(s);
     // The writer of an app can be one that does not compare the file itself.
     own.check(path).map_err(|e| e.to_string())?;
-    own.replacing(path, bytes, write)
+    own.replacing(path, write)
 }
 
 fn kept_files(s: &Session) -> Vec<LossySource> {

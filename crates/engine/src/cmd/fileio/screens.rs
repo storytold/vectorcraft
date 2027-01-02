@@ -2058,7 +2058,7 @@ pub(crate) fn export(s: &mut Session, p: &Value, asked: &Value) -> Result<Value>
             let mut collision = None;
             let reply = export.write(&mut |path, bytes| {
                 let write = || super::access::write_export_file(path, bytes, s.replace_check.as_ref(), None);
-                if collision.is_none() && !own.replacing(path, bytes, write)? {
+                if collision.is_none() && !own.replacing(path, write)? {
                     collision = Some(path.to_string());
                 }
                 Ok(())
