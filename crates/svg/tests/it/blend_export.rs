@@ -2348,6 +2348,50 @@ fn transparent_paint_does_not_blend_with_its_groups_shadow() {
     }
 }
 
+#[test]
+fn an_empty_clipping_region_hides_blending_with_the_groups_shadow() {
+    use craft_geom::{BezPath, PathData};
+
+    let opts = ExportOptions::default();
+    let mut line = BezPath::new();
+    line.move_to((5.0, 5.0));
+    line.line_to((25.0, 5.0));
+    let area = shapes::rectangle(Rect::new(5.0, 5.0, 25.0, 25.0));
+    for (path, expected) in [(PathData::from_bezpath(&line), 0), (area, 1)] {
+        let mut d = group_with_effects("isolated", "Multiply", &[drop_shadow()]);
+        let group = d.layers[0].children().unwrap().last().unwrap();
+        let group_id = group.id;
+        let cyan = group.children().unwrap().last().unwrap().clone();
+        let clip = Node::path(d.alloc_id(), path, Appearance::basic(Paint::None, Paint::None, 0.0));
+        let mut clipped = Node::group(d.alloc_id(), vec![clip.into(), cyan]);
+        clipped.set_clips(true);
+        *d.node_mut(group_id).unwrap().children_mut().unwrap().last_mut().unwrap() = clipped.into();
+
+        let (warnings, svg) = all_lost_blends(&d, &opts);
+        assert_eq!(warnings.iter().filter(|w| *w == LOST_ON_SHADOW).count(), expected, "{warnings:?}\n{svg}");
+    }
+}
+
+#[test]
+fn blur_without_paint_does_not_blend_with_its_groups_shadow() {
+    let opts = ExportOptions::default();
+    for radius in [0, 2] {
+        let mut d = group_with_effects("isolated", "Multiply", &[drop_shadow()]);
+        let group = d.layers[0].children().unwrap().last().unwrap();
+        let cyan_id = group.children().unwrap().last().unwrap().id;
+        let cyan = d.node_mut(cyan_id).unwrap();
+        cyan.appearance.effects.push(Effect { id: "blur.gaussian".into(), params: serde_json::json!({ "radius": radius }), visible: true });
+        let fill = std::mem::replace(&mut cyan.appearance.fill_mut().unwrap().paint, Paint::None);
+
+        let (warnings, svg) = all_lost_blends(&d, &opts);
+        assert_eq!(warnings.iter().filter(|w| *w == LOST_ON_SHADOW).count(), 0, "unpainted, radius {radius}: {warnings:?}\n{svg}");
+
+        d.node_mut(cyan_id).unwrap().appearance.fill_mut().unwrap().paint = fill;
+        let (warnings, svg) = all_lost_blends(&d, &opts);
+        assert_eq!(warnings.iter().filter(|w| *w == LOST_ON_SHADOW).count(), 1, "painted, radius {radius}: {warnings:?}\n{svg}");
+    }
+}
+
 /// The loss is reported once for two such groups and for a symbol that holds one. It is not reported for a
 /// hidden group that the options keep in the file, or for SVG Tiny, which has no blend modes at all.
 #[test]

@@ -572,6 +572,11 @@ fn is_empty_type(n: &Node) -> bool {
         && !node_appearances(n).skip(1).any(|ap| ap.items.iter().any(item_shows))
 }
 
+/// Checks whether an effect can add art when its input paints nothing.
+fn effects_can_show_art(effects: &[vectorcraft_doc::Effect]) -> bool {
+    effects.iter().any(|e| e.visible && (!vectorcraft_effects::is_raster(&e.id) || vectorcraft_effects::paints_without_art(e)))
+}
+
 /// Checks whether the node can show art on the canvas. Groups reuse the answers for their members.
 fn node_shows_art(n: &Node, members_show: impl FnOnce() -> bool) -> bool {
     let visible = n.visible && n.opacity > 0.0;
@@ -580,8 +585,8 @@ fn node_shows_art(n: &Node, members_show: impl FnOnce() -> bool) -> bool {
     }
     let has_paint_or_effects = |n: &Node| {
         n.extras().shaper.is_some()
-            || n.appearance.effects.iter().any(|e| e.visible)
-            || n.appearance.items.iter().any(|i| item_shows(i) || i.effects().iter().any(|e| e.visible))
+            || effects_can_show_art(&n.appearance.effects)
+            || n.appearance.items.iter().any(|i| item_shows(i) || effects_can_show_art(i.effects()))
             || brushed(n)
     };
     match &n.kind {
@@ -1303,9 +1308,8 @@ pub(super) struct DrawnRuns {
 pub(super) fn drawn_members(n: &Node) -> Vec<Arc<Node>> {
     let clip = n.clipping_path_index();
     let outline = std::cell::OnceCell::new();
-    let region =
-        |clip: &Arc<Node>| outline.get_or_init(|| vectorcraft_effects::stroke::without_lobe_fallback(|| vectorcraft_effects::clip_outline(clip)));
-    let shows = |clip: &Arc<Node>| region(clip).as_ref().is_some_and(|(path, rule)| vectorcraft_effects::preview::encloses_area(path, *rule));
+    let region = |clip: &Arc<Node>| outline.get_or_init(|| clip_region(clip));
+    let shows = |clip: &Arc<Node>| region_has_area(region(clip).as_ref());
     let hides = n.children().is_some_and(|members| members.len() > 1) && n.clipping_path().is_some_and(|clip| !shows(clip));
     let (mut below, mut members, mut above) = (vec![], vec![], None);
     for (i, c) in n.children().into_iter().flatten().enumerate() {
@@ -1320,25 +1324,49 @@ pub(super) fn drawn_members(n: &Node) -> Vec<Arc<Node>> {
     below.into_iter().chain(members).chain(above).collect()
 }
 
-/// Whether each clipping path looked at has a region to clip to ([`vectorcraft_effects::clip_outline`]),
-/// by address. The clipping path is kept with the result to preserve its address.
+fn clip_region(clip: &Node) -> Option<(BezPath, FillRule)> {
+    vectorcraft_effects::stroke::without_lobe_fallback(|| vectorcraft_effects::clip_outline(clip))
+}
+
+fn region_has_area(region: Option<&(BezPath, FillRule)>) -> bool {
+    region.is_some_and(|(path, rule)| vectorcraft_effects::preview::encloses_area(path, *rule))
+}
+
+/// Keeps each clipping path with its result to preserve its address.
+type ClipRegionCache = std::cell::RefCell<HashMap<usize, (Arc<Node>, bool)>>;
+
+/// Caches whether clipping paths have an outline and whether they enclose an area.
 #[derive(Default)]
-pub(super) struct ClipRegions(std::cell::RefCell<HashMap<usize, (Arc<Node>, bool)>>);
+pub(super) struct ClipRegions {
+    outlines: ClipRegionCache,
+    areas: ClipRegionCache,
+}
 
 impl ClipRegions {
     /// Keep that `clip` has a region, or that it has none.
     pub(super) fn note(&self, clip: &Arc<Node>, has_region: bool) {
-        self.0.borrow_mut().insert(Arc::as_ptr(clip) as usize, (clip.clone(), has_region));
+        self.outlines.borrow_mut().insert(Arc::as_ptr(clip) as usize, (clip.clone(), has_region));
     }
 
     /// Whether `clip` has a region.
     fn has(&self, clip: &Arc<Node>) -> bool {
-        if let Some((_, known)) = self.0.borrow().get(&(Arc::as_ptr(clip) as usize)) {
+        if let Some((_, known)) = self.outlines.borrow().get(&(Arc::as_ptr(clip) as usize)) {
             return *known;
         }
-        let has_region = vectorcraft_effects::stroke::without_lobe_fallback(|| vectorcraft_effects::clip_outline(clip)).is_some();
+        let has_region = clip_region(clip).is_some();
         self.note(clip, has_region);
         has_region
+    }
+
+    /// Checks whether the clipping path encloses an area that can show clipped art.
+    fn has_area(&self, clip: &Arc<Node>) -> bool {
+        let key = Arc::as_ptr(clip) as usize;
+        if let Some((_, known)) = self.areas.borrow().get(&key) {
+            return *known;
+        }
+        let has_area = region_has_area(clip_region(clip).as_ref());
+        self.areas.borrow_mut().insert(key, (clip.clone(), has_area));
+        has_area
     }
 
     /// What `clip` writes of its own paint ([`Node::clip_paint_kept`], with hidden art when `hidden`), with
@@ -2195,6 +2223,8 @@ impl Writer<'_> {
             children.iter().enumerate().filter(|(i, c)| !c.is_guide() || clip == Some(*i)).map(|(_, c)| c.clone()).collect();
         // Its place among those written.
         let clip = clip.map(|at| children.iter().take(at).filter(|c| !c.is_guide()).count());
+        let hides_members = clip.and_then(|i| in_file.get(i)).is_some_and(|c| !self.clip_regions.has_area(c));
+        let in_view = |i| !hides_members || clip == Some(i);
         let member_shows = |c: &Arc<Node>| match c.kind {
             NodeKind::Group { .. } | NodeKind::Layer { .. } => self.blends_of(c).shows_art,
             _ => node_shows_art(c, || false),
@@ -2204,7 +2234,7 @@ impl Writer<'_> {
             in_file
                 .iter()
                 .enumerate()
-                .any(|(i, c)| c.visible && (clip != Some(i) || self.clip_regions.paints(c, self.opts.hidden_layers)) && member_shows(c))
+                .any(|(i, c)| in_view(i) && c.visible && (clip != Some(i) || self.clip_regions.paints(c, self.opts.hidden_layers)) && member_shows(c))
         });
         let mut found = BlendsInside { written, shows_art, ..NO_BLENDS };
         if !written {
@@ -2230,7 +2260,14 @@ impl Writer<'_> {
         }
         // The blend mode of a member itself counts only if it draws on the canvas. Live objects can
         // make art from members that do not draw on their own.
-        let shown: Vec<Arc<Node>> = members.iter().filter(|c| live || member_shows(c)).cloned().collect();
+        let shown: Vec<Arc<Node>> = in_file
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| in_view(*i))
+            .filter(paints)
+            .filter(|(_, c)| live || member_shows(c))
+            .map(|(_, c)| c.clone())
+            .collect();
         found.on_canvas = shows_art
             && Node::children_blend(&shown, &mut |c| {
                 let inner = self.blends_of(c);
