@@ -373,6 +373,67 @@ fn warped_type_without_paint_counts_when_its_color_glyphs_are_vector_art() {
     }
 }
 
+/// Warped type whose letters have no paint and whose only fill becomes an image counts as outlines when the paint of
+/// another part of it draws. A painted space or tab draws only its underline or its tab leader.
+#[test]
+fn warped_type_counts_only_when_its_painted_characters_draw() {
+    use vectorcraft_doc::text::{TabAlign, TabStop, TextRun};
+    const ONE: &str = "1 type object is exported as outlines, because effects or perspective reshape its characters";
+    // The painted characters, whether they are underlined, and the leader of the tab stop.
+    let cases: [(&str, bool, &str, &[&str]); 6] = [
+        ("x", false, "", &[ONE]),
+        (" ", false, "", &[]),
+        (" ", true, "", &[ONE]),
+        ("\t", false, "", &[]),
+        ("\t", false, ".", &[ONE]),
+        (" ", false, ".", &[]),
+    ];
+    for (painted, underline, leader, want) in cases {
+        let mut s = session();
+        let id = made(&mut s, "text.create", json!({"x": 20, "y": 80, "text": format!("Ab{painted}cd"), "size": 24}));
+        let crystals = effect("pixelate.crystallize", json!({"cellSize": 4}));
+        dress(&mut s, id, vec![fill(vec![crystals])], vec![], |n| {
+            let NodeKind::Text(t) = &mut n.kind else { panic!("type") };
+            let mut style = t.runs[0].style.clone();
+            assert!(!style.fill.is_none(), "new type has a fill");
+            let mut bare = style.clone();
+            bare.fill = Paint::None;
+            style.underline = underline;
+            t.runs = vec![TextRun::new("Ab", bare.clone()), TextRun::new(painted, style), TextRun::new("cd", bare)];
+            t.para.tabs = vec![TabStop { position: 80.0, align: TabAlign::Left, leader: leader.into(), align_on: '.' }];
+            n.appearance.effects.push(effect("warp.arc", json!({"bend": 30})));
+        });
+        for format in ["pdf", "svg"] {
+            let found = outline_warnings(&mut s, json!({"format": format}));
+            assert_eq!(found, want, "{painted:?} painted, underline: {underline}, leader: {leader:?}, {format}");
+        }
+    }
+}
+
+/// Warped area type with a fill whose pixel effect and blended shadow need the painted frame under them becomes one
+/// image with that frame, so it does not count as outlines. An SVG file that keeps hidden art makes the same image of
+/// hidden type. Without a painted frame the characters stay beside the image of the fill and count.
+#[test]
+fn warped_type_in_one_image_with_its_frame_does_not_count_shown_or_hidden() {
+    const ONE: &str = "1 type object is exported as outlines, because effects or perspective reshape its characters";
+    for (visible, framed, want) in [(true, false, &[ONE][..]), (true, true, &[][..]), (false, false, &[ONE][..]), (false, true, &[][..])] {
+        let mut s = session();
+        let area = json!({"x": 20, "y": 60, "text": "Area", "size": 20, "area": {"width": 110, "height": 30}});
+        let id = made(&mut s, "text.create", area);
+        let effects = vec![effect("pixelate.crystallize", json!({"cellSize": 4})), effect("stylize.dropShadow", json!({"mode": "multiply"}))];
+        dress(&mut s, id, vec![fill(effects)], vec![], |n| {
+            if framed {
+                let NodeKind::Text(t) = &mut n.kind else { panic!("type") };
+                t.type_path_paint = Some(Box::new(Appearance::basic(Paint::solid(Color::rgb(0.2, 0.4, 1.0)), Paint::None, 0.0)));
+            }
+            n.appearance.effects.push(effect("warp.arc", json!({"bend": 30})));
+            n.visible = visible;
+        });
+        let params = json!({"format": "svg", "hiddenLayers": true, "outlineText": false});
+        assert_eq!(outline_warnings(&mut s, params), want, "visible: {visible}, painted frame: {framed}");
+    }
+}
+
 /// A layer with visible artwork that includes warped type, and a hidden sublayer with warped
 /// type at `x`.
 fn type_beside_raster(raster: Effect, x: f64) -> Session {

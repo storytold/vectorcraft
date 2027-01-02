@@ -253,8 +253,20 @@ fn unpainted(n: &Node) -> bool {
 }
 
 /// Do characters of `t` have a fill or a stroke of their own?
-pub(super) fn paints_characters(t: &TextObject) -> bool {
-    t.runs.iter().any(|r| !r.style.fill.is_none() || r.style.has_stroke())
+fn paints_characters(t: &TextObject) -> bool {
+    t.runs.iter().any(has_paint)
+}
+
+/// Do the characters of `run` have a fill or a stroke of their own?
+fn has_paint(run: &TextRun) -> bool {
+    !run.style.fill.is_none() || run.style.has_stroke()
+}
+
+/// Does type `t` of `doc` draw something with the fill or stroke of its characters? Spaces, tabs and line breaks
+/// draw only an underline, a strikethrough or a tab leader, and characters that do not fit draw nothing.
+pub(super) fn draws_painted_characters(doc: &Document, t: &TextObject) -> bool {
+    // Checked first: finding the runs that draw lays out the type.
+    paints_characters(t) && vectorcraft_engine_art::type_layout::drawn_runs(doc, t).into_iter().any(|run| t.runs.get(run).is_some_and(has_paint))
 }
 
 /// Does type `t` of `doc` have color glyphs whose vector art draws something? They draw in their own colors whether

@@ -2066,10 +2066,11 @@ pub(in crate::cmd) fn svg_draws_image(doc: &Document, n: &Node, filters: bool) -
 
 /// Do the raster effects that `which` turns into images leave no vector art of `n`, whose geometry effects are
 /// applied before them? Drop Shadow and Outer Glow keep the art above their images. An effect on a fill or
-/// stroke of type makes an image of that fill or stroke alone, so type is an image when its characters have no
-/// paint, none of their glyphs is color art ([`members::draws_color_art`]), and each of its fills and strokes that
-/// draws is one. So it is when they become one image with the painted frame ([`staged_with_frame`]). The fills and
-/// strokes of other objects are apart from the members.
+/// stroke of type makes an image of that fill or stroke alone, so type is an image when its characters draw nothing
+/// with a paint of their own ([`members::draws_painted_characters`]), none of their glyphs is color art
+/// ([`members::draws_color_art`]), and each of its fills and strokes that draws is one. So it is when they become
+/// one image with the painted frame ([`staged_with_frame`]). The fills and strokes of other objects are apart from
+/// the members. Hidden type gives the answer of the shown type that it is prepared as ([`hidden::prepared`]).
 fn image_replaces(doc: &Document, n: &Node, which: Which) -> bool {
     let changes = |effects: &[Effect]| !effects::raster_effects(effects).iter().all(RasterFx::is_below);
     if changes(&n.appearance.effects) {
@@ -2080,7 +2081,7 @@ fn image_replaces(doc: &Document, n: &Node, which: Which) -> bool {
         }
     }
     let NodeKind::Text(t) = &n.kind else { return false };
-    if n.visible && imaged(n, which) && staged_with_frame(doc, n, Mixing::Kept) {
+    if imaged(n, which) && staged_with_frame(doc, n, Mixing::Kept) {
         return true;
     }
     let mut drawn = n.appearance.items.iter().filter(|i| effects::draws(i)).peekable();
@@ -2089,7 +2090,7 @@ fn image_replaces(doc: &Document, n: &Node, which: Which) -> bool {
         let look = Appearance { items: vec![i.clone()], ..Default::default() };
         changes(i.effects()) && imaged(&Node::path(n.id, PathData::default(), look), which)
     };
-    !members::paints_characters(t) && drawn.peek().is_some() && drawn.all(is_image) && !members::draws_color_art(doc, t)
+    drawn.peek().is_some() && drawn.all(is_image) && !members::draws_painted_characters(doc, t) && !members::draws_color_art(doc, t)
 }
 
 /// A filter on one uniform RGB paint can express the source-color adjustment exactly.
