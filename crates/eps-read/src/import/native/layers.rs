@@ -1162,12 +1162,16 @@ fn use_grid(data: &[u8], doc: &mut Document, page: LibraryPage<'_>) {
 /// name. The patterns that the editing data defines come in for the palette's pattern swatches, with
 /// the images they show; one whose name a pattern of the PDF part already has takes a free variant of
 /// it ([`ai::palette`]). Left as it is when the palette is empty. Whether the palette's swatches came
-/// in. `names` reads the palette's names and keeps the notes on those the swatches take; the note for
-/// the patterns left out is added to `warnings`.
+/// in. `names` reads the palette's names and keeps the notes on those the swatches take; the notes for
+/// the patterns and other definitions left out are added to `warnings`, also when the palette is empty.
 fn use_palette(data: &[u8], doc: &mut Document, warnings: &mut Vec<String>, names: &mut ai::Names) -> bool {
     let Some(read) = ai::palette(data, &doc.patterns, doc.color_mode, names) else { return false };
     let ai::PaletteSwatches { mut swatches, mut groups, patterns, images, notes } = read;
     add_notes(warnings, notes);
+    // A palette has `[None]` at least.
+    if swatches.is_empty() {
+        return false;
+    }
     for (key, blob) in images {
         doc.images.entry(key).or_insert(blob);
     }

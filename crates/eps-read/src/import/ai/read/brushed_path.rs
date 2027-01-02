@@ -21,6 +21,7 @@
 
 use vectorcraft_doc::appearance::AppearanceItem;
 
+use super::containers::{merge_group_attributes, remove_group};
 use super::legacy_object::last_kept;
 use super::ops::{remove_inherited_look_locks, show_look_members, stand_for};
 use super::{Node, NodeId, NodeKind, Paint, Reader, V};
@@ -34,6 +35,8 @@ pub(super) const TAG: &str = "Adobe_Brushed_Path"; // brand-ok: the tag's name i
 const MAX_RECORD: usize = 4096;
 /// The name the path's brush goes by while [`Reader::style_marker`] reads it as an art style.
 const STYLE: &str = "brushed path of a version 8 file";
+/// The note for a path that takes the place of its group when they have more tags than one object can.
+pub(crate) const GROUP_TAGS: &str = "some brushed paths are in groups with more object tags than they can take on: the last ones are left out";
 
 /// A brushed path whose `XP` was read, its record being read from the `%` lines after it.
 #[derive(Debug)]
@@ -137,7 +140,7 @@ impl Reader<'_> {
     /// on its stroke, or goes, and what the brush drew stays.
     pub(super) fn end_brushed_path(&mut self) {
         let Some(PendingBrushedPath { plugin, tool, record: (len, hex), hidden, drawn_ended }) = self.brushed_path.take() else { return };
-        let Some(object) = self.take_brushed_source(hidden, drawn_ended) else {
+        let Some((object, of_group)) = self.take_brushed_source(hidden, drawn_ended) else {
             return self.end_plugin_group(&plugin, drawn_ended);
         };
         let bytes = hex_bytes(&hex).filter(|bytes| bytes.len() == len).unwrap_or_default();
@@ -147,6 +150,7 @@ impl Reader<'_> {
             object.walk(&mut |n| partly_read |= self.partly_read.contains(&n.id));
             !partly_read
         });
+        self.group_tags = Some((object.id, of_group));
         match style {
             Some(style) => self.brush_source(object, style, hidden),
             None => {
@@ -155,8 +159,21 @@ impl Reader<'_> {
                 self.keep_brushed_look(&object);
             }
         }
-        // The tags that follow are the brushed path's.
+        // The tags and the state block that follow are the brushed path's.
+        self.plugin_group = self.frames.last().and_then(|f| f.children.last()).map(|n| n.id);
         self.set_after_object(true);
+    }
+
+    /// The drawn look `look` took the place of `object` and its object tags without the last `left_out` of them
+    /// ([`stand_for`]). The tags of the group whose place the object took ([`Reader::group_tags`]) are now the look's
+    /// last ones, as many of them as it took, and a note tells when it has no room for some.
+    pub(super) fn pass_group_tags(&mut self, object: NodeId, look: NodeId, left_out: usize) {
+        let Some((_, tags)) = self.group_tags.filter(|(of, _)| *of == object) else { return };
+        let kept = tags.saturating_sub(left_out);
+        self.group_tags = Some((look, kept));
+        if kept < tags {
+            self.warn(GROUP_TAGS);
+        }
     }
 
     /// The surviving drawn group takes the source object's state and attributes.
@@ -167,13 +184,16 @@ impl Reader<'_> {
             remove_inherited_look_locks(look, &self.lock_origins);
         }
         self.lock_origins.replace(look.id, object);
-        stand_for(look, object);
+        let left_out = stand_for(look, object);
+        let look = look.id;
+        self.pass_group_tags(object.id, look, left_out);
     }
 
     /// Take out the path on `%_` lines before what its brush drew, the last object, which is on `%_`
-    /// lines too when `hidden` and is the group `drawn_ended`. `None`, with nothing taken out, when the
-    /// last two objects aren't those.
-    fn take_brushed_source(&mut self, hidden: bool, drawn_ended: Option<NodeId>) -> Option<Node> {
+    /// lines too when `hidden` and is the group `drawn_ended`. A path alone in its group has the group's
+    /// state, and its name and attributes where it has none. Returns also how many of its last object tags
+    /// are the group's. `None`, with nothing taken out, when the last two objects aren't those.
+    fn take_brushed_source(&mut self, hidden: bool, drawn_ended: Option<NodeId>) -> Option<(Node, usize)> {
         let children = &self.frames.last()?.children;
         let before = |end: usize| children.get(..end).and_then(|c| last_kept(c, &self.legacy_left_out));
         let drawn = before(children.len())?;
@@ -189,23 +209,31 @@ impl Reader<'_> {
         let frame = self.frames.last_mut()?;
         // Text of an older format version with no art after the drawn art goes, as in `plugin_group_ended`.
         frame.children.truncate(drawn + 1);
-        let mut source = super::containers::remove_group(frame, at, &mut self.wrapped_masks, &mut self.type_paints, &self.legacy_left_out);
+        let mut source = remove_group(frame, at, &mut self.wrapped_masks, &mut self.type_paints, &self.legacy_left_out);
         // One with a fill or stroke that isn't read goes, and what its brush drew stays.
         self.leave_to_drawn_art(source.id);
         show_look_members(&mut source, &self.own_states, &self.joined_hidden);
         // A group of several objects isn't a brushed path; it goes all the same.
-        let NodeKind::Group { children, .. } = &source.kind else { return Some(source) };
-        let [only] = children.as_slice() else { return Some(source) };
+        let NodeKind::Group { children, .. } = &source.kind else { return Some((source, 0)) };
+        let [only] = children.as_slice() else { return Some((source, 0)) };
         let mut object = Node::clone(only);
         object.visible &= source.visible;
         if source.locked && !object.locked {
             self.lock_origins.replace(object.id, &source);
         }
         object.locked |= source.locked;
+        object.name = object.name.take().or_else(|| source.name.clone());
+        let mut of_group = 0;
+        if let Some(attrs) = source.extras().attrs.as_deref() {
+            of_group = merge_group_attributes(&mut object, attrs);
+            if of_group < attrs.data.len() {
+                self.warn(GROUP_TAGS);
+            }
+        }
         if self.partly_read.contains(&source.id) {
             self.partly_read.insert(object.id);
         }
-        Some(object)
+        Some((object, of_group))
     }
 
     /// Read `object`, taken from before what its brush drew, as a newer file's object with the art style

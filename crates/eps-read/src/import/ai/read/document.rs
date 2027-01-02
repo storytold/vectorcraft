@@ -16,7 +16,7 @@ use super::{
 use crate::import::ai::envelope::compared_pages;
 use crate::import::ai::obj::{Names, ReadAs};
 use crate::import::ai::style::ArtStyle;
-use crate::import::ai::type_paint::{Apart, NewNames};
+use crate::import::ai::type_paint::{Apart, NewNames, OneOfTwo, Tints};
 use crate::import::ai::{EVEN_ALONG_CURVES_KEY, NameEncoding, StepRoom, for_copies};
 use memchr::memmem;
 use std::borrow::Cow;
@@ -705,7 +705,9 @@ fn crop_area_active<'a>(lines: impl Iterator<Item = &'a [u8]>, forward: bool) ->
 }
 
 /// The palette of a `.ai` file's editing data, as [`palette`] reads it.
+#[derive(Default)]
 pub struct PaletteSwatches {
+    /// The swatches outside the groups, `[None]` first; empty without a palette, which leaves `notes` only.
     pub swatches: Vec<Swatch>,
     pub groups: Vec<vectorcraft_color::swatch::SwatchGroup>,
     /// The patterns the editing data defines that a swatch paints with, named apart from the given
@@ -917,7 +919,8 @@ fn pattern_tiles(patterns: &[PatternDef]) -> HashMap<&str, Rect> {
 /// layers aren't read: the swatches its PDF part has are the defaults (#4036). They come as
 /// [`read`] makes them, with pattern swatches only for the patterns in `patterns` and those the
 /// editing data defines, which are named apart from `patterns` ([`beside`]); `None` when the
-/// palette is empty or reading stops before it. Art the patterns give no color is black in the
+/// palette is empty or reading stops before it. Where definitions were left out for a limit, it has
+/// no swatches and the note on them in place of `None`. Art the patterns give no color is black in the
 /// color mode the header gives, or else in `mode`, the document's. `names` reads their names and
 /// keeps the notes on those the swatches take.
 pub fn palette(data: &[u8], patterns: &[PatternDef], mode: ColorMode, names: &mut obj::Names) -> Option<PaletteSwatches> {
@@ -926,7 +929,9 @@ pub fn palette(data: &[u8], patterns: &[PatternDef], mode: ColorMode, names: &mu
     // The swatches come before the patterns are renamed: a name in the file is never one given here.
     let defined = std::mem::take(&mut r.doc.patterns);
     let mut palette_names = PaletteNameNotes::default();
-    let (mut swatches, mut groups) = r.palette_swatches(&defined, patterns, Some(&mut palette_names))?;
+    let Some((mut swatches, mut groups)) = r.palette_swatches(&defined, patterns, Some(&mut palette_names)) else {
+        return r.definitions_note().map(|note| PaletteSwatches { notes: vec![note.to_owned()], ..Default::default() });
+    };
     let (defined, renamed) = beside(defined, patterns);
     // A swatch of a pattern the editing data defines paints with that pattern, under the name it got.
     for s in swatches.iter_mut().chain(groups.iter_mut().flat_map(|g| &mut g.swatches)) {
@@ -1478,6 +1483,13 @@ fn place_inks(
     }
 }
 
+/// The color `n` of the file with the RGB color that its tints are mixed from: for a spot ink, also the one
+/// that `sources` has for its name.
+fn tints_of(n: &super::Named, sources: &Names) -> Tints {
+    let source = || sources.tint_source(&n.name).filter(|source| n.spot && source.shown == n.color).map(|source| source.ink);
+    Tints { color: n.color, rgb: n.rgb.or_else(source) }
+}
+
 /// Gives each name of `kinds`, a spot ink and a global process color, a second swatch in `doc`, for the
 /// color of the kind that the swatch of the name (or its new one in `renamed`) isn't. A swatch of `doc`
 /// that has that name, kind and color takes the new name; else there is a new one. `free` numbers the
@@ -1503,22 +1515,23 @@ fn split_kinds<'n>(
         // A swatch that isn't global keeps no link to it.
         let Some(swatch) = swatches.get(name.as_str()).filter(|s| s.global || s.spot) else { continue };
         let Some(color) = swatch.paint.color() else { continue };
-        let other = if swatch.spot { *process } else { *spot };
+        let (other, keeps) = if swatch.spot { (*process, *spot) } else { (*spot, *process) };
         if other.color == color {
             alike = true;
         } else {
-            let spot_rgb =
-                spot.rgb.or_else(|| tint_sources.tint_source(&spot.name).filter(|source| source.shown == spot.color).map(|source| source.ink));
-            alike |= spot_rgb == Some(process.color);
-            let rgb = if other.spot { spot_rgb } else { other.rgb };
-            others.push((other, rgb));
+            // The palette can give the swatch another color than the art has for the name.
+            let kept = super::Named { color, rgb: keeps.rgb.filter(|_| keeps.color == color), ..keeps.clone() };
+            alike |= keeps.color == other.color;
+            let color = OneOfTwo { own: tints_of(other, tint_sources), other: tints_of(&kept, tint_sources) };
+            alike |= color.alike();
+            others.push((other, color));
         }
     }
     let mut wanted: HashMap<String, &super::Named> = HashMap::new();
-    for (n, rgb) in others {
+    for (n, color) in others {
         let name = free(&n.name);
         wanted.insert(shown(n), n);
-        apart.insert(n.name.clone(), Apart { color: n.color, rgb, spot: n.spot, name });
+        apart.insert(n.name.clone(), Apart { color, spot: n.spot, name });
     }
     // A palette can list the two colors under their one name.
     for s in doc.swatches_iter_mut().filter(|s| s.global || s.spot) {
@@ -2585,7 +2598,8 @@ impl<'a> Reader<'a> {
 
     /// The swatches of the file's named colors and patterns, added to `doc`'s, and the new name of
     /// each color that took a numbered one, with a warning if a mesh spot ink still clashes with a
-    /// local process swatch, and one if a spot ink and a global process color can't be told apart.
+    /// local process swatch, and one if a spot ink and a global process color can't be told apart, by
+    /// their full colors or at a tint that the file uses.
     ///
     /// Color operators and image inks come first (a gradient, defined before the art, names a global
     /// process color as a stop and would otherwise make it an ink, #1771), followed by mesh corner
@@ -2620,7 +2634,7 @@ impl<'a> Reader<'a> {
             .collect();
         // The names of `local_clashes` whose spot ink takes a numbered name, with the ink's color, and the
         // process colors of those names.
-        let (mut inks_apart, mut process) = (HashMap::new(), HashMap::new());
+        let (mut inks_apart, mut process): (HashMap<String, Tints>, HashMap<String, Tints>) = Default::default();
         let colors = self
             .spots
             .iter()
@@ -2641,9 +2655,9 @@ impl<'a> Reader<'a> {
             } else if !reserved && local_clashes.contains(&n.name) {
                 // A process color of the name keeps it, and may come before the ink.
                 if !spot {
-                    process.entry(n.name.clone()).or_insert(n.color);
+                    process.entry(n.name.clone()).or_insert_with(|| tints_of(n, &self.names));
                 } else if let std::collections::hash_map::Entry::Vacant(ink) = inks_apart.entry(n.name.clone()) {
-                    ink.insert(n.color);
+                    ink.insert(tints_of(n, &self.names));
                     clashes.push(swatch);
                 }
             } else if !reserved && first {
@@ -2700,12 +2714,29 @@ impl<'a> Reader<'a> {
         let mut kinds = self.two_kinds(type_colors);
         kinds.retain(|(spot, _)| !local_clashes.contains(&spot.name));
         let (apart, alike) = split_kinds(doc, &kinds, &self.names, &renamed, |base| free_swatch_name(&mut taken, &mut next, base));
-        if alike {
+        // A local swatch keeps no link, so a process color at a tint that the ink can have too follows the ink.
+        let process: HashMap<String, OneOfTwo> = process
+            .into_iter()
+            .filter_map(|(name, own)| {
+                let other = *inks_apart.get(&name)?;
+                Some((name, OneOfTwo { own, other }))
+            })
+            .collect();
+        // At a tint where the two look alike, art in the one is linked to the swatch of the other. The full color tells
+        // which of the two a gradient stop has.
+        let mut uses = self.certain_kinds(type_colors).chain(&self.stop_spots);
+        let shares = |n: &super::Named| {
+            let of_two = apart.get(&n.name).map(|a| &a.color).or_else(|| process.get(&n.name));
+            of_two.is_some_and(|of_two| of_two.is_alike_in(n))
+        };
+        if alike || process.values().any(OneOfTwo::alike) || uses.any(shares) {
             warnings.push("a spot ink and a global process color with the same name share one swatch where their colors or tints match".to_string());
         }
-        // A link at no tint has no color to be found by, so it stays with the name.
+        // A link at no tint has no color to be found by, so it stays with the name, or follows the ink where a local swatch
+        // has the name.
         let mut certain = self.certain_kinds(type_colors);
-        if certain.any(|n| n.tint <= 0.0 && apart.get(&n.name).is_some_and(|a| a.spot == n.spot)) {
+        let of_second = |n: &super::Named| apart.get(&n.name).map_or(!n.spot && process.contains_key(&n.name), |a| a.spot == n.spot);
+        if certain.any(|n| n.is_blank() && of_second(n)) {
             warnings
                 .push("colors at a 0% tint are linked to the first swatch of a name that a spot ink and a global process color share".to_string());
         }
@@ -2714,8 +2745,6 @@ impl<'a> Reader<'a> {
         let in_file: HashMap<String, String> = numbered.map(|(new, name)| (new.clone(), name.clone())).collect();
         self.source_tints(doc, &in_file);
         place_inks(doc, placed, &in_file, &mut renamed, |base| free_swatch_name(&mut taken, &mut next, base));
-        // A process color like the ink can't be told from it.
-        process.retain(|name, color| inks_apart.get(name) != Some(color));
         (NewNames { renamed, process, apart }, warnings)
     }
 
@@ -4360,6 +4389,25 @@ mod tests {
         };
         assert_eq!([wraps(holding(&guide)), wraps(holding(&square(2)))], [false, true]);
         assert_eq!([wraps(guide), wraps(square(2))], [false, true]);
+    }
+
+    /// The colors of brush art keep the first use of a name at each tint, as many more than the names as the limit allows,
+    /// and one at no tint apart from those.
+    #[test]
+    fn the_colors_of_brush_art_keep_the_tints_of_a_name_up_to_a_limit() {
+        use super::*;
+
+        let uses = [("A", 1.0), ("A", 0.5), ("A", 0.5), ("B", 1.0), ("A", 0.25), ("A", 0.125), ("B", 0.5), ("A", 0.0), ("A", 0.0), ("C", 1.0)];
+        let named = |(name, tint): (&str, f32)| super::super::Named {
+            name: name.to_string(),
+            color: vectorcraft_color::Color::rgb(1.0, 0.0, 0.0),
+            rgb: None,
+            tint,
+            spot: true,
+        };
+        let mut first = FirstColors::new(2);
+        let kept: Vec<_> = uses.into_iter().filter(|n| first.keep(&named(*n))).collect();
+        assert_eq!(kept, [("A", 1.0), ("A", 0.5), ("B", 1.0), ("A", 0.25), ("A", 0.0)]);
     }
 
     #[test]

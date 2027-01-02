@@ -10,7 +10,7 @@
 
 mod pages;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use pages::{put_pages_on_layers, scattered};
 use vectorcraft_pdf::ArtPages;
@@ -154,7 +154,7 @@ fn put_art_on_layers(visible: &mut Document, data: &Structure, texts: Option<&Te
     if vectorcraft_doc::depth::nested_deeper(&layers, 1) {
         return None;
     }
-    let left_empty = left_empty(&data.doc.layers, &layers, non_printing);
+    let left_empty = left_empty(&data.doc.layers, &layers, &HashSet::new(), non_printing);
     visible.layers = layers;
     Some(left_empty)
 }
@@ -171,8 +171,9 @@ fn layers_read(data: &Structure, texts: Option<&Texts>, to_page: Affine, non_pri
 }
 
 /// Did a layer of `own`, the layers of the editing data, that the page doesn't draw have art, and has none
-/// in `now`, the same layers with the page's art? `non_printing` as in [`undrawn`].
-fn left_empty(own: &[Arc<Node>], now: &[Arc<Node>], non_printing: bool) -> bool {
+/// in `now`, the same layers with the page's art? `added`: the ids of the sublayers in `now` that the editing
+/// data doesn't have. `non_printing` as in [`undrawn`].
+fn left_empty(own: &[Arc<Node>], now: &[Arc<Node>], added: &HashSet<NodeId>, non_printing: bool) -> bool {
     fn layers(nodes: &[Arc<Node>]) -> impl Iterator<Item = &Arc<Node>> {
         nodes.iter().filter(|n| n.is_layer())
     }
@@ -180,14 +181,21 @@ fn left_empty(own: &[Arc<Node>], now: &[Arc<Node>], non_printing: bool) -> bool 
         n.children().map_or(&[], Vec::as_slice)
     }
     layers(own).zip(layers(now)).any(|(own, now)| {
-        if undrawn(own, non_printing) { emptied(own, now) } else { left_empty(inside(own), inside(now), non_printing_in(own, non_printing)) }
+        if undrawn(own, non_printing) {
+            emptied(own, now, added)
+        } else {
+            left_empty(inside(own), inside(now), added, non_printing_in(own, non_printing))
+        }
     })
 }
 
 /// Did the layer `own` or a sublayer of it have art, and has none in `now`, the same layer with other art?
-fn emptied(own: &Node, now: &Node) -> bool {
+/// `added` as in [`left_empty`].
+fn emptied(own: &Node, now: &Node, added: &HashSet<NodeId>) -> bool {
     let sublayers = |n: &Node| n.children().into_iter().flatten().filter(|c| c.is_layer()).cloned().collect::<Vec<_>>();
-    holds_art(own) && !holds_art(now) || sublayers(own).iter().zip(&sublayers(now)).any(|(own, now)| emptied(own, now))
+    let mut same = sublayers(now);
+    same.retain(|layer| !added.contains(&layer.id));
+    holds_art(own) && !holds_art(now) || sublayers(own).iter().zip(&same).any(|(own, now)| emptied(own, now, added))
 }
 
 /// Does the layer `n` or a sublayer of it hold an object?
@@ -728,7 +736,8 @@ mod tests {
         }
     }
 
-    /// A hidden layer counts as left empty when one of its sublayers has lost its art, though another has art.
+    /// A hidden layer counts as left empty when one of its sublayers has lost its art, though another has art. A
+    /// sublayer that the file doesn't have doesn't count for the file's one in its place.
     #[test]
     fn a_hidden_layer_with_one_empty_sublayer_is_left_empty() {
         let layer = |name: &str, children: Vec<Arc<Node>>| {
@@ -739,9 +748,17 @@ mod tests {
         };
         let art = || vec![Arc::new(Node::group(NodeId(2), vec![]))];
         let hidden = |second| [layer("Hidden", vec![layer("A", art()), layer("B", second)])];
-        assert!(left_empty(&hidden(art()), &hidden(vec![]), false));
-        assert!(!left_empty(&hidden(art()), &hidden(art()), false));
-        assert!(!left_empty(&hidden(vec![]), &hidden(vec![]), false), "a sublayer that never had art");
+        let none = HashSet::new();
+        assert!(left_empty(&hidden(art()), &hidden(vec![]), &none, false));
+        assert!(!left_empty(&hidden(art()), &hidden(art()), &none, false));
+        assert!(!left_empty(&hidden(vec![]), &hidden(vec![]), &none, false), "a sublayer that never had art");
+        let mut extra = Node::clone(&layer("Extra", art()));
+        extra.id = NodeId(3);
+        let extra = Arc::new(extra);
+        for (second, empty) in [(vec![], true), (art(), false)] {
+            let now = [layer("Hidden", vec![extra.clone(), layer("A", art()), layer("B", second)])];
+            assert_eq!(left_empty(&hidden(art()), &now, &HashSet::from([NodeId(3)]), false), empty, "another sublayer below the file's");
+        }
     }
 
     /// The pieces that each page draws of an object form a group of their own.
