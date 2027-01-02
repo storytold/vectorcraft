@@ -2358,9 +2358,10 @@ fn transparent_paint_does_not_blend_with_its_groups_shadow() {
 }
 
 /// A Multiply member, or a Multiply fill of one, blends with the shadow of the group only when its paint shows on
-/// the canvas. A gradient that is clear at every stop shows nothing, as the fill of a path, of characters or of a type
-/// frame, and neither does a brushed stroke at 0% opacity. A brush draws its own art on a stroke with a clear gradient,
-/// an emoji has colors of its own, and a filter with a flood paints over clear art.
+/// the canvas, and such a fill also with a shadow of the member itself. A gradient that is clear at every stop shows
+/// nothing, as the fill of a path, of characters or of a type frame, and neither does a brushed stroke at 0% opacity. A
+/// brush draws its own art on a stroke with a clear gradient, an emoji has colors of its own, and a filter with a flood
+/// paints over clear art.
 #[test]
 fn a_member_with_clear_paint_does_not_blend_with_its_groups_shadow() {
     use vectorcraft_brush::{Brush, BrushKind, Scatter, store};
@@ -2401,9 +2402,13 @@ fn a_member_with_clear_paint_does_not_blend_with_its_groups_shadow() {
         t.type_path_paint = Some(Box::new(frame));
         NodeKind::Text(Box::new(t))
     };
-    let flood = || {
-        let xml = r##"<filter id="Flood"><feFlood flood-color="#ff0000"/></filter>"##;
-        vec![Effect { id: "svg.filter".into(), params: serde_json::json!({ "xml": xml }), visible: true }]
+    let filter = |xml: &str| vec![Effect { id: "svg.filter".into(), params: serde_json::json!({ "xml": xml }), visible: true }];
+    let flood = || filter(r##"<filter id="Flood"><feFlood flood-color="#ff0000"/></filter>"##);
+    let blur = || filter(r#"<filter id="Soft"><feGaussianBlur stdDeviation="1"/></filter>"#);
+    let with_filtered_fill = |paint: Paint, effects: Vec<Effect>| {
+        let mut look = with_multiply_fill(paint);
+        *look.items[1].effects_mut() = effects;
+        look
     };
     let (black, plain) = (Paint::solid(Color::BLACK), Appearance::default());
     // The member's kind when it is no path, its fills and strokes, its own blend mode, and whether it blends with the shadow.
@@ -2412,6 +2417,8 @@ fn a_member_with_clear_paint_does_not_blend_with_its_groups_shadow() {
         ("a clear gradient", None, filled(gradient(0.0)), BlendMode::Multiply, false),
         ("a fill with a gradient", None, with_multiply_fill(gradient(1.0)), BlendMode::Normal, true),
         ("a fill with a clear gradient", None, with_multiply_fill(gradient(0.0)), BlendMode::Normal, false),
+        ("a clear fill that a filter paints", None, with_filtered_fill(gradient(0.0), flood()), BlendMode::Normal, true),
+        ("a clear fill with a filter that blurs", None, with_filtered_fill(gradient(0.0), blur()), BlendMode::Normal, false),
         ("type with a gradient", Some(typed(gradient(1.0))), plain.clone(), BlendMode::Multiply, true),
         ("type with a clear gradient", Some(typed(gradient(0.0))), plain.clone(), BlendMode::Multiply, false),
         ("an emoji with a clear gradient", Some(emoji()), plain.clone(), BlendMode::Multiply, true),
@@ -2424,21 +2431,28 @@ fn a_member_with_clear_paint_does_not_blend_with_its_groups_shadow() {
         ("a brushed stroke with a clear gradient", None, brushed(gradient(0.0), 1.0), BlendMode::Multiply, true),
     ];
     for (case, kind, look, blend, on_shadow) in cases {
-        let mut d = group_with_effects("isolated", "Normal", &[drop_shadow()]);
-        let art = rect(&mut d, Rect::new(0.0, 0.0, 4.0, 4.0), [0, 255, 255]);
-        store(&mut d, &[Brush { name: "Dots".into(), kind: BrushKind::Scatter(Scatter { art, ..Default::default() }) }]);
-        let cyan = d.layers[0].children().unwrap().last().unwrap().children().unwrap().last().unwrap().id;
-        let cyan = d.node_mut(cyan).unwrap();
-        if let Some(kind) = kind {
-            cyan.kind = kind;
-        }
-        cyan.appearance = look.into();
-        cyan.blend = blend;
-        let (warnings, svg) = all_lost_blends(&d, &ExportOptions::default());
-        assert_eq!(warnings.iter().filter(|w| *w == LOST_ON_SHADOW).count(), usize::from(on_shadow), "{case}: {warnings:?}\n{svg}");
-        if !on_shadow {
-            let (canvas, file) = (render_artboard(&d).over_white(22, 22), resvg_render(&svg, 40, 40).over_white(22, 22));
-            assert!(within(canvas, file, 60), "{case}: canvas {canvas:?}, file {file:?}\n{svg}");
+        // The fills of the member blend with a shadow of the member itself as well.
+        for own in [false, true].into_iter().filter(|own| !own || blend == BlendMode::Normal) {
+            let shadow = [drop_shadow()];
+            let (of_group, of_member): (&[Effect], &[Effect]) = if own { (&[], &shadow) } else { (&shadow, &[]) };
+            let mut d = group_with_effects("isolated", "Normal", of_group);
+            let art = rect(&mut d, Rect::new(0.0, 0.0, 4.0, 4.0), [0, 255, 255]);
+            store(&mut d, &[Brush { name: "Dots".into(), kind: BrushKind::Scatter(Scatter { art, ..Default::default() }) }]);
+            let cyan = d.layers[0].children().unwrap().last().unwrap().children().unwrap().last().unwrap().id;
+            let cyan = d.node_mut(cyan).unwrap();
+            if let Some(kind) = &kind {
+                cyan.kind = kind.clone();
+            }
+            cyan.appearance = look.clone().into();
+            cyan.appearance.effects.extend_from_slice(of_member);
+            cyan.blend = blend;
+            let (warnings, svg) = all_lost_blends(&d, &ExportOptions::default());
+            let what = format!("{case}, a shadow of its own: {own}");
+            assert_eq!(warnings.iter().filter(|w| *w == LOST_ON_SHADOW).count(), usize::from(on_shadow), "{what}: {warnings:?}\n{svg}");
+            if !on_shadow {
+                let (canvas, file) = (render_artboard(&d).over_white(22, 22), resvg_render(&svg, 40, 40).over_white(22, 22));
+                assert!(within(canvas, file, 60), "{what}: canvas {canvas:?}, file {file:?}\n{svg}");
+            }
         }
     }
 }

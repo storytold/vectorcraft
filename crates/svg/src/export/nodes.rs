@@ -557,10 +557,12 @@ fn item_shows(i: &AppearanceItem) -> bool {
     item_paints(i) && i.opacity() > 0.0
 }
 
-/// Whether the canvas shows what `i` paints. A brush can draw its art on a stroke whose paint is clear.
+/// Whether the canvas shows what `i` paints, or what its effects paint without it, as an SVG filter with a flood does.
+/// Both have the blend mode of `i`. A brush can draw its art on a stroke whose paint is clear.
 fn item_shows_on_canvas(i: &AppearanceItem) -> bool {
     let brushed = matches!(i, AppearanceItem::Stroke(s) if s.brush.is_some());
-    item_shows(i) && (brushed || vectorcraft_doc::coverage::draws_color(i.paint()))
+    let paint_shows = item_shows(i) && (brushed || vectorcraft_doc::coverage::draws_color(i.paint()));
+    paint_shows || (item_paints(i) && vectorcraft_effects::item_paints_without_input(i))
 }
 
 /// Whether type `t` has glyphs with colors of their own, such as emoji, which show with any paint of their characters.
