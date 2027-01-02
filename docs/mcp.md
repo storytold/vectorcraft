@@ -13737,7 +13737,8 @@ Each reason is also one warning of an export or a `file.print` job that holds su
 tiles, brushes and opacity masks included, and of `print.preview`, `document.exportForWeb.preview`,
 `document.exportForWeb.saveColorTable` and `webExport.optimizeToFileSize`. An object in a symbol counts with the paints,
 the opacity and the size that an instance gives it, and a symbol, a pattern or a brush that no object shows gives no
-reason. An object gives no reason where the object around it does not draw its faces: in a compound path or a compound shape, in a
+reason. The art of a brush counts at the largest size at which the strokes draw it. For strokes on type, on groups and
+layers and in blends, and past a limit on the number of copies, it counts at the size that the brush stores. An object gives no reason where the object around it does not draw its faces: in a compound path or a compound shape, in a
 group, a layer or a symbol instance with a 3D effect of its own, and in a group or a layer whose Pathfinder effect gives
 the members other shapes. Under such a Pathfinder effect, the 3D effects on the fills and strokes of the members still
 count. A guide, an object without a fill or a stroke and a group that holds an image have no faces, so they give no
