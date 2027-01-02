@@ -262,7 +262,8 @@ fn length(caption: &str, value: Option<f64>, lengths: LengthUnits) -> NumberFiel
 
 /// A member of `fields` with the number field `field` builds under a scrubbable side label. The row may run the member
 /// more than once to measure it, so each run builds the field anew. A committed or scrubbed value goes to
-/// `apply` with its phase and the open gesture, so a scrub is one live edit; an emptied field changes nothing.
+/// `apply` with its phase and the open gesture, so a scrub is one live edit. An emptied field puts back what its edit
+/// began with.
 fn number(
     app: &mut VectorcraftApp,
     ui: &mut Ui,
@@ -286,11 +287,7 @@ fn number(
             app.status(message);
         }
         if let Some(response) = response {
-            shape_number_edits(app, ui.ctx(), fields, key, &response, |app, value, phase, gesture| {
-                if let Some(value) = *value {
-                    apply(app, value, phase, gesture);
-                }
-            });
+            shape_number_edits(app, ui.ctx(), fields, key, &response, &mut apply);
         }
     });
 }
@@ -322,15 +319,20 @@ fn restore_tool_options(app: &mut VectorcraftApp, snapshot: &ShapeNumberGesture,
     }
 }
 
-/// Tracks the gesture's starting shape and restores the field's complete tool option group on cancel.
-/// Tool options are outside the document preview snapshot.
+/// Whether the tool, its options and the selected shape are still as the gesture of `snapshot` left them.
+fn holds_gesture(app: &VectorcraftApp, snapshot: &ShapeNumberGesture) -> bool {
+    snapshot.tool == app.session.tool_id() && snapshot.target == shape_target(app) && snapshot.latest == app.session.tool_options()
+}
+
+/// Tracks the gesture's starting shape and restores the field's complete tool option group on cancel and when the field
+/// is emptied. Tool options are outside the document preview snapshot.
 fn shape_number_edits(
     app: &mut VectorcraftApp,
     ctx: &egui::Context,
     fields: &ShapeFields,
     field: &'static str,
     response: &EditResponse<Option<f64>>,
-    mut apply: impl FnMut(&mut VectorcraftApp, &Option<f64>, Live, Option<&ShapeNumberGesture>),
+    mut apply: impl FnMut(&mut VectorcraftApp, f64, Live, Option<&ShapeNumberGesture>),
 ) {
     if response.events.is_empty() {
         return;
@@ -367,20 +369,19 @@ fn shape_number_edits(
         }
         let restore = match event {
             EditEvent::Cancel { id, before, reason, .. } if held.as_ref().is_some_and(|snapshot| snapshot.id == *id) => {
-                held.take().filter(|snapshot| {
-                    before.is_some()
-                        && !reason.document_moved()
-                        && *reason != CancelReason::Removed
-                        && snapshot.tool == app.session.tool_id()
-                        && snapshot.target == shape_target(app)
-                        && snapshot.latest == app.session.tool_options()
-                })
+                let restores = before.is_some() && !reason.document_moved() && *reason != CancelReason::Removed;
+                held.take().filter(|snapshot| restores && holds_gesture(app, snapshot))
+            }
+            EditEvent::Update { id, value: None, .. } | EditEvent::Commit { id, after: None, .. } => {
+                held.clone().filter(|snapshot| snapshot.id == *id && holds_gesture(app, snapshot))
             }
             _ => None,
         };
         let gesture = held.as_ref().filter(|snapshot| event.id() == Some(snapshot.id));
-        if !edits::discard_unowned_cancel(app, event) {
-            edits::apply_event(app, event, &EditPath::Preview, &mut |app, value, phase| apply(app, value, phase, gesture));
+        if !matches!(event, EditEvent::Cancel { .. }) {
+            edits::apply_number_event(app, event, &mut |app, value, phase| apply(app, value, phase, gesture));
+        } else if !edits::discard_unowned_cancel(app, event) {
+            edits::apply_event(app, event, &EditPath::Preview, &mut |_, _, _| {});
         }
         if let Some(snapshot) = restore {
             restore_tool_options(app, &snapshot, keys);
