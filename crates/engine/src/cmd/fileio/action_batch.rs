@@ -624,8 +624,9 @@ type Written = std::collections::HashMap<String, Vec<(std::path::PathBuf, String
 /// The group a file is kept under in [`Written`]: the file with links followed when it exists, else
 /// its folder with links followed (or, when the system cannot give that, as written and made
 /// absolute) and its name, all in lower case and then in upper case (`K` and the Kelvin sign, `σ`
-/// and `ς` give one group). Names that a folder may open as one file, such as names that differ only
-/// in case, fall in one group; [`same_file`] then tells whether they are one file.
+/// and `ς` give one group), and with each accent apart from its letter ([`fold`]). Names that a folder
+/// may open as one file, such as names that differ only in case, fall in one group; [`same_file`]
+/// then tells whether they are one file.
 #[cfg(not(target_arch = "wasm32"))]
 fn written_key(path: &std::path::Path) -> String {
     use crate::cmd::findfiles::real_path;
@@ -635,7 +636,7 @@ fn written_key(path: &std::path::Path) -> String {
         let folder = real_path(folder).or_else(|_| std::path::absolute(folder)).unwrap_or_else(|_| folder.to_path_buf());
         folder.join(path.file_name().unwrap_or_default())
     });
-    real.to_string_lossy().to_lowercase().to_uppercase()
+    fold(&real.to_string_lossy().to_lowercase().to_uppercase())
 }
 
 /// Whether `a` and `b` name one existing file now, as the folder holding it opens them: on Unix
@@ -1464,7 +1465,11 @@ impl KeptFiles {
     fn wrote(&self, key: &std::path::Path) -> bool {
         let written = self.written.borrow();
         let folded = |path: &std::path::Path| fold(&path.to_string_lossy());
-        written.contains(key) || written.iter().any(|w| folded(w) == folded(key) && same_entry(w, key))
+        if written.contains(key) {
+            return true;
+        }
+        let own = folded(key);
+        written.iter().any(|w| folded(w) == own && same_entry(w, key))
     }
 }
 

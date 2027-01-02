@@ -33,12 +33,12 @@ pub(super) fn note(bytes: &[u8]) -> Option<&'static str> {
 
 /// Does the WebP file `b` end before the data of its picture, or of its first frame, does? `None` when it
 /// ends before that part starts. The chunks are those of
-/// <https://developers.google.com/speed/webp/docs/riff_container>. A file that starts with a `VP8X`
-/// chunk also ends at the size in its header for chunks that start there or later, which are not
-/// drawn. A chunk that starts before that is drawn whole when its data is there.
+/// <https://developers.google.com/speed/webp/docs/riff_container>. After a first chunk `VP8X` the decoder
+/// reads the chunks that start in the next `size - 12` bytes, where `size` is the one in the file's
+/// header. A picture that starts there is drawn whole when its data is there, and a later one is not drawn.
 fn webp_ends_early(b: &[u8]) -> Option<bool> {
     let size = usize::try_from(u32::from_le_bytes(*b.get(4..)?.first_chunk()?)).ok()?;
-    let limit = if b.get(12..16)? == b"VP8X" { size.saturating_add(8) } else { usize::MAX };
+    let mut limit = usize::MAX;
     // After `RIFF`, the size of the file and `WEBP`.
     let mut at = 12usize;
     loop {
@@ -52,7 +52,11 @@ fn webp_ends_early(b: &[u8]) -> Option<bool> {
             return Some(end > b.len());
         }
         // A chunk of an odd length has a byte more, so that the next one starts at an even place.
-        at = end.checked_add(len % 2)?;
+        let next = end.checked_add(len % 2)?;
+        if at == 12 && name == b"VP8X" {
+            limit = next.saturating_add(size.saturating_sub(12));
+        }
+        at = next;
     }
 }
 
@@ -156,8 +160,9 @@ mod tests {
             for n in [end - 1, head.len() + 8, head.len() + 6, head.len() + 2, head.len(), head.len() - 1, 20, 12] {
                 assert_eq!(note(&file[..n]), Some(WEBP), "{before} {n} bytes");
             }
-            // The size in the header ends in the picture, and then before it.
-            for (size, whole) in [(end - 1 - 8, None), (head.len() - 8, Some(WEBP)), (0, Some(WEBP))] {
+            // The size in the header ends in the picture, and then before it. The `VP8X` chunk ends at 30, so
+            // the decoder reads the chunks that start before `size + 18`.
+            for (size, whole) in [(end - 1 - 8, None), (head.len() - 17, None), (head.len() - 18, Some(WEBP)), (0, Some(WEBP))] {
                 file[4..8].copy_from_slice(&u32::try_from(size).unwrap().to_le_bytes());
                 assert_eq!(note(&file), whole, "{before} size {size}");
                 assert_eq!(note(&file[..end - 1]), Some(WEBP), "{before} size {size}");
