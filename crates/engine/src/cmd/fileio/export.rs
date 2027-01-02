@@ -17,6 +17,7 @@ use crate::DocState;
 
 use super::super::clipboard::resources::{ArtUsers, cut_to_layers, retain_art_symbols_and_patterns};
 use super::super::links::{LinkBase, LinkPaths};
+use super::super::object::can_draw_brush_art;
 use super::super::place::document::{PlacedLinks, placed_links, with_placed_files};
 use super::super::{Result, Session, bad, check_switches, edit, is_reading_saved_step, number_or, str_param, switch_or, text_param};
 use super::crop::{crop_of, unclipped_crop_of};
@@ -770,7 +771,8 @@ fn drawn_resources(art: &Document) -> DrawnResources {
     let mut brush_art: Vec<Arc<Node>> = vec![];
     let mut used = HashSet::new();
     let mut look: Vec<_> = drawn.layers.iter().cloned().map(|n| (n, false)).collect();
-    // Each round looks at the art that the round before it found.
+    // Each round looks at the art that the round before it found, the first one at the layers.
+    let mut in_layers = true;
     while !look.is_empty() {
         let mut held: Vec<Arc<Node>> = vec![];
         for (part, root) in &look {
@@ -787,6 +789,9 @@ fn drawn_resources(art: &Document) -> DrawnResources {
                         && (in_blend || (stroke.visible && (stroke.opacity > 0.0 || stroke.opacity.is_nan())))
                         && let Some((brush, stroke)) = brushes.resolved_stroke(art, stroke)
                     {
+                        if in_layers && !painting.contains(&(Arc::as_ptr(&brush), 0)) && !can_draw_brush_art(art, n, &brush, &stroke) {
+                            continue;
+                        }
                         let path = || (!in_blend && matches!(n.kind, NodeKind::Path { .. })).then(|| n.stroke_path()).flatten();
                         let tiles = brush.drawn_art(n, &stroke, path);
                         let first = brush_art.len();
@@ -813,6 +818,7 @@ fn drawn_resources(art: &Document) -> DrawnResources {
         look = held.into_iter().map(|n| (n, false)).collect();
         look.extend(art_added(&drawn, &found, &used));
         used = found;
+        in_layers = false;
     }
     DrawnResources { names: overridden.names(used), files, brushes: brush_art }
 }
@@ -2543,6 +2549,11 @@ fn art_over_regions(doc: &Document, regions: &[craft_geom::Rect], renderer: &mut
         }
         if reaches(n, symbols, regions, renderer, crop) { mask_kept(n.clone(), symbols, regions, renderer, crop, masks) } else { None }
     }
+    /// Whether `n` is a layer without a look of its own that holds nothing but such layers.
+    fn is_empty_layer(n: &Node) -> bool {
+        let empty = || n.children().into_iter().flatten().all(|c| is_empty_layer(c));
+        matches!(n.kind, NodeKind::Layer { clip: false, .. }) && has_plain_look(n) && empty()
+    }
     /// `n`, which shows in `regions` only, with the art of its opacity mask there, for
     /// [`ArtboardCrop::Shown`]. `None` when its mask is drawn, has no art there and hides what is outside that art.
     /// The mask of an object whose effects move or reshape it, which move its mask too, stays whole.
@@ -2564,12 +2575,12 @@ fn art_over_regions(doc: &Document, regions: &[craft_geom::Rect], renderer: &mut
             left.clone()
         } else {
             let art = vectorcraft_doc::symbol_overrides::root_shown(&mask.art);
-            let left = kept(&art, symbols, regions, renderer, crop, masks);
+            let left = kept(&art, symbols, regions, renderer, crop, masks).filter(|art| !is_empty_layer(art));
             // The stored art keeps its address reserved for this cache entry.
             masks.insert(key, (mask.art.clone(), left.clone()));
             left
         };
-        let hides = matches!(crop, ArtboardCrop::Shown { masked: true }) && !mask.disabled && mask.clip && !mask.invert;
+        let hides = matches!(crop, ArtboardCrop::Shown { masked: true }) && !mask.disabled && mask.clip != mask.invert;
         if left.is_none() && hides {
             return None;
         }
