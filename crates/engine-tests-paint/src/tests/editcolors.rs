@@ -613,8 +613,7 @@ fn a_blend_counts_a_member_once_and_leaves_an_object_without_fill() {
     assert_eq!(s.doc().unwrap().doc.node(outline).unwrap().appearance, before);
     assert_eq!(fill_of(&s, left).to_hex(), "#000000");
     assert_eq!(fill_of(&s, right).to_hex(), "#ffffff");
-    let middle = fill_of(&s, member).to_rgb();
-    assert!(middle.iter().all(|v| (v - 0.5).abs() < 0.01), "halfway between the ends: {middle:?}");
+    shows(fill_of(&s, member), [0.5; 3], "the member, halfway between the ends");
 }
 
 /// `f` with ProPhoto RGB as the working RGB space.

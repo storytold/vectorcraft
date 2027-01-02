@@ -182,6 +182,27 @@ fn each_document_keeps_its_last_steps_however_small_the_budget() {
     assert_eq!(undo_lens(&s), [History::MIN_STEPS, History::MIN_STEPS, History::MIN_STEPS, 0]);
 }
 
+/// A command reads a few steps to learn what the history keeps, also when there are 200. The limit
+/// then drops the oldest steps, and the total is that of the steps left.
+#[test]
+fn a_command_does_not_add_up_every_step() {
+    let mut s = session_with_rects(1);
+    s.docs[0].history.limit = 1_000;
+    moves(&mut s, 200);
+    let before = history::STEPS_COUNTED.get();
+    moves(&mut s, 20);
+    let counted = history::STEPS_COUNTED.get() - before;
+    assert_eq!(undo_lens(&s), [221], "Add and 220 moves");
+    assert!(counted < 20 * 200, "{counted} steps counted for 20 moves");
+    let newest: Vec<u64> = s.docs[0].history.undo.iter().skip(212).map(HistoryEntry::serial).collect();
+    s.docs[0].history.limit = 10;
+    moves(&mut s, 1);
+    let undo = &s.docs[0].history.undo;
+    assert_eq!(undo.iter().take(9).map(HistoryEntry::serial).collect::<Vec<_>>(), newest, "the newest steps stay");
+    assert_eq!(undo.len(), 10);
+    assert_eq!(undo.bytes(), undo.iter().map(|e| e.bytes).sum::<usize>());
+}
+
 #[test]
 #[cfg(target_pointer_width = "64")]
 fn the_default_budget_is_a_quarter_of_installed_memory() {

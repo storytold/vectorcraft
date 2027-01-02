@@ -243,10 +243,12 @@ pub(crate) fn squash(s: &mut Session, from: usize, label: &str) {
     if let Some(st) = s.active_mut() {
         let h = &mut st.history.undo;
         if h.len() > from {
-            let edits: Vec<_> = h.drain(from + 1..).flat_map(|e| e.swatch_edits).collect();
-            h[from].swatch_edits.extend(edits);
-            h[from].recost_paints();
-            h[from].label = label.to_string();
+            let merged = h.split_off(from + 1);
+            if let Some(e) = h.last_mut() {
+                e.swatch_edits.extend(merged.into_iter().flat_map(|e| e.swatch_edits));
+                e.recost_paints();
+                e.label = label.to_string();
+            }
             st.history.recost_last(&st.doc);
         }
     }
