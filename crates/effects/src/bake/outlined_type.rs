@@ -15,7 +15,7 @@ use super::{
     Document, Node, NodeId, NodeKind, geometry_effects, glyph_outlines, has_geometry, has_instance_row_raster, has_item_geometry, has_own_paint,
     has_pathfinder, only_moves_type, transform_moves, type_offsets, without_type_adjustments,
 };
-use crate::group::cuts_members;
+use crate::group::{cuts_members, is_pathfinder, reaches_instances, replaces_members};
 
 /// How many type objects in the layers of `doc`, and in the symbols that these show, [`super::bake_document`]
 /// makes paths of because a geometry or Pathfinder effect, or perspective, reshapes their characters: one of
@@ -47,6 +47,16 @@ enum Around {
     Moves(Vec<Value>),
     /// Their effects reshape its outlines.
     Reshapes,
+}
+
+/// What becomes of the symbol instances in a group or layer with a Vector Bevel on it or around it.
+enum Instances {
+    /// They stay instances.
+    Kept,
+    /// Effects before the bevel make paths of them, which the bevel turns into facets.
+    Faceted,
+    /// A Pathfinder effect after the bevel combines their outlines with the facets.
+    Combined,
 }
 
 struct Search<'a> {
@@ -142,10 +152,14 @@ impl<'a> Search<'a> {
     fn members(&mut self, n: &Node, around: &Around) {
         let beveled = self.beveled || crate::has_vector_bevel(n);
         let inside = match around {
+            _ if beveled => match self.bevels_instances(n) {
+                Instances::Faceted => return,
+                Instances::Combined => Around::Reshapes,
+                Instances::Kept if matches!(around, Around::Reshapes) => Around::Reshapes,
+                Instances::Kept => Around::Plain,
+            },
             Around::Reshapes => Around::Reshapes,
             _ if cuts_members(n) => Around::Reshapes,
-            _ if beveled && !self.reshapes_before_bevel(n) => Around::Plain,
-            _ if beveled => Around::Reshapes,
             _ if !geometry_effects(n).is_empty() => match (around, transform_moves(&geometry_effects(n))) {
                 (Around::Plain, Some(moves)) if !has_own_paint(n) && !has_pathfinder(n) && self.copies_keep_type(n) => Around::Moves(moves),
                 _ => Around::Reshapes,
@@ -163,16 +177,25 @@ impl<'a> Search<'a> {
         self.beveled = outer;
     }
 
-    /// Do the effects that group or layer `n` has before the Vector Bevel on it, or around it, make paths of the
-    /// instances in it? Those that reach instances ([`crate::group::reaches_instances`]) do so with a Pathfinder
-    /// effect or a fill or stroke of the group, which make art of its members. Without one, they leave instances as
-    /// they are.
-    fn reshapes_before_bevel(&self, n: &Node) -> bool {
-        let effects = &n.appearance.effects;
+    /// What a Vector Bevel on group or layer `n`, or around it, and the other effects of `n` make of the symbol
+    /// instances in `n`. Before the bevel, a Pathfinder effect that replaces the members makes paths of them, and so
+    /// do effects that reach instances ([`reaches_instances`]) when a Pathfinder effect or a fill or stroke of `n`
+    /// makes art of the members too. Without one, those effects leave instances as they are.
+    fn bevels_instances(&self, n: &Node) -> Instances {
+        let effects = &n.appearance.effects[..];
         // The bevel of a group around `n` comes after all effects of `n`.
         let own = effects.iter().rposition(|e| e.visible && e.id == crate::VECTOR_BEVEL).filter(|_| !self.beveled);
-        let before = own.and_then(|at| effects.get(..at)).unwrap_or(effects);
-        crate::group::reaches_instances(before) && (has_own_paint(n) || has_pathfinder(n))
+        let (before, after) = effects.split_at(own.unwrap_or(effects.len()));
+        // A clip group has none that runs.
+        let combines = has_pathfinder(n);
+        let made_art = has_own_paint(n) || (combines && before.iter().any(|e| e.visible && is_pathfinder(&e.id)));
+        if (combines && before.iter().any(replaces_members)) || (made_art && reaches_instances(before)) {
+            Instances::Faceted
+        } else if combines && after.iter().any(replaces_members) {
+            Instances::Combined
+        } else {
+            Instances::Kept
+        }
     }
 
     /// Can the type in group or layer `n` stay type in copies of `n` that carry the raster effects and Crop Marks

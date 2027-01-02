@@ -240,13 +240,14 @@ fn type_in_a_symbol_counts_as_its_instances_place_and_paint_it() {
 
 /// Vector Bevel makes no facets of a symbol instance, so the type in the symbol counts when an effect reshapes it, and
 /// stays type otherwise, with the bevel on the instance or on a group around it. Type in the group becomes facets and
-/// does not count.
+/// does not count, and neither does that of an instance that the effects before the bevel make paths of.
 #[test]
 fn a_vector_bevel_leaves_the_type_that_instances_show() {
     let effect = |id: &str, params: serde_json::Value| Effect { id: id.into(), params, visible: true };
     let bevel = || effect(VECTOR_BEVEL, json!({}));
     let bent = || effect("warp.arc", json!({"bend": 30}));
     let add = || effect("pathfinder.add", json!({}));
+    let trap = || effect("pathfinder.trap", json!({}));
     let with = |mut n: Node, effects: Vec<Effect>| {
         n.appearance.effects = effects;
         n
@@ -270,9 +271,11 @@ fn a_vector_bevel_leaves_the_type_that_instances_show() {
         ("plain type in an instance in a beveled group", group(70, vec![bevel()], instance(vec![])), vec![], 0, 1),
         ("bent type under a group in a beveled group", group(70, vec![bevel()], group(71, vec![], instance(vec![]))), vec![bent()], 1, 0),
         ("an instance in a group with a warp before its bevel", group(70, vec![bent(), bevel()], instance(vec![])), vec![], 0, 1),
-        ("an instance in a filled group with a warp before its bevel", filled(group(70, vec![bent(), bevel()], instance(vec![]))), vec![], 1, 0),
+        ("an instance in a filled group with a warp before its bevel", filled(group(70, vec![bent(), bevel()], instance(vec![]))), vec![], 0, 0),
         ("an instance in a filled group moved before its bevel", filled(group(70, vec![moved(), bevel()], instance(vec![]))), vec![], 0, 1),
-        ("an instance in a combined and beveled group", group(70, vec![add(), bevel()], instance(vec![])), vec![], 1, 0),
+        ("an instance in a combined and beveled group", group(70, vec![add(), bevel()], instance(vec![])), vec![], 0, 0),
+        ("an instance in a beveled and combined group", group(70, vec![bevel(), add()], instance(vec![])), vec![], 1, 0),
+        ("a warp before the bevel and Trap after it", group(70, vec![bent(), bevel(), trap()], instance(vec![])), vec![], 0, 1),
         ("bent type in a beveled group", group(70, vec![bevel()], type_of(51, vec![bent()])), vec![], 0, 0),
         ("bent and beveled type", type_of(51, vec![bent(), bevel()]), vec![], 0, 0),
     ] {

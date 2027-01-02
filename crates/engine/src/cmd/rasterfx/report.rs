@@ -176,8 +176,9 @@ pub(in crate::cmd) struct MembersLeft {
     pub stripped: BTreeSet<NodeId>,
 }
 
-/// The ids of placed files: those among the objects of layers, and those in each definition, by [`Definition::source`].
-type PlacedFiles = (HashSet<NodeId>, HashMap<(bool, String), HashSet<NodeId>>);
+/// The ids of placed files: those among the objects of layers, those in each definition, by [`Definition::source`],
+/// and those in all definitions together.
+type PlacedFiles = (HashSet<NodeId>, HashMap<(bool, String), HashSet<NodeId>>, HashSet<NodeId>);
 
 type MaskContext = (MaskId, bool, bool, super::effects::ArtAllowance, super::effects::RasterStagingWork);
 
@@ -399,11 +400,12 @@ impl FlattenReport {
     pub fn new(which: Which, doc: &Document) -> Self {
         let symbols = doc.symbols.iter().map(|symbol| (false, symbol.name.clone()));
         let patterns = doc.patterns.iter().map(|pattern| (true, pattern.name.clone()));
-        let mut placed_files = (placed_files_in(&doc.layers), HashMap::new());
+        let mut placed_files: PlacedFiles = (placed_files_in(&doc.layers), HashMap::new(), HashSet::new());
         let tiles = doc.patterns.iter().map(|pattern| ((true, &pattern.name), &pattern.art[..]));
         for ((pattern, name), art) in doc.symbols.iter().map(|symbol| ((false, &symbol.name), std::slice::from_ref(&symbol.art))).chain(tiles) {
             let ids = placed_files_in(art);
             if !ids.is_empty() {
+                placed_files.2.extend(&ids);
                 placed_files.1.insert((pattern, name.clone()), ids);
             }
         }
@@ -557,11 +559,11 @@ impl FlattenReport {
     /// Whether `n`, an object of the document in the art being looked at, is the group that holds the art of a
     /// placed file where baking put it. The art of a symbol instance can be that of any symbol.
     fn wraps_file_art(&self, n: &Node) -> bool {
-        let (in_layers, in_definitions) = &self.placed_files;
+        let (in_layers, by_definition, in_definitions) = &self.placed_files;
         match &self.definition {
             _ if matches!(n.kind, NodeKind::PlacedDocument(_)) => false,
-            _ if self.instance.is_some() => in_definitions.values().any(|ids| ids.contains(&n.id)),
-            Some(definition) => in_definitions.get(&definition.source).is_some_and(|ids| ids.contains(&n.id)),
+            _ if self.instance.is_some() => in_definitions.contains(&n.id),
+            Some(definition) => by_definition.get(&definition.source).is_some_and(|ids| ids.contains(&n.id)),
             None => in_layers.contains(&n.id),
         }
     }
