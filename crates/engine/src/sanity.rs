@@ -1,4 +1,6 @@
-use vectorcraft_doc::canvas::coord_limit;
+pub(crate) use vectorcraft_engine_art::limits::rect_in_range;
+use vectorcraft_engine_art::limits::rect_within;
+pub use vectorcraft_flatten::art::TOO_DEEP;
 
 use super::{Document, NodeId, NodeKind, Selection, cmd};
 
@@ -8,11 +10,16 @@ pub(crate) fn is_guide_path(d: &Document, id: NodeId) -> bool {
 }
 
 /// Deselect the ruler guides and the paths made into guides: while View → Guides → Lock Guides is
-/// on, they can't be selected (#1534), whatever selects them. → whether any was selected.
+/// on, they can't be selected (#1534), whatever selects them. A targeted layer stays targeted, as it
+/// does with locked objects in it. → whether any was selected.
 pub(crate) fn deselect_guides(d: &Document, sel: &mut Selection) -> bool {
     let paths: Vec<NodeId> = sel.objects.iter().copied().filter(|id| is_guide_path(d, *id)).collect();
     let any = !paths.is_empty() || !sel.guides.is_empty();
+    let layer = sel.target.filter(|t| d.node(*t).is_some_and(vectorcraft_doc::Node::is_layer));
     sel.remove_all(paths);
+    if layer.is_some() {
+        sel.target = layer;
+    }
     sel.guides.clear();
     sel.key_guide = None;
     // A key object kept only for the guides to line up on goes with them.
@@ -35,9 +42,6 @@ pub(crate) fn deselect_hidden(menu: &cmd::menucmds::MenuState, d: &Document, sel
     guides || slices
 }
 
-/// The error of an edit that would nest objects deeper than [`vectorcraft_doc::MAX_DEPTH`].
-pub const TOO_DEEP: &str = "objects can't be nested more than 32 deep";
-
 /// Cheap sanity check after an edit: artboards and the objects just touched (the selection) must
 /// have finite geometry within the document's limit ([`Document::coord_limit`]), so saved files
 /// always reload and renderers never see NaN/∞.
@@ -49,16 +53,6 @@ pub(crate) fn doc_sane(d: &Document, sel: &Selection) -> bool {
         && d.artboards.iter().all(|a| rect_within(a.rect, limit))
         && d.ruler_guides().iter().all(|g| g.pos.is_finite() && g.pos.abs() <= limit && g.angle.is_finite())
         && objects_in_range(d, &sel.objects)
-}
-
-/// Is every edge of `r` finite and within [`coord_limit`] of the origin?
-pub(crate) fn rect_in_range(r: craft_geom::Rect) -> bool {
-    rect_within(r, coord_limit())
-}
-
-/// Is every edge of `r` finite and within `limit` of the origin?
-fn rect_within(r: craft_geom::Rect, limit: f64) -> bool {
-    [r.x0, r.y0, r.x1, r.y1].iter().all(|v| v.is_finite() && v.abs() <= limit)
 }
 
 /// Do the objects `ids` have finite geometry within [`Document::coord_limit`] (the ones not there
@@ -75,13 +69,16 @@ pub(crate) fn objects_in_range(d: &Document, ids: &[NodeId]) -> bool {
     // Coordinates at most this far from 0 keep a curve's measured bounds within `limit` whatever
     // the rounding of its extrema.
     let points_limit = limit * (1.0 - 1e-9);
-    let node_ok = |n: &vectorcraft_doc::Node| points_in_range(n, points_limit) || n.geometric_bounds().is_none_or(|b| rect_within(b, limit));
+    // Bounds are folded with min and max, which skip NaN, so the points are checked by themselves.
+    let node_ok = |n: &vectorcraft_doc::Node| {
+        points_in_range(n, points_limit) || (points_finite(n) && n.geometric_bounds().is_none_or(|b| rect_within(b, limit)))
+    };
     // A cached document or a few ids: look each one up. Otherwise one walk of the tree, with no
     // path vectors allocated.
     if d.has_lookup_cache() || ids.len() <= 16 {
         return ids.iter().all(|id| d.node(*id).is_none_or(node_ok));
     }
-    let want: std::collections::HashSet<NodeId> = ids.iter().copied().collect();
+    let want: vectorcraft_doc::IdSet = ids.iter().copied().collect();
     let mut ok = true;
     d.walk(|n| {
         if ok && want.contains(&n.id) && !node_ok(n) {
@@ -100,4 +97,15 @@ fn points_in_range(n: &vectorcraft_doc::Node, limit: f64) -> bool {
         NodeKind::Compound { .. } => n.editing_children().iter().all(|c| points_in_range(c, limit)),
         _ => false,
     }
+}
+
+/// Whether every anchor and handle of the paths in `n` is finite. `true` for an object without paths.
+fn points_finite(n: &vectorcraft_doc::Node) -> bool {
+    let mut finite = true;
+    n.walk(&mut |c| {
+        if let NodeKind::Path { path, .. } = &c.kind {
+            finite &= path.subpaths.iter().flat_map(|s| &s.anchors).all(|a| a.p.is_finite() && a.h_in.is_finite() && a.h_out.is_finite());
+        }
+    });
+    finite
 }

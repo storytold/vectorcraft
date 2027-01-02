@@ -198,6 +198,15 @@ pub(crate) enum Op {
     ForEachValue(u32),
     /// `value` → nothing: sets the default XML namespace of the running code.
     SetDefaultNamespace,
+    /// Adds `names[i]` to what the script's engine exports.
+    EngineExport(u32),
+    /// Pushes what the engine `names[engine]` exports as `names[name]`.
+    EngineImport {
+        engine: u32,
+        name: u32,
+    },
+    /// Declares a global variable for each name the engine `names[i]` exports, with its value.
+    EngineImportAll(u32),
     /// Enters a block's environment: the `let` and `const` names of `scopes[i]`, not yet
     /// initialized, and its function declarations.
     PushBlock(u32),
@@ -206,6 +215,9 @@ pub(crate) enum Op {
     /// `value` → nothing: initializes the nearest binding of `names[i]`, a `let`, a `const` or
     /// a parameter of a function with default or rest parameters.
     InitVar(u32),
+    /// `value` → nothing: assigns the variable `names[i]` and, where it is a property of an object,
+    /// makes that property a constant ([`crate::Options::var_constants`]).
+    InitConstant(u32),
     /// Pushes the value of the parameter `names[i]` of the running function, initialized or not.
     LoadParam(u32),
     /// Ends the parameters of a function with default or rest parameters: enters the environment
@@ -587,8 +599,10 @@ fn effect(op: Op, finally_tables: &[Vec<u32>]) -> Result<Effect, String> {
         Op::XmlScopeRef => e(1, 2),
         Op::ForEachValue(n) => e(n + 2, n + 3),
         Op::SetDefaultNamespace => e(1, 0),
+        Op::EngineExport(_) | Op::EngineImportAll(_) => e(0, 0),
+        Op::EngineImport { .. } => e(0, 1),
         Op::PushBlock(_) | Op::CopyEnv | Op::BodyEnv | Op::StrictClass(_) => e(0, 0),
-        Op::InitVar(_) | Op::AnnexB(_) => e(1, 0),
+        Op::InitVar(_) | Op::InitConstant(_) | Op::AnnexB(_) => e(1, 0),
         Op::LoadParam(_) | Op::TemplateObject(_) => e(0, 1),
         Op::ArraySpread | Op::NewSpread => e(2, 1),
         Op::CallSpread(_) => e(3, 1),
@@ -648,8 +662,15 @@ fn check_indices(op: Op, code: &Code) -> Result<(), String> {
         | Op::SetFunctionName(i)
         | Op::PushCatch(i)
         | Op::InitVar(i)
+        | Op::InitConstant(i)
         | Op::LoadParam(i)
+        | Op::EngineExport(i)
+        | Op::EngineImportAll(i)
         | Op::AnnexB(i) => check(i, code.names.len(), "name"),
+        Op::EngineImport { engine, name } => {
+            check(engine, code.names.len(), "name")?;
+            check(name, code.names.len(), "name")
+        }
         Op::Closure(i) | Op::ClassStart { ctor: i, .. } | Op::ClassMethod { func: i, .. } | Op::InitMethodKey { func: i, .. } => {
             check(i, code.functions.len(), "function")
         }

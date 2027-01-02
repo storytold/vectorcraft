@@ -5,12 +5,13 @@
 //! ([`Document::migrate_twist_angles`], [`written_clockwise`]), and a save for an earlier app
 //! negates them back ([`Document::store_legacy_twist_angles`]). Graphic style library files
 //! (`.vcstyles`) of version 1 have their Twist angles negated when they are read
-//! ([`crate::style_libs::read`]); [`crate::style_libs::write`] writes version 2.
+//! ([`crate::style_libs::read`]); [`crate::style_libs::write`] writes a later version.
 
 use std::sync::Arc;
 
 use serde_json::{Map, Value, json};
 
+use crate::random_transform::num;
 use crate::style_libs::StyleLibrary;
 use crate::{Appearance, Document, Effect, Node};
 
@@ -27,10 +28,16 @@ const CLOCKWISE_RELEASE: (u64, u64) = (0, 21);
 /// clockwise for a positive angle? It did from 0.21.0. Any other value, or none, is an earlier
 /// app (DrawCraft included).
 pub fn written_clockwise(generator: Option<&str>) -> bool {
+    written_since(generator, CLOCKWISE_RELEASE)
+}
+
+/// Is the app named by a native file's `generator` VectorCraft `release` (major, minor) or later?
+/// Its release candidates count as the release. Any other value, or none, is an earlier app.
+pub(crate) fn written_since(generator: Option<&str>, release: (u64, u64)) -> bool {
     let Some(version) = generator.and_then(|g| g.strip_prefix("VectorCraft ")) else { return false };
     let mut parts = version.split('.').map(|p| p.parse::<u64>().ok());
     match (parts.next().flatten(), parts.next().flatten()) {
-        (Some(major), Some(minor)) => (major, minor) >= CLOCKWISE_RELEASE,
+        (Some(major), Some(minor)) => (major, minor) >= release,
         _ => false,
     }
 }
@@ -43,20 +50,9 @@ const DEFAULT_ANGLE: f64 = 10.0;
 /// `DOC_KEY`), whose art can carry effects.
 const BRUSHES_KEY: &str = "brushes";
 
-/// The angle a Twist effect with `params` draws with, read as `vectorcraft-effects` reads it: a
-/// number, the number a string starts with, or a boolean as 1 or 0; anything else (or a value
-/// that is not finite) is [`DEFAULT_ANGLE`].
+/// The angle a Twist effect with `params` draws with ([`num`]), [`DEFAULT_ANGLE`] without one.
 fn angle(params: &Value) -> f64 {
-    let v = match params.get("angle") {
-        Some(Value::Number(n)) => n.as_f64(),
-        Some(Value::String(s)) => {
-            let t: String = s.trim().chars().take_while(|c| c.is_ascii_digit() || matches!(c, '.' | '-' | '+' | 'e' | 'E')).collect();
-            t.parse().ok()
-        }
-        Some(Value::Bool(b)) => Some(if *b { 1.0 } else { 0.0 }),
-        _ => None,
-    };
-    v.filter(|v| v.is_finite()).unwrap_or(DEFAULT_ANGLE)
+    num(params, "angle", DEFAULT_ANGLE)
 }
 
 /// Write the negated angle a Twist effect with `params` draws with into `params`, as a number.

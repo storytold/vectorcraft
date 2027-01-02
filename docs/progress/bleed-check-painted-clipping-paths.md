@@ -1,0 +1,1 @@
+The PDF bleed check measures the clipping paths in a repeat, blend or envelope of symbol art when a fill or stroke of a group or layer around it paints along them, also when only the symbol instance has that fill or stroke.

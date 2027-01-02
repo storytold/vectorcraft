@@ -1,15 +1,14 @@
 use std::cell::{Cell, OnceCell};
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::hash::{BuildHasher, Hasher, RandomState};
-use std::sync::{Arc, LazyLock};
+use std::sync::Arc;
 
 use craft_geom::{PathData, Point};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use vectorcraft_doc::{Document, Node, NodeId, NodeKind};
 use vectorcraft_svg::source::{
-    DECIMALS, MAX_BYTES, Projection, SourceChanges, SourceEdit, SourcePatch, changes_with_ids, check_opacity_projection, project, replay_changes,
-    retain_ids, source_path_data,
+    DECIMALS, MAX_BYTES, Projection, SourceChanges, SourceEdit, SourcePatch, changes_with_ids, check_opacity_projection, project_within,
+    replay_changes, retain_ids, source_path_data,
 };
 
 use super::{CommandSpec, Result, Session, bad, cmd, has_doc};
@@ -17,14 +16,22 @@ use crate::session::EditValidation;
 
 const QUERY: &str = "document.svgSource";
 const EDIT: &str = "document.editSvgSource";
+const NO_SCOPE: &str = "the system gave no random numbers when VectorCraft started, so an edit can't be matched to its drawing";
+const OTHER_DRAWING: &str = "This SVG Source action belongs to its original open drawing";
 
-// Document IDs start again in a new process. Drafts and recordings belong to the original open drawing.
-static ACTION_SCOPE: LazyLock<String> = LazyLock::new(|| format!("{:016x}", RandomState::new().build_hasher().finish()));
+/// Drafts and recordings belong to the original open drawing. The scope is absent when the system gives no random numbers.
+fn action_scope() -> Option<String> {
+    super::clipboard::process_tag().map(|tag| format!("{tag:016x}"))
+}
+
+fn require_scope<T>(cmd: &str, scope: Option<T>) -> Result<T> {
+    scope.ok_or_else(|| crate::EngineError::Disabled(cmd.into(), NO_SCOPE.into()))
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RecordedEdit {
-    scope: String,
+    scope: Option<String>,
     uid: u64,
     reverts: u64,
     targets: BTreeMap<NodeId, u64>,
@@ -43,13 +50,13 @@ type PeerOpacities = BTreeMap<NodeId, Option<f32>>;
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
-        cmd!(query "document.svgSource", "SVG Source", [], None, "{} returns editable SVG for the current document → {uid, revision, identity, source}", has_doc, query),
+        cmd!(query "document.svgSource", "SVG Source", [], None, "{} returns editable SVG for the current document → {uid, revision, identity, source}. The command returns an error when the system gives no random numbers.", has_doc, query),
         cmd!(
             "document.editSvgSource",
             "Edit SVG Source",
             [],
             None,
-            "{uid, revision, identity, source, baseSource?} or {recorded} edits existing objects' SVG IDs, classes, opacity and ordinary path data as one undo step. Opacity can be edited from 0 to 1 or 0% to 100% on an object that shows its native opacity; removing the attribute restores full opacity. Only drafts require identity. Get the revision, identity and source from document.svgSource. With an older revision, identity must still match and baseSource must exactly match the current unedited SVG. The vectorcraft-id- prefix is reserved. ID edits that would break a link within the drawing are rejected. Layer Names exports preserve explicit IDs that look like Unique export IDs when reopened. A draft can assign up to 128 classes per object, each up to 256 bytes. SVG import keeps up to 128 distinct classes per element. Synthetic text outlines have no editable path marker. A d value that changes only whitespace, separators or number spelling leaves the native path unchanged. Invalid XML or unsupported changes leave the art unchanged. Global Edit refuses changes that would overwrite an explicit path edit at SVG Source's seven-decimal precision or an explicit opacity edit. It checks drafts before pixel alignment and checks drafts and Actions after geometry updates, including pixel alignment, Objects on Path placement, and connector routing. Actions record SVG Source edits only when the document changes. Actions reapply submitted path geometry even when pixel alignment restored the edited path but a matching object changed. Replay returns an error and leaves the art unchanged if an edited path or a path changed by Global Edit in the recording differs from the recorded result at SVG Source precision, if Global Edit was on in the recording and changes or removes a path that it left unchanged there, such as a connector route, or if the recorded opacity edits and their Global Edit results differ. The recorded form plays the edits kept by Actions on their original open drawing → {changed}",
+            "{uid, revision, identity, source, baseSource?} or {recorded} edits existing objects' SVG IDs, classes, opacity and ordinary path data as one undo step. Opacity can be edited from 0 to 1 or 0% to 100% on an object that shows its native opacity; removing the attribute restores full opacity. The opacity is on the object's own element, marked data-vc-source-node with its node ID, or, when shadows, glows, blurs, feathers or an SVG filter applied to the object itself are written as filters, on the filter group marked data-vc-source-opacity with its node ID. Effects applied to a single fill or stroke do not move it.Only drafts require identity. Get the revision, identity and source from document.svgSource. With an older revision, identity must still match and baseSource must exactly match the current unedited SVG; it must be text whenever it is given (null is none). The vectorcraft-id- prefix is reserved. ID edits that would break a link within the drawing are rejected. Layer Names exports preserve explicit IDs that look like Unique export IDs when reopened. A draft can assign up to 128 classes per object, each up to 256 bytes. SVG import keeps up to 128 distinct classes per element. Synthetic text outlines have no editable path marker. A d value that changes only whitespace, separators or number spelling leaves the native path unchanged. Invalid XML or unsupported changes leave the art unchanged. Global Edit refuses changes that would overwrite an explicit path edit at SVG Source's seven-decimal precision or an explicit opacity edit. It checks drafts before pixel alignment and checks drafts and Actions after geometry updates, including pixel alignment, Objects on Path placement, and connector routing. Actions record SVG Source edits only when the document changes. Actions reapply submitted path geometry even when pixel alignment restored the edited path but a matching object changed. Replay returns an error and leaves the art unchanged if an edited path or a path changed by Global Edit in the recording differs from the recorded result at SVG Source precision, if Global Edit was on in the recording and changes or removes a path that it left unchanged there, such as a connector route, or if the recorded opacity edits and their Global Edit results differ. The recorded form plays the edits kept by Actions on their original open drawing → {changed}. The command returns an error when the system gives no random numbers.",
             has_doc,
             edit
         ),
@@ -64,23 +71,29 @@ fn encode(st: &crate::DocState, cmd: &str) -> Result<Projection> {
 }
 
 fn checked_projection(doc: &Document, cmd: &str) -> Result<Projection> {
-    let projection = project(doc);
-    if projection.source.len() > MAX_BYTES {
-        return Err(bad(cmd, "SVG Source is limited to 1 MiB"));
-    }
-    Ok(projection)
+    project_within(doc, MAX_BYTES).map_err(|_| bad(cmd, "SVG Source is limited to 1 MiB"))
 }
 
 fn query(s: &mut Session, _: &Value) -> Result<Value> {
     let st = s.doc()?;
+    let identity = require_scope(QUERY, st.svg_source_draft_identity())?;
     let source = encode(st, QUERY)?.source;
-    Ok(json!({"uid":st.uid,"revision":st.revision,"identity":st.svg_source_draft_identity(),"source":source}))
+    Ok(json!({"uid":st.uid,"revision":st.revision,"identity":identity,"source":source}))
 }
 
 impl crate::DocState {
-    /// Identity of an SVG Source draft's node IDs across document replacements and rollbacks.
-    pub fn svg_source_draft_identity(&self) -> String {
-        format!("{}:{}:{}:{}:{}", ACTION_SCOPE.as_str(), self.uid, self.reverts, self.history_restores, self.rollbacks)
+    /// Checks whether the draft or patch identifies this document.
+    /// Returns an error when the system gives no random numbers.
+    pub(super) fn has_draft_identity(&self, cmd: &str, identity: Option<&str>) -> Result<bool> {
+        let current = require_scope(cmd, self.svg_source_draft_identity())?;
+        Ok(identity == Some(current.as_str()))
+    }
+
+    /// Identifies an SVG Source draft's node IDs across document replacements and rollbacks.
+    /// Returns `None` when the system gives no random numbers.
+    pub fn svg_source_draft_identity(&self) -> Option<String> {
+        let scope = action_scope()?;
+        Some(format!("{scope}:{}:{}:{}:{}", self.uid, self.reverts, self.history_restores, self.rollbacks))
     }
 }
 
@@ -97,12 +110,13 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
     let stale = || bad(EDIT, "The document changed. Refresh SVG Source before editing.");
     let revision = p.get("revision").and_then(Value::as_u64).filter(|r| *r <= st.revision).ok_or_else(stale)?;
     let rebasing = revision != st.revision;
-    if p.get("uid").and_then(Value::as_u64) != Some(st.uid)
-        || p.get("identity").and_then(Value::as_str) != Some(st.svg_source_draft_identity().as_str())
-    {
+    if p.get("uid").and_then(Value::as_u64) != Some(st.uid) || !st.has_draft_identity(EDIT, p.get("identity").and_then(Value::as_str))? {
         return Err(stale());
     }
     let source = p.get("source").and_then(Value::as_str).ok_or_else(|| bad(EDIT, "SVG Source must be text"))?;
+    if p.get("baseSource").is_some_and(|base| !base.is_string() && !base.is_null()) {
+        return Err(bad(EDIT, "`baseSource` must be text"));
+    }
     let old = encode(st, EDIT)?;
     if rebasing && p.get("baseSource").and_then(Value::as_str) != Some(old.source.as_str()) {
         return Err(stale());
@@ -132,7 +146,7 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
         })
         .collect();
     let recorded = json!({
-        "scope": ACTION_SCOPE.as_str(), "uid": st.uid, "reverts": st.reverts,
+        "scope": action_scope(), "uid": st.uid, "reverts": st.reverts,
         "targets": targets, "patches": patches, "peer_paths": peer_paths, "peer_opacities": peer_opacities, "global_edit": global_edit
     });
     s.note_journal("recorded", recorded);
@@ -142,8 +156,9 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
 fn edit_recorded(s: &mut Session, value: &Value) -> Result<Value> {
     let recorded = RecordedEdit::deserialize(value).map_err(|e| bad(EDIT, e.to_string()))?;
     let st = s.doc()?;
-    if recorded.scope != ACTION_SCOPE.as_str() || recorded.uid != st.uid || recorded.reverts != st.reverts {
-        return Err(bad(EDIT, "This SVG Source action belongs to its original open drawing"));
+    let scope = require_scope(EDIT, action_scope())?;
+    if recorded.scope.as_deref() != Some(scope.as_str()) || recorded.uid != st.uid || recorded.reverts != st.reverts {
+        return Err(bad(EDIT, OTHER_DRAWING));
     }
     if recorded.patches.iter().map(|patch| patch.node).chain(recorded.peer_paths.keys().copied()).chain(recorded.peer_opacities.keys().copied()).any(
         |node| {
@@ -353,7 +368,7 @@ fn apply_changes(
             EditValidation::GlobalEditOutline { peer, replacement } if recorded_peers.is_none() => {
                 check_global_edit_outline(peer, replacement, &explicit_paths)
             }
-            EditValidation::GlobalEditOutline { .. } => Ok(()),
+            EditValidation::GlobalEditOutline { .. } | EditValidation::OutOfRange { .. } => Ok(()),
             EditValidation::BeforeCommit { before, doc, refresh_explicit, commit } => {
                 let expected = match explicit_edit.get() {
                     Some((explicit_doc, selection)) => Some(refresh_explicit(explicit_doc.clone(), selection.clone())?),
@@ -579,6 +594,50 @@ mod tests {
         assert_eq!(session.doc().unwrap().doc.node(id).unwrap(), &before);
     }
 
+    /// An object with a raster effect shows its opacity on the group of its filter, at full opacity
+    /// too, and takes the edit there.
+    #[test]
+    fn svg_source_edits_the_opacity_of_an_object_with_effects() {
+        let mut session = editing_session();
+        let id = add_named_path(&mut session, "Shape", None);
+        session.execute("effect.apply", &json!({"ids":[id.0],"effect":"blur.gaussian","item":null,"params":{"radius":3}})).unwrap();
+        let before = session.doc().unwrap().doc.node(id).unwrap().clone();
+        let base = session.execute(QUERY, &json!({})).unwrap();
+        let source = base["source"].as_str().unwrap();
+        let marker = format!(r#"data-vc-source-opacity="{}""#, id.0);
+        assert_eq!(source.matches(&marker).count(), 1, "{source}");
+        assert!(!marked_element(source, id).contains("opacity="), "{source}");
+        // The object's own element is inside the filter, where its opacity would not fade the blur.
+        let node = format!(r#"data-vc-source-node="{}""#, id.0);
+        let inside = source.replace(&node, &format!(r#"{node} opacity="0.375125""#));
+        let request = json!({"uid":base["uid"],"revision":base["revision"],"identity":base["identity"],"source":inside});
+        assert!(session.execute(EDIT, &request).is_err());
+        assert_eq!(session.execute(QUERY, &json!({})).unwrap(), base);
+
+        let start = session.journal.len();
+        let draft = source.replace(&marker, &format!(r#"{marker} opacity="0.375125""#));
+        assert_eq!(apply_source(&mut session, &base, draft)["changed"], 1);
+        let mut expected = before.clone();
+        expected.opacity = 0.375125;
+        assert_eq!(session.doc().unwrap().doc.node(id).unwrap(), &expected);
+        let current = session.execute(QUERY, &json!({})).unwrap();
+        let shown = current["source"].as_str().unwrap();
+        assert_eq!(shown.matches(r#" opacity="0.375""#).count(), 1, "{shown}");
+        assert!(shown.lines().any(|line| line.contains(&marker) && line.contains(r#" opacity="0.375""#)), "{shown}");
+
+        let action = session.journal_for_action(start);
+        let [(command, params)] = action.as_slice() else { panic!("expected one recorded edit") };
+        session.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(session.doc().unwrap().doc.node(id).unwrap(), &before);
+        assert_eq!(session.execute(command, params).unwrap()["changed"], 1);
+        assert_eq!(session.doc().unwrap().doc.node(id).unwrap(), &expected);
+        // Without the attribute the object is fully opaque again.
+        let current = session.execute(QUERY, &json!({})).unwrap();
+        let restored = current["source"].as_str().unwrap().replace(r#" opacity="0.375""#, "");
+        assert_eq!(apply_source(&mut session, &current, restored)["changed"], 1);
+        assert_eq!(session.doc().unwrap().doc.node(id).unwrap(), &before);
+    }
+
     #[test]
     fn svg_source_group_opacity_is_atomic_and_keeps_child_opacity() {
         let mut session = editing_session();
@@ -708,6 +767,13 @@ mod tests {
             assert_eq!(session.execute(QUERY, &json!({})).unwrap(), original);
         }
         request["identity"] = original["identity"].clone();
+        // `baseSource` is not needed at the current revision, but it must be text when it is given.
+        for base in [json!(1), json!(["M10 10"])] {
+            request["baseSource"] = base;
+            assert!(session.execute(EDIT, &request).unwrap_err().to_string().contains("`baseSource` must be text"));
+            assert_eq!(session.execute(QUERY, &json!({})).unwrap(), original);
+        }
+        request["baseSource"] = Value::Null;
         assert_eq!(session.execute(EDIT, &request).unwrap()["changed"], 1);
     }
 
@@ -988,7 +1054,8 @@ mod tests {
         use vectorcraft_color::{BlendMode, Color, Paint};
         use vectorcraft_doc::{AppearanceItem, FillLayer, StrokeLayer};
 
-        for stroke_only in [false, true] {
+        // A translucent object too keeps the blend mode on its fill here, and not on the group.
+        for (stroke_only, opacity) in [(false, 1.0), (true, 1.0), (false, 0.5)] {
             let mut session = editing_session();
             let id = add_named_path(&mut session, "Grouped", None);
             session
@@ -1003,14 +1070,17 @@ mod tests {
                         fill.blend = BlendMode::Multiply;
                         AppearanceItem::Fill(fill)
                     };
-                    doc.node_mut(id).unwrap().appearance.items = vec![item];
+                    let node = doc.node_mut(id).unwrap();
+                    node.appearance.items = vec![item];
+                    node.opacity = opacity;
                     Ok(())
                 })
                 .unwrap();
             let original = session.execute(QUERY, &json!({})).unwrap();
             let source = original["source"].as_str().unwrap();
-            assert!(marked_element(source, id).starts_with("<g "));
-            assert_eq!(source.matches("data-vc-source-path=").count(), 1, "stroke only: {stroke_only}");
+            let element = marked_element(source, id);
+            assert!(element.starts_with("<g ") && !element.contains("mix-blend-mode"), "opacity {opacity}: {element}");
+            assert_eq!(source.matches("data-vc-source-path=").count(), 1, "stroke only: {stroke_only}, opacity {opacity}");
             let draft = source.replace("C20 10 30 50 50 10", "C20 10 30 70 50 10");
             assert_eq!(apply_source(&mut session, &original, draft)["changed"], 1);
             let current = session.execute(QUERY, &json!({})).unwrap();
@@ -1140,6 +1210,55 @@ mod tests {
         mixed["recorded"] = params["recorded"].clone();
         let error = session.execute(EDIT, &mixed).unwrap_err();
         assert!(error.to_string().contains("Use either the current SVG Source draft or a recorded edit"));
+    }
+
+    #[test]
+    fn a_recorded_edit_of_another_process_is_refused() {
+        let mut session = editing_session();
+        session.execute("path.create", &json!({"d":"M10 10 L50 10"})).unwrap();
+        let base = session.execute(QUERY, &json!({})).unwrap();
+        let start = session.journal.len();
+        apply_source(&mut session, &base, base["source"].as_str().unwrap().replace("L50 10", "L60 10"));
+        let action = session.journal_for_action(start);
+        let [(command, params)] = action.as_slice() else { panic!("expected one recorded edit") };
+        session.execute("edit.undo", &json!({})).unwrap();
+        for scope in [json!("0123456789abcdef"), Value::Null] {
+            let mut other = params.clone();
+            other["recorded"]["scope"] = scope;
+            let error = session.execute(command, &other).unwrap_err();
+            assert_eq!(error.to_string(), bad(EDIT, OTHER_DRAWING).to_string());
+        }
+        assert_eq!(session.execute(QUERY, &json!({})).unwrap()["source"], base["source"]);
+        assert_eq!(session.execute(command, params).unwrap()["changed"], 1);
+    }
+
+    #[test]
+    fn commands_that_need_an_identity_fail_without_random_numbers() {
+        let mut session = editing_session();
+        let path = session.execute("path.create", &json!({"d":"M10 10 L50 10"})).unwrap();
+        let base = session.execute(QUERY, &json!({})).unwrap();
+        let source = base["source"].as_str().unwrap().replace("L50 10", "L60 10");
+        let start = session.journal.len();
+        assert_eq!(apply_source(&mut session, &base, source.clone())["changed"], 1);
+        let action = session.journal_for_action(start);
+        let [(command, recorded)] = action.as_slice() else { panic!("Expected one recorded edit.") };
+        assert_eq!(command, EDIT);
+        session.execute("edit.undo", &json!({})).unwrap();
+
+        let base = session.execute(QUERY, &json!({})).unwrap();
+        let draft = json!({"uid": base["uid"], "revision": base["revision"], "identity": base["identity"], "source": source});
+        let patch = json!({"uid": base["uid"], "revision": base["revision"], "identity": base["identity"], "remove": [path["id"]]});
+        let revision = session.doc().unwrap().revision;
+
+        let _no_tag = super::super::clipboard::WithoutProcessTag::new();
+        for (id, params) in [(QUERY, json!({})), (EDIT, draft), (EDIT, recorded.clone()), ("document.patch", patch)] {
+            let error = session.execute(id, &params).unwrap_err();
+            assert!(matches!(&error, crate::EngineError::Disabled(cmd, why) if cmd == id && why == NO_SCOPE), "{error}");
+            assert_eq!(session.doc().unwrap().revision, revision);
+        }
+        let inspected = session.execute("document.inspect", &json!({})).unwrap();
+        assert_eq!(inspected.get("identity"), Some(&Value::Null));
+        assert_eq!(inspected["revision"], revision);
     }
 
     #[test]

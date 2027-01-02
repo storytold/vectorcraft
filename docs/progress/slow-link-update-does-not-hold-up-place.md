@@ -1,0 +1,1 @@
+In the desktop app, linked files that changed on disk are read on a thread of their own, so a file that takes long to read no longer holds up Place, Paste, Relink, Replace Image, Embed Image or Update Link. Cancel of a place leaves these updates running. A changed file that can't be read is tried again every two seconds, and only the first try shows in the status bar.

@@ -18,6 +18,7 @@ use craft_geom::Point;
 use egui::Ui;
 use serde_json::Value;
 use vectorcraft_color::{Color, Paint};
+use vectorcraft_doc::inks::shown_paint;
 use vectorcraft_doc::{Document, NodeId, NodeKind, Unit};
 use vectorcraft_engine::DocState;
 use vectorcraft_tools::Readout;
@@ -248,8 +249,8 @@ fn read_shared_type(st: &DocState) -> Option<SharedType> {
 /// What the panel shows for the document, the tool in use and the selection.
 pub(crate) fn lines(app: &mut VectorcraftApp, ctx: &egui::Context) -> InfoLines {
     let options = !app.ui.info_hide_options;
-    // W and H match Transform. With Show Options, D and A are measured from the turned box's center.
-    let size = app.selection_box().zip(app.selection_page_box()).map(|(turned, page)| (page.rect.width(), page.rect.height(), turned.center()));
+    // W and H match Transform. With Show Options, D and A are measured from the center of the bounding box as shown.
+    let size = app.selection_box().zip(app.selection_page_box()).map(|(shown, page)| (page.rect.width(), page.rect.height(), shown.center()));
     let readout = app.session.tool_readout();
     let rows = Rows::of(&Shown {
         units: app.session.general_unit(),
@@ -274,13 +275,15 @@ pub(crate) fn lines(app: &mut VectorcraftApp, ctx: &egui::Context) -> InfoLines 
         );
         (font, line)
     });
+    // The tiles show a gradient between two spot inks as the document does.
+    let shown = |paint: &Paint| app.session.active().map_or_else(|| paint.clone(), |st| shown_paint(&st.doc, paint).into_owned());
     InfoLines {
         left: rows.left,
         right: rows.right,
         zoom,
         brush,
-        fill: PaintLines::of(f, fill_mixed, options),
-        stroke: PaintLines::of(s, stroke_mixed, options),
+        fill: PaintLines::of(shown(&f), fill_mixed, options),
+        stroke: PaintLines::of(shown(&s), stroke_mixed, options),
         type_block,
     }
 }

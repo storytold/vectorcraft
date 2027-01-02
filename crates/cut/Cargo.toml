@@ -21,8 +21,8 @@ thiserror = { workspace = true }
 # Serial ports; MPL-2.0. Without libudev, so a Linux build needs no system library.
 serialport = { version = "4", default-features = false, optional = true }
 
-# USB bulk transfers; MIT OR Apache-2.0, pure Rust. nusb has a backend for these systems only.
-[target.'cfg(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "windows"))'.dependencies]
+# USB bulk transfers; MIT OR Apache-2.0, pure Rust. nusb lists devices on these systems only.
+[target.'cfg(any(target_os = "linux",target_os = "macos", target_os = "windows"))'.dependencies]
 nusb = { version = "0.2.9", optional = true }
 
 # USB bulk transfers on FreeBSD, where nusb has no backend; MIT. rusb links the libusb in FreeBSD's
@@ -36,7 +36,7 @@ rusb = { version = "0.9.4", optional = true }
 winapi-util = { version = "0.1.11", optional = true }
 
 [features]
-# Sends cut jobs to USB, serial, network and file ports (desktop only). USB works on Linux, Android,
+# Sends cut jobs to USB, serial, network and file ports (desktop only). USB works on Linux,
 # macOS, Windows and FreeBSD; on other systems a USB connection fails with an error.
 device = ["dep:serialport", "dep:nusb", "dep:rusb", "dep:winapi-util"]
 

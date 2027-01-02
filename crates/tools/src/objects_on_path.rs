@@ -176,7 +176,8 @@ fn top(m: &Member) -> Vec2 {
 /// The point `gap` (points) beyond the bounds of the object `m` (one of `children`), from its
 /// attachment point `from` in the direction `dir`. `None` when it is not finite.
 fn beside(doc: &Document, children: &[std::sync::Arc<Node>], m: &Member, from: Point, dir: Vec2, gap: f64) -> Option<Point> {
-    let b = children.iter().find(|c| c.id == m.id)?.geometric_bounds_with(&doc.symbol_boxes())?;
+    let member = children.iter().find(|c| c.id == m.id)?;
+    let b = member.geometric_bounds_with(doc.node_boxes().of(member))?;
     let corners = [Point::new(b.x0, b.y0), Point::new(b.x1, b.y0), Point::new(b.x0, b.y1), Point::new(b.x1, b.y1)];
     let reach = corners.iter().map(|c| (*c - from).dot(dir)).fold(0.0, f64::max);
     let at = from + dir * (reach + gap);
@@ -349,7 +350,8 @@ impl SpaceWidget {
         let (last, angle) = g.measured.stop(count, rec.spacing, rec.start, count - 1)?;
         let dir = Vec2::new(angle.cos(), angle.sin());
         let m = rec.members.last()?;
-        let b = g.children.iter().find(|c| c.id == m.id)?.geometric_bounds_with(&doc.symbol_boxes())?;
+        let member = g.children.iter().find(|c| c.id == m.id)?;
+        let b = member.geometric_bounds_with(doc.node_boxes().of(member))?;
         let corners = [Point::new(b.x0, b.y0), Point::new(b.x1, b.y0), Point::new(b.x0, b.y1), Point::new(b.x1, b.y1)];
         let reach = corners.iter().map(|c| (*c - last).dot(dir)).fold(0.0, f64::max);
         let at = last + dir * (reach + SPACE_OFFSET_PX / zoom);
@@ -805,6 +807,37 @@ impl WidgetDrag {
             .or_else(|| MoveAllDrag::hit_in(cx, &g, ev).map(Self::MoveAll))
             .or_else(|| MemberDrag::hit_in(cx, &g, ev).map(Self::Member))
     }
+
+    /// The drag of the same widget of the group as it is `now`, for a press `ev` that also resized it
+    /// ([`crate::Tool::press_shown`]), and how far the widget lies from where the press found it, which the pointer's
+    /// positions given to the drag count.
+    pub fn on_resized(self, now: &ToolContext, ev: &PointerEvent) -> (Self, Vec2) {
+        self.resized(now, ev).unwrap_or((self, Vec2::ZERO))
+    }
+
+    fn resized(&self, now: &ToolContext, ev: &PointerEvent) -> Option<(Self, Vec2)> {
+        let g = one_group(now.doc, now.selection, now.zoom)?;
+        let press = |offset: Vec2| PointerEvent { pos: ev.pos + offset, ..*ev };
+        Some(match self {
+            Self::RotateAll(d) => {
+                let offset = RotateAllWidget::in_group(now.doc, &g, now.zoom)?.at - d.widget.at;
+                (Self::RotateAll(RotateAllDrag::hit_in(now, &g, &press(offset))?), offset)
+            }
+            Self::Space(d) => {
+                let offset = SpaceWidget::in_group(now.doc, &g, now.zoom)?.at - d.widget.at;
+                (Self::Space(SpaceDrag::hit_in(now, &g, &press(offset))?), offset)
+            }
+            Self::MoveAll(d) => {
+                let offset = MoveAllWidget::in_group(now.doc, &g, now.zoom)?.at - d.widget.at;
+                (Self::MoveAll(MoveAllDrag::hit_in(now, &g, &press(offset))?), offset)
+            }
+            Self::Member(d) => {
+                let widget = MemberWidget::in_group(now.doc, now.selection, &g).find(|w| w.member == d.widget.member)?;
+                let offset = widget.at - d.widget.at;
+                (Self::Member(MemberDrag::on(now, &g, widget, &press(offset))?), offset)
+            }
+        })
+    }
 }
 
 /// Dragging a Select/Move widget: the object goes to the place along the path nearest the
@@ -851,7 +884,11 @@ impl MemberDrag {
 
     /// [`MemberDrag::hit`] on the group `g` of `cx`.
     fn hit_in(cx: &ToolContext, g: &Group, ev: &PointerEvent) -> Option<Self> {
-        let widget = MemberWidget::at_point(cx, g, ev.pos)?;
+        Self::on(cx, g, MemberWidget::at_point(cx, g, ev.pos)?, ev)
+    }
+
+    /// The drag of the `widget` of the group `g` of `cx` that the press `ev` starts.
+    fn on(cx: &ToolContext, g: &Group, widget: MemberWidget, ev: &PointerEvent) -> Option<Self> {
         let rec = g.rec;
         let (len, closed) = (g.measured.length(), g.measured.closed());
         let count = rec.members.len();

@@ -1,0 +1,1 @@
+Create Font's intermediate drawings show unchanged at their own weight. The preview and the exported fonts both reach the outline of the drawing that `features.intermediateMasters` assigns to a weight, with the width and slant axes at their endpoints. A test compares the preview at weight 407 with the preview of a font that has only that drawing.

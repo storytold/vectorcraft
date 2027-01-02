@@ -11,6 +11,8 @@ use vectorcraft_doc::{Document, NodeId, NodeKind, tree_walks};
 use super::*;
 use crate::tests_large_edits::{session, square};
 
+include!("../../tests/support/cmd/edit/tests.rs");
+
 /// Cut's removal with every root selected whole or emptied taken out by its own
 /// [`Document::remove`], and its compound path removed right after when that left it empty. The
 /// tests compare [`cut_direct_selection`] with it.
@@ -82,18 +84,6 @@ fn reference_cut(s: &mut Session) {
     cut_one_at_a_time(s, &roots).unwrap();
 }
 
-fn run(s: &mut Session, cmd: &str, p: Value) -> Value {
-    s.execute(cmd, &p).unwrap_or_else(|e| panic!("{cmd}: {e}"))
-}
-
-/// Selects `whole` as objects, then anchors `anchors` of each path in `partial`.
-fn select_direct(s: &mut Session, whole: &[NodeId], partial: &[(NodeId, Value)]) {
-    run(s, "select.set", json!({"ids": whole.iter().map(|id| id.0).collect::<Vec<_>>()}));
-    for (id, anchors) in partial {
-        run(s, "select.anchors", json!({"id": id.0, "anchors": anchors, "mode": "add"}));
-    }
-}
-
 /// The ids of every node of the document, depth first, with the depth of each.
 fn tree(d: &Document) -> Vec<(usize, NodeId)> {
     fn walk(n: &vectorcraft_doc::Node, depth: usize, out: &mut Vec<(usize, NodeId)>) {
@@ -154,35 +144,9 @@ fn same_as_one_at_a_time(make: impl Fn() -> Session) -> Session {
     a
 }
 
-/// A new document; [`rect`] adds squares to it.
-fn new_doc() -> Session {
-    let mut s = Session::new();
-    run(&mut s, "file.new", json!({"width": 800, "height": 600}));
-    s
-}
-
-/// Adds a 10 pt square to the current layer, 20 pt right of the last one.
-fn rect(s: &mut Session) -> NodeId {
-    let x = 20.0 * s.doc().unwrap().doc.node_count() as f64;
-    NodeId(run(s, "shape.rectangle", json!({"x": x, "y": 10, "width": 10, "height": 10}))["id"].as_u64().unwrap())
-}
-
-/// Makes a compound path of `ids` and returns it with its members in order.
-fn compound(s: &mut Session, ids: &[NodeId]) -> (NodeId, Vec<NodeId>) {
-    run(s, "select.set", json!({"ids": ids.iter().map(|id| id.0).collect::<Vec<_>>()}));
-    let c = NodeId(run(s, "object.compoundPath.make", json!({}))["id"].as_u64().unwrap());
-    let members = s.doc().unwrap().doc.node(c).unwrap().children().unwrap().iter().map(|m| m.id).collect();
-    (c, members)
-}
-
 /// Anchors 0 to 2 of a square: Cut leaves it no segment, so it is removed.
 fn three_anchors() -> Value {
     json!([[0, 0], [0, 1], [0, 2]])
-}
-
-/// Anchors 0 and 1 of a square: Cut keeps its other three sides.
-fn two_anchors() -> Value {
-    json!([[0, 0], [0, 1]])
 }
 
 /// The compound path whose members are cut one whole and one emptied goes with them; the other
@@ -432,27 +396,243 @@ fn clear_removes_a_compound_path_emptied_through_an_emptied_inner_one() {
     }
 }
 
-/// With a direct-selected anchor of another path in the selection, Clear still removes the outer
-/// compound path that an emptied inner one leaves empty.
+/// A paste warns only when its offset exceeds the tolerance for its art. A pixel-aligned object
+/// anywhere in the paste allows up to half a point on each axis.
 #[test]
-fn clear_with_direct_anchors_removes_a_compound_path_emptied_through_an_emptied_inner_one() {
+fn pasted_art_counts_as_centered_off_the_point_only_on_the_pixel_grid() {
     let mut s = new_doc();
-    let outer_paths = [(); 2].map(|()| rect(&mut s));
-    let (outer, outer_members) = compound(&mut s, &outer_paths);
-    let inner_paths = [(); 2].map(|()| rect(&mut s));
-    let (inner, inner_members) = compound(&mut s, &inner_paths);
-    let other = rect(&mut s);
-    s.edit("Nest", |d, _| {
-        let taken = d.remove_many(&[inner])?;
-        d.insert(Some(outer), 1, (*taken[0]).clone())?;
-        Ok(())
-    })
-    .unwrap();
-    let whole: Vec<NodeId> = outer_members.iter().chain(&inner_members).copied().collect();
-    select_direct(&mut s, &whole, &[(other, two_anchors())]);
-    run(&mut s, "edit.clear", json!({}));
+    let plain = rect(&mut s);
+    let aligned = rect(&mut s);
+    run(&mut s, "object.setPixelAligned", json!({"ids": [aligned.0], "on": true}));
     let d = &s.doc().unwrap().doc;
-    assert!(d.node(inner).is_none(), "the emptied inner compound path goes");
-    assert!(d.node(outer).is_none(), "the outer compound path it leaves empty goes too");
-    assert!(d.node(other).is_some(), "the path with anchors picked keeps its other sides");
+    for (off, with_aligned_art, without_aligned_art) in
+        [((0.0, 0.0), true, true), ((0.5, -0.5), true, false), ((-0.25, 0.0), true, false), ((0.6, 0.0), false, false), ((0.0, -0.6), false, false)]
+    {
+        assert_eq!(is_centered(d, &[plain], off.into()), without_aligned_art, "{off:?}");
+        assert_eq!(is_centered(d, &[plain, aligned], off.into()), with_aligned_art, "{off:?}");
+    }
+}
+
+/// A paste that lands beside its center is made again, moved by as much, and the closer of the two places is kept. What
+/// is still off gives the warning. Art that is wholly on the pixel grid stays within half a point after one paste, and
+/// other art with pixel-aligned art in it is corrected. Each case is one undo step and leaves no object of a paste that
+/// was taken back.
+#[test]
+fn centered_paste_keeps_the_best_placement_in_one_undo_step() {
+    use craft_geom::{Rect, shapes};
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::Appearance;
+
+    enum Art {
+        Plain,
+        Mixed,
+        Grouped,
+        Aligned,
+    }
+    use Art::{Aligned, Grouped, Mixed, Plain};
+
+    let center = Point::new(100.6, 100.0);
+    let horizontal = |x| Vec2::new(x, 0.0);
+    for (name, art, initial, corrected, expected_calls, warns) in [
+        ("closer", Plain, horizontal(4.0), horizontal(2.0), 2, true),
+        ("no closer", Plain, horizontal(4.0), horizontal(6.0), 3, true),
+        ("on point", Plain, horizontal(4.0), Vec2::ZERO, 2, false),
+        ("mixed", Mixed, horizontal(0.4), Vec2::ZERO, 2, false),
+        ("mixed group", Grouped, horizontal(0.4), Vec2::ZERO, 2, false),
+        ("pixel-aligned", Aligned, horizontal(0.4), Vec2::ZERO, 1, false),
+        ("mixed on both axes", Mixed, horizontal(0.51), Vec2::new(0.4, 0.4), 2, false),
+    ] {
+        let mut s = new_doc();
+        let st = s.doc().unwrap();
+        let (before, steps) = (st.doc.clone(), st.history.undo.len());
+        let layer = before.layers[0].id;
+        let calls = Cell::new(0);
+        // The objects land at the initial offset, then at the corrected offset when moved.
+        let put = |d: &mut Document, sel: &mut Selection, by: Vec2| -> Result<Pasted> {
+            calls.set(calls.get() + 1);
+            let offset = if calls.get() == 2 {
+                assert!(within(by + initial, ON_POINT), "{name}: correction {by:?}");
+                corrected
+            } else {
+                assert_eq!(by, Vec2::ZERO, "{name}");
+                initial
+            };
+            let mut rectangle = |at: Point, half: f64, aligned: bool| {
+                let bounds = Rect::new(at.x - half, at.y - half, at.x + half, at.y + half);
+                let mut n = Node::path(d.alloc_id(), shapes::rectangle(bounds), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+                n.extras_mut().pixel_aligned = aligned;
+                n
+            };
+            let outer = rectangle(center + offset, 20.0, matches!(art, Aligned));
+            let inner_at = Point::new(101.0, 100.0);
+            let nodes = match art {
+                Plain | Aligned => vec![outer],
+                Mixed => vec![outer, rectangle(inner_at, 2.0, true)],
+                Grouped => {
+                    let inner = rectangle(inner_at, 2.0, true);
+                    vec![Node::group(d.alloc_id(), vec![Arc::new(outer), Arc::new(inner)])]
+                }
+            };
+            let ids = nodes.into_iter().enumerate().map(|(i, n)| d.insert(Some(layer), i, n)).collect::<std::result::Result<Vec<_>, _>>()?;
+            sel.set(ids.iter().copied());
+            Ok((ids, Default::default(), vec![], None))
+        };
+        let (ids, imported, _, _) = run_paste(&mut s, PasteMode::Offset, Some(center), put).unwrap();
+        assert_eq!(calls.get(), expected_calls, "{name}");
+        assert_eq!(imported.warnings, if warns { vec![PASTE_NOT_CENTERED] } else { vec![] }, "{name}");
+        let st = s.doc().unwrap();
+        let placed = super::super::clipboard::placed_bounds(&st.doc, &ids, false).unwrap().center();
+        let expected = if expected_calls == 2 { corrected } else { initial };
+        assert!(within(placed - (center + expected), ON_POINT), "{name}: {placed:?}");
+        let roots: Vec<_> = st.doc.children(Some(layer)).unwrap().iter().map(|n| n.id).collect();
+        assert_eq!(roots, ids, "{name}");
+        let added = match art {
+            Plain | Aligned => 1,
+            Mixed => 2,
+            Grouped => 3,
+        };
+        assert_eq!(st.doc.node_count(), before.node_count() + added, "{name}");
+        assert_eq!(st.history.undo.len(), steps + 1, "{name}");
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.doc().unwrap().doc, before, "{name}");
+    }
+}
+
+/// A new document with the pixel-aligned symbols "Dot" and "Px", each made of a square, and the ids of their instances.
+fn aligned_symbols() -> (Session, [NodeId; 2]) {
+    let mut s = new_doc();
+    let ids = ["Dot", "Px"].map(|name| {
+        let art = rect(&mut s);
+        NodeId(run(&mut s, "symbol.new", json!({"name": name, "ids": [art.0], "alignToPixelGrid": true}))["id"].as_u64().unwrap())
+    });
+    (s, ids)
+}
+
+/// In the art of a pixel-aligned symbol being edited, the pixel grid moves paths, and a path stays beside its center after
+/// one paste. The grid moves neither type nor instances there. They are moved onto their center when they land less than
+/// half a point beside it, and give the warning when they stay there.
+#[test]
+fn a_centered_paste_corrects_type_and_instances_in_the_art_of_a_pixel_aligned_symbol() {
+    let (mut s, [dot, px]) = aligned_symbols();
+    let path = rect(&mut s);
+    let text = NodeId(run(&mut s, "text.create", json!({"x": 50, "y": 50, "text": "word", "size": 12}))["id"].as_u64().unwrap());
+    let copied = s.doc().unwrap().doc.clone();
+    run(&mut s, "symbol.edit", json!({"id": px.0}));
+    let layer = s.doc().unwrap().doc.symbol_edit.as_ref().unwrap().layer;
+    let (center, beside) = (Point::new(100.0, 100.0), Vec2::new(0.4, 0.0));
+    for (name, id, follows, expected_calls, expected_off) in [
+        ("path", path, true, 1, Vec2::new(0.5, 0.5)),
+        ("type", text, true, 2, Vec2::ZERO),
+        ("instance", dot, true, 2, Vec2::ZERO),
+        ("type that stays", text, false, 3, beside),
+    ] {
+        let steps = s.doc().unwrap().history.undo.len();
+        let from = super::super::clipboard::placed_bounds(&copied, &[id], false).unwrap().center();
+        let calls = Cell::new(0);
+        // The object lands beside the center, and the correction moves it when it follows.
+        let put = |d: &mut Document, sel: &mut Selection, by: Vec2| -> Result<Pasted> {
+            calls.set(calls.get() + 1);
+            let mut n = d.reid(copied.node(id).unwrap());
+            let moved = if follows { by } else { Vec2::ZERO };
+            n.transform(Affine::translate(center - from + beside + moved), false);
+            let id = d.insert(Some(layer), usize::MAX, n)?;
+            sel.set([id]);
+            Ok((vec![id], Default::default(), vec![], None))
+        };
+        let (ids, imported, _, _) = run_paste(&mut s, PasteMode::Offset, Some(center), put).unwrap();
+        assert_eq!(calls.get(), expected_calls, "{name}");
+        assert_eq!(imported.warnings, if follows { vec![] } else { vec![PASTE_NOT_CENTERED] }, "{name}");
+        let st = s.doc().unwrap();
+        let off = super::super::clipboard::placed_bounds(&st.doc, &ids, false).unwrap().center() - center;
+        assert!(within(off - expected_off, ON_POINT), "{name}: {off:?}");
+        assert_eq!(st.history.undo.len(), steps + 1, "{name}");
+    }
+}
+
+/// Only a paste that is refused for the coordinate limit is made again at another place. When its objects are past the
+/// limit and it is refused for another reason, it is tried once, and the document stays as it was.
+#[test]
+fn a_centered_paste_refused_for_another_reason_is_not_moved() {
+    let (mut s, [_, px]) = aligned_symbols();
+    let copied = s.doc().unwrap().doc.clone();
+    run(&mut s, "symbol.edit", json!({"id": px.0}));
+    let st = s.doc().unwrap();
+    let (before, steps) = (st.doc.clone(), st.history.undo.len());
+    let (layer, limit) = (before.symbol_edit.as_ref().unwrap().layer, before.coord_limit());
+    let calls = Cell::new(0);
+    // An instance of the symbol in its own art.
+    let put = |d: &mut Document, sel: &mut Selection, by: Vec2| -> Result<Pasted> {
+        calls.set(calls.get() + 1);
+        let mut n = d.reid(copied.node(px).unwrap());
+        n.transform(Affine::translate(by + Vec2::new(limit, 0.0)), false);
+        let id = d.insert(Some(layer), usize::MAX, n)?;
+        sel.set([id]);
+        Ok((vec![id], Default::default(), vec![], None))
+    };
+    let Err(e) = run_paste(&mut s, PasteMode::Offset, Some(Point::new(limit, 0.0)), put) else { panic!("the symbol holds itself") };
+    assert!(e.to_string().contains("can't hold an instance of itself"), "{e}");
+    assert_eq!(calls.get(), 1);
+    let st = s.doc().unwrap();
+    assert_eq!(st.doc, before);
+    assert_eq!(st.history.undo.len(), steps);
+}
+
+/// Pasted objects go onto the canvas together with their guides, as near to the point as they can. An object as wide as the
+/// canvas fits at one place, also with a guide on its edge, and so do guides as far apart. Anything wider fits nowhere. A
+/// guide at an angle moves the objects along both axes, and they stay on the canvas then.
+#[test]
+fn pasted_objects_go_onto_the_canvas_with_their_guides() {
+    use craft_geom::{Rect, shapes};
+    use vectorcraft_doc::Guide;
+
+    let limit = Document::new(400.0, 300.0).coord_limit();
+    let moved_near = |off: Vec2, bounds: Rect, guides: &[Guide]| {
+        let mut d = Document::new(400.0, 300.0);
+        let (layer, id) = (d.layers[0].id, d.alloc_id());
+        d.insert(Some(layer), 0, Node::path(id, shapes::rectangle(bounds), Default::default())).unwrap();
+        let ids: Vec<_> = guides.iter().map(|guide| d.add_ruler_guide(guide)).collect();
+        let by = fitting_move(&d, &[id], &ids, off)?;
+        let farthest = guides.iter().map(|guide| (guide.pos + guide.normal().dot(by)).abs()).fold(0.0, f64::max);
+        assert!(d.canvas.contains_rect(bounds + by) && farthest <= limit, "{by:?} takes {bounds:?} or {guides:?} past the limit");
+        Some(by)
+    };
+    let moved = |bounds: Rect, guides: &[Guide]| moved_near(Vec2::ZERO, bounds, guides);
+    let (near, far) = (100.0 - limit, 100.0 + limit);
+    let small = Rect::new(0.0, 0.0, 20.0, 20.0);
+    let (wide, tall) = (Rect::new(near, 0.0, far, 20.0), Rect::new(0.0, near, 20.0, far));
+    let upside_down = Guide { angle: 180.0, ..Guide::new(false, -far) };
+    for (bounds, guides, by) in [
+        (wide, vec![], Vec2::new(-100.0, 0.0)),
+        (wide, vec![Guide::new(true, far)], Vec2::new(-100.0, 0.0)),
+        (small, vec![Guide::new(true, near), Guide::new(true, far)], Vec2::new(-100.0, 0.0)),
+        (tall, vec![Guide::new(false, near)], Vec2::new(0.0, -100.0)),
+        (tall, vec![upside_down], Vec2::new(0.0, -100.0)),
+    ] {
+        let to = moved(bounds, &guides).unwrap_or_else(|| panic!("{bounds:?} with {guides:?} fits nowhere"));
+        assert!(within(to - by, 1e-6), "{bounds:?} with {guides:?}: {to:?}");
+    }
+    assert_eq!(moved(Rect::new(near, 0.0, far + 1.0, 20.0), &[]), None);
+    assert_eq!(moved(small, &[Guide::new(true, near), Guide::new(true, far + 1.0)]), None);
+
+    // The guide runs down to the right, 1000 pt too far down to the left. The square is in the lower right corner, where it
+    // can only go up to take the guide onto the canvas, as an object as wide as the canvas can anywhere.
+    let slanted = |angle: f64, pos: f64| Guide { angle, ..Guide::new(false, pos) };
+    let corner = Rect::new(limit - 10.0, limit - 10.0, limit + 10.0, limit + 10.0);
+    for (bounds, left) in [(corner, 10.0), (wide, 100.0)] {
+        let by = moved(bounds, &[slanted(-45.0, limit + 1000.0)]).unwrap();
+        assert!(within(by - Vec2::new(-left, -left - 1000.0 * 2f64.sqrt()), 0.01), "{bounds:?}: {by:?}");
+    }
+    // The steeper the guide, the further up that object goes.
+    let (sin, cos) = 89f64.to_radians().sin_cos();
+    let by = moved(wide, &[slanted(89.0, limit + 200.0)]).unwrap();
+    assert!(within(by - Vec2::new(-100.0, (100.0 * sin - 200.0 - ON_POINT) / cos), 0.01), "{by:?}");
+    // Two guides on the edge of the canvas that cross where they are keep an object that fits there from a point far away.
+    let crossing = [slanted(-140.0, -limit), slanted(92.0, limit)];
+    let by = moved_near(Vec2::new(2_480_000.0, 1_000_000.0), Rect::new(-3_980_000.0, 1_799_990.0, 3_820_000.0, 1_800_010.0), &crossing).unwrap();
+    assert!(within(by, 0.01), "{by:?}");
+    // Parallel guides that fit with half a thousandth of a point to spare, and some that are a point too far apart.
+    assert!(moved(small, &[slanted(-45.0, limit + 1000.0), slanted(-45.0, 1000.0005 - limit)]).is_some());
+    assert_eq!(moved(small, &[slanted(-45.0, limit + 1000.0), slanted(-45.0, 999.0 - limit)]), None);
+    // An object as large as the canvas can't go up for a guide.
+    assert_eq!(moved(Rect::new(near, near, far, far), &[slanted(-45.0, limit + 1.0)]), None);
 }

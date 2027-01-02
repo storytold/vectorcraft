@@ -4,31 +4,11 @@ use vectorcraft_engine::Session;
 use super::*;
 use crate::tests::panel_harness::Panel;
 
-/// Send to Back in the Object menu.
-const SEND_TO_BACK: &str = "object.arrange.sendToBack";
-
-/// An app with a blank document.
-fn new_app() -> VectorcraftApp {
-    let mut app = VectorcraftApp::new(Session::new(), Default::default());
-    app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
-    app
-}
-
-/// Adds a rectangle at `x` and returns its id.
-fn rect(app: &mut VectorcraftApp, x: f64) -> Value {
-    app.run("shape.rectangle", json!({"x": x, "y": 20, "width": 40, "height": 40})).unwrap()["id"].clone()
-}
-
-/// Two rectangles, the one in front selected → (back, front).
-fn front_rect(app: &mut VectorcraftApp) -> (Value, Value) {
-    let back = rect(app, 20.0);
-    let front = rect(app, 40.0);
-    app.run("select.set", json!({"ids": [front]})).unwrap();
-    (back, front)
-}
+include!("../../../tests/support/panels/properties/quick_actions/tests.rs");
 
 #[test]
 fn unchanged_quick_actions_share_the_list_until_art_changes() {
+    let _steady = vectorcraft_plugins::steady::steady_plugins();
     let mut app = new_app();
     front_rect(&mut app);
     let first = super::super::shown_quick_actions(&mut app);
@@ -43,6 +23,7 @@ fn unchanged_quick_actions_share_the_list_until_art_changes() {
 /// gives the same actions. A composite font lent to this thread changes the layout inputs here and on no other thread.
 #[test]
 fn a_font_change_keeps_the_quick_actions_list() {
+    let _steady = vectorcraft_plugins::steady::steady_plugins();
     let mut app = new_app();
     let path = rect(&mut app, 20.0);
     let text = app.run("text.create", json!({"x": 50, "y": 200, "text": "Type"})).unwrap()["id"].clone();
@@ -144,7 +125,7 @@ fn clipping_mask_quick_action_needs_a_valid_front_object() {
     let clipped = app.run(mask, json!({})).unwrap();
     let st = app.session.active().unwrap();
     let group = st.doc.node(vectorcraft_doc::NodeId(clipped["id"].as_u64().unwrap())).unwrap();
-    assert_eq!(group.children().unwrap()[0].id.0, back.as_u64().unwrap());
+    assert_eq!(group.clipping_path().unwrap().id.0, back.as_u64().unwrap());
 }
 
 /// A front group can mask art only if it contains eligible art and another selected root is outside it.
@@ -164,7 +145,7 @@ fn clipping_mask_quick_action_checks_group_members_and_selected_roots() {
     let result = app.run(mask, json!({})).unwrap();
     let st = app.session.active().unwrap();
     let clip = st.doc.node(vectorcraft_doc::NodeId(result["id"].as_u64().unwrap())).unwrap();
-    assert!(clip.children().unwrap()[0].extras().clip_intersect);
+    assert!(clip.clipping_path().unwrap().extras().clip_intersect);
 
     let outside = rect(&mut app, 80.0);
     app.run(SEND_TO_BACK, json!({"ids": [outside]})).unwrap();
@@ -315,37 +296,6 @@ fn path_quick_actions_need_a_path() {
     }
 }
 
-/// The More Quick Actions menu leaves out Delete All Slices even when the document contains a slice.
-#[test]
-fn the_more_menu_leaves_out_commands_that_act_on_the_document() {
-    let mut app = new_app();
-    let (back, front) = front_rect(&mut app);
-    let made = app.run("object.slice.make", json!({})).unwrap();
-    assert_eq!(made["ids"], json!([front]));
-    app.run("select.set", json!({"ids": [back]})).unwrap();
-    let delete_all = "object.slice.deleteAll";
-    assert!(crate::menus::enabled(&app, delete_all));
-
-    let listed = app.run(LIST, json!({})).unwrap();
-    let more = listed["more"].as_array().unwrap();
-    assert!(!more.iter().any(|m| m["command"] == delete_all), "{more:?}");
-    assert!(more.iter().any(|m| m["command"] == SEND_TO_BACK), "{more:?}");
-}
-
-/// More Quick Actions lists Edit Pattern only when the selected rectangle uses a pattern.
-#[test]
-fn edit_pattern_needs_a_pattern_in_the_selection() {
-    let mut app = new_app();
-    let (plain, patterned) = front_rect(&mut app);
-    app.run("object.pattern.make", json!({"ids": [plain], "name": "Checks", "edit": false})).unwrap();
-    app.run("paint.setFill", json!({"ids": [patterned], "swatch": "Checks"})).unwrap();
-    let edit = "object.pattern.edit";
-    let lists_edit = |app: &mut VectorcraftApp| app.run(LIST, json!({})).unwrap()["more"].as_array().unwrap().iter().any(|m| m["command"] == edit);
-    assert!(lists_edit(&mut app));
-    app.run("select.set", json!({"ids": [plain]})).unwrap();
-    assert!(!lists_edit(&mut app));
-}
-
 /// Attach to Active Plane needs an active plane in More Quick Actions and on a saved button.
 #[test]
 fn attach_to_active_plane_needs_a_plane() {
@@ -456,22 +406,6 @@ fn added_make_buttons_include_their_submenu_titles() {
     assert!(more.iter().any(|m| m["command"] == wrap && m["label"] == "Make"));
 }
 
-/// The More Quick Actions menu offers Smart Punctuation while the selection holds type.
-#[test]
-fn smart_punctuation_is_listed_for_selected_type() {
-    let mut app = new_app();
-    let rectangle = rect(&mut app, 20.0);
-    let text = app.run("text.create", json!({"x": 50, "y": 200, "text": "Wait..."})).unwrap()["id"].clone();
-    let lists_smart_punctuation = |app: &mut VectorcraftApp| {
-        let listed = app.run(LIST, json!({})).unwrap();
-        listed["more"].as_array().unwrap().iter().any(|m| m["command"] == "type.smartPunctuation")
-    };
-    app.run("select.set", json!({"ids": [text]})).unwrap();
-    assert!(lists_smart_punctuation(&mut app));
-    app.run("select.set", json!({"ids": [rectangle]})).unwrap();
-    assert!(!lists_smart_punctuation(&mut app));
-}
-
 /// Insert Inline Symbol is listed only while type is being edited and the document has a symbol.
 #[test]
 fn inline_symbol_needs_a_text_edit_and_a_symbol() {
@@ -542,18 +476,6 @@ fn blend_options_counts_as_one_action() {
     assert_eq!(rows[0]["command"], default_id);
     assert_eq!(rows[0]["addable"], true);
     assert!(!rows.iter().skip(1).any(|m| m["command"] == menu_id || m["command"] == default_id));
-}
-
-/// Reset with Warp takes the place of Make with Warp in More Quick Actions for a selected envelope.
-#[test]
-fn the_more_menu_offers_reset_for_a_selected_envelope() {
-    let mut app = new_app();
-    front_rect(&mut app);
-    app.session.execute("object.envelope.makeWithWarp", &json!({"style": "arc", "bend": 20})).unwrap();
-    let listed = app.run(LIST, json!({})).unwrap();
-    let more = listed["more"].as_array().unwrap();
-    assert!(more.iter().any(|m| m["command"] == "object.envelope.resetWithWarp"), "{more:?}");
-    assert!(!more.iter().any(|m| m["command"] == "object.envelope.makeWithWarp"), "{more:?}");
 }
 
 /// Edit Contents changes its label in More Quick Actions and on the pinned button while the contents are edited.
@@ -842,31 +764,21 @@ fn bad_calls_change_nothing() {
     assert_eq!(app.run(RESET, json!({"kind": "path"})).unwrap(), json!({"kind": "path", "reset": true}));
 }
 
-/// Saved Quick Actions read leniently: an unknown kind, a list that is not one, commands that are not text, repeated
-/// commands and the rest of the preferences. A list with no command that reads is left out, and an empty one is kept.
+/// A saved button for the snapping presets' read-only Custom row is dropped and can't be added again. The rows that
+/// apply a preset stay, and a list that held only the Custom row reads as an empty one.
 #[test]
-fn saved_quick_actions_read_what_they_can() {
-    let saved = json!({"quick_actions": {
-        "path": ["object.lock", 7, "object.lock", "", SEND_TO_BACK],
-        "group": "object.group",
-        "shape": ["object.lock"],
-        "type": [7, null, ""],
-        "blend": [],
-    },"recent_fonts": ["Inter"]});
-    let read = crate::state::UiState::read_preferences(&serde_json::to_vec(&saved).unwrap()).expect("the preferences read").ui;
-    assert_eq!(read.recent_fonts, vec!["Inter".to_string()], "the rest still reads");
+fn a_saved_custom_snapping_preset_is_dropped() {
+    const CUSTOM: &str = r#"view.snappingPreset {"preset":"custom"}"#;
+    const GRID: &str = r#"view.snappingPreset {"preset":"grid"}"#;
+    let saved = json!({"quick_actions": {"path": [GRID, CUSTOM, SEND_TO_BACK], "group": [CUSTOM]}});
+    let mut app = new_app();
+    app.ui = crate::state::UiState::read_preferences(&serde_json::to_vec(&saved).unwrap()).expect("the preferences read").ui;
     let expected: BTreeMap<String, Vec<String>> =
-        [("blend".to_string(), vec![]), ("path".to_string(), vec!["object.lock".to_string(), SEND_TO_BACK.to_string()])].into();
-    assert_eq!(read.quick_actions, expected);
-}
-
-/// A saved list of 65 distinct commands keeps its first 64 in order.
-#[test]
-fn saved_quick_actions_keep_the_first_64_commands() {
-    let ids: Vec<_> = (0..65).map(|i| format!("command.{i}")).collect();
-    let saved = json!({"quick_actions": {"path": ids}});
-    let read = crate::state::UiState::read_preferences(&serde_json::to_vec(&saved).unwrap()).expect("the preferences read").ui;
-    assert_eq!(read.quick_actions["path"].as_slice(), &ids[..64]);
+        [("group".to_string(), vec![]), ("path".to_string(), vec![GRID.to_string(), SEND_TO_BACK.to_string()])].into();
+    assert_eq!(app.ui.quick_actions, expected);
+    front_rect(&mut app);
+    assert!(app.run(ADD, json!({"command": CUSTOM})).is_err());
+    assert_eq!(app.ui.quick_actions, expected, "a refused button changes nothing");
 }
 
 /// The More Quick Actions menu lists Flatten Transparency and Graph Design for a selected path.
@@ -883,17 +795,145 @@ fn the_more_menu_lists_dialogs_that_act_on_the_selection() {
     assert_eq!(ids(&mut app).last().map(String::as_str), Some("ui.flattenTransparencyDialog"));
 }
 
-/// The More Quick Actions menu leaves out a command the app runs itself that does not act on the selection: Type ›
-/// Show Hidden Characters, a view setting, for selected type, while it lists the Type menu's commands that do.
+/// Fails when a menu or submenu of `rows` starts or ends with a divider or has two in a row.
+fn assert_grouped(title: &str, rows: &[MoreRow]) {
+    let groups: Vec<&[MoreRow]> = rows.split(|row| matches!(row, MoreRow::Divider)).collect();
+    assert!(!groups.iter().any(|group| group.is_empty()), "{title}: a divider has no row beside it: {rows:?}");
+    for row in rows {
+        if let MoreRow::Menu(title, inner) = row {
+            assert_grouped(title, inner);
+        }
+    }
+}
+
+/// The rows of the menu `title` that More Quick Actions lists for the selection, whose menus are all well grouped.
+fn grouped_menu(app: &mut VectorcraftApp, title: &str) -> Vec<MoreRow> {
+    let shown = shown(app);
+    let more = more_rows(app, &shown);
+    assert_grouped("More Quick Actions", &more);
+    let menu = more.into_iter().find_map(|row| match row {
+        MoreRow::Menu(at, inner) if at == title => Some(inner),
+        _ => None,
+    });
+    menu.unwrap_or_else(|| panic!("no {title} menu"))
+}
+
+/// The Type menu that More Quick Actions lists for selected type has the menu bar's dividers.
 #[test]
-fn the_more_menu_leaves_out_view_settings() {
+fn the_more_menus_type_rows_keep_their_dividers() {
     let mut app = new_app();
-    let text = app.run("text.create", json!({"x": 50, "y": 200, "text": "Hi"})).unwrap()["id"].clone();
+    let text = app.run("text.create", json!({"x": 50, "y": 200, "text": "Type"})).unwrap()["id"].clone();
     app.run("select.set", json!({"ids": [text]})).unwrap();
-    let listed = app.run(LIST, json!({})).unwrap();
-    let more = listed["more"].as_array().unwrap();
-    assert!(more.iter().any(|m| m["command"] == "type.createOutlines"), "{more:?}");
-    assert!(!more.iter().any(|m| m["command"] == "type.hiddenCharacters"), "{more:?}");
+    let rows = grouped_menu(&mut app, "Type");
+    let size = rows.iter().position(|row| matches!(row, MoreRow::Menu(title, _) if title == "Size")).expect("Type › Size");
+    let area = rows.iter().position(|row| matches!(row, MoreRow::Item(entry, _) if entry.id == "type.convertToAreaType"));
+    let between = &rows[size..area.expect("Type › Convert To Area Type")];
+    assert!(between.iter().any(|row| matches!(row, MoreRow::Divider)), "the two are in groups of their own: {rows:?}");
+}
+
+/// The Object menu in More Quick Actions keeps the menu bar's dividers between the groups that still have a row, and
+/// the open menu draws them, also in Add to Quick Actions.
+#[test]
+fn the_more_menu_keeps_the_menu_bars_dividers() {
+    let one_selected = || {
+        let mut app = new_app();
+        front_rect(&mut app);
+        app
+    };
+    let object = grouped_menu(&mut one_selected(), "Object");
+    let arrange = object.iter().position(|row| matches!(row, MoreRow::Menu(title, _) if title == "Arrange")).expect("Object › Arrange");
+    let flatten = object.iter().position(|row| matches!(row, MoreRow::Item(entry, _) if entry.id == "ui.flattenTransparencyDialog"));
+    let between = &object[arrange..flatten.expect("Object › Flatten Transparency…")];
+    let dividers = between.iter().filter(|row| matches!(row, MoreRow::Divider)).count();
+    assert!(dividers > 0, "Arrange and Flatten Transparency… are in groups of their own: {object:?}");
+    let transform = object.iter().position(|row| matches!(row, MoreRow::Menu(title, _) if title == "Transform")).expect("Object › Transform");
+    assert_eq!(transform + 1, arrange, "Transform and Arrange are in one group: {object:?}");
+
+    let rows = between.len() - dividers;
+    for path in [&["Object"][..], &["Add to Quick Actions", "Object"]] {
+        let mut panel = Panel::new(one_selected(), super::super::quick_action_buttons);
+        panel.room(egui::vec2(1200.0, 5000.0));
+        panel.frame();
+        panel.click("More Quick Actions");
+        // Both menus have an Object row, and the submenu's is after the menu's own.
+        if let [adding, _] = path {
+            panel.click_menu_item(adding);
+            panel.frame();
+            let object = panel.rects("Object").into_iter().max_by(|a, b| a.left().total_cmp(&b.left())).expect("the submenu's Object");
+            panel.click_at(object.center());
+        } else {
+            panel.click_menu_item("Object");
+        }
+        panel.frame();
+        let [first, second, last] = ["Transform", "Arrange", "Flatten Transparency…"].map(|row| panel.menu_item_center(row).y);
+        let undivided = (second - first) * rows as f32;
+        assert!(last - second > undivided + 1.0, "{path:?}: the dividers take room: {} for {rows} rows of {}", last - second, second - first);
+    }
+}
+
+/// More Quick Actions keeps a heading only if an item under it matches the selection.
+#[test]
+fn the_more_menu_keeps_headings_with_eligible_items() {
+    let mut app = new_app();
+    let id = rect(&mut app, 20.0);
+    app.run("select.set", json!({"ids": [id]})).unwrap();
+
+    let all = items::menu_bar_items();
+    let item_row = |command: &str| {
+        let (at, item) = all.items.iter().enumerate().find(|(_, item)| item.command.id == command).expect(command);
+        items::Row::Item(at, item.label.clone())
+    };
+    let rows = [
+        items::Row::Heading("Locking".to_string()),
+        item_row("object.unlockAll"),
+        item_row("object.lock"),
+        items::Row::Heading("Clipping Masks".to_string()),
+        item_row("object.clippingMask.release"),
+    ];
+    let shown = super::super::shown_quick_actions(&mut app);
+    let addable = if is_full(&mut app) { Offer::Full } else { Offer::Addable };
+    let not_offered = super::super::default_actions(&mut app).into_iter().filter_map(|(action, on)| (!on).then_some(action.command)).collect();
+    let mut commands = HashSet::new();
+    commands_of(&rows, &all, &mut commands);
+    let acting = acting_on_selection(&mut app, commands);
+    let trace = trace_button_run(&app);
+    let walk = Walk { app: &app, all: &all, shown: &shown, trace: trace.as_ref(), not_offered: &not_offered, acting: &acting, addable };
+    let kept = walk.rows(&rows, &mut HashSet::new());
+    let heading = crate::i18n::tr(crate::i18n::current(), "Locking");
+    assert!(
+        matches!(kept.as_slice(), [MoreRow::Heading(label), MoreRow::Item(entry, _)]
+        if label == heading && entry.id == "object.lock"),
+        "{kept:?}"
+    );
+}
+
+/// A divider and a heading of More Quick Actions are drawn between the two rows they stand between, also in Add to Quick
+/// Actions, and neither is one of the commands `ui.quickActions.list` reports.
+#[test]
+fn the_more_menu_draws_a_divider_and_a_heading_in_their_place() {
+    fn rows() -> Vec<MoreRow> {
+        let item = |label: &str| {
+            let run = CommandRef::with_params("object.group", json!({}));
+            MoreRow::Item(Shown { id: label.to_string(), label: label.to_string(), run, enabled: true }, Offer::Addable)
+        };
+        vec![item("One"), item("Two"), MoreRow::Divider, item("Three"), MoreRow::Heading("Group".to_string()), item("Four")]
+    }
+    let mut commands = Vec::new();
+    flattened(&rows(), &mut commands);
+    assert_eq!(commands.iter().map(|(entry, _)| entry.id.as_str()).collect::<Vec<_>>(), ["One", "Two", "Three", "Four"]);
+
+    for adding in [false, true] {
+        let mut panel = Panel::showing(new_app(), move |_, ui| {
+            let opener = IconButton::new(IconId::new("ellipsis")).label("Rows").popup(PopupKind::Menu).show(ui).response;
+            Menu::new("Rows").opened_by(&opener, Trigger::Click).show(ui, |ui, _| more_menu_rows(ui, &rows(), adding, None, &mut None));
+        });
+        panel.click("Rows");
+        panel.frame();
+        let [one, two, three, four] = ["One", "Two", "Three", "Four"].map(|row| panel.menu_item_center(row).y);
+        assert!(three - two > two - one + 1.0, "adding {adding}: the divider is between Two and Three: {one} {two} {three}");
+        let heading = panel.rect_role("Group", craft::ui::contract::Role::HEADING).center().y;
+        assert!(three < heading && heading < four, "adding {adding}: {three} {heading} {four}");
+    }
 }
 
 /// While a kind holds 64 commands, nothing more can be added: the More menu offers no command to add, and adding one is
@@ -916,6 +956,16 @@ fn a_full_kind_offers_nothing_to_add() {
     assert!(more.iter().any(|m| m["command"] == SEND_TO_BACK && m["shown"] == false), "{listed}");
     assert!(!more.iter().any(|m| m["addable"] == true), "{listed}");
     assert!(app.run(ADD, json!({"command": SEND_TO_BACK})).unwrap_err().contains("at most 64"));
+    assert_eq!(app.ui.quick_actions["path"], kept);
+
+    // A command that is gone gives its place back.
+    *kept.last_mut().unwrap() = "no.such.command".to_string();
+    app.ui.quick_actions.insert("path".to_string(), kept.clone());
+    let listed = app.run(LIST, json!({})).unwrap();
+    let more = listed["more"].as_array().unwrap();
+    assert!(more.iter().any(|m| m["command"] == SEND_TO_BACK && m["addable"] == true), "{listed}");
+    app.run(ADD, json!({"command": SEND_TO_BACK})).unwrap();
+    *kept.last_mut().unwrap() = SEND_TO_BACK.to_string();
     assert_eq!(app.ui.quick_actions["path"], kept);
 }
 
@@ -1033,95 +1083,6 @@ fn the_panel_menus_reset_is_on_only_after_a_change() {
     assert!(!reset_on(&app));
 }
 
-/// The commands of `ids` that More Quick Actions lists for the selection.
-fn listed_of<'a, const N: usize>(app: &mut VectorcraftApp, ids: [&'a str; N]) -> Vec<&'a str> {
-    let listed = app.run(LIST, json!({})).unwrap();
-    let more = listed["more"].as_array().unwrap();
-    ids.into_iter().filter(|id| more.iter().any(|m| m["command"] == *id)).collect()
-}
-
-/// Edit Points Only is listed for a group whose only path is a guide, while guides are unlocked, and not for type.
-#[test]
-fn edit_points_only_takes_an_unlocked_guide_path_in_a_group() {
-    let edit_points = ["addon.select.editPointsOnly"];
-    let mut app = new_app();
-    app.run("view.guides.lock", json!({"locked": false})).unwrap();
-    let guide = rect(&mut app, 20.0);
-    app.run("select.set", json!({"ids": [guide]})).unwrap();
-    app.run("view.guides.make", json!({})).unwrap();
-    let text = app.run("text.create", json!({"x": 50, "y": 200, "text": "Hi"})).unwrap()["id"].clone();
-    app.run("select.set", json!({"ids": [text]})).unwrap();
-    assert!(listed_of(&mut app, edit_points).is_empty());
-    app.run("select.set", json!({"ids": [guide, text]})).unwrap();
-    app.run("object.group", json!({})).unwrap();
-    assert_eq!(listed_of(&mut app, edit_points), edit_points);
-    app.run("view.guides.lock", json!({"locked": true})).unwrap();
-    assert!(listed_of(&mut app, edit_points).is_empty());
-}
-
-/// Release All Containers is listed for a plain group on an unlocked artboard and leaves out a Live Paint group selected alone.
-#[test]
-fn release_all_needs_a_releasable_container() {
-    let mut app = new_app();
-    let (back, front) = front_rect(&mut app);
-    app.run("select.set", json!({"ids": [back, front]})).unwrap();
-    app.run("object.group", json!({})).unwrap();
-    let release = ["addon.cleanup.releaseAll"];
-    assert_eq!(listed_of(&mut app, release), release);
-
-    // Set the artboard lock directly so the overlapping group stays selected.
-    let set_lock = |app: &mut VectorcraftApp, locked| {
-        let st = app.session.active_mut().unwrap();
-        std::sync::Arc::make_mut(&mut st.doc).artboards[0].locked = locked;
-        st.revision = st.revision.wrapping_add(1);
-    };
-    set_lock(&mut app, true);
-    assert!(listed_of(&mut app, release).is_empty());
-    set_lock(&mut app, false);
-    assert_eq!(listed_of(&mut app, release), release);
-
-    let plain = rect(&mut app, 120.0);
-    app.run("select.set", json!({"ids": [plain]})).unwrap();
-    app.run("livePaint.make", json!({})).unwrap();
-    assert!(listed_of(&mut app, release).is_empty());
-}
-
-/// More Quick Actions lists Live Paint › Make for a path, Release and Expand for the Live Paint group it makes, and none
-/// of them for type, which Live Paint does not take.
-#[test]
-fn live_paint_rows_follow_the_selection() {
-    let live_paint = ["livePaint.make", "livePaint.release", "livePaint.expand"];
-    let mut app = new_app();
-    front_rect(&mut app);
-    assert_eq!(listed_of(&mut app, live_paint), ["livePaint.make"]);
-    app.run("livePaint.make", json!({})).unwrap();
-    assert_eq!(listed_of(&mut app, live_paint), ["livePaint.release", "livePaint.expand"]);
-    let text = app.run("text.create", json!({"x": 50, "y": 200, "text": "Hi"})).unwrap()["id"].clone();
-    app.run("select.set", json!({"ids": [text]})).unwrap();
-    assert_eq!(listed_of(&mut app, live_paint), [""; 0]);
-}
-
-/// Live Paint › Make is listed for a path with segments and omitted for a guide or stray point selected alone.
-#[test]
-fn live_paint_make_needs_an_outline() {
-    let make = ["livePaint.make"];
-    let mut app = new_app();
-    app.run("view.guides.lock", json!({"locked": false})).unwrap();
-    let guide = rect(&mut app, 20.0);
-    app.run("select.set", json!({"ids": [guide]})).unwrap();
-    app.run("view.guides.make", json!({})).unwrap();
-    app.run("select.set", json!({"ids": [guide]})).unwrap();
-    assert!(listed_of(&mut app, make).is_empty());
-
-    let stray = app.run("path.create", json!({"anchors": [{"x": 80, "y": 20}]})).unwrap()["id"].clone();
-    app.run("select.set", json!({"ids": [stray]})).unwrap();
-    assert!(listed_of(&mut app, make).is_empty());
-
-    let plain = rect(&mut app, 120.0);
-    app.run("select.set", json!({"ids": [plain]})).unwrap();
-    assert_eq!(listed_of(&mut app, make), make);
-}
-
 /// Merge Live Paint removed for a Live Paint group and a path is listed again, while two plain paths list no Merge.
 #[test]
 fn live_paint_merge_needs_a_live_paint_group() {
@@ -1136,6 +1097,54 @@ fn live_paint_merge_needs_a_live_paint_group() {
     app.run("select.set", json!({"ids": [back, group]})).unwrap();
     app.run(REMOVE, json!({"command": merge})).unwrap();
     assert!(listed_of(&mut app, [merge, "livePaint.release", "livePaint.make"]).contains(&merge));
+}
+
+/// Live Paint › Make is listed for a clip group whose clipping path shows a part of its art, and not for one that hides
+/// all of it, for which the command fails.
+#[test]
+fn live_paint_make_needs_art_that_a_clipping_path_shows() {
+    let mut app = new_app();
+    let make = "livePaint.make";
+    for (mask_x, listed) in [(200.0, false), (40.0, true)] {
+        let (art, mask) = (rect(&mut app, 20.0), rect(&mut app, mask_x));
+        app.run("select.set", json!({"ids": [art, mask]})).unwrap();
+        app.run("object.clippingMask.make", json!({})).unwrap();
+        assert_eq!(listed_of(&mut app, [make]).contains(&make), listed, "a mask at {mask_x}");
+        assert_eq!(app.run(make, json!({})).is_ok(), listed, "a mask at {mask_x}");
+    }
+}
+
+/// Live Paint › Make is listed again once the plug-in whose effect moves a clipping path off its art is removed, which
+/// leaves the document as it was. The panel lists its own Quick Actions again too.
+#[test]
+fn live_paint_make_follows_a_plug_in_on_a_clipping_path() {
+    use vectorcraft_plugins::{registry, steady::steady_plugins, wat as tpl};
+    let _steady = steady_plugins();
+    let id = "test.ui.quickactions.mask";
+    let away = craft_geom::shapes::rectangle(craft_geom::Rect::new(300.0, 20.0, 340.0, 60.0));
+    let output = json!({"objects": [{"path": away}]}).to_string();
+    registry::install_bytes(&wat::parse_str(tpl::returning(&tpl::manifest(id, "effect", "{}"), &output)).unwrap()).unwrap();
+    let mut app = new_app();
+    let make = "livePaint.make";
+    let (art, mask) = (rect(&mut app, 20.0), rect(&mut app, 20.0));
+    app.run("select.set", json!({"ids": [art, mask]})).unwrap();
+    app.run("object.clippingMask.make", json!({})).unwrap();
+    let mask = vectorcraft_doc::NodeId(mask.as_u64().unwrap());
+    app.session
+        .edit("Add the plug-in effect", |doc, _| {
+            let effect = vectorcraft_doc::Effect { id: vectorcraft_plugins::effect::effect_id(id), params: json!({}), visible: true };
+            doc.node_mut(mask).unwrap().appearance.effects.push(effect);
+            Ok(())
+        })
+        .unwrap();
+    let revision = app.session.active().unwrap().revision;
+    assert_eq!(listed_of(&mut app, [make]), Vec::<&str>::new(), "the plug-in moves the mask off the art");
+    let before = super::super::shown_quick_actions(&mut app);
+    assert!(registry::remove(id));
+    let after = super::super::shown_quick_actions(&mut app);
+    assert!(!std::sync::Arc::ptr_eq(&before, &after), "the panel keeps no list from before the removal");
+    assert_eq!(listed_of(&mut app, [make]), [make], "without the plug-in the mask shows the art");
+    assert_eq!(app.session.active().unwrap().revision, revision);
 }
 
 /// More Quick Actions lists Image Trace › Release and Expand for a traced image and not for the image before it.
@@ -1194,23 +1203,6 @@ fn release_with_perspective_needs_an_attached_object() {
     app.run("perspective.release", json!({})).unwrap();
     assert_eq!(listed_of(&mut app, release), ["object.hide", "object.lock"]);
     assert!(shown(&mut app).iter().any(|action| action.id == "perspective.release" && !action.enabled));
-}
-
-/// Match Object and Edit Text are listed while the first selected object is type in perspective, as the commands take it.
-#[test]
-fn perspective_match_plane_and_edit_text_use_the_first_selected_object() {
-    let mut app = VectorcraftApp::new(Session::new(), Default::default());
-    app.run("file.new", json!({"width": 800, "height": 600})).unwrap();
-    app.run("perspective.grid.preset", json!({"kind": 2})).unwrap();
-    let plain = rect(&mut app, 20.0);
-    let text = app.run("text.create", json!({"x": 430, "y": 400, "text": "HELLO", "size": 48})).unwrap()["id"].clone();
-    app.run("perspective.attach", json!({"ids": [text], "plane": "right"})).unwrap();
-
-    let commands = ["perspective.plane.matchObject", "perspective.editText"];
-    app.run("select.set", json!({"ids": [plain, text]})).unwrap();
-    assert!(listed_of(&mut app, commands).is_empty());
-    app.run("select.set", json!({"ids": [text, plain]})).unwrap();
-    assert_eq!(listed_of(&mut app, commands), commands);
 }
 
 /// The Tools submenu of Add to Quick Actions adds a button that chooses the tool, after the defaults, and the

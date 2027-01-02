@@ -1,9 +1,9 @@
 //! Gradients drawn with `color-interpolation="linearRGB"` (SVG 1.1 §11.7.1,
 //! <https://www.w3.org/TR/SVG11/painting.html#ColorInterpolationProperty>): their stops mix in
 //! linear light, which a document gradient (mixed in display RGB) shows through extra stops.
+//! [`super::gradients`] finds them in usvg's tree.
 
-use super::{Color, GradientStop, HashMap, HashSet, css, roxmltree};
-use craft_svg::tree::usvg;
+use super::{Color, GradientStop};
 use vectorcraft_color::cms::lab::{linear_to_srgb, srgb_to_linear};
 
 /// How far (display RGB, 0..1) the straight line between neighbouring baked stops may stray from
@@ -15,65 +15,9 @@ const MAX_DEPTH: u32 = 8;
 /// they are rather than growing without bound.
 pub(super) const MAX_STOPS: usize = 4096;
 
-/// The ids (as usvg names them) of the gradients whose `color-interpolation` is `linearRGB`.
-///
-/// usvg gives a gradient used by several objects a made-up id (`linearGradient2`…) for each user
-/// but the last; those are found by their stops and geometry, matching an original gradient's
-/// only when no other original gradient with the same stops and geometry interpolates otherwise.
-pub(super) fn linear_rgb_ids(xml: &roxmltree::Document, tree: &usvg::Tree) -> HashSet<String> {
-    if !xml.input_text().contains("linearRGB") {
-        return HashSet::new();
-    }
-    let styles = css::Styles::new(xml);
-    let mut linear = HashSet::new();
-    let mut named = HashSet::new();
-    for g in xml.descendants().filter(|n| matches!(n.tag_name().name(), "linearGradient" | "radialGradient")) {
-        let Some(id) = g.attribute("id") else { continue };
-        named.insert(id);
-        if styles.prop(g, "color-interpolation").as_deref() == Some("linearRGB") {
-            linear.insert(id.to_string());
-        }
-    }
-    if linear.is_empty() {
-        return linear;
-    }
-    let gradients = || {
-        let lin = tree.linear_gradients().iter().map(|g| (g.id(), signature(g, &[g.x1(), g.y1(), g.x2(), g.y2()])));
-        let rad = tree.radial_gradients().iter().map(|g| (g.id(), signature(g, &[g.cx(), g.cy(), g.r().get(), g.fx(), g.fy(), g.fr().get()])));
-        lin.chain(rad)
-    };
-    // Each original gradient's look → whether all the originals that look so are linearRGB.
-    let mut by_look: HashMap<Vec<u32>, bool> = HashMap::new();
-    for (id, sig) in gradients().filter(|(id, _)| named.contains(id)) {
-        let is_linear = linear.contains(id);
-        by_look.entry(sig).and_modify(|v| *v &= is_linear).or_insert(is_linear);
-    }
-    let copies: Vec<String> =
-        gradients().filter(|(id, sig)| !named.contains(id) && by_look.get(sig) == Some(&true)).map(|(id, _)| id.to_string()).collect();
-    linear.extend(copies);
-    linear
-}
-
-/// What tells two usvg gradients apart but for their id, units and transform (what usvg changes
-/// on the copies it makes): their geometry `geom`, spread method and stops.
-fn signature(g: &usvg::BaseGradient, geom: &[f32]) -> Vec<u32> {
-    let spread = match g.spread_method() {
-        usvg::SpreadMethod::Pad => 0,
-        usvg::SpreadMethod::Reflect => 1,
-        usvg::SpreadMethod::Repeat => 2,
-    };
-    let mut sig: Vec<u32> = geom.iter().map(|v| v.to_bits()).collect();
-    sig.push(spread);
-    for s in g.stops() {
-        let c = s.color();
-        sig.extend([s.offset().get().to_bits(), u32::from_be_bytes([0, c.red, c.green, c.blue]), s.opacity().get().to_bits()]);
-    }
-    sig
-}
-
 /// `stops`, mixed in linear light: between each two stops, stops where the display-RGB line
-/// strays from the linear-light mix (opacity still mixes evenly). Spans with a moved midpoint
-/// (only our own export writes those, never with linearRGB) keep their midpoint unbaked.
+/// strays from the linear-light mix (opacity still mixes evenly). Spans with a moved midpoint keep
+/// it unbaked; the import leaves the stops of such midpoints as they are in a linearRGB gradient.
 pub(super) fn bake(stops: Vec<GradientStop>) -> Vec<GradientStop> {
     let mut out: Vec<GradientStop> = Vec::with_capacity(stops.len());
     let mut it = stops.into_iter().peekable();
@@ -178,7 +122,7 @@ mod tests {
     fn opacity_mixes_evenly_and_the_stop_count_is_capped() {
         let a = GradientStop { opacity: 0.0, ..GradientStop::new(0.0, Color::BLACK) };
         let baked = bake(vec![a, GradientStop::new(1.0, Color::WHITE)]);
-        assert!(baked.iter().all(|s| (s.opacity - s.offset).abs() < 1e-5));
+        assert!(baked.len() > 1 && baked.iter().all(|s| (s.opacity - s.offset).abs() < 1e-5));
         let many: Vec<GradientStop> =
             (0..3000).map(|i| GradientStop::new(i as f32 / 2999.0, if i % 2 == 0 { Color::BLACK } else { Color::WHITE })).collect();
         let baked = bake(many);

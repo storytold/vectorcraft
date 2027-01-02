@@ -1,0 +1,1 @@
+Area type in a group that has its own Text Wrap options flows around the wrap objects above it in that group and above the group. The type below the group still flows around the whole group as one object. This also covers wraparound text inside other wraparound text in version 7 `.ai` files.

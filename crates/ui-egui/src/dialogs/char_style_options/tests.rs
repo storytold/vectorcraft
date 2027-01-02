@@ -1,4 +1,7 @@
 use super::*;
+use crate::VectorcraftApp;
+use craft::ui::patterns::form_dialogs::DialogFields;
+use serde_json::{Map, Value, json};
 // PLAN: assumed paths for the framework items; the hosted dialogs come from type-w21, the pump from hub-w2.
 use crate::dialogs::new_text_style::NewTextStyle;
 use craft::ui::dialog::{DialogHost, DialogId, StackDialog};
@@ -317,6 +320,18 @@ fn unchanged_basic_fields_preserve_original_keys() {
 }
 
 #[test]
+fn another_font_drops_the_old_fonts_selectors() {
+    let original = json!({"font_family": "Example", "font_style": "Regular", "font_version": "1",
+        "font_postscript": "Example-Custom", "fontAxes": {"wght": 650.0}});
+    let (mut fields, opening) = dialog_for(original.clone());
+    assert_eq!(Value::Object(edited_attrs(&fields, &opening).unwrap()), original, "the same font keeps them");
+    put(&mut fields, "font_family", json!("Example "));
+    assert_eq!(Value::Object(edited_attrs(&fields, &opening).unwrap()), original, "a space after the name is the same font");
+    put(&mut fields, "font_family", json!("Other"));
+    assert_eq!(Value::Object(edited_attrs(&fields, &opening).unwrap()), json!({"font_family": "Other", "font_style": "Regular"}));
+}
+
+#[test]
 fn unchanged_options_keep_local_small_caps_and_history() {
     for preview in [false, true] {
         let mut app = app();
@@ -409,6 +424,7 @@ fn standard_vertical_roman_alignment_has_its_own_row() {
     let doc = &app.session.doc().unwrap().doc;
     assert_eq!(doc.char_styles[0].attrs["standardVerticalRoman"], json!(true));
     let vectorcraft_doc::NodeKind::Text(t) = &doc.node(vectorcraft_doc::NodeId(id)).unwrap().kind else { panic!("text") };
+    assert_eq!(t.runs.len(), 1);
     assert!(t.runs.iter().all(|r| r.style.standard_vertical_roman));
 }
 
@@ -434,6 +450,7 @@ fn advanced_fields_show_set_values_and_keep_untouched_ones() {
     assert_eq!((val(&d, "h_scale"), val(&d, "v_scale")), (json!("100.0"), json!("")));
     assert_eq!(val(&d, "language"), json!("English: USA"));
     assert_eq!(val(&dialog_for(json!({"language": "de"})).0, "language"), json!("German"));
+    assert_eq!(val(&dialog_for(json!({"language": "pt-BR"})).0, "language"), json!("Portuguese: Brazilian"));
     assert_eq!(val(&dialog_for(json!({"language": "x-file"})).0, "language"), json!("x-file"));
 
     let (mut d, o) = dialog_for(json!({"h_scale": 100.0, "language": "de"}));
@@ -447,6 +464,46 @@ fn advanced_fields_show_set_values_and_keep_untouched_ones() {
     assert_eq!(edited_attrs(&d, &o).unwrap()["language"], json!("fr"));
     put(&mut d, "language", Value::Null);
     assert!(!edited_attrs(&d, &o).unwrap().contains_key("language"));
+}
+
+/// An invalid Weight left behind when Stroke becomes None, where the row is inactive, keeps the style's weight. With
+/// another stroke it is refused.
+#[test]
+fn an_invalid_weight_under_no_stroke_keeps_the_styles_weight() {
+    let (mut d, o) = dialog_for(json!({"stroke_width": 2.0}));
+    put(&mut d, "stroke_width", json!("-1"));
+    assert!(edited_attrs(&d, &o).is_err());
+    d.set("stroke", FieldValue::Json(json!({"type": "none"})));
+    assert_eq!(edited_attrs(&d, &o).unwrap(), attrs(json!({"stroke": {"type": "none"}, "stroke_width": 2.0})));
+}
+
+/// Kerning shows Optical for a style that kerns optically. Optical and Auto typed in it set the mode, and a number
+/// keeps it. The mode goes with a cleared Kerning field or a reset Basic Character Formats.
+#[test]
+fn optical_kerning_follows_the_kerning_field() {
+    let optical = json!({"kerning": null, "opticalKerning": true, "size": 24.0});
+    let (mut d, o) = dialog_for(optical.clone());
+    assert_eq!(text(&d, "kerning"), "Optical");
+    assert_eq!(edited_attrs(&d, &o).unwrap(), attrs(optical.clone()));
+    put(&mut d, "kerning", json!("Auto"));
+    assert_eq!(edited_attrs(&d, &o).unwrap(), attrs(json!({"kerning": null, "opticalKerning": false, "size": 24.0})));
+    put(&mut d, "kerning", json!("20"));
+    assert_eq!(edited_attrs(&d, &o).unwrap(), attrs(json!({"kerning": 20.0, "opticalKerning": true, "size": 24.0})));
+    put(&mut d, "kerning", json!(""));
+    assert_eq!(edited_attrs(&d, &o).unwrap(), attrs(json!({"size": 24.0})));
+
+    let (mut d, o) = dialog_for(optical);
+    reset(&mut d, &o, "basic");
+    assert_eq!(edited_attrs(&d, &o).unwrap(), attrs(json!({})));
+
+    // A style without the attribute can lie over a Normal style that sets it.
+    for original in [json!({"kerning": 20.0, "opticalKerning": true}), json!({})] {
+        let (mut d, o) = dialog_for(original);
+        put(&mut d, "kerning", json!("Auto"));
+        assert_eq!(edited_attrs(&d, &o).unwrap(), attrs(json!({"kerning": null, "opticalKerning": false})));
+        put(&mut d, "kerning", json!("optical"));
+        assert_eq!(edited_attrs(&d, &o).unwrap(), attrs(json!({"kerning": null, "opticalKerning": true})));
+    }
 }
 
 #[test]
@@ -651,6 +708,7 @@ fn insert_aki_fields_commit_to_the_style_and_its_text() {
     let state = app.session.doc().unwrap();
     assert_eq!(state.doc.char_styles[0].attrs, attrs(json!({"size": 24.0, "akiLeft": 250.0, "akiRight": 1000.0})));
     let vectorcraft_doc::NodeKind::Text(t) = &state.doc.node(vectorcraft_doc::NodeId(id)).unwrap().kind else { panic!("text") };
+    assert_eq!(t.runs.len(), 1);
     assert!(t.runs.iter().all(|r| (r.style.aki_left, r.style.aki_right) == (250.0, 1000.0)));
 }
 
@@ -683,6 +741,7 @@ fn diacritic_position_fields_show_set_reset_and_commit() {
     let state = app.session.doc().unwrap();
     assert_eq!(state.doc.char_styles[0].attrs, attrs(json!({"size": 24.0, "diacriticHorizontal": -120.0, "diacriticVertical": 1000.0})));
     let vectorcraft_doc::NodeKind::Text(t) = &state.doc.node(vectorcraft_doc::NodeId(id)).unwrap().kind else { panic!("text") };
+    assert_eq!(t.runs.len(), 1);
     assert!(t.runs.iter().all(|r| (r.style.diacritic_horizontal, r.style.diacritic_vertical) == (-120.0, 1000.0)));
 }
 
@@ -754,6 +813,7 @@ fn tsume_field_shows_sets_resets_and_commits() {
     let state = app.session.doc().unwrap();
     assert_eq!(state.doc.char_styles[0].attrs, attrs(json!({"size": 24.0, "tsume": 75.0})));
     let vectorcraft_doc::NodeKind::Text(t) = &state.doc.node(vectorcraft_doc::NodeId(id)).unwrap().kind else { panic!("text") };
+    assert_eq!(t.runs.len(), 1);
     assert!(t.runs.iter().all(|r| r.style.tsume == 75.0));
 }
 

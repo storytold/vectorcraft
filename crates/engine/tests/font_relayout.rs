@@ -10,7 +10,12 @@
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use serde_json::{Value, json};
-use vectorcraft_doc::{FILE_FONT_MIME, FileFont, FileFonts, ImageBlob, NodeId, NodeKind, TextKind, TextObject};
+use vectorcraft_doc::{
+    Document, FILE_FONT_MIME, FileFont, FileFonts, GraphDesign, ImageBlob, Node, NodeId, NodeKind, OpacityMask, Symbol, TextKind, TextObject,
+    WrapShape,
+};
+use vectorcraft_engine::cmd::plugin::{Ready, WaitingRun};
+use vectorcraft_engine::tools::{PointerEvent, PointerKind};
 use vectorcraft_engine::{Session, ViewInfo};
 use vectorcraft_text::test_fonts::{layouts_on_this_thread, named_copy};
 use vectorcraft_text::{FileFontInfo, FileGlyph, FontDb, build_file_font};
@@ -238,6 +243,36 @@ fn leaving_symbol_editing_keeps_the_symbol_measured() {
     }
 }
 
+/// Type outside the symbol that the batch measured again after entering symbol editing is no edit, so
+/// leaving takes the batch's step back.
+#[test]
+fn leaving_after_a_batch_that_entered_and_rescanned_fonts_keeps_type_measured() {
+    let _serial = serial();
+    const FAMILY: &str = "Relayout Symbol Batch Sans";
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 300, "height": 200})).unwrap();
+    let shape = id_of(&s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 4, "height": 4})).unwrap());
+    s.execute("select.set", &json!({"ids": [shape]})).unwrap();
+    s.execute("symbol.new", &json!({"name": "Mark"})).unwrap();
+    let id = point_type(&mut s, 40.0, FAMILY);
+    let fallback = width(&text(&s, id));
+    let steps = s.doc().unwrap().history.undo.len();
+
+    add_face(FAMILY);
+    let commands = json!({"commands": [
+        {"command": "symbol.edit", "params": {"name": "Mark"}},
+        {"command": "text.rescanFonts", "params": {}},
+    ]});
+    s.execute("command.batch", &commands).unwrap();
+    let measured = text(&s, id);
+    assert!(measured_now(&measured) && width(&measured) > fallback);
+    s.execute("symbol.exitEditing", &json!({})).unwrap();
+    let st = s.doc().unwrap();
+    assert!(st.doc.symbol_edit.is_none());
+    assert!(measured_now(&text(&s, id)));
+    assert_eq!(st.history.undo.len(), steps);
+}
+
 /// A thread's story flows through its frames by the widths of the face that arrived: as it flows
 /// in a document whose font was there from the start.
 #[test]
@@ -408,6 +443,280 @@ fn type_measured_again_ends_as_in_the_face_from_the_start() {
     assert_eq!(b.cached_bounds, fb.cached_bounds);
 }
 
+/// Type copied before its font arrived pastes measured in the face, as the document's own type is:
+/// point type, and area type whose Auto Size frame takes another height.
+#[test]
+fn type_copied_before_the_fonts_changed_pastes_measured_in_the_fonts_now() {
+    let _serial = serial();
+    const FAMILY: &str = "Relayout Copy Sans";
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 600, "height": 600})).unwrap();
+    let point = point_type(&mut s, 40.0, FAMILY);
+    let area = json!({"width": 170, "height": 40, "fit": "autoHeight"});
+    let p = json!({"x": 10, "y": 100, "text": "word ".repeat(40), "font": FAMILY, "size": 13, "area": area});
+    let auto = id_of(&s.execute("text.create", &p).unwrap());
+    let fallback = [point, auto].map(|id| text(&s, id).cached_bounds);
+    s.execute("select.set", &json!({"ids": [point, auto]})).unwrap();
+    s.execute("edit.copy", &json!({})).unwrap();
+    install(&mut s, FAMILY);
+    let r = s.execute("edit.pasteInPlace", &json!({})).unwrap();
+    let pasted: Vec<TextObject> = r["ids"].as_array().unwrap().iter().map(|id| text(&s, id.as_u64().unwrap())).collect();
+    assert_eq!(pasted.len(), 2, "{r}");
+    for (id, fallback) in [point, auto].into_iter().zip(fallback) {
+        let own = text(&s, id);
+        assert_ne!(own.cached_bounds, fallback, "the face measures otherwise than the fallback");
+        let copy = pasted.iter().find(|t| t.plain_text() == own.plain_text()).expect("a copy of each");
+        assert_eq!(copy.cached_bounds, own.cached_bounds, "pasted with the bounds measured in the fallback");
+        assert!(measured_now(copy));
+    }
+}
+
+/// A session that changed no fonts itself, and whose copy outlives every open document, measures the
+/// copied type before the next command.
+#[test]
+fn copied_type_follows_another_sessions_font_change_with_no_document_open() {
+    let _serial = serial();
+    const FAMILY: &str = "Relayout Copy Other Sans";
+    let mut other = Session::new();
+    other.execute("file.new", &json!({"width": 300, "height": 200})).unwrap();
+    let id = point_type(&mut other, 40.0, FAMILY);
+    let fallback = width(&text(&other, id));
+    other.execute("select.set", &json!({"ids": [id]})).unwrap();
+    other.execute("edit.copy", &json!({})).unwrap();
+    assert!(other.close_document(0));
+    install(&mut Session::new(), FAMILY);
+    assert!(!other.poll_fonts(), "nothing waits");
+    // Measured once: polling again lays nothing out.
+    let layouts = layouts_on_this_thread();
+    assert!(!other.poll_fonts());
+    assert_eq!(layouts_on_this_thread(), layouts, "measured again");
+    other.execute("file.new", &json!({"width": 300, "height": 200})).unwrap();
+    let r = other.execute("edit.paste", &json!({})).unwrap();
+    let pasted = text(&other, r["ids"][0].as_u64().unwrap());
+    assert!(measured_now(&pasted) && width(&pasted) > fallback, "pasted with the bounds measured in the fallback");
+}
+
+/// The type in the art of a symbol copied with its instance is measured in the fonts now as well.
+#[test]
+fn a_copied_symbols_type_pastes_measured_in_the_fonts_now() {
+    let _serial = serial();
+    const FAMILY: &str = "Relayout Copy Symbol Sans";
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 300, "height": 200})).unwrap();
+    let id = point_type(&mut s, 40.0, FAMILY);
+    s.execute("select.set", &json!({"ids": [id]})).unwrap();
+    s.execute("symbol.new", &json!({"name": "Mark"})).unwrap();
+    let fallback = s.doc().unwrap().doc.symbol_art_bounds("Mark").unwrap().width();
+    s.execute("select.all", &json!({})).unwrap();
+    let r = s.execute("edit.copy", &json!({})).unwrap();
+    assert_eq!(r["copied"], 1, "the instance: {r}");
+    install(&mut s, FAMILY);
+    s.execute("file.new", &json!({"width": 300, "height": 200})).unwrap();
+    s.execute("edit.paste", &json!({})).unwrap();
+    let pasted = s.doc().unwrap().doc.symbol_art_bounds("Mark").expect("the symbol came with its instance").width();
+    assert!(pasted > fallback, "the pasted symbol is {pasted} wide, {fallback} in the fallback");
+}
+
+/// Copied type is measured in the composite fonts copied with it, not in those of the front
+/// document, which defines one of the same name otherwise.
+#[test]
+fn copied_type_is_measured_in_the_composite_fonts_copied_with_it() {
+    let _serial = serial();
+    const NAME: &str = "Relayout Copy Composite";
+    let font = |roman: u32| {
+        json!({"name": NAME, "parts": {
+            "kanji": {"font": "Source Sans 3"},
+            "roman": {"font": "JetBrains Mono", "size": roman},
+            "numerals": {"font": "Inter"},
+        }})
+    };
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 400, "height": 400})).unwrap();
+    s.execute("type.compositeFonts.set", &json!({"fonts": [font(100)]})).unwrap();
+    let id = id_of(&s.execute("text.create", &json!({"x": 10, "y": 50, "text": "Ab12", "size": 20, "font": NAME})).unwrap());
+    let own = width(&text(&s, id));
+    s.execute("select.set", &json!({"ids": [id]})).unwrap();
+    s.execute("edit.copy", &json!({})).unwrap();
+    // Bounds that only a measuring replaces.
+    let NodeKind::Text(t) = &mut s.clipboard.nodes[0].kind else { panic!("type was copied") };
+    t.cached_bounds = Some(craft_geom::Rect::new(0.0, 0.0, 1.0, 1.0));
+    s.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
+    s.execute("type.compositeFonts.set", &json!({"fonts": [font(50)]})).unwrap();
+    install(&mut s, "Relayout Copy Back Sans");
+    let NodeKind::Text(t) = &s.clipboard.nodes[0].kind else { panic!("type was copied") };
+    assert!((width(t) - own).abs() < 1e-6, "{} vs {own}", width(t));
+}
+
+/// An Auto Size frame copied from an infinite canvas grows past a standard canvas's coordinate limit
+/// when it is measured again on the clipboard, as it does in its document.
+#[test]
+fn a_copied_auto_size_frame_grows_within_its_own_canvass_limit() {
+    let _serial = serial();
+    const FAMILY: &str = "Relayout Copy Far Sans";
+    const ROOM: f64 = 50.0;
+    let height = |t: &TextObject| match &t.kind {
+        TextKind::Area { frame } => frame.bounds().expect("a frame").height(),
+        _ => panic!("area type"),
+    };
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 300, "height": 200, "canvas": "infinite"})).unwrap();
+    let area = json!({"width": 170, "height": 40, "fit": "autoHeight"});
+    let p = json!({"x": 10, "y": 10, "text": "word ".repeat(40), "font": FAMILY, "size": 13, "area": area});
+    let id = id_of(&s.execute("text.create", &p).unwrap());
+    s.execute("select.set", &json!({"ids": [id]})).unwrap();
+    s.execute("edit.copy", &json!({})).unwrap();
+    // The frame starts `ROOM` above the standard limit, less than its text needs.
+    let y = vectorcraft_doc::MAX_COORD - ROOM;
+    let NodeKind::Text(t) = &mut s.clipboard.nodes[0].kind else { panic!("type was copied") };
+    let near = craft_geom::Rect::new(0.0, y, 170.0, y + ROOM / 2.0);
+    t.kind = TextKind::Area { frame: craft_geom::PathData::from_bezpath(&craft_geom::Shape::to_path(&near, 0.1)) };
+    install(&mut s, FAMILY);
+    let own = height(&text(&s, id));
+    assert!(own > ROOM, "the text needs more than {ROOM} pt: {own}");
+    let NodeKind::Text(t) = &s.clipboard.nodes[0].kind else { panic!("type was copied") };
+    assert!((height(t) - own).abs() < 0.1, "{} pt high on the clipboard, {own} in the document", height(t));
+}
+
+/// Plain text loaded into the clipboard is set in the front document's [Normal Character Style]. When
+/// that names a composite font of the document, the text (alone and in a table) is measured in it
+/// again when the fonts change, and pastes in it under its own name.
+#[test]
+fn imported_text_keeps_the_composite_font_of_the_normal_style() {
+    let _serial = serial();
+    const NAME: &str = "Relayout Import Composite";
+    let parts = json!({
+        "kanji": {"font": "Source Sans 3"},
+        "roman": {"font": "JetBrains Mono", "size": 200},
+        "numerals": {"font": "Inter"},
+    });
+    for (at, imported) in ["Abcd", "Abcd\tEfgh\nIj\tKl"].into_iter().enumerate() {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 400, "height": 400})).unwrap();
+        s.execute("type.compositeFonts.set", &json!({"fonts": [{"name": NAME, "parts": parts}]})).unwrap();
+        let id = id_of(&s.execute("text.create", &json!({"x": 10, "y": 50, "text": "Ab", "size": 20, "font": NAME})).unwrap());
+        s.execute("charStyle.redefine", &json!({"name": "[Normal Character Style]", "id": id})).unwrap();
+        s.execute("clipboard.importText", &json!({"text": imported})).unwrap();
+        let own = s.clipboard.bounds().expect("text was loaded");
+        install(&mut s, &format!("Relayout Import Other Sans {at}"));
+        let now = s.clipboard.bounds().expect("text was loaded");
+        assert!((now.width() - own.width()).abs() < 1e-6, "measured outside its composite font: {now:?} vs {own:?}");
+        s.execute("edit.paste", &json!({"center": [200, 200]})).unwrap();
+        let st = s.doc().unwrap();
+        assert_eq!(st.doc.composite_fonts.len(), 1, "the document's own font is used");
+        let mut families = vec![];
+        for id in &st.selection.objects {
+            st.doc.node(*id).unwrap().walk(&mut |n| {
+                if let NodeKind::Text(t) = &n.kind {
+                    families.extend(t.runs.iter().map(|r| r.style.font_family.clone()));
+                }
+            });
+        }
+        assert!(!families.is_empty() && families.iter().all(|f| f == NAME), "{families:?}");
+    }
+}
+
+/// Type read for the clipboard from a file or copy that stores no bounds for it is measured, so the
+/// clipboard is centered on the type and not on an estimate of it.
+#[test]
+fn type_read_for_the_clipboard_is_measured() {
+    let _serial = serial();
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 400, "height": 400})).unwrap();
+    let id = id_of(&s.execute("text.create", &json!({"x": 10, "y": 50, "text": "iiiiiiiiii", "size": 20})).unwrap());
+    let own = width(&text(&s, id));
+    let ai = s.execute("document.export", &json!({"format": "ai"})).unwrap()["dataBase64"].clone();
+    s.execute("select.set", &json!({"ids": [id]})).unwrap();
+    s.execute("edit.copy", &json!({})).unwrap();
+    let private = vectorcraft_engine::Clipboard::from_private(&s.clipboard.to_private()).unwrap();
+    let measured = |clip: &vectorcraft_engine::Clipboard, from: &str| {
+        let mut widths = vec![];
+        for n in &clip.nodes {
+            n.walk(&mut |n| {
+                if let NodeKind::Text(t) = &n.kind {
+                    widths.push(t.cached_bounds.map(|b| b.width()));
+                }
+            });
+        }
+        let [Some(width)] = widths.as_slice() else { panic!("{from}: type with no bounds: {widths:?}") };
+        *width
+    };
+    assert!((measured(&private, "a copy of another process") - own).abs() < 1e-6);
+    s.execute("clipboard.importPdf", &json!({"dataBase64": ai, "editingData": true})).unwrap();
+    assert!((measured(&s.clipboard, "importPdf") - own).abs() < 1e-6);
+    let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="400" height="400"><text x="10" y="50" font-size="20">iiiiiiiiii</text></svg>"#;
+    s.execute("clipboard.importSvg", &json!({ "svg": svg })).unwrap();
+    assert!(measured(&s.clipboard, "importSvg") > 0.0);
+}
+
+/// Area type copied with a wrap object that holds type wraps around that type as measured in the
+/// fonts now, before it is pasted. So does the type of a file loaded into the clipboard, which moves
+/// it to the center given.
+#[test]
+fn copied_text_wrap_follows_type_measured_again() {
+    let _serial = serial();
+    const FAMILY: &str = "Relayout Copy Wrap Sans";
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 600, "height": 600})).unwrap();
+    let p = json!({"x": 0, "y": 0, "text": "word ".repeat(200), "size": 12, "area": {"width": 400, "height": 400}});
+    let area = id_of(&s.execute("text.create", &p).unwrap());
+    let label = id_of(&s.execute("text.create", &json!({"x": 10, "y": 60, "text": "Wide words wide", "font": FAMILY, "size": 24})).unwrap());
+    s.execute("select.set", &json!({"ids": [label]})).unwrap();
+    s.execute("object.group", &json!({})).unwrap();
+    s.execute("object.textWrap.make", &json!({})).unwrap();
+    let fallback = text(&s, area).wrap;
+    s.execute("select.all", &json!({})).unwrap();
+    s.execute("edit.copy", &json!({})).unwrap();
+    let ai = s.execute("document.export", &json!({"format": "ai"})).unwrap()["dataBase64"].clone();
+    let mut loaded = Session::new();
+    loaded.execute("file.new", &json!({"width": 600, "height": 600})).unwrap();
+    loaded.execute("clipboard.importPdf", &json!({"dataBase64": ai, "editingData": true, "center": [123.456, 78.9]})).unwrap();
+    install(&mut s, FAMILY);
+    assert!(!loaded.poll_fonts(), "nothing waits");
+    let own = text(&s, area);
+    assert!(!own.wrap.is_empty() && own.wrap != fallback, "the face changes the wrap shape");
+    let area_type = |s: &Session| {
+        let copied = s.clipboard.nodes.iter().find_map(|n| match &n.kind {
+            NodeKind::Text(t) => Some((**t).clone()),
+            _ => None,
+        });
+        copied.expect("the area type is on the clipboard")
+    };
+    assert_eq!(area_type(&s).wrap, own.wrap, "wrapped around the type as the fallback measured it");
+    let (read, own) = (area_type(&loaded).wrap[0].path.bounds().unwrap(), own.wrap[0].path.bounds().unwrap());
+    assert!((read.width() - own.width()).abs() < 1e-6 && (read.x0 - own.x0).abs() < 1e-6, "loaded: {read:?} vs {own:?}");
+}
+
+/// Area type copied with a wrap object of the layer above it, which it does not wrap around in its
+/// document, does not wrap on the clipboard either: neither measured again nor read back from the
+/// private flavour.
+#[test]
+fn copied_type_does_not_wrap_around_another_layers_object() {
+    let _serial = serial();
+    const FAMILY: &str = "Relayout Copy Layers Sans";
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 600, "height": 600})).unwrap();
+    let p = json!({"x": 0, "y": 0, "text": "word ".repeat(200), "font": FAMILY, "size": 12, "area": {"width": 400, "height": 400}});
+    let area = id_of(&s.execute("text.create", &p).unwrap());
+    s.execute("layer.new", &json!({"top": true})).unwrap();
+    let square = id_of(&s.execute("shape.rectangle", &json!({"x": 100, "y": 100, "width": 80, "height": 80})).unwrap());
+    s.execute("select.set", &json!({"ids": [square]})).unwrap();
+    s.execute("object.textWrap.make", &json!({})).unwrap();
+    assert!(text(&s, area).wrap.is_empty(), "the object is in another layer");
+    s.execute("select.all", &json!({})).unwrap();
+    assert_eq!(s.execute("edit.copy", &json!({})).unwrap()["copied"], 2);
+    install(&mut s, FAMILY);
+    let read = vectorcraft_engine::Clipboard::from_private(&s.clipboard.to_private()).unwrap();
+    for (from, clip) in [("measured again", &s.clipboard), ("read back", &read)] {
+        let copied = clip.nodes.iter().find_map(|n| match &n.kind {
+            NodeKind::Text(t) => Some(t),
+            _ => None,
+        });
+        let copied = copied.expect("the area type was copied");
+        assert!(copied.wrap.is_empty(), "{from}: wrapped around the object of the other layer");
+        assert!(measured_now(copied), "{from}");
+    }
+}
+
 /// Type in a graph design's art is measured too.
 #[test]
 fn graph_design_type_is_measured_in_the_fonts_now() {
@@ -430,6 +739,214 @@ fn graph_design_type_is_measured_in_the_fonts_now() {
     }
     assert_eq!(texts.len(), 1);
     assert!(measured_now(&texts[0]));
+}
+
+/// Area type in `font` below a group with type in `family` that it wraps around → (the area type,
+/// the group).
+fn wrapped_stack(s: &mut Session, font: &str, family: &str) -> (u64, u64) {
+    let p = json!({"x": 0, "y": 0, "text": "word ".repeat(200), "font": font, "size": 12, "area": {"width": 400, "height": 400}});
+    let area = id_of(&s.execute("text.create", &p).unwrap());
+    let label = id_of(&s.execute("text.create", &json!({"x": 10, "y": 60, "text": "Wide words wide", "font": family, "size": 24})).unwrap());
+    s.execute("select.set", &json!({"ids": [label]})).unwrap();
+    let group = id_of(&s.execute("object.group", &json!({})).unwrap());
+    s.execute("object.textWrap.make", &json!({})).unwrap();
+    (area, group)
+}
+
+/// Copies of the objects `ids` of `doc` as the art of a definition: a group.
+fn art_of(doc: &mut Document, ids: &[u64]) -> Arc<Node> {
+    let mut copies = vec![];
+    for id in ids {
+        let node = doc.node(NodeId(*id)).unwrap().clone();
+        copies.push(Arc::new(doc.reid(&node)));
+    }
+    Arc::new(Node::group(doc.alloc_id(), copies))
+}
+
+/// The shapes that the first area type in `roots` wraps around.
+fn first_wrap<'a>(roots: impl IntoIterator<Item = &'a Arc<Node>>) -> Vec<WrapShape> {
+    let mut found = None;
+    for root in roots {
+        root.walk(&mut |n| {
+            if let NodeKind::Text(t) = &n.kind
+                && matches!(t.kind, TextKind::Area { .. })
+            {
+                found.get_or_insert_with(|| t.wrap.clone());
+            }
+        });
+    }
+    found.expect("the art has area type")
+}
+
+/// The bounds of the one shape that the first area type in `roots` wraps around, in its own space.
+fn wrap_bounds<'a>(roots: impl IntoIterator<Item = &'a Arc<Node>>) -> craft_geom::Rect {
+    let wrap = first_wrap(roots);
+    assert_eq!(wrap.len(), 1);
+    wrap[0].path.bounds().unwrap()
+}
+
+/// Area type wraps around type measured again in the art of symbols, graph designs and patterns and
+/// in opacity masks, in that of an object and that of an object in a symbol, as it does on a layer:
+/// in an open document, on the clipboard and in a file opened later. The document stays saved, with
+/// no undo step.
+#[test]
+fn stored_text_wrap_follows_type_measured_again() {
+    let _serial = serial();
+    const FAMILY: &str = "Relayout Stored Wrap Sans";
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 600, "height": 600})).unwrap();
+    let (area, group) = wrapped_stack(&mut s, "Source Sans 3", FAMILY);
+    s.execute("object.pattern.make", &json!({"ids": [area, group], "name": "Tile", "edit": false})).unwrap();
+    let masked = id_of(&s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 400, "height": 400})).unwrap());
+    let instance = s
+        .edit("Store the art", |doc, _| {
+            let art = art_of(doc, &[area, group]);
+            doc.graph_designs.push(GraphDesign { name: "Bar".into(), art: art.clone() });
+            doc.node_mut(NodeId(masked)).unwrap().extras_mut().mask = Some(Box::new(OpacityMask::new((*art).clone(), true)));
+            let art_with_mask = art_of(doc, &[masked]);
+            doc.symbols.push(Symbol { name: "Card".into(), art, dynamic: false });
+            doc.symbols.push(Symbol { name: "Masked".into(), art: art_with_mask, dynamic: false });
+            let node = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Card".into(), xf: craft_geom::Affine::IDENTITY });
+            Ok(doc.insert(doc.default_layer(), usize::MAX, node)?.0)
+        })
+        .unwrap();
+    let on_layer = |s: &Session| text(s, area).wrap[0].path.bounds().unwrap();
+    let mask_of = |n: &Node| n.extras().mask.as_ref().expect("the object has a mask").art.clone();
+    let stored = |d: &Document| {
+        let symbol = |name: &str| d.symbols.iter().find(|x| x.name == name).unwrap().art.clone();
+        [
+            ("symbol", wrap_bounds([&symbol("Card")])),
+            ("mask in a symbol", wrap_bounds([&mask_of(&symbol("Masked").children().unwrap()[0])])),
+            ("graph design", wrap_bounds([&d.graph_designs[0].art])),
+            ("pattern", wrap_bounds(&d.pattern("Tile").unwrap().art)),
+            ("mask", wrap_bounds([&mask_of(d.node(NodeId(masked)).unwrap())])),
+        ]
+    };
+    let close =
+        |a: craft_geom::Rect, b: craft_geom::Rect| [(a.x0, b.x0), (a.y0, b.y0), (a.x1, b.x1), (a.y1, b.y1)].iter().all(|(a, b)| (a - b).abs() < 1e-6);
+    let fallback = on_layer(&s);
+    s.execute("select.set", &json!({"ids": [masked, instance]})).unwrap();
+    s.execute("edit.copy", &json!({})).unwrap();
+    s.doc_mut().unwrap().mark_saved();
+    let steps = s.doc().unwrap().history.undo.len();
+    let file = vectorcraft_format::save_file(&s.doc().unwrap().doc);
+    let private = s.clipboard.to_private();
+
+    install(&mut s, FAMILY);
+    let own = on_layer(&s);
+    assert!(own.width() > fallback.width() + 1.0, "the face is wider than the fallback");
+    let st = s.doc().unwrap();
+    for (what, wrap) in stored(&st.doc) {
+        assert!(close(wrap, own), "{what}: {wrap:?} instead of {own:?}");
+    }
+    assert!(!st.is_dirty(), "measuring is not an edit");
+    assert_eq!(st.history.undo.len(), steps);
+
+    let mut opened = Session::new();
+    opened.add_document(vectorcraft_format::load(&file).unwrap(), None);
+    for (what, wrap) in stored(&opened.doc().unwrap().doc) {
+        assert!(close(wrap, own), "opened, {what}: {wrap:?} instead of {own:?}");
+    }
+
+    // The copy, and the copy as another process reads it that has the font.
+    let read = vectorcraft_engine::Clipboard::from_private(&private).unwrap();
+    for (from, clipboard) in [("copied", &s.clipboard), ("read", &read)] {
+        let copied = clipboard.symbols.iter().find(|x| x.name == "Card").expect("the instance's symbol is copied");
+        let copied_mask = clipboard.nodes.iter().find(|n| n.extras().mask.is_some()).expect("the masked object is copied");
+        for (what, wrap) in [("symbol", wrap_bounds([&copied.art])), ("mask", wrap_bounds([&mask_of(copied_mask)]))] {
+            assert!(close(wrap, own), "{from}, {what}: {wrap:?} instead of {own:?}");
+        }
+    }
+}
+
+/// Measuring type again leaves a symbol whose type and wrap objects measure the same as it is. Type
+/// in a symbol without its wrap object keeps the shape it was stored with, and type that did not wrap
+/// around an object of another layer does not wrap around it in the symbol made of both, there or in
+/// a file opened later.
+#[test]
+fn a_symbol_whose_wrap_does_not_change_is_kept() {
+    let _serial = serial();
+    const FAMILY: &str = "Relayout Kept Wrap Sans";
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 600, "height": 600})).unwrap();
+    let (area, group) = wrapped_stack(&mut s, FAMILY, FAMILY);
+    s.execute("layer.new", &json!({"top": true})).unwrap();
+    let (other, other_group) = wrapped_stack(&mut s, "Source Sans 3", "Source Sans 3");
+    s.execute("layer.new", &json!({"top": true})).unwrap();
+    let p = json!({"x": 0, "y": 0, "text": "word ".repeat(200), "size": 12, "area": {"width": 400, "height": 400}});
+    let plain = id_of(&s.execute("text.create", &p).unwrap());
+    s.edit("Store the art", |doc, _| {
+        let same = art_of(doc, &[other, other_group]);
+        let alone = art_of(doc, &[area]);
+        let apart = art_of(doc, &[plain, group]);
+        doc.symbols.push(Symbol { name: "Same".into(), art: same, dynamic: false });
+        doc.symbols.push(Symbol { name: "Alone".into(), art: alone, dynamic: false });
+        doc.symbols.push(Symbol { name: "Apart".into(), art: apart, dynamic: false });
+        Ok(())
+    })
+    .unwrap();
+    let art = |s: &Session, name: &str| s.doc().unwrap().doc.symbols.iter().find(|x| x.name == name).unwrap().art.clone();
+    let (same, alone) = (art(&s, "Same"), art(&s, "Alone"));
+    assert_eq!(first_wrap([&art(&s, "Apart")]).len(), 0);
+    let fallback = text(&s, area);
+    let file = vectorcraft_format::save_file(&s.doc().unwrap().doc);
+    install(&mut s, FAMILY);
+    let mut opened = Session::new();
+    opened.add_document(vectorcraft_format::load(&file).unwrap(), None);
+    for s in [&s, &opened] {
+        assert_eq!(first_wrap([&art(s, "Apart")]).len(), 0);
+    }
+    assert!(Arc::ptr_eq(&art(&s, "Same"), &same), "the symbol was replaced");
+    let now = art(&s, "Alone");
+    assert!(!Arc::ptr_eq(&now, &alone), "its type is measured again");
+    assert_eq!(wrap_bounds([&now]), wrap_bounds([&alone]));
+    assert_ne!(text(&s, area).wrap, fallback.wrap, "on its layer the type wraps around the wider type");
+}
+
+/// Area type on a layer whose wrap shapes take more work than the limit keeps them when a face comes
+/// in. The type it wraps around is measured in the face, and area type on another layer follows it as
+/// long as the layer past the limit has nothing to measure.
+#[test]
+fn layers_past_the_wrap_limit_keep_their_shapes_when_type_is_measured_again() {
+    let _serial = serial();
+    // Each family is a face of its own: one that came in stays.
+    past_the_wrap_limit("Relayout Wrap Limit Sans", true);
+    past_the_wrap_limit("Relayout Wrap Room Sans", false);
+}
+
+/// Brings in face `family` with a layer past the wrap limit, whose type to wrap around is in it only
+/// when `measured`, and a layer with little to wrap, whose type always is.
+fn past_the_wrap_limit(family: &str, measured: bool) {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 600, "height": 600})).unwrap();
+    let (area, group) = wrapped_stack(&mut s, "Source Sans 3", if measured { family } else { "Source Sans 3" });
+    let short = id_of(
+        &s.execute("text.create", &json!({"x": 0, "y": 450, "text": "a", "font": "Source Sans 3", "area": {"width": 50, "height": 50}})).unwrap(),
+    );
+    let many = id_of(&s.execute("shape.rectangle", &json!({"x": 500, "y": 500, "width": 10, "height": 10})).unwrap());
+    s.execute("select.set", &json!({"ids": [many]})).unwrap();
+    s.execute("object.textWrap.make", &json!({})).unwrap();
+    s.execute("layer.new", &json!({"top": true})).unwrap();
+    let (other, other_group) = wrapped_stack(&mut s, "Source Sans 3", family);
+    // An edit past the limit is refused, so the outlines and the type below them are put in directly.
+    let doc = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let NodeKind::Path { path, .. } = &mut doc.node_mut(NodeId(many)).unwrap().kind else { panic!("no path") };
+    path.subpaths = path.subpaths.iter().cycle().take(5000).cloned().collect();
+    let layer = doc.parent_of(NodeId(area));
+    let short = doc.node(NodeId(short)).unwrap().clone();
+    for _ in 0..100 {
+        let copy = doc.reid(&short);
+        doc.insert(layer, 0, copy).unwrap();
+    }
+    assert!(vectorcraft_doc::text::wrap_copy_units(doc) > vectorcraft_doc::text::MAX_WRAP_WORK);
+    let widths = |s: &Session| [group, other_group].map(|id| s.doc().unwrap().doc.node(NodeId(id)).unwrap().geometric_bounds().unwrap().width());
+    let (saved, saved_other, fallback) = (text(&s, area).wrap, text(&s, other).wrap, widths(&s));
+    assert!(!saved.is_empty() && !saved_other.is_empty());
+    install(&mut s, family);
+    let own = widths(&s);
+    assert_eq!([own[0] > fallback[0] + 1.0, own[1] > fallback[1] + 1.0], [measured, true], "the face is wider than the fallback");
+    assert_eq!(text(&s, area).wrap, saved, "past the limit");
+    assert_eq!(text(&s, other).wrap == saved_other, measured, "the other layer");
 }
 
 /// A document in the back is measured in its own composite fonts, not in those of the front
@@ -786,6 +1303,59 @@ fn refreshing_fonts_resamples_a_repeaters_placed_pattern_backdrop() {
     assert_eq!(s.doc().unwrap().history.undo.len(), undo);
 }
 
+/// A Repeater that fills type lays out its copies in the letters of a font that becomes available, without an undo
+/// step.
+#[test]
+fn a_repeater_in_type_fills_the_letters_of_an_installed_font() {
+    const FAMILY: &str = "Relayout Filled Sans";
+    let _serial = serial();
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width":300,"height":200})).unwrap();
+    let title = point_type(&mut s, 60.0, FAMILY);
+    let dot = id_of(&s.execute("shape.rectangle", &json!({"x":0,"y":0,"width":2,"height":2})).unwrap());
+    let repeater = NodeId(id_of(&s.execute("object.repeater.make", &json!({"ids":[title,dot],"boundary":title})).unwrap()));
+    let filled = |s: &Session| {
+        let NodeKind::Repeat(spec) = &s.doc().unwrap().doc.node(repeater).unwrap().kind else { panic!("Repeater") };
+        spec.boundary_area().unwrap().geometric_bounds().unwrap().width()
+    };
+    let (fallback, undo) = (filled(&s), s.doc().unwrap().history.undo.len());
+    install(&mut s, FAMILY);
+    assert!(filled(&s) > fallback, "the face is wider than the fallback");
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo);
+}
+
+/// A Repeater that fills type lays out its copies in the letters where a change of the hyphenation exceptions puts
+/// them, without an undo step.
+#[test]
+fn a_repeater_in_type_follows_the_hyphenation_exceptions() {
+    let _serial = serial();
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width":300,"height":200})).unwrap();
+    let break_at = |s: &mut Session, word: &str| {
+        s.execute("prefs.set", &json!({"key": "hyphenationExceptions", "value": word})).unwrap();
+        s.poll_fonts();
+    };
+    break_at(&mut s, "hip-popotamus");
+    let area = json!({"x": 10, "y": 10, "text": "a hippopotamus", "font": "Inter", "size": 12, "area": {"width": 75, "height": 60}});
+    let title = id_of(&s.execute("text.create", &area).unwrap());
+    s.execute("text.setFormat", &json!({"ids": [title], "hyphenate": true})).unwrap();
+    let dot = id_of(&s.execute("shape.rectangle", &json!({"x":0,"y":0,"width":2,"height":2})).unwrap());
+    let repeater = NodeId(id_of(&s.execute("object.repeater.make", &json!({"ids":[title,dot],"boundary":title})).unwrap()));
+    let filled = |s: &Session| {
+        let NodeKind::Repeat(spec) = &s.doc().unwrap().doc.node(repeater).unwrap().kind else { panic!("Repeater") };
+        spec.boundary_area().unwrap().path_data().unwrap().clone()
+    };
+    let (early, undo) = (filled(&s), s.doc().unwrap().history.undo.len());
+    break_at(&mut s, "hippopo-tamus");
+    let late = filled(&s);
+    break_at(&mut s, "hip-popotamus");
+    let again = filled(&s);
+    break_at(&mut s, "");
+    assert!(late != early, "the copies fill the letters of the other line break");
+    assert!(again == early, "and those of the first one again");
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo);
+}
+
 #[test]
 fn font_driven_sample_refresh_reflows_wrap_before_publishing() {
     use vectorcraft_doc::RepeatKind;
@@ -902,6 +1472,302 @@ fn font_refresh_resamples_a_compound_boundary_after_its_connector_moves() {
     assert!(refreshed == sample(&s), "font refresh samples the final boundary geometry");
 }
 
+/// A change of the fonts gives a new revision only to a document that it can change or draw otherwise: one
+/// with type, with a placed document, whose art can hold type, or with font names still to look up. It
+/// is no edit, so the content counts as the same and the revision without type laid out again stays.
+#[test]
+fn a_font_change_gives_only_a_document_with_type_a_new_revision() {
+    let _serial = serial();
+    const FAMILY: &str = "Relayout Revision Sans";
+    let dir = vectorcraft_testkit::TempDir::new("font-revisions");
+    let path = dir.join("placed.vectorcraft");
+    std::fs::write(&path, vectorcraft_format::save(&Document::new(100.0, 70.0), false)).unwrap();
+    let shape = json!({"x": 0, "y": 0, "width": 20, "height": 20});
+    // Type comes first: it is made before the font is there, so laying it out again changes it.
+    for (holds, moves) in [("type", true), ("a placed document", true), ("font names to look up", true), ("a path", false)] {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 300, "height": 200})).unwrap();
+        s.execute("shape.rectangle", &shape).unwrap();
+        match holds {
+            "type" => {
+                point_type(&mut s, 40.0, FAMILY);
+            }
+            "a placed document" => {
+                s.execute("file.place", &json!({"path": path, "link": true, "at": [50, 35]})).unwrap();
+            }
+            "font names to look up" => {
+                let doc = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+                doc.unresolved_fonts.insert((FAMILY.into(), "Regular".into()));
+            }
+            _ => {}
+        }
+        let st = s.doc().unwrap();
+        let (revision, edits, content) = (st.revision, st.revision_but_for_type(), st.content_stamp());
+
+        install(&mut Session::new(), FAMILY);
+        s.poll_fonts();
+        assert!(!s.type_out_of_date(), "{holds}");
+        let st = s.doc().unwrap();
+        assert_eq!(st.revision > revision, moves, "{holds}: what can look different is drawn again");
+        assert_eq!(st.revision_but_for_type(), edits, "{holds}: laying type out again is no edit");
+        assert!(st.has_content(&content), "{holds}");
+
+        s.execute("shape.rectangle", &shape).unwrap();
+        let st = s.doc().unwrap();
+        assert!(st.revision_but_for_type() > edits && !st.has_content(&content), "{holds}: an edit changes both");
+        assert!(!Session::new().active_has_content(Some(&content)) && !s.active_has_content(None), "{holds}: no or another document");
+    }
+}
+
+/// Clicks the Dimension tool's first point. Type is not laid out again while the tool waits for the second.
+fn start_dimension(s: &mut Session) {
+    let view = ViewInfo::default();
+    s.select_tool("dimension", view).unwrap();
+    for kind in [PointerKind::Down, PointerKind::Drag, PointerKind::Up] {
+        s.pointer(&PointerEvent::new(kind, 150.0, 150.0), view).unwrap();
+    }
+    assert!(s.tool_busy(), "the first point waits for the second");
+}
+
+/// Work that is given a document laid out in the fonts now waits while an edit under way keeps the type as it is.
+#[test]
+fn a_layout_that_an_edit_holds_is_not_finished() {
+    let _serial = serial();
+    const FAMILY: &str = "Relayout Held Sans";
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 300, "height": 200})).unwrap();
+    assert!(s.try_finish_fonts().unwrap(), "a document without type has nothing to lay out");
+    let id = point_type(&mut s, 40.0, FAMILY);
+    assert!(s.try_finish_fonts().unwrap());
+    let fallback = width(&text(&s, id));
+    start_dimension(&mut s);
+
+    install(&mut Session::new(), FAMILY);
+    assert!(!s.try_finish_fonts().unwrap());
+    assert_eq!(width(&text(&s, id)), fallback);
+    s.select_tool("selection", ViewInfo::default()).unwrap();
+    assert!(s.try_finish_fonts().unwrap());
+    assert!(width(&text(&s, id)) > fallback && measured_now(&text(&s, id)));
+}
+
+/// A script reads type laid out in the fonts now, also when a tool kept it as it was until the run began.
+#[test]
+fn a_script_reads_type_that_a_tool_kept_from_the_fonts_now() {
+    let _serial = serial();
+    const FAMILY: &str = "Relayout Script Sans";
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 300, "height": 200})).unwrap();
+    let id = point_type(&mut s, 40.0, FAMILY);
+    let fallback = width(&text(&s, id));
+    start_dimension(&mut s);
+
+    install(&mut Session::new(), FAMILY);
+    let source = "var r = app.activeDocument.textFrames[0].geometricBounds; vc.log(String(r[2] - r[0]));";
+    let report = s.execute("script.run", &json!({"source": source, "name": "measure.js"})).unwrap();
+    let read: f64 = report["log"][0].as_str().and_then(|width| width.parse().ok()).unwrap_or_else(|| panic!("{report}"));
+    assert!(read > fallback + 1.0, "read {read}, the fallback's width {fallback}");
+}
+
+/// The word selected with the Type tool stays selected for a script, and for the tool after it, when the layout that the
+/// tool's press held until the run began moves the word to the next frame.
+#[test]
+fn a_script_reads_the_selected_word_after_it_flows_to_the_next_frame() {
+    let _serial = serial();
+    const FAMILY: &str = "Relayout Script Range Sans";
+    let mut s = Session::new();
+    s.prefs.placeholder_text = false;
+    s.execute("file.new", &json!({"width": 800, "height": 600})).unwrap();
+    let story: String = (0..80).map(|i| format!("w{i:02}x ")).collect();
+    let p = json!({"x": 10, "y": 10, "text": story, "font": FAMILY, "size": 12, "area": {"width": 150, "height": 60}});
+    let a = id_of(&s.execute("text.create", &p).unwrap());
+    let b = id_of(&s.execute("text.thread.add", &json!({"from": a, "rect": [300, 10, 150, 60]})).unwrap());
+    let c = id_of(&s.execute("text.thread.add", &json!({"from": b, "rect": [300, 200, 150, 400]})).unwrap());
+    s.execute("select.set", &json!({"ids": [b]})).unwrap();
+    let view = ViewInfo::default();
+    s.select_tool("type", view).unwrap();
+    s.set_tool_option("textSelection", &json!({"editing": b, "anchor": 0, "caret": 0}));
+    s.pointer(&PointerEvent::new(PointerKind::Down, 320.0, 20.0), view).unwrap();
+    let middle = text(&s, b).plain_text();
+    let word = middle.split_whitespace().last().unwrap();
+    let start = middle.rfind(word).unwrap();
+    s.set_tool_option("textSelection", &json!({"editing": b, "anchor": start, "caret": start + word.len()}));
+
+    install(&mut Session::new(), FAMILY);
+    assert!(s.tool_busy() && s.poll_fonts(), "the press holds the layout");
+    assert_eq!(text(&s, b).plain_text(), middle);
+    let source = "vc.log(app.selection.contents);";
+    let report = s.execute("script.run", &json!({"source": source, "name": "read-selection.js"})).unwrap();
+    assert_eq!(report["log"], json!([word]));
+
+    assert!(!text(&s, b).plain_text().contains(word));
+    let last = text(&s, c).plain_text();
+    let start = last.find(word).unwrap();
+    let options = s.tool_options();
+    assert_eq!(options["editing"], json!(c));
+    assert_eq!(options["anchor"], json!(start));
+    assert_eq!(options["caret"], json!(start + word.len()));
+}
+
+/// Installs the test filter `id`, which is given type and returns its input unchanged.
+fn install_type_filter(s: &mut Session, id: &str, scope: &str) {
+    use vectorcraft_plugins::wat as tpl;
+    let manifest = format!(
+        r#"{{"id":"{id}","name":"Test {id}","kind":"filter","api":7,"permissions":["doc.read","doc.write"],"inputs":["type"],"inputScope":"{scope}"}}"#
+    );
+    let wasm = wat::parse_str(tpl::module(&manifest, tpl::ECHO, "", 1)).unwrap();
+    s.allow_plugin_grants_from_requests();
+    s.execute("plugin.install", &json!({"dataBase64": vectorcraft_format::base64_encode(&wasm), "grant": ["doc.read", "doc.write"]})).unwrap();
+}
+
+/// A filter that waits for the fonts is given the frame it was asked for on, whatever the new layout does to
+/// the selection: it goes to the next frame with the Type tool's caret, and ends when the characters selected
+/// are no longer in one frame.
+#[test]
+fn a_filter_that_waits_is_given_the_frame_it_was_asked_for_on() {
+    let _serial = serial();
+    const FILTER: &str = "test.engine.relayout.frame";
+    let cases: [(&str, bool); _] = [("Relayout Filter Caret Sans", false), ("Relayout Filter Range Sans", true)];
+    for (family, all_characters) in cases {
+        let mut s = Session::new();
+        s.prefs.placeholder_text = false;
+        s.execute("file.new", &json!({"width": 800, "height": 600})).unwrap();
+        install_type_filter(&mut s, FILTER, "selection");
+        let p = json!({"x": 10, "y": 10, "text": "word ".repeat(80), "font": family, "size": 12, "area": {"width": 150, "height": 60}});
+        let a = id_of(&s.execute("text.create", &p).unwrap());
+        let b = id_of(&s.execute("text.thread.add", &json!({"from": a, "rect": [300, 10, 150, 60]})).unwrap());
+        let c = id_of(&s.execute("text.thread.add", &json!({"from": b, "rect": [300, 200, 150, 400]})).unwrap());
+        s.execute("select.set", &json!({"ids": [b]})).unwrap();
+        s.select_tool("type", ViewInfo::default()).unwrap();
+        let end = text(&s, b).plain_text().len();
+        let start = if all_characters { 0 } else { end };
+        s.set_tool_option("textSelection", &json!({"editing": b, "start": start, "end": end}));
+        let asked = json!({"id": FILTER});
+        let mut waiting = WaitingRun::new(&s, asked).unwrap();
+
+        install(&mut Session::new(), family);
+        assert_eq!(waiting.prepare(&mut s).unwrap(), Ready::Now, "{family}");
+        let selected = if all_characters { vec![] } else { vec![NodeId(c)] };
+        assert_eq!(s.doc().unwrap().selection.objects, selected, "{family}");
+        assert!(waiting.current(&s), "{family}: the new layout's selection counts as another one");
+        let run = waiting.into_run();
+        assert!(run.current(&s));
+        assert_eq!(run.inputs(), [NodeId(b)], "{family}");
+        assert!(vectorcraft_plugins::registry::remove(FILTER));
+    }
+}
+
+/// A filter asked for while type is typed is given the typing, which is kept first, as one undo step.
+#[test]
+fn a_filter_asked_for_while_typing_is_given_the_typing() {
+    let _serial = serial();
+    const FAMILY: &str = "Relayout Filtered Typing Sans";
+    const FILTER: &str = "test.engine.relayout.typing";
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 300, "height": 200})).unwrap();
+    install_type_filter(&mut s, FILTER, "selection");
+    let id = point_type(&mut s, 40.0, FAMILY);
+    let steps = s.doc().unwrap().history.undo.len();
+    s.begin_interaction("Typing").unwrap();
+    s.preview("text.setText", &json!({"id": id, "text": "Wider words"})).unwrap();
+    let asked = json!({"id": FILTER, "ids": [id]});
+    let mut waiting = WaitingRun::new(&s, asked).unwrap();
+
+    install(&mut Session::new(), FAMILY);
+    assert_eq!(waiting.prepare(&mut s).unwrap(), Ready::Now);
+    assert!(!s.in_interaction() && measured_now(&text(&s, id)));
+    let run = waiting.into_run();
+    assert!(run.current(&s));
+    let given = String::from_utf8(run.run().unwrap()).unwrap();
+    assert!(given.contains("Wider words"), "{given}");
+    assert_eq!(s.doc().unwrap().history.undo.len(), steps + 1);
+    assert!(vectorcraft_plugins::registry::remove(FILTER));
+}
+
+/// A filter on a selected graph takes the art drawn in the fonts now. A run asking for art that
+/// no longer exists cannot start.
+#[test]
+fn a_waiting_filter_on_a_graph_takes_its_redrawn_art() {
+    let _serial = serial();
+    const FAMILY: &str = "Relayout Filter Graph Sans";
+    const FILTER: &str = "test.engine.relayout.graph";
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 400, "height": 400})).unwrap();
+    install_type_filter(&mut s, FILTER, "selection");
+    let tag = point_type(&mut s, 40.0, FAMILY);
+    // Type sets the design frame. The fitted text's link to its path makes the redrawn mark use new IDs.
+    let path = id_of(&s.execute("shape.rectangle", &json!({"x": 10, "y": 45, "width": 80, "height": 20})).unwrap());
+    let caption = id_of(&s.execute("text.create", &json!({"x": 10, "y": 55, "text": "Tag", "font": "Inter"})).unwrap());
+    let fitted = id_of(&s.execute("type.fitTextToPath", &json!({"id": caption, "path": path})).unwrap());
+    s.execute("select.set", &json!({"ids": [tag, fitted]})).unwrap();
+
+    s.execute("graph.design", &json!({"new": "Tag"})).unwrap();
+    s.execute("edit.clear", &json!({})).unwrap();
+    let rows: [[u32; 1]; _] = [[3], [5]];
+    let graph = json!({"type": "column", "x": 100, "y": 100, "width": 200, "height": 200, "series": ["A"], "rows": rows});
+    let id = id_of(&s.execute("graph.create", &graph).unwrap());
+    s.execute("graph.column", &json!({"id": id, "design": "Tag", "columnType": "uniform"})).unwrap();
+    s.execute("select.set", &json!({"ids": [id]})).unwrap();
+    let mut selected = WaitingRun::new(&s, json!({"id": FILTER})).unwrap();
+    let before = selected.run().inputs().to_vec();
+    assert!(!before.is_empty());
+    let next = s.doc().unwrap().doc.peek_next_id();
+    let future = next..next + 1000;
+    let ids = before.iter().map(|id| id.0).chain(future.clone()).collect::<Vec<_>>();
+    let mut explicit = WaitingRun::new(&s, json!({"id": FILTER, "ids": ids})).unwrap();
+
+    install(&mut Session::new(), FAMILY);
+    assert!(s.try_finish_fonts().unwrap());
+    let doc = &s.doc().unwrap().doc;
+    assert!(before.iter().any(|id| doc.node(*id).is_none()), "the graph uses new art IDs");
+    assert_eq!(selected.prepare(&mut s).unwrap(), Ready::Now);
+    let inputs = selected.run().inputs();
+    assert_eq!(inputs.len(), before.len());
+    assert!(inputs.iter().all(|id| s.doc().unwrap().doc.node(*id).is_some()));
+    assert!(inputs.iter().any(|id| future.contains(&id.0)), "the redraw uses some of the requested future IDs");
+    assert_eq!(explicit.prepare(&mut s).unwrap(), Ready::Never);
+    assert!(vectorcraft_plugins::registry::remove(FILTER));
+}
+
+/// A scoped filter cannot start if layout moves its Type tool caret onto another layer.
+#[test]
+fn a_waiting_filter_stops_when_the_caret_moves_to_another_layer() {
+    use vectorcraft_engine::cmd::plugin::FilterRun;
+
+    let _serial = serial();
+    const FAMILY: &str = "Relayout Filter Layer Sans";
+    const FILTER: &str = "test.engine.relayout.layer";
+    let mut s = Session::new();
+    s.prefs.placeholder_text = false;
+    s.execute("file.new", &json!({"width": 800, "height": 600})).unwrap();
+    install_type_filter(&mut s, FILTER, "activeLayer");
+    let p = json!({"x": 10, "y": 10, "text": "word ".repeat(80), "font": FAMILY, "size": 12, "area": {"width": 150, "height": 60}});
+    let a = id_of(&s.execute("text.create", &p).unwrap());
+    let b = id_of(&s.execute("text.thread.add", &json!({"from": a, "rect": [300, 10, 150, 60]})).unwrap());
+    s.execute("layer.new", &json!({"name": "Last frame", "top": true})).unwrap();
+    point_type(&mut s, 150.0, "Inter");
+    let p = json!({"x": 300, "y": 200, "text": "", "area": {"width": 150, "height": 400}});
+    let c = id_of(&s.execute("text.create", &p).unwrap());
+    let last_layer = s.doc().unwrap().current_layer();
+    s.execute("text.thread.add", &json!({"from": b, "to": c})).unwrap();
+    s.execute("select.set", &json!({"ids": [b]})).unwrap();
+    assert_ne!(s.doc().unwrap().current_layer(), last_layer);
+    s.select_tool("type", ViewInfo::default()).unwrap();
+    let end = text(&s, b).plain_text().len();
+    s.set_tool_option("textSelection", &json!({"editing": b, "start": end, "end": end}));
+    let asked = json!({"id": FILTER});
+    let mut waiting = WaitingRun::new(&s, asked.clone()).unwrap();
+    assert!(waiting.run().has_scoped_input());
+    assert!(waiting.current(&s));
+
+    install(&mut Session::new(), FAMILY);
+    assert_eq!(waiting.prepare(&mut s).unwrap(), Ready::Never);
+    assert_eq!(s.tool_options()["editing"], c);
+    assert_eq!(s.doc().unwrap().current_layer(), last_layer);
+    let on_new_layer = FilterRun::prepare(&s, &asked).unwrap();
+    assert!(on_new_layer.inputs().len() >= waiting.run().inputs().len());
+    assert!(vectorcraft_plugins::registry::remove(FILTER));
+}
+
 /// A command reads type measured in the fonts now, also when another session changed them.
 #[test]
 fn a_command_reads_type_measured_in_the_fonts_now() {
@@ -917,6 +1783,179 @@ fn a_command_reads_type_measured_in_the_fonts_now() {
     let r = s.execute("document.inspect", &json!({"ids": [id]})).unwrap();
     let read = r["nodes"][0]["bounds"]["width"].as_f64().unwrap_or_else(|| panic!("{r}"));
     assert!(read > fallback + 1.0, "read {read}, the fallback's width {fallback}");
+}
+
+/// Typing holds back laying the document out again; writing the document out keeps the typing, as
+/// one undo step, and lays it out.
+#[test]
+fn a_document_written_while_typing_is_laid_out_in_the_fonts_now() {
+    let _serial = serial();
+    const FAMILY: &str = "Relayout Written Sans";
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 300, "height": 200})).unwrap();
+    let (typed, beside) = (point_type(&mut s, 40.0, FAMILY), point_type(&mut s, 80.0, FAMILY));
+    let steps = s.doc().unwrap().history.undo.len();
+    s.begin_interaction("Typing").unwrap();
+    s.preview("text.setText", &json!({"id": typed, "text": "Wider words"})).unwrap();
+    let mut other = Session::new();
+    other.execute("file.new", &json!({"width": 300, "height": 200})).unwrap();
+    install(&mut other, FAMILY);
+    s.poll_fonts();
+    assert!(!measured_now(&text(&s, beside)), "typing holds the document");
+    s.finish_fonts().unwrap();
+    for id in [typed, beside] {
+        assert!(measured_now(&text(&s, id)), "{id}");
+    }
+    assert_eq!(text(&s, typed).runs[0].text, "Wider words");
+    assert!(!s.in_interaction());
+    assert_eq!(s.doc().unwrap().history.undo.len(), steps + 1);
+}
+
+/// A drag stays open, and nothing is recorded, when the document is written out during it.
+#[test]
+fn a_document_written_during_a_drag_is_laid_out_in_the_fonts_now() {
+    let _serial = serial();
+    const FAMILY: &str = "Relayout Dragged Sans";
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 300, "height": 200})).unwrap();
+    let id = point_type(&mut s, 40.0, FAMILY);
+    let steps = s.doc().unwrap().history.undo.len();
+    s.begin_interaction("Move").unwrap();
+    s.preview("object.move", &json!({"dx": 5, "dy": 0})).unwrap();
+    let at = text(&s, id).xf;
+    let mut other = Session::new();
+    other.execute("file.new", &json!({"width": 300, "height": 200})).unwrap();
+    install(&mut other, FAMILY);
+    s.finish_fonts().unwrap();
+    assert!(measured_now(&text(&s, id)));
+    assert_eq!(text(&s, id).xf, at, "what is dragged stays where it is");
+    assert!(s.in_interaction());
+    assert_eq!(s.doc().unwrap().history.undo.len(), steps);
+}
+
+/// An Auto Size frame of type in `family`: a file keeps the frame's height, which follows the font.
+fn auto_size_type(s: &mut Session, family: &str) -> u64 {
+    let area = json!({"width": 170, "height": 40, "fit": "autoHeight"});
+    let p = json!({"x": 10, "y": 10, "text": "word ".repeat(40), "font": family, "size": 13, "area": area});
+    id_of(&s.execute("text.create", &p).unwrap())
+}
+
+/// The height of the frame of area type `id` in `doc`.
+fn frame_height(doc: &vectorcraft_doc::Document, id: u64) -> f64 {
+    match doc.node(NodeId(id)).map(|n| &n.kind) {
+        Some(NodeKind::Text(t)) => match &t.kind {
+            TextKind::Area { frame } => frame.bounds().expect("a frame").height(),
+            _ => panic!("{id} is not area type"),
+        },
+        _ => panic!("no type object {id}"),
+    }
+}
+
+/// A save under a dialog's preview writes the drawing from before the preview, which the fonts that
+/// arrived meanwhile lay out in the file as well. The preview stays.
+#[test]
+fn a_save_during_a_dialog_preview_is_laid_out_in_the_fonts_now() {
+    use vectorcraft_engine::cmd::fileio::{SaveMode, save_job, save_plan};
+    let _serial = serial();
+    const FAMILY: &str = "Relayout Dialog Sans";
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 600, "height": 600})).unwrap();
+    let id = auto_size_type(&mut s, FAMILY);
+    s.execute("select.set", &json!({"ids": [id]})).unwrap();
+    s.begin_interaction("Move").unwrap();
+    s.doc_mut().unwrap().interaction.as_mut().unwrap().dialog_preview = true;
+    s.preview("object.move", &json!({"dx": 5, "dy": 0})).unwrap();
+    let confirmed = s.doc().unwrap().interaction.as_ref().unwrap().doc.clone();
+    let mut other = Session::new();
+    other.execute("file.new", &json!({"width": 600, "height": 600})).unwrap();
+    install(&mut other, FAMILY);
+    let fresh = auto_size_type(&mut other, FAMILY);
+    let in_the_face = frame_height(&other.doc().unwrap().doc, fresh);
+    assert_ne!(frame_height(&confirmed, id), in_the_face, "the face sets the story in a frame of another height");
+
+    let dir = vectorcraft_testkit::TempDir::new("relayout-dialog-save");
+    let plan = save_plan(&s, SaveMode::SaveAs, &json!({"path": dir.join("type.vectorcraft").to_string_lossy()})).unwrap();
+    let mut file = vec![];
+    let job = save_job(&mut s, plan).unwrap();
+    job.write(|_, bytes| {
+        file = bytes.to_vec();
+        Ok(())
+    })
+    .unwrap();
+    let written = vectorcraft_format::load(&file).unwrap();
+    assert_eq!(frame_height(&written, id), in_the_face, "the file has the frame laid out in the fallback");
+    let it = s.doc().unwrap().interaction.as_ref().expect("the preview stays");
+    assert_eq!(it.doc, confirmed, "Cancel goes back to the same drawing");
+}
+
+/// The bytes `document.serialize` gives hold the document on show laid out in the fonts now while a
+/// drag keeps it from being laid out. The drag goes on with the document it had.
+#[test]
+fn a_document_serialized_during_a_drag_is_laid_out_in_the_fonts_now() {
+    let _serial = serial();
+    const FAMILY: &str = "Relayout Serialized Sans";
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 600, "height": 600})).unwrap();
+    let id = auto_size_type(&mut s, FAMILY);
+    s.execute("select.set", &json!({"ids": [id]})).unwrap();
+    s.begin_interaction("Move").unwrap();
+    s.preview("object.move", &json!({"dx": 5, "dy": 0})).unwrap();
+    let shown = s.doc().unwrap().doc.clone();
+    let mut other = Session::new();
+    other.execute("file.new", &json!({"width": 600, "height": 600})).unwrap();
+    install(&mut other, FAMILY);
+    let fresh = auto_size_type(&mut other, FAMILY);
+    let in_the_face = frame_height(&other.doc().unwrap().doc, fresh);
+    assert_ne!(frame_height(&shown, id), in_the_face, "the face sets the story in a frame of another height");
+
+    let r = s.execute("document.serialize", &json!({})).unwrap();
+    let bytes = vectorcraft_format::base64_decode(r["dataBase64"].as_str().unwrap()).unwrap();
+    let written = vectorcraft_format::load(&bytes).unwrap();
+    assert_eq!(frame_height(&written, id), in_the_face, "the bytes have the frame laid out in the fallback");
+    assert!(s.in_interaction());
+    assert!(Arc::ptr_eq(&s.doc().unwrap().doc, &shown), "the document on show was replaced");
+}
+
+/// An export while the Dimension tool waits for its second point writes the document laid out in the
+/// fonts now. The tool goes on with the document it had.
+#[test]
+fn a_document_exported_between_the_clicks_of_a_tool_is_laid_out_in_the_fonts_now() {
+    let _serial = serial();
+    const FAMILY: &str = "Relayout Exported Sans";
+    let view = ViewInfo::default();
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 600, "height": 600})).unwrap();
+    let id = auto_size_type(&mut s, FAMILY);
+    s.select_tool("dimension", view).unwrap();
+    for kind in [PointerKind::Down, PointerKind::Drag, PointerKind::Up] {
+        s.pointer(&PointerEvent::new(kind, 400.0, 400.0), view).unwrap();
+    }
+    let shown = s.doc().unwrap().doc.clone();
+    let mut other = Session::new();
+    other.execute("file.new", &json!({"width": 600, "height": 600})).unwrap();
+    install(&mut other, FAMILY);
+    let fresh = auto_size_type(&mut other, FAMILY);
+    let in_the_face = frame_height(&other.doc().unwrap().doc, fresh);
+    assert_ne!(frame_height(&shown, id), in_the_face, "the face sets the story in a frame of another height");
+
+    let r = s.execute("document.export", &json!({"format": "vectorcraft"})).unwrap();
+    let bytes = vectorcraft_format::base64_decode(r["dataBase64"].as_str().unwrap()).unwrap();
+    let written = vectorcraft_format::load(&bytes).unwrap();
+    assert_eq!(frame_height(&written, id), in_the_face, "the file has the frame laid out in the fallback");
+    assert!(s.tool_busy(), "the first point still waits for the second");
+    assert!(Arc::ptr_eq(&s.doc().unwrap().doc, &shown), "the open document was replaced");
+
+    // So does an export that stops with a panic.
+    let stopped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| s.with_layout_now::<()>(|_| panic!("a writer fails"))));
+    assert!(stopped.is_err());
+    assert!(Arc::ptr_eq(&s.doc().unwrap().doc, &shown), "the panic left the laid-out copy open");
+
+    // Export for Screens keeps its settings in the document, and nothing else changes in it.
+    s.execute("document.exportForScreens", &json!({"formats": [{"format": "vectorcraft"}]})).unwrap();
+    let doc = s.doc().unwrap().doc.clone();
+    assert_ne!(doc.export_settings, shown.export_settings, "the settings are kept");
+    assert_eq!(frame_height(&doc, id), frame_height(&shown, id), "the open document was laid out under the tool");
+    assert!(s.tool_busy());
 }
 
 /// The Type tool editing a frame of threaded type hears of the flow the fonts changed: after an
@@ -1272,7 +2311,8 @@ fn check_failed_history_first_batch(family: &str, locked: bool) {
     if locked {
         assert_eq!(options["editing"], Value::Null);
         assert!(s.doc().unwrap().selection.is_empty());
-        assert_eq!(s.poll_fonts_with_warning().1, Some("The selected characters moved to another frame when the fonts changed. Select them again."));
+        let warning = "The selected characters moved to another frame when the type was laid out again. Select them again.";
+        assert_eq!(s.poll_fonts_with_warning().1, Some(warning));
     } else {
         assert_eq!(options["editing"], json!(c), "the original selected word moved into the last frame");
         let start = options["start"].as_u64().unwrap() as usize;

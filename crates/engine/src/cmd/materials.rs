@@ -451,6 +451,7 @@ fn apply_surface(s: &mut Session, p: &Value, surface: Option<SurfaceMaterial>) -
     let rendered = surface.as_ref().is_some_and(|s| s.base_color.is_some() || !s.maps.is_empty() || s.unlit || s.emissive != [0.0; 3]);
     let value = surface.as_ref().map_or_else(|| json!({"roughness": 1.0, "metallic": 0.0}), |s| json!(s));
     let mut changes = Vec::new();
+    let within = effects::three_d_document(doc, ids.iter().filter_map(|id| doc.node(*id)));
     for id in ids {
         let node = doc.node(id).ok_or(EngineError::NoNode(id))?;
         let found = effect_at(node);
@@ -473,7 +474,7 @@ fn apply_surface(s: &mut Session, p: &Value, surface: Option<SurfaceMaterial>) -
             effect.params[effects::RENDER]["mode"] = json!("rendered");
         }
         if effect.visible {
-            effects::validate_three_d_at_in(Some(doc), node, &effect.id, &effect.params, (item, index)).map_err(|e| bad(C, e))?;
+            effects::validate_three_d_at_in(Some(&within), node, &effect.id, &effect.params, (item, index)).map_err(|e| bad(C, e))?;
         } else {
             effects::validate_three_d_params(&effect.id, &effect.params).map_err(|e| bad(C, e))?;
         }
@@ -484,7 +485,8 @@ fn apply_surface(s: &mut Session, p: &Value, surface: Option<SurfaceMaterial>) -
         } else {
             stack.push(effect.clone());
         }
-        if rendered && let Some(warning) = effects::rendered_warning(doc, &candidate) {
+        // The effects of a group around the object do not stop its material: the object has it outside them.
+        if rendered && let Some(warning) = effects::own_rendered_warning(&within, &candidate) {
             return Err(bad(C, warning));
         }
         if found.is_some_and(|(_, _, old)| old == &effect) {
@@ -522,7 +524,7 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
     .map_err(|e| bad(C, e))?;
     let mut result = json!({"bytes": exported.bytes.len(), "warnings": exported.warnings});
     if let Some(path) = text_param(p, "path", C)? {
-        fileio::write_file(path, &exported.bytes)?;
+        fileio::write_data_file(s, path, &exported.bytes, C)?;
         result["path"] = json!(path);
     } else {
         result["dataBase64"] = json!(vectorcraft_format::base64_encode(&exported.bytes));
@@ -585,8 +587,8 @@ fn library_save(s: &mut Session, p: &Value) -> Result<Value> {
     // long names sharing the same prefix, and the package keeps the full preset name.
     let id = if id.len() > 255 {
         use sha2::Digest as _;
-        let digest = sha2::Sha256::digest(preset.name.as_bytes());
-        let suffix = format!("~{digest:x}{LIBRARY_SUFFIX}");
+        let digest = vectorcraft_engine_base::to_hex(&sha2::Sha256::digest(preset.name.as_bytes()));
+        let suffix = format!("~{digest}{LIBRARY_SUFFIX}");
         format!("{}{suffix}", &id[..id.floor_char_boundary(255 - suffix.len())])
     } else {
         id
@@ -620,7 +622,11 @@ fn library_remove(s: &mut Session, p: &Value) -> Result<Value> {
         if !std::fs::symlink_metadata(&path).is_ok_and(|meta| meta.file_type().is_file()) {
             return Err(bad(C, "the installed material is missing"));
         }
-        crate::file_access::unconfined(|| std::fs::remove_file(&path)).map_err(|e| bad(C, e.to_string()))?;
+        // The app's own folder: no root applies, but the script gate and the write guard do.
+        crate::file_access::unconfined(|| {
+            crate::file_access::check_write_unrecorded(&path).and_then(|()| std::fs::remove_file(&path).map_err(|e| e.to_string()))
+        })
+        .map_err(|e| bad(C, e))?;
         Ok(json!({"id": id}))
     }
     #[cfg(target_arch = "wasm32")]

@@ -1,5 +1,6 @@
 use super::para_style::ParaDirection;
-use super::{Appearance, AppearanceItem, Color, Dash, Deserialize, FillLayer, LineCap, LineJoin, Paint, Serialize, StrokeAlign, StrokeLayer};
+use super::{Affine, Appearance, AppearanceItem, Color, Dash, Deserialize, FillLayer, LineCap, LineJoin, Paint, Serialize, StrokeAlign, StrokeLayer};
+use crate::color::{BlendMode, ContourGradient};
 
 /// Character attributes (the Character panel).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -17,8 +18,9 @@ pub struct CharStyle {
     pub font_version: Option<String>,
     /// The PostScript name an opened file names the font by, kept when no installed face has that
     /// name and the family and style read from it are an installed font with another PostScript
-    /// name (a different font that shares the family and style names). The type is set in that
-    /// installed font, and import names the file's font as not available. None for type whose font
+    /// name (a different font that shares the family and style names), or don't give the name back
+    /// (`MissingMinchoPS` read as Missing Mincho, Regular). The type is set in that
+    /// installed font, or the fallback font, and import names the file's font as not available. None for type whose font
     /// is installed as named, and once the font is changed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub font_postscript: Option<String>,
@@ -73,9 +75,14 @@ pub struct CharStyle {
     pub h_scale: f64,
     #[serde(default = "hundred")]
     pub v_scale: f64,
+    /// Counterclockwise degrees. Horizontal type centers the cluster in its turned cell.
     #[serde(default)]
     pub rotation: f64,
     pub fill: Paint,
+    /// Character fill opacity from 0 to 1, independent of the text object's opacity. A file without it
+    /// opens with 1.
+    #[serde(default = "opaque", skip_serializing_if = "crate::skip::is_one")]
+    pub fill_opacity: f32,
     /// The original character fill paint for a blend key on a separation plate.
     #[serde(skip)]
     pub fill_plate_source: Option<Box<Paint>>,
@@ -88,8 +95,18 @@ pub struct CharStyle {
     /// Transient source inks of a stained character stroke; never serialized.
     #[serde(skip)]
     pub stroke_source_inks: crate::PaintSources,
+    /// Whether the outlines of the characters draw a fill or stroke that overprints with Darken
+    /// ([`Self::appearance`]), as the characters themselves are drawn, and their color glyphs and
+    /// inline graphics with it as pictures. Set in the art of a brush on an overprinting stroke, as
+    /// the previews draw it; never serialized.
+    #[serde(skip)]
+    pub outlines_darken: bool,
     #[serde(default)]
     pub stroke: Paint,
+    /// Character stroke opacity from 0 to 1, independent of the text object's opacity. A file without it
+    /// opens with 1.
+    #[serde(default = "opaque", skip_serializing_if = "crate::skip::is_one")]
+    pub stroke_opacity: f32,
     #[serde(default)]
     pub stroke_width: f64,
     #[serde(default)]
@@ -118,7 +135,7 @@ pub struct CharStyle {
     pub stroke_cap: LineCap,
     #[serde(default, skip_serializing_if = "crate::skip::is_default")]
     pub stroke_join: LineJoin,
-    #[serde(default = "ten", skip_serializing_if = "is_ten")]
+    #[serde(default = "ten", deserialize_with = "crate::appearance::read_miter_limit", skip_serializing_if = "is_ten")]
     pub stroke_miter_limit: f64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stroke_dash: Option<Dash>,
@@ -257,6 +274,41 @@ pub struct CharStyle {
     /// <https://helpx.adobe.com/illustrator/using/formatting-asian-characters.html>
     #[serde(default, rename = "glyphForm", skip_serializing_if = "crate::skip::is_default")]
     pub glyph_form: GlyphForm,
+    /// The language and Character Alignment these characters were made with that neither a style nor
+    /// a person set. No part of their look. Saved only when there is one.
+    #[serde(default, rename = "newType", skip_serializing_if = "crate::skip::is_default")]
+    pub new_type: NewTypeDefaults,
+}
+
+/// What new type takes from the program where no style and no document setting gives it a value: the
+/// default language of Preferences › Hyphenation, and the em box center alignment of a Japanese
+/// interface. Characters that still have such a value follow their styles, and get it back when a
+/// redefined style, another paragraph style or Clear Overrides leaves the attribute unset. Setting
+/// the attribute on the characters clears it here.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct NewTypeDefaults {
+    /// As [`CharStyle::language`] holds it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub language: Option<&'static str>,
+    #[serde(rename = "charAlign", skip_serializing_if = "Option::is_none")]
+    pub char_align: Option<CharAlign>,
+}
+
+impl<'de> Deserialize<'de> for NewTypeDefaults {
+    /// A language that is not in [`crate::setup::LANGUAGES`] reads as none.
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct Saved {
+            #[serde(default)]
+            language: Option<String>,
+            #[serde(default, rename = "charAlign")]
+            char_align: Option<CharAlign>,
+        }
+        let saved = Saved::deserialize(deserializer)?;
+        // test-lint: allow lost-setting the value is no part of the look of the type
+        let language = saved.language.and_then(|l| crate::setup::char_language(&l).ok().flatten());
+        Ok(Self { language, char_align: saved.char_align })
+    }
 }
 
 /// The East Asian glyph form characters are drawn in ([`CharStyle::glyph_form`]): the font's
@@ -703,6 +755,10 @@ pub(super) fn yes() -> bool {
     true
 }
 
+fn opaque() -> f32 {
+    1.0
+}
+
 impl Default for CharStyle {
     fn default() -> Self {
         Self {
@@ -710,6 +766,7 @@ impl Default for CharStyle {
             stroke_plate_source: None,
             fill_source_inks: None,
             stroke_source_inks: None,
+            outlines_darken: false,
             font_family: "Source Sans 3".into(),
             font_style: "Regular".into(),
             file_font_id: None,
@@ -730,7 +787,9 @@ impl Default for CharStyle {
             v_scale: 100.0,
             rotation: 0.0,
             fill: Paint::solid(Color::BLACK),
+            fill_opacity: 1.0,
             stroke: Paint::None,
+            stroke_opacity: 1.0,
             stroke_width: 0.0,
             underline: false,
             strikethrough: false,
@@ -769,6 +828,7 @@ impl Default for CharStyle {
             language: None,
             glyph_alternate: None,
             glyph_form: GlyphForm::Default,
+            new_type: NewTypeDefaults { language: None, char_align: None },
         }
     }
 }
@@ -776,6 +836,46 @@ impl Default for CharStyle {
 impl CharStyle {
     pub fn effective_leading(&self) -> f64 {
         self.leading.unwrap_or(self.size * 1.2)
+    }
+    /// Whether the fill or the stroke is a pattern or a placed gradient, which
+    /// [`Self::transform_placed_paints`] maps.
+    pub fn has_placed_paints(&self) -> bool {
+        [&self.fill, &self.stroke].into_iter().any(|paint| match paint {
+            Paint::Gradient(g) => g.geom.is_some() || g.freeform.is_some(),
+            Paint::Pattern { .. } => true,
+            Paint::None | Paint::Solid { .. } => false,
+        })
+    }
+    /// Map the pattern tiles and placed gradients of the fill and stroke, which are in the type
+    /// object's own space, through `a`. A gradient fitted to the type stays fitted, and a contour
+    /// gradient's distance stays as it is. Under an uneven `a` a conic, diamond or freeform gradient
+    /// takes the nearest placement, as an object's own paints do
+    /// ([`Appearance::transform_gradients`]).
+    pub fn transform_placed_paints(&mut self, a: Affine) {
+        for paint in [&mut self.fill, &mut self.stroke] {
+            match paint {
+                Paint::Gradient(g) => g.transform(a),
+                Paint::Pattern { xf, .. } => *xf = crate::pattern::moved_placement(a, *xf),
+                Paint::None | Paint::Solid { .. } => {}
+            }
+        }
+    }
+    /// Give the pattern tiles and placed gradients of the fill and stroke the exact places of
+    /// `other`'s where they are within rounding (1e-6 pt) of them, as mapping one paint through
+    /// different transforms leaves it, so that characters painted alike compare equal.
+    pub fn snap_placed_paints(&mut self, other: &CharStyle) {
+        for (paint, other) in [(&mut self.fill, &other.fill), (&mut self.stroke, &other.stroke)] {
+            match (paint, other) {
+                (Paint::Gradient(g), Paint::Gradient(o)) => crate::appearance::snap_gradient(g, o),
+                (Paint::Pattern { pattern, xf }, Paint::Pattern { pattern: name, xf: to }) if pattern == name => {
+                    let near = |i: usize, (a, b): (f64, f64)| (a - b).abs() <= if i < 4 { 1e-9 } else { 1e-6 };
+                    if xf.as_coeffs().into_iter().zip(to.as_coeffs()).enumerate().all(|(i, c)| near(i, c)) {
+                        *xf = *to;
+                    }
+                }
+                _ => {}
+            }
+        }
     }
     /// Keeps the size, leading, baseline shift and horizontal and vertical scales in range: a size
     /// or scale of 0 or less becomes the default new type takes (12 pt, 100%), a negative leading
@@ -788,7 +888,9 @@ impl CharStyle {
     /// are kept to [`WARICHU_LINES`], [`WARICHU_SCALE`] and [`WARICHU_BREAK_CHARS`]; a gap or scale that is not a number becomes its default. The gap is kept to 0 to
     /// [`crate::MAX_COORD`], as the baseline shift is, since a scaled type object holds it in its
     /// own units. The Adjust Horizontal and Vertical Diacritic Positions are kept within
-    /// [`MAX_DIACRITIC_POSITION`] either way, and one that is not a number becomes 0.
+    /// [`MAX_DIACRITIC_POSITION`] either way, and one that is not a number becomes 0. The fill and
+    /// stroke opacity are kept from 0 to 1, and one that is not a number becomes 1. A contour
+    /// gradient's distance past [`ContourGradient::MAX_DISTANCE`] becomes that distance.
     pub fn keep_dimensions_in_range(&mut self) {
         let default = Self::default();
         let within = |v: f64, or: f64| if v > 0.0 { v.min(crate::MAX_COORD) } else { or };
@@ -813,7 +915,27 @@ impl CharStyle {
         self.warichu_gap = if self.warichu_gap.is_nan() { default.warichu_gap } else { self.warichu_gap.clamp(0.0, crate::MAX_COORD) };
         self.warichu_scale =
             if self.warichu_scale.is_nan() { default.warichu_scale } else { self.warichu_scale.clamp(*WARICHU_SCALE.start(), *WARICHU_SCALE.end()) };
+        let opacity = |v: f32| if v.is_nan() { 1.0 } else { v.clamp(0.0, 1.0) };
+        self.fill_opacity = opacity(self.fill_opacity);
+        self.stroke_opacity = opacity(self.stroke_opacity);
+        for paint in [&mut self.fill, &mut self.stroke] {
+            if let Paint::Gradient(g) = paint
+                && let Some(contour) = &mut g.contour
+                && contour.distance > ContourGradient::MAX_DISTANCE
+            {
+                contour.distance = ContourGradient::MAX_DISTANCE;
+            }
+        }
     }
+
+    /// Whether a Horizontal Scale draws these characters as a stretch of their type object along its
+    /// lines does. It is applied before the Character Rotation, so on turned letters it is another
+    /// shape, except upside down. And the most that Optical kerning moves a letter is measured in
+    /// the size, which a Horizontal Scale doesn't change.
+    pub(super) fn takes_stretch(&self) -> bool {
+        self.rotation % 180.0 == 0.0 && !self.optical_kerning
+    }
+
     /// Do the characters draw a stroke (a paint and a positive weight)?
     pub fn has_stroke(&self) -> bool {
         !self.stroke.is_none() && self.stroke_width > 0.0
@@ -823,6 +945,7 @@ impl CharStyle {
     /// and export.
     pub fn stroke_layer(&self) -> StrokeLayer {
         StrokeLayer {
+            opacity: self.stroke_opacity,
             source_inks: self.stroke_source_inks.clone(),
             overprint: self.overprint_stroke,
             cap: self.stroke_cap,
@@ -838,6 +961,7 @@ impl CharStyle {
     /// profiles, are dropped).
     pub fn set_stroke_layer(&mut self, st: &StrokeLayer) {
         self.stroke = st.paint.clone();
+        self.stroke_opacity = st.opacity;
         self.stroke_source_inks = st.source_inks.clone();
         self.stroke_width = st.width;
         self.stroke_cap = st.cap;
@@ -845,6 +969,13 @@ impl CharStyle {
         self.stroke_miter_limit = st.miter_limit;
         self.stroke_dash = st.dash.clone();
         self.stroke_align = st.align;
+    }
+    /// Keeps the weight, miter limit and dashes of the character stroke within the ranges
+    /// [`Self::check_ranges`] takes, as [`StrokeLayer::keep_in_range`] keeps an object's.
+    pub fn keep_stroke_in_range(&mut self) {
+        self.stroke_width = crate::appearance::stroke_width_in_range(self.stroke_width);
+        self.stroke_miter_limit = crate::appearance::miter_limit_in_range(self.stroke_miter_limit);
+        self.stroke_dash = self.stroke_dash.take().and_then(Dash::in_range);
     }
     /// How far the character stroke paints past the glyph outlines (text space): half the weight
     /// centred, the whole weight outside, nothing inside (miter spikes aside).
@@ -862,22 +993,31 @@ impl CharStyle {
         }
     }
     /// The character fill as a fill layer, overprinting as the characters do.
-    fn fill_layer(&self) -> FillLayer {
-        FillLayer { source_inks: self.fill_source_inks.clone(), overprint: self.overprint_fill, ..FillLayer::new(self.fill.clone()) }
+    pub fn fill_layer(&self) -> FillLayer {
+        FillLayer {
+            opacity: self.fill_opacity,
+            source_inks: self.fill_source_inks.clone(),
+            overprint: self.overprint_fill,
+            ..FillLayer::new(self.fill.clone())
+        }
     }
     /// The characters' paint as an object appearance (their outlines'): the fill, plus the
     /// stroke when it draws one, overprinting as the characters do.
     pub fn appearance(&self) -> Appearance {
-        let mut a = Appearance { items: vec![AppearanceItem::Fill(self.fill_layer())], ..Default::default() };
+        let blend = |overprint: bool| if self.outlines_darken && overprint { BlendMode::Darken } else { BlendMode::Normal };
+        let fill = FillLayer { blend: blend(self.overprint_fill), ..self.fill_layer() };
+        let mut a = Appearance { items: vec![AppearanceItem::Fill(fill)], ..Default::default() };
         if self.has_stroke() {
-            a.items.push(AppearanceItem::Stroke(self.stroke_layer()));
+            a.items.push(AppearanceItem::Stroke(StrokeLayer { blend: blend(self.overprint_stroke), ..self.stroke_layer() }));
         }
         a
     }
     /// The characters' paint as the basic fill and stroke rows (the stroke row even when it has
     /// no paint): the appearance the Eyedropper and graphic styles take from type.
     pub fn basic_appearance(&self) -> Appearance {
-        Appearance { items: vec![AppearanceItem::Fill(self.fill_layer()), AppearanceItem::Stroke(self.stroke_layer())], ..Default::default() }
+        let fill = FillLayer { plate_source: self.fill_plate_source.clone(), ..self.fill_layer() };
+        let stroke = StrokeLayer { plate_source: self.stroke_plate_source.clone(), ..self.stroke_layer() };
+        Appearance { items: vec![AppearanceItem::Fill(fill), AppearanceItem::Stroke(stroke)], ..Default::default() }
     }
     /// Keeps the superscript or subscript proportions in range with [`CharPosition::in_range`] and
     /// keeps the small caps size to 1 to 200%, the range `document.setup` takes for `smallCapsSize`.
@@ -897,44 +1037,19 @@ impl CharStyle {
 }
 
 impl crate::Document {
-    /// Keeps the superscript, subscript and small caps proportions to the ranges `document.setup`
-    /// takes ([`CharStyle::keep_scripts_in_range`]) in the type of the layers, symbols, graph
-    /// designs, pattern swatches and the pattern definition that pattern editing's Cancel puts
-    /// back (opacity-mask art included), in graphs' label styles and in the character styles. It
-    /// recurses through the art: call it on a document no deeper than [`crate::depth::MAX_DEPTH`].
-    pub fn keep_scripts_in_range(&mut self) {
-        let mut fix = |n: &mut crate::Node| {
-            if let crate::NodeKind::Text(t) = &mut n.kind {
-                for r in &mut t.runs {
-                    r.style.keep_scripts_in_range();
-                }
-            }
-            if let Some(g) = n.extras_if_any().and_then(|e| e.graph.as_deref_mut()) {
-                let l = &mut g.label_styles;
-                for st in [&mut l.values, &mut l.categories, &mut l.legend].into_iter().flatten() {
-                    st.keep_scripts_in_range();
-                }
-            }
-        };
-        let roots = self
-            .layers
-            .iter_mut()
-            .chain(self.symbols.iter_mut().map(|s| &mut s.art))
-            .chain(self.graph_designs.iter_mut().map(|g| &mut g.art))
-            .chain(self.patterns.iter_mut().flat_map(|p| p.art.iter_mut()))
-            .chain(self.pattern_edit.iter_mut().filter_map(|pe| pe.original.as_mut()).flat_map(|p| p.art.iter_mut()));
-        for root in roots {
-            crate::placed_document::each_mut(std::sync::Arc::make_mut(root), &mut fix);
-        }
-        // Character styles store the attributes they set by their serialized names.
-        for def in self.char_styles.iter_mut() {
-            if let Some(v) = def.attrs.get_mut("position")
+    /// The superscript, subscript and small caps proportions of the character styles, and of the
+    /// character attributes of paragraph styles, kept to the ranges `document.setup` takes, as
+    /// [`CharStyle::keep_scripts_in_range`] keeps the type's.
+    pub(crate) fn keep_style_scripts_in_range(&mut self) {
+        // Styles store the attributes they set by their serialized names.
+        for attrs in self.char_styles.iter_mut().map(|s| &mut s.attrs).chain(self.para_styles.iter_mut().map(|s| &mut s.char_attrs)) {
+            if let Some(v) = attrs.get_mut("position")
                 && let Ok(p) = serde_json::from_value::<CharPosition>(v.clone())
                 && p.in_range() != p
             {
                 *v = serde_json::to_value(p.in_range()).unwrap_or(serde_json::Value::Null);
             }
-            if let Some(v) = def.attrs.get_mut("small_caps")
+            if let Some(v) = attrs.get_mut("small_caps")
                 && let Some(size) = v.as_f64()
                 && small_caps_in_range(size) != size
             {

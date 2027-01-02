@@ -1,0 +1,1 @@
+The Navigator (with View Artboard Contents Only off), the Flattener Preview panel and the History panel's bookmark pictures of documents without artboards fit the art they draw. Template layers and instances of symbols that hold only template art no longer make the art smaller in these pictures.

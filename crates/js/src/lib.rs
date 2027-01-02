@@ -10,8 +10,8 @@
 //! literals that are not valid) gives a [`SyntaxError`] with its line and column.
 //!
 //! With [`Options::preprocessor_lines`], the lexer also reads the preprocessor lines scripts begin
-//! with (`#include`, `#includepath`, `#script`, `#strict`, `#target`, `#targetengine`) into
-//! [`Directive`]s. They are kept in [`Program::directives`] and never run.
+//! with (`#engine`, `#include`, `#includepath`, `#script`, `#strict`, `#target`, `#targetengine`)
+//! into [`Directive`]s. They are kept in [`Program::directives`] and never run.
 //!
 //! The lexer reads the source as UTF-16 code units, as JavaScript does: columns and spans count
 //! code units. Nesting is counted: input nested deeper than [`Options::max_depth`] gives a
@@ -63,8 +63,10 @@
 //! closes its iterator. In a realm made without the option and later given it with
 //! [`Realm::set_es2015`], which has no `Symbol.iterator`, they walk arrays and `arguments` objects
 //! by index and strings by code point, and throw a `TypeError` for other values.
-//! Object rest properties (`{ a, ...rest }`) stay syntax errors, and so do `import` and `export`
-//! in a script.
+//! Object rest properties (`{ a, ...rest }`) stay syntax errors, and so do a module's `import` and
+//! `export` declarations in a script. With [`Options::engine_statements`] a script has the
+//! statements `export name;` and `import engine.name;`, which share names between realms
+//! ([`EngineLinks`]).
 //!
 //! [`parse_module`] reads a module (section 15.2): strict mode code with those forms and `import`
 //! and `export` declarations at its top. [`Realm::start_module`] and [`Realm::run_module`] run a
@@ -140,6 +142,7 @@ mod chars;
 mod class_ops;
 mod compiler;
 mod date_builtins;
+mod engines;
 mod error;
 mod file_classes;
 mod generator;
@@ -173,11 +176,14 @@ mod xmp_classes;
 mod xpath;
 
 pub use ast::{
-    AssignOp, Ast, BinaryOp, Binding, CatchClause, ClassDef, ClassElement, ClassKey, DEFAULT_BINDING, ExportEntry, Expr, ExprId, ForInTarget,
-    ForInit, Function, FunctionId, FunctionKind, ImportEntry, ImportName, LexKind, LogicalOp, MethodKind, ModuleInfo, ModuleRequest, Name, Program,
-    Property, PropertyKey, PropertyValue, Stmt, StmtId, SwitchCase, TemplatePiece, UnaryOp, UpdateOp, VarDecl, XmlNamePart, XmlPart, XmlQualifier,
+    AssignOp, Ast, BinaryOp, Binding, CatchClause, ClassDef, ClassElement, ClassKey, DEFAULT_BINDING, EngineImport, ExportEntry, Expr, ExprId,
+    ForInTarget, ForInit, Function, FunctionId, FunctionKind, ImportEntry, ImportName, LexKind, LogicalOp, MethodKind, ModuleInfo, ModuleRequest,
+    Name, Program, Property, PropertyKey, PropertyValue, Stmt, StmtId, SwitchCase, TemplatePiece, UnaryOp, UpdateOp, VarDecl, XmlNamePart, XmlPart,
+    XmlQualifier,
 };
 pub use builtins::extensions::Localization;
+pub use chars::is_identifier_name;
+pub use engines::{CallMeter, EngineCall, EngineLinks, Exported, MAX_EXPORTS};
 pub use error::{SyntaxError, TOO_DEEP, TOO_LONG};
 pub use file_classes::{FOLDER_REF_KEY, file_ref, folder_ref};
 pub use host::{Arg, CallSite, Data, DataLimits, HostError, HostFunction, HostItem, ScriptItem, SiteFunction};
@@ -190,7 +196,7 @@ pub use realm::{
 };
 pub use reflect::MAX_REFLECTED_MEMBERS;
 pub use token::{Directive, DirectiveName, Keyword, Punct, Span, Token, TokenKind};
-pub use xmp::{MAX_BYTES as XMP_MAX_BYTES, PacketSpan, find_packet as find_xmp_packet};
+pub use xmp::{MAX_BYTES as XMP_MAX_BYTES, PacketSpan, find_packet as find_xmp_packet, is_packet_writeable as is_xmp_packet_writeable};
 
 /// How a script is read.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -228,6 +234,22 @@ pub struct Options {
     /// Also read and run async functions and `await` (ECMAScript 2017). It turns on
     /// [`Options::es2015`] too, whatever that field says. Off, `async` and `await` are identifiers.
     pub es2017: bool,
+    /// Read `const name = value, …;` statements as older script engines do: the name is declared
+    /// for the whole function or script, as `var` declares it. Where the name is a property of an
+    /// object, as a script's own names are properties of the global object and names in a `with`
+    /// statement are of its object, the property is read-only once it has the value: later
+    /// assignments leave it, or throw where writes to read-only properties do. A declaration that
+    /// runs again gives the constant its new value unless the property was already read-only
+    /// without a `const` statement (such as `NaN`), was made read-only or nonconfigurable with `Object.defineProperty`,
+    /// or its object is not extensible. An array's `length`, a proxy's properties and an XML object's children stay writable. An accessor in a
+    /// `with` statement is assigned through its setter, if it has one, and keeps its getter and
+    /// setter. In a function the name is an ordinary variable. No effect with [`Options::es2015`],
+    /// whose own `const` is read then. Off, `const` is a syntax error outside ES2015 code.
+    pub var_constants: bool,
+    /// Read and run the `export name, …;` and `import engine.name, …;` statements that share names
+    /// between script engines ([`EngineLinks`]). They are read in scripts, never in modules. Off,
+    /// they are syntax errors.
+    pub engine_statements: bool,
 }
 
 impl Options {
@@ -247,6 +269,8 @@ impl Default for Options {
             e4x: false,
             es2015: false,
             es2017: false,
+            var_constants: false,
+            engine_statements: false,
         }
     }
 }
@@ -269,8 +293,8 @@ pub fn parse_utf16(source: &[u16], options: &Options) -> Result<Program, SyntaxE
 
 /// Parses `source` as a module (ECMA-262 2015 section 15.2): strict mode code with
 /// [`Options::es2015`]'s forms, `import` and `export` declarations at its top, and no preprocessor
-/// lines, whatever `options` says about those three. Gives its statements and what it imports and
-/// exports.
+/// lines or engine statements, whatever `options` says about those four. Gives its statements and
+/// what it imports and exports.
 pub fn parse_module(source: &str, options: &Options) -> Result<(Program, ModuleInfo), SyntaxError> {
     let units = to_utf16(source, options)?;
     parse_module_utf16(&units, options)
@@ -292,7 +316,7 @@ pub fn tokenize_module(source: &str, options: &Options) -> Result<Vec<Token>, Sy
 
 /// `options` as a module is read with them.
 pub(crate) fn module_options(options: &Options) -> Options {
-    Options { strict: true, es2015: true, preprocessor_lines: false, ..options.clone() }
+    Options { strict: true, es2015: true, preprocessor_lines: false, engine_statements: false, ..options.clone() }
 }
 
 /// [`parse_utf16`] for code a direct `eval` runs, which may use `super` and `new.target` as the
@@ -384,6 +408,8 @@ mod async_tests;
 mod builtins_tests;
 #[cfg(test)]
 mod collections_tests;
+#[cfg(test)]
+mod engines_tests;
 #[cfg(test)]
 mod es2015_object_tests;
 #[cfg(test)]

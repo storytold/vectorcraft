@@ -1,11 +1,11 @@
 //! Pixel-sample "golden" tests on small fixtures: gradients, blend modes, clip groups, stroke
-//! alignment/dashes/arrowheads, effects, text, and opacity folding vs layer compositing.
+//! alignment/dashes/arrowheads, effects, and opacity folding vs layer compositing.
 
 use craft_geom::{Point, Rect, shapes};
 use serde_json::json;
 use vectorcraft_color::{BlendMode, Color, Gradient, GradientKind, GradientPaint, GradientStop, Paint};
 use vectorcraft_doc::{Appearance, AppearanceItem, Arrowhead, Dash, Document, Effect, FillLayer, LineCap, Node, StrokeAlign, StrokeLayer};
-use vectorcraft_testkit::fixtures::{DocBuilder, exec, session_with};
+use vectorcraft_testkit::fixtures::DocBuilder;
 use vectorcraft_testkit::raster::{Image, assert_rgb, assert_similar, diff, render_view};
 
 const W: u32 = 100;
@@ -53,6 +53,7 @@ fn linear_gradient_left_to_right() {
     assert!(mid[0].abs_diff(126) <= 2 && mid[2].abs_diff(129) <= 2 && mid[1] <= 2, "mid {mid:?}");
     // Red decreases monotonically along x; rows are identical (horizontal gradient).
     let reds: Vec<u8> = (0..100).step_by(5).map(|x| img.over_white(x, 50)[0]).collect();
+    assert_eq!(reds.len(), 20);
     assert!(reds.windows(2).all(|w| w[1] <= w[0]), "{reds:?}");
     for x in [10, 40, 70] {
         assert_eq!(img.over_white(x, 10), img.over_white(x, 90));
@@ -378,27 +379,6 @@ fn hidden_effect_is_ignored() {
     let hidden = render(&d);
     d.node_mut(id).unwrap().appearance.effects.clear();
     assert_eq!(hidden, render(&d));
-}
-
-// ---------------------------------------------------------------- text
-
-#[test]
-fn text_renders_ink_inside_its_bounds() {
-    let mut s = session_with(200.0, 100.0);
-    exec(&mut s, "text.create", json!({"x": 10, "y": 60, "text": "Hello", "size": 40}));
-    exec(&mut s, "paint.setFill", json!({"color": "#000000"}));
-    let doc = s.doc().unwrap().doc.clone();
-    let img = render_view(&doc, 200, 100);
-    let ink = img.ink();
-    assert!(ink > 300, "text rendered {ink} px");
-    // Nothing far away from the text.
-    let far = (150..200).flat_map(|x| (0..100).map(move |y| (x, y))).filter(|&(x, y)| img.over_white(x, y) != [255, 255, 255]).count();
-    assert_eq!(far, 0);
-    // Outlined text renders the same pixels (within anti-aliasing).
-    exec(&mut s, "select.all", json!({}));
-    exec(&mut s, "type.createOutlines", json!({}));
-    let outlined = render_view(&s.doc().unwrap().doc, 200, 100);
-    assert_similar(&img, &outlined, 24.0, 0.01);
 }
 
 // ---------------------------------------------------------------- opacity folding

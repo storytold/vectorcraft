@@ -1,11 +1,13 @@
 //! Ruler guides in `.vectorcraft` files of every version: the saved `guides` list becomes ruler
 //! guide nodes on their layers when a file opens, and is written back as the same list.
 
+use craft_geom::Rect;
 use serde::Deserialize;
 use serde_json::{Value, json};
+use vectorcraft_doc::color::Color;
 use vectorcraft_doc::{Document, LayerColor, Node, NodeId};
 use vectorcraft_format::{MIN_VERSION, SaveOptions, VERSION, load, save_with};
-use vectorcraft_testkit::fixtures;
+use vectorcraft_testkit::fixtures::DocBuilder;
 
 fn json_of(bytes: &[u8]) -> Value {
     serde_json::from_slice(bytes).unwrap()
@@ -28,11 +30,14 @@ fn without_guides(v: &Value) -> Value {
 /// A document with art on two layers, a sublayer in the bottom one, and two artboards:
 /// (document, bottom layer, sublayer, top layer, second artboard's id).
 fn doc() -> (Document, NodeId, NodeId, NodeId, u32) {
-    let mut d = (*fixtures::rich_session().doc().unwrap().doc).clone();
-    let bottom = d.layers[0].id;
+    let mut b = DocBuilder::new(200.0, 100.0);
+    let bottom = b.layer;
+    b.rect(Rect::new(10.0, 10.0, 60.0, 40.0), Color::BLACK, |_| {});
+    let top = b.layer("Top");
+    b.rect(Rect::new(40.0, 20.0, 120.0, 80.0), Color::WHITE, |_| {});
+    let mut d = b.build();
     let sub = d.alloc_id();
     d.insert(Some(bottom), usize::MAX, Node::layer(sub, "Sub", LayerColor::Preset(1))).unwrap();
-    let top = d.add_layer(Some("Top"));
     let mut ab = d.artboards[0].clone();
     ab.id = d.next_artboard_id();
     d.artboards.push(ab);
@@ -73,6 +78,7 @@ fn every_version_reads_and_writes_back_the_same_guides() {
             // Each sits at the top of its layer, above the art.
             let kids = opened.node(g.layer.unwrap()).unwrap().children().unwrap();
             let first_guide = kids.iter().position(|c| c.is_ruler_guide()).unwrap();
+            // test-lint: allow all-unguarded the slice starts with the guide found above
             assert!(kids[first_guide..].iter().all(|c| c.is_ruler_guide()), "version {version}");
         }
 

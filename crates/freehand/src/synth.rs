@@ -25,11 +25,11 @@ impl Buf {
         self.u32(n as u32);
     }
     fn id(&mut self, v: u32) {
-        if v < 0xFFFF {
+        // Past 0xFF00 the id is a negative 32-bit number that counts from there.
+        if v <= 0xFF00 {
             self.u16(v as u16);
         } else {
-            self.u16(0xFFFF);
-            self.u16(0x1_FF00u32.wrapping_sub(v) as u16);
+            self.u32(0xFF00u32.wrapping_sub(v));
         }
     }
     fn zeros(&mut self, n: usize) {
@@ -61,9 +61,10 @@ fn color6_at(r: u16, g: u16, b: u16, version: u8) -> Vec<u8> {
     w.u16(g);
     w.u16(b);
     w.u32(0);
-    w.id(0);
-    // Variant 3's tail is two bytes shorter before FreeHand 10.
-    w.zeros(if version < 10 { 10 } else { 12 });
+    if version >= 10 {
+        w.id(0);
+    }
+    w.zeros(12);
     w.0
 }
 
@@ -84,14 +85,46 @@ fn line_pat(a: f64, b: f64) -> Vec<u8> {
 }
 
 fn basic_line(color: u32, dashes: u32, width: f64) -> Vec<u8> {
+    arrow_line(color, dashes, width, [0, 0])
+}
+
+/// A stroke that names the arrowheads `arrows` for the first and the last point of its path.
+fn arrow_line(color: u32, dashes: u32, width: f64, arrows: [u32; 2]) -> Vec<u8> {
     let mut w = Buf(Vec::new());
     w.id(color);
     w.id(dashes);
-    w.id(0);
-    w.id(0);
+    for id in arrows {
+        w.id(id);
+    }
     w.fixed(4.0);
     w.fixed(width);
     w.u32(0);
+    w.0
+}
+
+/// Arrowhead art with straight sides, and room for one point more than it has. Only version 8 stores
+/// the empty room.
+fn arrow_path(kind: u16, art: &[[f64; 2]], version: u8) -> Vec<u8> {
+    let mut w = Buf(Vec::new());
+    let count = u16::try_from(art.len()).unwrap_or(0);
+    let room = count.saturating_add(1);
+    w.u16(room);
+    w.id(0);
+    w.id(0);
+    w.u32(0);
+    w.zeros(8);
+    w.u16(1);
+    w.u16(count);
+    w.fixed(3.8637);
+    w.u16(kind);
+    w.zeros(2);
+    for p in art.iter().take(usize::from(count)) {
+        node(&mut w, p[0], p[1]);
+    }
+    if version <= 8 {
+        // Unused room can hold old bytes. A full count leaves none.
+        w.0.extend(std::iter::repeat_n(0x5A, 27 * usize::from(room - count)));
+    }
     w.0
 }
 
@@ -99,19 +132,23 @@ fn elem(pairs: &[(u32, u32)]) -> Vec<u8> {
     elem_at(pairs, 9)
 }
 
+/// An attribute list with room for one pair more than it holds. Only version 8 stores the empty
+/// room.
 fn elem_at(pairs: &[(u32, u32)], version: u8) -> Vec<u8> {
     let mut w = Buf(Vec::new());
-    // Version 8 has no leading skip. The first u16 is the pair count.
-    if version >= 9 {
-        w.u16(0);
-    }
-    w.u16(u16::try_from(pairs.len()).unwrap_or(0));
-    w.u16(0);
+    let count = u16::try_from(pairs.len()).unwrap_or(0);
+    let room = count.saturating_add(1);
+    w.u16(room);
+    w.u16(count);
+    w.u16(room);
     w.id(0);
     w.id(0);
     for (name, value) in pairs {
         w.id(*name);
         w.id(*value);
+    }
+    if version <= 8 {
+        w.zeros(4 * usize::from(room - count));
     }
     w.0
 }
@@ -319,15 +356,22 @@ fn layer_vis(elements: u32, name: u32, visibility: u16) -> Vec<u8> {
 }
 
 fn block(layers: u32) -> Vec<u8> {
-    block_at(layers, 9)
+    block_at(layers, 0, 9)
 }
 
-fn block_at(layers: u32, version: u8) -> Vec<u8> {
+/// The document block. `layers` is the layer list. Version 10 also stores `current`, the current
+/// layer, right after it, and an id in the first slot, as FreeHand 10 files do.
+fn block_at(layers: u32, current: u32, version: u8) -> Vec<u8> {
     let mut w = Buf(Vec::new());
     if version == 10 {
-        w.u16(0);
-        for i in 0..21 {
-            w.id(if i == 5 { layers } else { 0 });
+        for i in 0..22 {
+            w.id(match i {
+                // Any record that is not a list.
+                0 => 1,
+                5 => layers,
+                6 => current,
+                _ => 0,
+            });
         }
         w.u8(0);
         w.id(0);
@@ -335,10 +379,12 @@ fn block_at(layers: u32, version: u8) -> Vec<u8> {
         return w.0;
     }
     if version <= 8 {
-        for i in 0..12 {
+        for i in 0..11 {
             w.id(if i == 5 { layers } else { 0 });
         }
-        w.zeros(14);
+        // A negative number, which starts like a four-byte id.
+        w.fixed(-1.0);
+        w.zeros(12);
         return w.0;
     }
     for i in 0..12 {
@@ -372,20 +418,15 @@ fn pack_at<S: AsRef<str>>(records: &[(S, Vec<u8>)], block_id: u32, props_id: u32
     for (_, rec) in records {
         body.extend_from_slice(rec);
     }
-    let mut tail = vec![0u8; 0x22];
-    let block_n = u16::try_from(block_id).unwrap_or(0);
-    let props_n = u16::try_from(props_id).unwrap_or(0);
-    if let Some(slot) = tail.get_mut(..2) {
-        slot.copy_from_slice(&block_n.to_be_bytes());
-    }
-    if let Some(slot) = tail.get_mut(2..4) {
-        slot.copy_from_slice(&props_n.to_be_bytes());
-    }
+    let mut tail = Buf(Vec::new());
+    tail.id(block_id);
+    tail.id(props_id);
+    tail.id(0);
+    tail.zeros(20);
     // A trailer page size that must lose to the real page record.
-    let bogus = ((50.0_f64) * 65536.0) as u32;
-    tail[0x1A..0x1E].copy_from_slice(&bogus.to_be_bytes());
-    tail[0x1E..0x22].copy_from_slice(&bogus.to_be_bytes());
-    body.extend_from_slice(&tail);
+    tail.fixed(50.0);
+    tail.fixed(50.0);
+    body.extend_from_slice(&tail.0);
 
     let payload = if version <= 8 {
         body
@@ -587,7 +628,7 @@ pub fn repeated_paragraph(text: &str, paras: u32) -> Vec<u8> {
     let page_id = push(&mut records, "VMpObj", page(0.0, 0.0, 200.0, 200.0));
     let pages = push(&mut records, "MList", list(&[page_id]));
     let props = push(&mut records, "PropLst", prop_list(1, pages));
-    let block_id = push(&mut records, "Block", block_at(layers, 8));
+    let block_id = push(&mut records, "Block", block_at(layers, layer, 8));
     pack_at(&records, block_id, props, 8)
 }
 
@@ -610,12 +651,23 @@ fn text_blok(text: &str) -> Vec<u8> {
 }
 
 fn paragraph(block: u32) -> Vec<u8> {
+    styled_paragraph(block, &[])
+}
+
+/// A paragraph with character styles, each from a UTF-16 position on.
+fn styled_paragraph(block: u32, runs: &[(u16, u32)]) -> Vec<u8> {
     let mut w = Buf(Vec::new());
-    w.u16(0);
-    w.u16(0);
+    let n = u16::try_from(runs.len()).unwrap_or(0);
+    w.u16(n);
+    w.u16(n);
     w.u16(0);
     w.id(0);
     w.id(block);
+    for (start, style) in runs {
+        w.u16(*start);
+        w.id(*style);
+        w.zeros(20);
+    }
     w.0
 }
 
@@ -646,6 +698,244 @@ fn text_column(story: u32) -> Vec<u8> {
         w.u16(0);
         w.u16(id);
         w.fixed(value);
+    }
+    w.0
+}
+
+/// One text on a path and, stored after its letter placement, one triangle, in the layout of
+/// FreeHand `version` (8, 9, 10 or 11). The path runs from (20, 50) to (120, 50) and the text's
+/// own transform moves it by (30, 40) on a page of 200 by 200.
+pub fn text_on_path(text: &str, version: u8) -> Vec<u8> {
+    path_text(text, version, true)
+}
+
+/// [`text_on_path`] in FreeHand 9, with the path's id naming the text's story.
+pub fn text_off_its_path(text: &str) -> Vec<u8> {
+    path_text(text, 9, false)
+}
+
+fn path_text(text: &str, version: u8, has_path: bool) -> Vec<u8> {
+    let version = version.clamp(8, 11);
+    let mut records: Vec<(String, Vec<u8>)> = Vec::new();
+    records.push(("MName".into(), mname("pages")));
+    records.push(("MName".into(), mname("Ink")));
+    let block = push(&mut records, "TextBlok", text_blok(text));
+    let para = push(&mut records, "Paragraph", paragraph(block));
+    let story = push(&mut records, "TString", tstring(&[para]));
+    let placement = push(&mut records, "PathTextLineInfo", path_text_line_info(5));
+    let moved = push(&mut records, "Xform", xform_at(30.0, 40.0, version));
+    let track = push(&mut records, "Path", path(0, 0, &[[20.0, 50.0], [120.0, 50.0]]));
+    let line = push(&mut records, "TFOnPath", path_text_object(moved, story, placement, if has_path { track } else { story }));
+    let triangle = push(&mut records, "Path", path(0, 1, &[[0.0, 0.0], [10.0, 0.0], [10.0, 10.0]]));
+    let layer_list = push(&mut records, "MList", list(&[line, triangle]));
+    let layer = push(&mut records, "Layer", layer(layer_list, 2));
+    let layers = push(&mut records, "MList", list(&[layer]));
+    let page_id = push(&mut records, "VMpObj", page(0.0, 0.0, 200.0, 200.0));
+    let pages = push(&mut records, "MList", list(&[page_id]));
+    let props = push(&mut records, "PropLst", prop_list(1, pages));
+    let block_id = push(&mut records, "Block", block_at(layers, layer, version));
+    pack_at(&records, block_id, props, version)
+}
+
+/// What is wrong with the first shape of [`shapes_in_text`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShapeDamage {
+    None,
+    /// The character style names no shape.
+    NoProperty,
+    /// The character style names a color as the holder of the shape.
+    WrongHolder,
+    /// The holder names the rectangle in the group instead of the group.
+    WrongGroup,
+    /// The holder stores no height.
+    NoHeight,
+    /// The holder stores a width of 0.
+    NoWidth,
+    /// The group has no objects.
+    NoArt,
+    /// The group also holds the text that the shape stands in.
+    HoldsText,
+    /// The stored height is far less than the art is tall.
+    TooLow,
+}
+
+/// The text "◆◆-12" at 20 points, where each ◆ is a shape, in the layout of FreeHand `version` (8, 9,
+/// 10 or 11). The two shapes are the same red square of 30 points, stored twice as 32 wide and 40
+/// high. Its group moves it to 0, 0. The text is in the box of [`one_line_box`], or on the path of
+/// [`text_on_path`].
+pub fn shapes_in_text(version: u8, on_path: bool, damage: ShapeDamage) -> Vec<u8> {
+    shapes_in_text_of("", version, on_path, damage)
+}
+
+/// [`shapes_in_text`] in the font `font`, or without a font name when it is empty.
+pub fn shapes_in_text_of(font: &str, version: u8, on_path: bool, damage: ShapeDamage) -> Vec<u8> {
+    let version = version.clamp(8, 11);
+    let mut records: Vec<(String, Vec<u8>)> = Vec::new();
+    for name in ["fill", "pages", "Ink"] {
+        records.push(("MName".into(), mname(name)));
+    }
+    let font = if font.is_empty() { vec![] } else { vec![(0x1739, push(&mut records, "MName", mname(font)))] };
+    let red = push(&mut records, "Color6", color6_at(65535, 0, 0, version));
+    let fill = push(&mut records, "BasicFill", basic_fill(red));
+    let paint = push(&mut records, "ElemPropLst", elem_at(&[(1, fill)], version));
+    let to_zero = push(&mut records, "Xform", xform_at(-100.0, -200.0, version));
+    let plain = push(&mut records, "VMpObj", bag(&[(0x1734, 20.0)], &font));
+    let mut styles = [0; 2];
+    let mut first_art = 0;
+    for (style, damage) in styles.iter_mut().zip([damage, ShapeDamage::None]) {
+        let square = push(&mut records, "Rectangle", rectangle_at(paint, [100.0, 200.0, 130.0, 230.0], version));
+        let art = push(&mut records, "MList", list(if damage == ShapeDamage::NoArt { &[] } else { std::slice::from_ref(&square) }));
+        if first_art == 0 {
+            first_art = art;
+        }
+        let group = push(&mut records, "Group", group(art, to_zero));
+        let width = if damage == ShapeDamage::NoWidth { 0.0 } else { 32.0 };
+        let sizes = match damage {
+            ShapeDamage::NoHeight => vec![(0x1774, width)],
+            ShapeDamage::TooLow => vec![(0x1774, width), (0x177C, 0.125)],
+            _ => vec![(0x1774, width), (0x177C, 40.0)],
+        };
+        let shape = if damage == ShapeDamage::WrongGroup { square } else { group };
+        let holder = push(&mut records, "VMpObj", bag(&sizes, &[(0x16C9, shape)]));
+        let named: &[(u16, u32)] = match damage {
+            ShapeDamage::NoProperty => &[],
+            ShapeDamage::WrongHolder => &[(0x16C9, red)],
+            _ => &[(0x16C9, holder)],
+        };
+        *style = push(&mut records, "VMpObj", bag(&[(0x1734, 20.0)], &[&font, named].concat()));
+    }
+    let block = push(&mut records, "TextBlok", text_blok("\u{F005}\u{F005}-12"));
+    let para = push(&mut records, "Paragraph", styled_paragraph(block, &[(0, styles[0]), (1, styles[1]), (2, plain)]));
+    let story = push(&mut records, "TString", tstring(&[para]));
+    let text = if on_path {
+        let placement = push(&mut records, "PathTextLineInfo", path_text_line_info(5));
+        let moved = push(&mut records, "Xform", xform_at(30.0, 40.0, version));
+        let track = push(&mut records, "Path", path(0, 0, &[[20.0, 50.0], [120.0, 50.0]]));
+        push(&mut records, "TFOnPath", path_text_object(moved, story, placement, track))
+    } else {
+        one_line_column(&mut records, story, 6, version)
+    };
+    if damage == ShapeDamage::HoldsText
+        && let Some((_, art)) = usize::try_from(first_art).ok().and_then(|id| records.get_mut(id - 1))
+    {
+        // The square is the record before its list.
+        *art = list(&[first_art - 1, text]);
+    }
+    let layer_list = push(&mut records, "MList", list(&[text]));
+    let layer = push(&mut records, "Layer", layer(layer_list, 3));
+    let layers = push(&mut records, "MList", list(&[layer]));
+    let page_id = push(&mut records, "VMpObj", page(0.0, 0.0, 200.0, 200.0));
+    let pages = push(&mut records, "MList", list(&[page_id]));
+    let props = push(&mut records, "PropLst", prop_list(2, pages));
+    let block_id = push(&mut records, "Block", block_at(layers, layer, version));
+    pack_at(&records, block_id, props, version)
+}
+
+/// `text` at 20 points in the box that FreeHand `version` (8, 9, 10 or 11) draws around one line: as
+/// wide as the line and 21 points tall. On a page of 200 by 200, its top left corner is 100 points
+/// from the left and from the top, and the baseline is 16 points below the top. The stored line shows
+/// `shown` UTF-16 units, where the end of the paragraph is one more than the text has.
+pub fn one_line_box(text: &str, shown: u16, version: u8) -> Vec<u8> {
+    let version = version.clamp(8, 11);
+    let mut records: Vec<(String, Vec<u8>)> = Vec::new();
+    for name in ["pages", "Ink"] {
+        records.push(("MName".into(), mname(name)));
+    }
+    let style = push(&mut records, "VMpObj", bag(&[(0x1734, 20.0)], &[]));
+    let block = push(&mut records, "TextBlok", text_blok(text));
+    let para = push(&mut records, "Paragraph", styled_paragraph(block, &[(0, style)]));
+    let story = push(&mut records, "TString", tstring(&[para]));
+    let column = one_line_column(&mut records, story, shown, version);
+    let layer_list = push(&mut records, "MList", list(&[column]));
+    let layer = push(&mut records, "Layer", layer(layer_list, 2));
+    let layers = push(&mut records, "MList", list(&[layer]));
+    let page_id = push(&mut records, "VMpObj", page(0.0, 0.0, 200.0, 200.0));
+    let pages = push(&mut records, "MList", list(&[page_id]));
+    let props = push(&mut records, "PropLst", prop_list(1, pages));
+    let block_id = push(&mut records, "Block", block_at(layers, layer, version));
+    pack_at(&records, block_id, props, version)
+}
+
+/// The text object of [`one_line_box`], stored after its line.
+fn one_line_column(records: &mut Vec<(String, Vec<u8>)>, story: u32, shown: u16, version: u8) -> u32 {
+    let mut table = Buf(Vec::new());
+    table.u16(5);
+    table.u16(1);
+    for value in [100.0, 84.0, 58.0] {
+        table.fixed(value);
+    }
+    table.u16(0);
+    table.u16(shown);
+    table.zeros(34);
+    // Versions 8 and 9 store the four rows that are not used too.
+    table.zeros(if version < 10 { 4 * 50 } else { 0 });
+    let table = push(records, "LineTable", table.0);
+    let mut w = Buf(Vec::new());
+    w.zeros(4);
+    w.u16(5);
+    w.u16(0);
+    w.id(0);
+    w.id(0);
+    w.zeros(8);
+    w.id(0);
+    w.id(story);
+    w.id(0);
+    for (id, value) in [(0x134C, 100.0), (0x13DC, 100.0), (0x140C, 58.0), (0x131C, 21.0)] {
+        w.u16(0);
+        w.u16(id);
+        w.fixed(value);
+    }
+    w.u16(2);
+    w.u16(0x1369);
+    w.id(table);
+    push(records, "TextColumn", w.0)
+}
+
+/// A property bag with numbers and record ids.
+fn bag(numbers: &[(u16, f64)], records: &[(u16, u32)]) -> Vec<u8> {
+    let mut w = Buf(Vec::new());
+    w.u32(0);
+    w.u16(u16::try_from(numbers.len() + records.len()).unwrap_or(0));
+    w.u16(0);
+    for (id, value) in numbers {
+        w.u16(0);
+        w.u16(*id);
+        w.fixed(*value);
+    }
+    for (id, record) in records {
+        w.u16(2);
+        w.u16(*id);
+        w.id(*record);
+    }
+    w.0
+}
+
+/// The stored letter placement of a text on a path, with `rows` rows.
+pub(crate) fn path_text_line_info(rows: u16) -> Vec<u8> {
+    let mut w = Buf(Vec::new());
+    w.u16(rows);
+    // No byte is zero, so a reader that takes a different size misreads the next record.
+    w.0.extend(std::iter::repeat_n(0x5A, 4 + 8 * usize::from(rows)));
+    w.0
+}
+
+/// A path text object with the ids of its letter placement and its path, and no frame.
+fn path_text_object(xform: u32, story: u32, placement: u32, track: u32) -> Vec<u8> {
+    let mut w = Buf(Vec::new());
+    w.zeros(4);
+    w.u16(2);
+    w.u16(0);
+    w.id(0);
+    w.id(0);
+    w.zeros(8);
+    w.id(xform);
+    w.id(story);
+    w.id(0);
+    // Kind 2 is a record id.
+    for (id, record) in [(0x1399, placement), (0x13D1, track)] {
+        w.u16(2);
+        w.u16(id);
+        w.id(record);
     }
     w.0
 }
@@ -780,6 +1070,194 @@ pub fn demo() -> Vec<u8> {
     demo_at(9)
 }
 
+/// A 200 by 200 pt page with the image file `file` placed twice, and one triangle stored after the
+/// image, in the layout of FreeHand `version` (8, 9, 10 or 11). The picture is 40 by 30 pt and
+/// turned a quarter to the left: its top-left corner is 50 pt from the left of the page and 170 pt
+/// from the top. A group repeats it 60 pt to the right. The file is cut into pieces of 32 bytes,
+/// or longer ones when a data list cannot count that many, stored last piece first.
+pub fn placed_image(file: &[u8], version: u8) -> Vec<u8> {
+    placed_image_with(file, version, false)
+}
+
+/// [`placed_image`], with the Transparent setting of the picture on or off.
+pub fn placed_image_with(file: &[u8], version: u8, transparent: bool) -> Vec<u8> {
+    let mut records = image_names();
+    let size = file.len().div_ceil(usize::from(u16::MAX)).max(32);
+    let mut pieces: Vec<u32> = file.rchunks(size).map(|piece| push(&mut records, "Data", data(piece))).collect();
+    pieces.reverse();
+    let data = push(&mut records, "DataList", data_list(&pieces, file.len()));
+    image_page(records, [data, 0], version, transparent)
+}
+
+/// The page of [`placed_image`] with the image linked to a file outside the drawing. Its record holds
+/// the file name `name` and the bytes of its full path, `path`.
+pub fn linked_image(name: &str, path: &[u8], version: u8) -> Vec<u8> {
+    linked_image_with(name, path, version, false)
+}
+
+/// [`linked_image`], with the Transparent setting of the picture on or off.
+pub fn linked_image_with(name: &str, path: &[u8], version: u8, transparent: bool) -> Vec<u8> {
+    let mut records = image_names();
+    let name = push(&mut records, "UString", ustring(name));
+    let link = push(&mut records, "FileDescriptor", file_descriptor(name, path));
+    image_page(records, [0, link], version, transparent)
+}
+
+fn image_names() -> Vec<(String, Vec<u8>)> {
+    vec![("MName".into(), mname("pages")), ("MName".into(), mname("Ink"))]
+}
+
+/// The rest of the drawing of [`placed_image`], after the `records` of the image's file. `file` is the
+/// list of its pieces and the record that names it, one of them 0.
+fn image_page(mut records: Vec<(String, Vec<u8>)>, file: [u32; 2], version: u8, transparent: bool) -> Vec<u8> {
+    let version = version.clamp(8, 11);
+    let turn = push(&mut records, "Xform", matrix_at([0.0, -1.0, 100.0, 1.0, 0.0, 20.0], version));
+    let image = push(&mut records, "ImageImport", image_import(file, turn, [10.0, 20.0, 40.0, 30.0], version, transparent));
+    let triangle = push(&mut records, "Path", path(0, 1, &[[0.0, 0.0], [10.0, 0.0], [10.0, 10.0]]));
+    let shift = push(&mut records, "Xform", xform_at(60.0, 0.0, version));
+    let again = push(&mut records, "MList", list(&[image]));
+    let group = push(&mut records, "Group", group(again, shift));
+    let layer_list = push(&mut records, "MList", list(&[image, group, triangle]));
+    let layer = push(&mut records, "Layer", layer(layer_list, 2));
+    let layers = push(&mut records, "MList", list(&[layer]));
+    let page_id = push(&mut records, "VMpObj", page(0.0, 0.0, 200.0, 200.0));
+    let pages = push(&mut records, "MList", list(&[page_id]));
+    let props = push(&mut records, "PropLst", prop_list(1, pages));
+    let block_id = push(&mut records, "Block", block_at(layers, layer, version));
+    pack_at(&records, block_id, props, version)
+}
+
+/// A 200 by 100 pt page with five red 2 pt strokes and an unpainted triangle, stored in that order
+/// after the arrowhead art. Four strokes are on level lines from 20 to 120 pt across, 80, 70, 60 and
+/// 50 pt from the top. The first has the arrowhead `art` at its start, the second at its end and the
+/// third at both. The fourth names arrowheads without a point. The fifth is on a closed path and names
+/// `art` for both ends. `art` is in FreeHand's units for an `ArrowPath` of `kind`.
+pub fn arrow_lines(kind: u16, art: &[[f64; 2]], version: u8) -> Vec<u8> {
+    let version = version.clamp(8, 11);
+    let mut records: Vec<(String, Vec<u8>)> = Vec::new();
+    records.push(("MName".into(), mname("pages")));
+    records.push(("MName".into(), mname("Ink")));
+    records.push(("MName".into(), mname("stroke")));
+    let red = push(&mut records, "Color6", color6_at(65535, 0, 0, version));
+    let head = push(&mut records, "ArrowPath", arrow_path(kind, art, version));
+    let empty = push(&mut records, "ArrowPath", arrow_path(kind, &[], version));
+    let mut drawn = Vec::new();
+    for (arrows, y) in [([head, 0], 20.0), ([0, head], 30.0), ([head, head], 40.0), ([empty, empty], 50.0)] {
+        let line = push(&mut records, "BasicLine", arrow_line(red, 0, 2.0, arrows));
+        let style = push(&mut records, "ElemPropLst", elem_at(&[(3, line)], version));
+        drawn.push(push(&mut records, "Path", path(style, 0, &[[20.0, y], [120.0, y]])));
+    }
+    let line = push(&mut records, "BasicLine", arrow_line(red, 0, 2.0, [head, head]));
+    let style = push(&mut records, "ElemPropLst", elem_at(&[(3, line)], version));
+    drawn.push(push(&mut records, "Path", path(style, 1, &[[20.0, 60.0], [40.0, 60.0], [40.0, 80.0]])));
+    drawn.push(push(&mut records, "Path", path(0, 1, &[[0.0, 0.0], [10.0, 0.0], [10.0, 10.0]])));
+    let layer_list = push(&mut records, "MList", list(&drawn));
+    let layer = push(&mut records, "Layer", layer(layer_list, 2));
+    let layers = push(&mut records, "MList", list(&[layer]));
+    let page_id = push(&mut records, "VMpObj", page(0.0, 0.0, 200.0, 100.0));
+    let pages = push(&mut records, "MList", list(&[page_id]));
+    let props = push(&mut records, "PropLst", prop_list(1, pages));
+    let block_id = push(&mut records, "Block", block_at(layers, layer, version));
+    pack_at(&records, block_id, props, version)
+}
+
+/// `piece` in a Data record, which is padded to whole 4-byte blocks.
+fn data(piece: &[u8]) -> Vec<u8> {
+    let blocks = piece.len().div_ceil(4);
+    let mut w = Buf(Vec::new());
+    w.u16(u16::try_from(blocks).unwrap_or(0));
+    w.u32(u32::try_from(piece.len()).unwrap_or(0));
+    w.0.extend_from_slice(piece);
+    w.zeros(blocks * 4 - piece.len());
+    w.0
+}
+
+fn data_list(pieces: &[u32], size: usize) -> Vec<u8> {
+    let mut w = Buf(Vec::new());
+    w.u16(u16::try_from(pieces.len()).unwrap_or(0));
+    w.u32(u32::try_from(size).unwrap_or(0));
+    w.u32(0);
+    for id in pieces {
+        w.id(*id);
+    }
+    w.0
+}
+
+/// `m11, m12, m13, m21, m22, m23` with all six numbers stored.
+fn matrix_at([a, b, x, c, d, y]: [f64; 6], version: u8) -> Vec<u8> {
+    let mut w = Buf(Vec::new());
+    if version <= 8 {
+        w.zeros(2);
+    } else {
+        w.u8(0x03);
+        w.u8(0x60);
+    }
+    for v in [a, c, b, d, x, y] {
+        w.fixed(v);
+    }
+    if version <= 8 {
+        w.zeros(26);
+    } else {
+        // The reader skips the inverse, so an identity stands in for it.
+        w.u8(0x04);
+        w.u8(0);
+    }
+    w.0
+}
+
+fn ustring(text: &str) -> Vec<u8> {
+    let units: Vec<u16> = text.encode_utf16().collect();
+    let size = units.len().div_ceil(2).max(1);
+    let mut w = Buf(Vec::new());
+    w.u16(u16::try_from(size).unwrap_or(0));
+    w.u16(u16::try_from(units.len()).unwrap_or(0));
+    for unit in units {
+        w.u16(unit);
+    }
+    w.0.resize((size + 1) * 4, 0);
+    w.0
+}
+
+fn file_descriptor(name: u32, path: &[u8]) -> Vec<u8> {
+    let mut w = Buf(Vec::new());
+    w.id(name);
+    w.id(0);
+    w.zeros(5);
+    let bytes = [b"Windows\0".as_slice(), path, b"\0\x5A\x5A"].concat();
+    w.u16(u16::try_from(bytes.len()).unwrap_or(0));
+    w.0.extend(bytes);
+    w.0
+}
+
+/// `file` is the list of the pieces of the image file and the record of the file it links to.
+fn image_import(file: [u32; 2], xform: u32, b: [f64; 4], version: u8, transparent: bool) -> Vec<u8> {
+    let mut w = Buf(Vec::new());
+    w.id(0);
+    w.id(0);
+    w.zeros(8);
+    if version > 8 {
+        w.id(0);
+    }
+    for id in file {
+        w.id(id);
+    }
+    w.id(xform);
+    for v in b {
+        w.fixed(v);
+    }
+    // No byte is zero, so a reader that takes a different size misreads the next record.
+    // Only the lowest bit of the first two is Transparent.
+    w.u16(if transparent { 0x5A5B } else { 0x5A5A });
+    w.0.extend_from_slice(&[0x5A; 16]);
+    if version > 8 {
+        w.0.extend_from_slice(b"BMP\0");
+    }
+    if version >= 11 {
+        w.0.extend_from_slice(&[0x5A; 2]);
+    }
+    w.0
+}
+
 /// A FreeHand 8 Data record whose opaque bytes match the positional PICT probe.
 /// Returns an error when the supplied picture cannot fit the record's 16-bit block count.
 pub fn with_pict_header(picture: &[u8]) -> Result<Vec<u8>, &'static str> {
@@ -796,10 +1274,226 @@ pub fn with_pict_header(picture: &[u8]) -> Result<Vec<u8>, &'static str> {
     Ok(pack_at(&[("Data", data.0)], 0, 0, 8))
 }
 
+/// A MacBinary II file called `name` (at most 63 bytes are kept) that holds `data` and a short
+/// resource fork, each padded to 128 bytes.
+pub fn macbinary(name: &[u8], data: &[u8]) -> Vec<u8> {
+    let name = &name[..name.len().min(63)];
+    let resources = [0x5A; 40];
+    let mut file = vec![0; 128];
+    file[1] = name.len() as u8;
+    file[2..2 + name.len()].copy_from_slice(name);
+    file[65..73].copy_from_slice(b"AGD6FH11");
+    file[83..87].copy_from_slice(&(data.len() as u32).to_be_bytes());
+    file[87..91].copy_from_slice(&(resources.len() as u32).to_be_bytes());
+    // The version that wrote the file and the oldest one that can read it.
+    file[122..124].fill(129);
+    let checksum = crate::macbinary::crc16(&file[..124]);
+    file[124..126].copy_from_slice(&checksum.to_be_bytes());
+    for fork in [data, &resources] {
+        file.extend_from_slice(fork);
+        file.resize(file.len().next_multiple_of(128), 0);
+    }
+    file
+}
+
 /// The same drawing as [`demo`], stored with the layout of FreeHand `version` (8, 9, 10 or 11).
 pub fn demo_at(version: u8) -> Vec<u8> {
     let version = version.clamp(8, 11);
     pack_at(&demo_records(version), 26, 25, version)
+}
+
+/// A drawing whose records come after `filler` records that nothing names, so that their ids can
+/// need the four-byte form. It has a compound path of two squares. The first square is filled with
+/// a red tint of a blue color, and the second is in a compound path of its own.
+pub fn far_ids(filler: u32, version: u8) -> Vec<u8> {
+    let version = version.clamp(8, 11);
+    let mut records: Vec<(String, Vec<u8>)> = Vec::new();
+    records.push(("MName".into(), mname("pages")));
+    records.push(("MName".into(), mname("Ink")));
+    records.push(("MName".into(), mname("fill")));
+    for _ in 0..filler.min(300_000) {
+        records.push(("MName".into(), mname("x")));
+    }
+    let base = push(&mut records, "Color6", color6_at(0, 0, 65535, version));
+    let tint = push(&mut records, "TintColor6", tint6_at([65535, 0, 0], base, version));
+    let fill = push(&mut records, "BasicFill", basic_fill(tint));
+    let style = push(&mut records, "ElemPropLst", elem_at(&[(3, fill)], version));
+    let square = |at: f64| [[at, at], [at + 10.0, at], [at + 10.0, at + 10.0], [at, at + 10.0]];
+    let outer = push(&mut records, "Path", path(style, 1, &square(10.0)));
+    let inner = push(&mut records, "Path", path(0, 1, &square(50.0)));
+    let inner_list = push(&mut records, "MList", list(&[inner]));
+    let nested = push(&mut records, "CompositePath", composite(0, inner_list));
+    let both = push(&mut records, "MList", list(&[outer, nested]));
+    let compound = push(&mut records, "CompositePath", composite(0, both));
+    let layer_list = push(&mut records, "MList", list(&[compound]));
+    let layer = push(&mut records, "Layer", layer(layer_list, 2));
+    let layers = push(&mut records, "MList", list(&[layer]));
+    let page_id = push(&mut records, "VMpObj", page(0.0, 0.0, 200.0, 100.0));
+    let pages = push(&mut records, "MList", list(&[page_id]));
+    let props = push(&mut records, "PropLst", prop_list(1, pages));
+    let block_id = push(&mut records, "Block", block_at(layers, layer, version));
+    pack_at(&records, block_id, props, version)
+}
+
+/// A 100 percent tint of `base` with four ink amounts.
+pub(crate) fn tint6_at([r, g, b]: [u16; 3], base: u32, version: u8) -> Vec<u8> {
+    let mut w = Buf(Vec::new());
+    w.u16(4);
+    w.id(0);
+    w.u16(r);
+    w.u16(g);
+    w.u16(b);
+    w.zeros(if version >= 10 { 6 } else { 4 });
+    w.id(base);
+    w.u16(0xFFFF);
+    // No byte is zero, so a reader that takes a different size misreads the next record.
+    w.0.extend(std::iter::repeat_n(0x5A, 2 + 4 * 4));
+    w.0
+}
+
+/// A blend of two groups with three steps, and a triangle on top of it. As in a FreeHand file, the
+/// record names the two groups, then the paths of the first group and those of the second, and has
+/// an entry for each of those paths. The triangle and the layer are stored after the blend.
+pub fn blend_of_groups(version: u8) -> Vec<u8> {
+    let version = version.clamp(8, 11);
+    let mut records: Vec<(String, Vec<u8>)> = Vec::new();
+    records.push(("MName".into(), mname("pages")));
+    records.push(("MName".into(), mname("Ink")));
+    let square = |x: f64, y: f64| path(0, 1, &[[x, y], [x + 10.0, y], [x + 10.0, y + 10.0], [x, y + 10.0]]);
+    let mut groups = Vec::new();
+    let mut paths = Vec::new();
+    for x in [10.0, 100.0] {
+        let own = [20.0, 40.0].map(|y| push(&mut records, "Path", square(x, y)));
+        let children = push(&mut records, "MList", list(&own));
+        groups.push(push(&mut records, "Group", group(children, 0)));
+        let copies = [20.0, 40.0].map(|y| push(&mut records, "Path", square(x, y)));
+        paths.push(push(&mut records, "List", list(&copies)));
+    }
+    let objects = push(&mut records, "MList", list(&groups));
+    let blend = push(&mut records, "MultiBlend", blend(1, [objects, paths[0], paths[1]], Some(4), (3, [25.0, 75.0])));
+    let triangle = push(&mut records, "Path", path(0, 1, &[[0.0, 0.0], [30.0, 0.0], [15.0, 40.0]]));
+    let layer_list = push(&mut records, "MList", list(&[blend, triangle]));
+    let layer = push(&mut records, "Layer", layer(layer_list, 2));
+    let layers = push(&mut records, "MList", list(&[layer]));
+    let page_id = push(&mut records, "VMpObj", page(0.0, 0.0, 200.0, 100.0));
+    let pages = push(&mut records, "MList", list(&[page_id]));
+    let props = push(&mut records, "PropLst", prop_list(1, pages));
+    let block_id = push(&mut records, "Block", block_at(layers, layer, version));
+    pack_at(&records, block_id, props, version)
+}
+
+/// A `MultiBlend` record with an entry for each of `paths`, or a `NewBlend` record without them.
+/// It has `steps` steps, the first and the last at the percentages in `range`.
+pub(crate) fn blend(parent: u32, lists: [u32; 3], paths: Option<u16>, (steps, range): (u32, [f64; 2])) -> Vec<u8> {
+    let mut w = Buf(Vec::new());
+    if let Some(paths) = paths {
+        w.u16(paths);
+    }
+    w.id(0);
+    w.id(parent);
+    w.zeros(8);
+    for id in lists {
+        w.id(id);
+    }
+    w.u32(steps);
+    // No filler byte is zero, so a reader that takes a different size misreads the next record.
+    let filler = |n| std::iter::repeat_n(0x5A, n);
+    w.0.extend(filler(4));
+    for percent in range {
+        w.fixed(percent);
+    }
+    w.0.extend(filler(10));
+    if let Some(paths) = paths {
+        w.0.extend(filler(6 + 6 * usize::from(paths)));
+    }
+    w.0
+}
+
+/// Four squares in a group, 10 pt wide and together 20 by 20 pt, in a perspective envelope. The
+/// left side of the envelope is 80 pt high and the right side 40 pt. A triangle is on top of it.
+/// The triangle and the layer are stored after the envelope.
+pub fn perspective_envelope(version: u8) -> Vec<u8> {
+    let squares = [[0.0, 0.0], [10.0, 0.0], [0.0, 10.0], [10.0, 10.0]]
+        .map(|[x, y]| ("Path", path(0, 1, &[[x, y], [x + 10.0, y], [x + 10.0, y + 10.0], [x, y + 10.0]])));
+    in_perspective(&squares, [[50.0, 10.0], [150.0, 30.0], [150.0, 70.0], [50.0, 90.0]], version)
+}
+
+/// `art`, whose record ids start at 3, as one group in a perspective envelope with `corners`, and
+/// a triangle on top of it, on a page of 200 by 100 pt.
+pub(crate) fn in_perspective(art: &[(&str, Vec<u8>)], corners: [[f64; 2]; 4], version: u8) -> Vec<u8> {
+    let version = version.clamp(8, 11);
+    let mut records: Vec<(String, Vec<u8>)> = Vec::new();
+    records.push(("MName".into(), mname("pages")));
+    records.push(("MName".into(), mname("Ink")));
+    let shown: Vec<u32> = art.iter().map(|(name, body)| push(&mut records, name, body.clone())).collect();
+    let children = push(&mut records, "MList", list(&shown));
+    let art = push(&mut records, "Group", group(children, 0));
+    let envelope = push(&mut records, "PerspectiveEnvelope", perspective(0, art, &corners, [0, 1, 2, 3]));
+    let triangle = push(&mut records, "Path", path(0, 1, &[[0.0, 0.0], [30.0, 0.0], [15.0, 40.0]]));
+    let layer_list = push(&mut records, "MList", list(&[envelope, triangle]));
+    let layer = push(&mut records, "Layer", layer(layer_list, 2));
+    let layers = push(&mut records, "MList", list(&[layer]));
+    let page_id = push(&mut records, "VMpObj", page(0.0, 0.0, 200.0, 100.0));
+    let pages = push(&mut records, "MList", list(&[page_id]));
+    let props = push(&mut records, "PropLst", prop_list(1, pages));
+    let block_id = push(&mut records, "Block", block_at(layers, layer, version));
+    pack_at(&records, block_id, props, version)
+}
+
+/// A `Path` record of a square of 20 by 20 pt with its lower left corner at 5, 5.
+#[cfg(test)]
+pub(crate) fn perspective_test_square() -> Vec<u8> {
+    path(0, 1, &[[5.0, 5.0], [25.0, 5.0], [25.0, 25.0], [5.0, 25.0]])
+}
+
+/// A `PerspectiveEnvelope` record around the object `art`. Its outline has `nodes`, and `corners`
+/// are the numbers of the four that the corners of the art go to.
+pub(crate) fn perspective(parent: u32, art: u32, nodes: &[[f64; 2]], corners: [u32; 4]) -> Vec<u8> {
+    let count = u16::try_from(nodes.len()).unwrap_or(0);
+    let mut w = Buf(Vec::new());
+    w.u16(count);
+    w.id(0);
+    w.id(parent);
+    w.zeros(4);
+    w.u32(0xffff);
+    w.zeros(4);
+    w.u16(1);
+    w.u16(count);
+    w.id(art);
+    for corner in corners {
+        w.u32(corner);
+    }
+    w.zeros(3);
+    w.u16(count.saturating_add(1));
+    for _ in nodes {
+        w.fixed(1.0);
+    }
+    w.fixed(0.0);
+    // No byte is zero, so a reader that takes a different size misreads the next record.
+    w.u32(0x5A5A_5A5A);
+    for [x, y] in nodes {
+        node(&mut w, *x, *y);
+    }
+    w.0
+}
+
+/// A compound path that names itself.
+pub fn cyclic_compound() -> Vec<u8> {
+    let mut records: Vec<(String, Vec<u8>)> = Vec::new();
+    records.push(("MName".into(), mname("pages")));
+    records.push(("MName".into(), mname("Ink")));
+    let corner = push(&mut records, "Path", path(0, 1, &[[0.0, 0.0], [10.0, 0.0], [10.0, 10.0]]));
+    // The compound path is the record after this list.
+    let children = push(&mut records, "MList", list(&[corner, 5]));
+    let compound = push(&mut records, "CompositePath", composite(0, children));
+    let layer_list = push(&mut records, "MList", list(&[compound]));
+    let layer = push(&mut records, "Layer", layer(layer_list, 2));
+    let layers = push(&mut records, "MList", list(&[layer]));
+    let page_id = push(&mut records, "VMpObj", page(0.0, 0.0, 100.0, 100.0));
+    let pages = push(&mut records, "MList", list(&[page_id]));
+    let props = push(&mut records, "PropLst", prop_list(1, pages));
+    let block_id = push(&mut records, "Block", block(layers));
+    pack(&records, block_id, props)
 }
 
 /// Named synthetic inputs for the reader fuzz target.
@@ -807,12 +1501,27 @@ pub fn fuzz_seeds() -> Vec<(String, Vec<u8>)> {
     let mut seeds: Vec<_> = (8..=11).map(|v| (format!("demo-v{v}.fh"), demo_at(v))).collect();
     seeds.extend([
         ("hidden.fh".into(), hidden_layer()),
+        ("macbinary.fh".into(), macbinary(b"Drawing", &demo_at(11))),
         ("content.fh".into(), content_fill()),
         ("empty-group.fh".into(), empty_group_and_content_fill()),
         ("nested.fh".into(), nested_groups(4)),
         ("shared-63.fh".into(), shared_groups(63)),
         ("many-paths.fh".into(), many_paths(32, 4)),
         ("compound-children.fh".into(), compound_children(32, 4)),
+        ("text-on-path.fh".into(), text_on_path("Curved", 9)),
+        ("one-line-box.fh".into(), one_line_box("One line", 9, 9)),
+        ("shapes-in-text.fh".into(), shapes_in_text(9, false, ShapeDamage::None)),
+        ("shape-with-its-text.fh".into(), shapes_in_text(9, true, ShapeDamage::HoldsText)),
+        ("placed-image.fh".into(), placed_image(b"any image file", 9)),
+        ("linked-image.fh".into(), linked_image("logo.tif", b"C:\\art\\logo.tif", 9)),
+        ("near-ids.fh".into(), far_ids(0, 10)),
+        ("far-ids.fh".into(), far_ids(65_300, 9)),
+        ("blend-of-groups.fh".into(), blend_of_groups(9)),
+        ("perspective-envelope.fh".into(), perspective_envelope(9)),
+        ("cyclic-compound.fh".into(), cyclic_compound()),
+        ("tile-fill.fh".into(), tile_fill(Tiling { scale: [0.5, 0.75], turn: 30.0, ..Tiling::default() }, 10)),
+        ("contour-v10.fh".into(), contour_gradient(10)),
+        ("arrow-lines.fh".into(), arrow_lines(5, &[[-0.25, 0.5], [1.0, 0.0], [-0.25, -0.5]], 9)),
     ]);
     seeds
 }
@@ -845,8 +1554,37 @@ fn demo_records(version: u8) -> Vec<(&'static str, Vec<u8>)> {
         ("VMpObj", page(0.0, 0.0, 200.0, 100.0)),                           // 23
         ("MList", list(&[23])),                                             // 24
         ("PropLst", prop_list(3, 24)),                                      // 25
-        ("Block", block_at(22, version)),                                   // 26
+        ("Block", block_at(22, 21, version)),                               // 26
     ]
+}
+
+/// The [`demo_at`] drawing whose oval has a contour gradient, red at the outline and blue at its
+/// center. Versions below 11 store it as FreeHand 10 does, and version 11 as MX does.
+pub fn contour_gradient(version: u8) -> Vec<u8> {
+    let version = version.clamp(8, 11);
+    let (name, tail) = if version == 11 { ("NewContourFill", 14) } else { ("ContourFill", 2) };
+    let mut fill = Buf(Vec::new());
+    fill.id(5);
+    fill.id(6);
+    fill.fixed(0.25);
+    fill.fixed(0.625);
+    for word in [0, 1, 0, 0] {
+        fill.u16(word);
+    }
+    fill.id(16);
+    // No byte is zero, so a reader that takes a different size misreads the next record.
+    fill.0.extend(std::iter::repeat_n(0x5A, tail));
+    let mut records = demo_records(version);
+    records[16] = (name, fill.0);
+    pack_at(&records, 26, 25, version)
+}
+
+/// The [`demo_at`] drawing with a layer where the block should name the layer list.
+pub fn without_layer_list(version: u8) -> Vec<u8> {
+    let version = version.clamp(8, 11);
+    let mut records = demo_records(version);
+    records[25] = ("Block", block_at(21, 21, version));
+    pack_at(&records, 26, 25, version)
 }
 
 /// A FreeHand MX group with two gradients and a reflected symbol instance of the same art.
@@ -924,6 +1662,82 @@ pub fn content_fill() -> Vec<u8> {
         ("Block", block(14)),                                            // 18
     ];
     pack(&records, 18, 17)
+}
+
+/// The numbers of the tile fill in [`tile_fill`].
+#[derive(Debug, Clone, Copy)]
+pub struct Tiling {
+    /// The transform: scale across and up, then the move across and up.
+    pub matrix: [f64; 4],
+    /// The two numbers whose meaning is not known.
+    pub unknown: [u32; 2],
+    pub scale: [f64; 2],
+    pub offset: [f64; 2],
+    /// Degrees counterclockwise.
+    pub turn: f64,
+}
+
+impl Default for Tiling {
+    fn default() -> Self {
+        Self { matrix: [1.0, 1.0, 0.0, 0.0], unknown: [0; 2], scale: [1.0; 2], offset: [0.0; 2], turn: 0.0 }
+    }
+}
+
+/// A 100 by 80 page covered by a rectangle with a tile fill, and a triangle stored after it. The
+/// tile is 10 wide and 20 high: a red square with sides of 4 in the lower left corner of an
+/// unpainted rectangle.
+pub fn tile_fill(tiling: Tiling, version: u8) -> Vec<u8> {
+    let version = version.clamp(8, 11);
+    let [across, up, x, y] = tiling.matrix;
+    let mut matrix = Buf(Vec::new());
+    if version <= 8 {
+        matrix.zeros(2);
+    } else {
+        matrix.u8(0x03);
+        matrix.u8(0x60);
+    }
+    for v in [across, 0.0, 0.0, up, x, y] {
+        matrix.fixed(v);
+    }
+    if version <= 8 {
+        matrix.zeros(26);
+    } else {
+        matrix.u8(0x04);
+        matrix.u8(0);
+    }
+    let mut fill = Buf(Vec::new());
+    fill.id(10);
+    fill.id(9);
+    for v in tiling.unknown {
+        fill.u32(v);
+    }
+    for v in [tiling.scale[0], tiling.scale[1], tiling.offset[0], tiling.offset[1], tiling.turn] {
+        fill.fixed(v);
+    }
+    let records: Vec<(&str, Vec<u8>)> = vec![
+        ("MName", mname("fill")),                                          // 1
+        ("MName", mname("pages")),                                         // 2
+        ("Color6", color6_at(65535, 0, 0, version)),                       // 3
+        ("BasicFill", basic_fill(3)),                                      // 4
+        ("ElemPropLst", elem_at(&[(1, 4)], version)),                      // 5
+        ("Rectangle", rectangle_at(5, [10.0, 20.0, 14.0, 24.0], version)), // 6
+        ("Rectangle", rectangle_at(0, [10.0, 20.0, 20.0, 40.0], version)), // 7
+        ("MList", list(&[6, 7])),                                          // 8
+        ("Group", group(8, 0)),                                            // 9
+        ("Xform", matrix.0),                                               // 10
+        ("TileFill", fill.0),                                              // 11
+        ("ElemPropLst", elem_at(&[(1, 11)], version)),                     // 12
+        ("Rectangle", rectangle_at(12, [0.0, 0.0, 100.0, 80.0], version)), // 13
+        ("Path", path(0, 1, &[[1.0, 2.0], [9.0, 2.0], [9.0, 8.0]])),       // 14
+        ("MList", list(&[13, 14])),                                        // 15
+        ("Layer", layer(15, 0)),                                           // 16
+        ("MList", list(&[16])),                                            // 17
+        ("VMpObj", page(0.0, 0.0, 100.0, 80.0)),                           // 18
+        ("MList", list(&[18])),                                            // 19
+        ("PropLst", prop_list(2, 19)),                                     // 20
+        ("Block", block_at(17, 0, version)),                               // 21
+    ];
+    pack_at(&records, 21, 20, version)
 }
 
 /// An AGD container around `stream` (raw for version 8, zlib otherwise) followed by `after`.
