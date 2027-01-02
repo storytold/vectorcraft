@@ -18,6 +18,18 @@ Preview changes are temporary until OK; Cancel restores the document; OK is one 
 3D effect: edit its options in the Appearance panel or the 3D and Materials panel, or remove it before applying
 another.
 
+With several objects selected, the dialog of an applied 3D effect, the classic ones included, shows the settings of the
+first. Every object takes the settings you change and keeps its others. A value that is set back to what the dialog opened
+with is no change, and OK without a change records no undo step. A setting that you change and then switch off again,
+such as the size of a bevel, the distance of a shadow or an added light, still goes to the other objects. A rotation or
+lighting preset, **Reset** and **Reset all** give every object each setting they set, also when you set the values back
+afterwards. They do not remove a list of lights: an object that has its own list keeps it and stays lit by it. A custom
+bevel goes to every object with its name and points, and with the shading color at Custom its color goes with that choice.
+A list of lights is one setting: a change within it gives every object the whole list, while changing the single light
+gives them only the values you change. In Revolve (Classic), adding and then clearing the first object's only map can
+move artwork that lies around the whole side of another object onto one part of it. Maps that a file stores out of
+surface order count as changed once one of them is edited, also when it is set back.
+
 Each solid follows its shape as it is filled. Separate and nested contours are built as drawn. Contours that cross,
 touch or run along each other or themselves, as type often draws a glyph, are first merged into one outline by
 [`craft-pathops`](https://github.com/storytold/craft-libs/blob/main/crates/pathops/README.md), keeping every contour but the numerical debris a boolean leaves.
@@ -573,6 +585,8 @@ It leaves Shading, the object's view, geometry and other effect options unchange
 remain available; the list shows **Custom** whenever the effective lighting matches none of the
 presets, including when there is more than one light. An equivalent explicit single light is
 recognized too. Reset all returns to Standard. Preview, Cancel and Undo work as for other options.
+In the dialog of an applied effect, a preset and Reset all do not yet remove a list of lights that the effect was saved
+with, so that list stays in use.
 
 These are original VectorCraft settings based on the public preset names and directions. Adobe's
 documentation does not publish numeric rigs; the values are not copied from its software or files

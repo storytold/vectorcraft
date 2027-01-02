@@ -390,8 +390,15 @@ anchors, edges and smart guides; Shift constrains them to 45° steps from the `c
 
 Effect dialogs: `engine.execute {command: "effect.dialog", params: {effect, index?, item?}}` opens the `effect` dialog
 (fields: the effect's parameters, `preview`). With `index` it edits that applied effect of `item` (null: the object's
-effects) prefilled with its values, and `ui.dialog.confirm` runs `effect.setParams`; otherwise confirm runs
-`effect.apply`. A dialog that edits an applied effect (the 3D dialogs too, Apply SVG Filter not) keeps what it
+effects) prefilled with its values, and `ui.dialog.confirm` runs `effect.setParams` with the settings that differ from
+the ones the dialog opened with; otherwise confirm runs `effect.apply`. The 3D dialogs also send the settings that a
+preset or a reset set, but not the removal of an object's own `lights`, and some settings along with a changed one: with a
+custom `bevel`, the `bevel`, `bevelName` and `bevelProfile` go together, with a custom `shadingColor` that and
+`shadingCustom`, and a changed `mapArt` takes `mapRuns` along. In Revolve (Classic), adding and then clearing the only
+map leaves `mapArt` unchanged but can change `mapRuns`, which is then sent alone: it can move another object's artwork
+from around its whole side onto one part. While `bevel` is not `custom`, `bevelName` and `bevelProfile` are left out. Once
+`ui.dialog.set` sets either of them, both are sent when they differ, until the dialog closes. A `lights` list goes whole;
+changing the single light (`lightIntensity` and so on) does not send a list. `lights` set to null is not sent. A dialog that edits an applied effect (the 3D dialogs too, Apply SVG Filter not) keeps what it
 read in the objects it edits when it opens, or when the question below opens: their own effects for an edit of an
 object's effects, their fills and strokes with their effects for an edit of a fill's or stroke's effect.
 `ui.dialog.confirm` compares that with the confirmed drawing, which is the drawing without a preview in progress. When
