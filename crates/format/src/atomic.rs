@@ -1671,7 +1671,7 @@ struct Staged {
 
 /// [`at_free_temp_path`] with an unfinished mark ([`mark_unfinished`]) that is there before `make` makes the
 /// file, and what came of the mark. `create_mark` makes the mark, and `remove` takes it back when `make` fails.
-/// A file that already has the name is never marked.
+/// A file that already has the name is never marked, and a name that another writer marked is left to it.
 pub(crate) fn at_marked_temp_path<T>(
     target: &Path,
     in_use: impl Fn(&Path) -> bool,
@@ -1684,6 +1684,10 @@ pub(crate) fn at_marked_temp_path<T>(
             return Err(io::ErrorKind::AlreadyExists.into());
         }
         let marked = mark_unfinished(tmp, &create_mark);
+        // Another writer marked this name after it was found free.
+        if matches!(&marked, Err(e) if e.kind() == io::ErrorKind::AlreadyExists) {
+            return Err(io::ErrorKind::AlreadyExists.into());
+        }
         match make(tmp) {
             Ok(made) => Ok((made, marked)),
             Err(e) => {
@@ -2487,6 +2491,27 @@ mod tests {
         let (tmp, _) = at_marked_temp_path(&path, name_in_use, create_mark, remove, create_new).unwrap();
         assert!(!left.contains(&tmp), "{tmp:?}");
         assert_eq!(marks.get(), 1, "the files that were left get no mark");
+    }
+
+    /// A writer in another container can mark a temporary name after this one found it free. The name is left to that
+    /// writer.
+    #[test]
+    fn a_name_that_another_writer_marks_first_is_passed_over() {
+        let d = vectorcraft_testkit::TempDir::new("marked-by-another-writer");
+        let theirs = std::cell::OnceCell::new();
+        let create_mark = |mark: &Path| {
+            if theirs.get().is_none() {
+                std::fs::write(mark, b"theirs")?;
+                theirs.set(mark.to_path_buf()).unwrap();
+            }
+            create_private(mark)
+        };
+        let remove = |file: &Path| std::fs::remove_file(file);
+        let (tmp, (_, marked)) = at_marked_temp_path(&d.join("doc.txt"), name_in_use, create_mark, remove, create_new).unwrap();
+        let (mark, theirs) = (tmp.with_extension(UNFINISHED_MARK), theirs.into_inner().unwrap());
+        assert!(marked.is_ok() && mark != theirs, "{mark:?}");
+        assert_eq!([&mark, &theirs].map(|mark| std::fs::read(mark).unwrap()), [b"unfinished".to_vec(), b"theirs".to_vec()]);
+        assert!(!theirs.with_extension("tmp").exists(), "no temporary file is made at their name");
     }
 
     /// A mark that an ended process left would count for a new temporary file of that name, so every writer

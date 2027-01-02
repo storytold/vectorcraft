@@ -2456,8 +2456,9 @@ mod staging_tests {
         let mut app = crate::testing::windowed(VectorcraftApp::new(vectorcraft_engine::Session::new(), services));
         app.run("file.new", json!({"width": 100, "height": 100, "artboards": 2})).unwrap();
         app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
-        let there_path = there.to_string_lossy().into_owned();
-        for target in [there_path.clone(), format!("{there_path}/"), format!("{}/", dir.join("missing").to_string_lossy())] {
+        // A path that ends in a separator names a folder, also one that is not there.
+        for target in [there.clone(), there.join(""), dir.join("missing").join("")] {
+            let target = target.to_string_lossy().into_owned();
             let result = export(&mut app, Some("png"), Some(target.clone()), &json!({"useArtboards": true}));
             background::wait_all(&mut app);
             assert_eq!(result.unwrap_err(), format!("{target}: {}", fileio::NAMES_A_FOLDER));
