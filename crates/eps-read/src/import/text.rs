@@ -2,7 +2,7 @@
 //! type in the app's font of that name, sized and turned as the font matrix and the current
 //! transform say.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::ops::Range;
 use std::rc::Rc;
 use std::str::Chars;
@@ -1188,15 +1188,19 @@ impl Interp<'_> {
     /// Gives each character of `t` for which its font has another sign in its place the glyph of its own
     /// sign ([`FontFace::symbol_sign`](vectorcraft_text::FontFace::symbol_sign)), in a run of its own. The
     /// copies of the paint that the new runs have count while they are made. What keeps the runs then counts
-    /// them ([`Self::keep`]). `typed` is the text of `t`, whose codes tell the form of a sign
-    /// ([`Self::sign_form`]).
+    /// them ([`Self::keep`]). `typed` is the text of `t`, with the forms of its signs or the codes that tell
+    /// them ([`Self::sign_form`]).
     fn choose_signs(&mut self, typed: &Typed, t: &mut TextObject) -> Res {
+        let form = |c: char, code: Option<u32>| match typed.forms {
+            Some(forms) => forms.get(&code?).copied(),
+            None => self.sign_form(c, code),
+        };
         let signs: Vec<(Range<usize>, char)> = typed
             .text
             .char_indices()
             .zip(typed.code_values().chain(std::iter::repeat(None)))
             .filter(|&((_, c), _)| vectorcraft_text::symbol_sign_of(c).is_some())
-            .map(|((at, c), code)| (at..at + c.len_utf8(), self.sign_form(c, code).unwrap_or(c)))
+            .map(|((at, c), code)| (at..at + c.len_utf8(), form(c, code).unwrap_or(c)))
             .collect();
         if signs.is_empty() {
             return Ok(());
@@ -1234,6 +1238,12 @@ impl Interp<'_> {
             _ => return None,
         };
         (vectorcraft_text::symbol_sign_of(form) == Some(c)).then_some(form)
+    }
+
+    /// The form of each sign of `typed` whose glyph's name tells one ([`Self::sign_form`]), by code.
+    fn sign_forms(&self, typed: &Typed) -> BTreeMap<u32, char> {
+        let signs = typed.text.chars().zip(typed.code_values()).filter(|&(c, _)| vectorcraft_text::symbol_sign_of(c).is_some());
+        signs.filter_map(|(c, code)| Some((code?, self.sign_form(c, code)?))).collect()
     }
 
     /// The layout of point type `t` with each character as wide as its font says: a font program's
@@ -1514,6 +1524,9 @@ impl Interp<'_> {
         let text = &codes.text;
         let xf = self.xf();
         let typed = Typed::of(text, &codes.codes, vertical);
+        // The signs keep the forms they have here when `kshow`'s procedure changes the encoding of the font.
+        let forms = self.sign_forms(&typed);
+        let typed = typed.with_forms(&forms);
         let (mut t, layout, _) = self.set_placed_text(&typed, at, vertical)?;
         if kept && !widths.is_some_and(|w| w.falls_back(&codes.codes)) {
             // The font kept from the file has its glyphs' widths and no kerning. Characters shown in
@@ -1542,7 +1555,7 @@ impl Interp<'_> {
         // Nothing shows on the null device (`nulldevice`, a Type 3 glyph only measured);
         // `charpath` adds the outlines there too.
         let mut painted = draw == Draw::Path || paints || (!self.g.paint.is_none() && !self.g.null);
-        let line = CodeLine { at, vertical, widths, moves: &moves, xf };
+        let line = CodeLine { at, vertical, widths, moves: &moves, forms: &forms, xf };
         let pushed = if apart {
             drop(t);
             self.place_codes_apart(codes, line, appearances, Made { draw, shown }, &mut painted)?
@@ -1638,7 +1651,7 @@ impl Interp<'_> {
         made: Made,
         painted: &mut bool,
     ) -> Res<usize> {
-        let CodeLine { at, vertical, widths, moves, .. } = line;
+        let CodeLine { at, vertical, widths, moves, forms, .. } = line;
         let Made { draw, shown } = made;
         let kept = widths.is_some_and(|w| w.kept.is_some());
         let noted = !appearances.states.is_empty();
@@ -1654,7 +1667,8 @@ impl Interp<'_> {
                 if !visible || c.trim().is_empty() {
                     return Ok(visible && (n == 0 || codes.is_unread(i)));
                 }
-                let (mut t, ..) = interp.set_text_in(&Typed::of(&c, &[(code, n)], vertical), pen, vertical)?;
+                let own = [(code, n)];
+                let (mut t, ..) = interp.set_text_in(&Typed::of(&c, &own, vertical).with_forms(forms), pen, vertical)?;
                 if draw == Draw::Path {
                     interp.type_path(&t)?;
                     return Ok(true);
@@ -1683,7 +1697,7 @@ impl Interp<'_> {
 
     /// Place stretches along the baseline, in the state in force: for a `kshow`, that of its first letter.
     fn place_code_stretches(&mut self, line: CodeLine<'_>, set: (TextObject, MeasuredCodes, Typed<'_>), visible: &[bool], made: Made) -> Res<usize> {
-        let CodeLine { vertical, widths, moves, xf, .. } = line;
+        let CodeLine { vertical, widths, moves, forms, xf, .. } = line;
         let Made { draw, shown } = made;
         let kept = widths.is_some_and(|w| w.kept.is_some());
         let (t, natural, typed) = set;
@@ -1723,7 +1737,7 @@ impl Interp<'_> {
                     self.spend(layout_work(part.len()))?;
                     self.spend_bytes(copied)?;
                     let mut t = blank.clone();
-                    let typed = Typed::of(part, own, vertical);
+                    let typed = Typed::of(part, own, vertical).with_forms(forms);
                     if let Some(run) = t.runs.first_mut() {
                         run.text.clone_from(&typed.text);
                     }
@@ -3493,6 +3507,8 @@ struct CodeLine<'a> {
     vertical: bool,
     widths: Option<Widths<'a>>,
     moves: &'a [Move],
+    /// The forms of the signs when they are shown ([`Typed::forms`]).
+    forms: &'a BTreeMap<u32, char>,
     xf: Affine,
 }
 

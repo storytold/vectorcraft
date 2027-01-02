@@ -168,6 +168,17 @@ fn signs_of_symbol_have_the_glyphs_of_their_codes() {
         assert_eq!(drawn_in("Symbol,Signs", show), (text.to_string(), gids(letters)), "{show}");
     }
 
+    // A sign keeps the form it is shown in when `kshow`'s procedure then gives its code another name. The
+    // moves keep both signs in one line of type, put them into two, and set each by itself.
+    for step in ["0 0", "-40 0", "0 5"] {
+        let changed = format!("currentfont /Encoding get 65 /registerserif put {step} rmoveto");
+        let show = format!("{swapped} 70 60 moveto {{pop pop {changed}}} (AD) kshow");
+        assert_eq!(drawn_in("Symbol,Signs", &show), ("®©".to_string(), gids("SC")), "{step}");
+    }
+    // The encoding is the one that the procedure changed, for what is shown next.
+    let show = format!("{swapped} {{pop pop currentfont /Encoding get 65 /registerserif put}} (AD) kshow (A) show");
+    assert_eq!(drawn_in("Symbol,Signs", &show), ("®©®".to_string(), gids("SCR")));
+
     // A Symbol font with a Unicode character map has the forms of a sign at characters for private use.
     let forms = [('®', 'r'), ('\u{F6DA}', 'R'), ('\u{F8E8}', 'S'), ('™', 't'), ('\u{F6DB}', 'T'), ('©', 'c'), ('µ', 'M')];
     assert_eq!(db.add_font(remapped_source_sans("Symbol Forms", "Symbol,Forms", &forms).unwrap()), 1);

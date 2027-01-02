@@ -2,6 +2,7 @@
 //! left to right, and type holds its characters in reading order: Hebrew and Arabic letters are turned
 //! round, as in PDF import, and the layout draws them where the file does.
 
+use std::collections::BTreeMap;
 use std::ops::Range;
 
 use craft_geom::Vec2;
@@ -27,6 +28,9 @@ pub(super) struct Typed<'a> {
     pub in_place: bool,
     /// Is a bracket typed as the one that mirrors the one drawn?
     pub mirrors: bool,
+    /// The form of each registered, copyright and trademark sign whose glyph's name tells one, by code.
+    /// `None` when it is the one that the current font gives the code.
+    pub forms: Option<&'a BTreeMap<u32, char>>,
 }
 
 impl<'a> Typed<'a> {
@@ -39,7 +43,7 @@ impl<'a> Typed<'a> {
         let turned = if vertical || shown.contains(breaks_paragraph) { None } else { vectorcraft_text::logical_order(shown) };
         let Some((order, rtl)) = turned.filter(|(order, _)| order.len() == shown.chars().count()) else {
             let text = shown.to_string();
-            return Self { shown, codes, text, order: None, drawn_at: vec![], direction: None, in_place: true, mirrors: false };
+            return Self { shown, codes, text, order: None, drawn_at: vec![], direction: None, in_place: true, mirrors: false, forms: None };
         };
         let mut chars: Vec<char> = shown.chars().collect();
         let right_to_left = vectorcraft_text::set_right_to_left(shown, None);
@@ -73,7 +77,12 @@ impl<'a> Typed<'a> {
                 *at = place;
             }
         }
-        Self { shown, codes, text, order: Some(typed), drawn_at, direction, in_place, mirrors }
+        Self { shown, codes, text, order: Some(typed), drawn_at, direction, in_place, mirrors, forms: None }
+    }
+
+    /// The same text with `forms` as the forms of its signs ([`Self::forms`]).
+    pub fn with_forms(self, forms: &'a BTreeMap<u32, char>) -> Self {
+        Self { forms: Some(forms), ..self }
     }
 
     /// Return the characters in the order the codes are shown.
