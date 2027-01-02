@@ -564,6 +564,7 @@ impl Session {
         let st = self.active_mut()?;
         let uid = st.uid;
         let start = st.doc.clone();
+        let before_interaction = st.interaction.as_ref().map(|it| it.doc.clone());
         let color_mode_paints = st
             .undo_group
             .as_ref()
@@ -622,6 +623,7 @@ impl Session {
             uid,
             id,
             start,
+            before_interaction,
             outer_scopes,
             new_type,
             appearance_item,
@@ -712,17 +714,28 @@ impl Session {
         true
     }
 
-    /// Whether canceling `scope` leaves its document as it was when the scope began: the newest undo step is the one that
-    /// the cancel takes back and it leads there, or the document is there already.
+    /// Whether canceling `scope` leaves its document as it was when the scope began, without the loss of an undo step
+    /// from before it. A scope that joined a group puts the document of its start back. One that opened its own group
+    /// goes to where the group's step leads.
     fn leads_back_to_scope_start(&self, scope: &UndoScope) -> bool {
         let Some(st) = self.docs.iter().find(|st| st.uid == scope.uid) else { return true };
         let at_start = |doc: &Arc<Document>| Arc::ptr_eq(doc, &scope.start) || doc.is_back_at(&scope.start);
-        let step = st.undo_group.as_ref().filter(|group| group.has_undo_step(&st.history)).and_then(|group| group.first.as_ref());
-        let taken_back = step.is_some_and(|first| match &scope.joined {
-            Some((_, _, Some(joined))) => Arc::ptr_eq(first, joined),
-            _ => at_start(first),
-        });
-        taken_back || at_start(&st.doc)
+        // A scope whose own group has closed takes no step back.
+        let group = st.undo_group.as_ref().filter(|group| scope.joined.is_some() || Arc::ptr_eq(&group.id, &scope.id));
+        let Some(step) = group.filter(|group| group.has_undo_step(&st.history)).and_then(|group| group.first.as_ref()) else {
+            return at_start(&st.doc);
+        };
+        match &scope.joined {
+            // The step that the group had when the scope joined it stays.
+            Some((_, _, Some(joined))) => Arc::ptr_eq(step, joined) || at_start(&st.doc),
+            // The step goes with the cancel. One that leads to before the interaction which was open when the scope began
+            // also holds the edit of that interaction. The document of the scope's start has that edit, so the step stays.
+            Some((_, _, None)) => {
+                let holds_interaction = scope.before_interaction.as_ref().is_some_and(|before| Arc::ptr_eq(step, before));
+                at_start(step) || (!holds_interaction && at_start(&st.doc))
+            }
+            None => at_start(step),
+        }
     }
 
     /// Whether the undo group `scope` opened has a step to drop and nothing it could change differs from its start.
