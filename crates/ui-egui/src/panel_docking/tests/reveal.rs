@@ -377,6 +377,69 @@ fn a_command_shows_the_panels_that_shift_tab_hides_in_full_screen() {
     }
 }
 
+/// Presentation Mode and Full Screen Mode stay on when a command shows a panel. The panel is drawn once Presentation Mode
+/// ends, and in Full Screen Mode once Tab shows the panels. A floating panel is then in front of the one that covered it.
+#[test]
+fn a_panel_shown_in_a_full_screen_mode_is_drawn_once_the_panels_are() {
+    type Place = (&'static str, fn(&mut Harness) -> Option<egui::LayerId>);
+    let places: [Place; _] = [
+        ("never opened", |_| None),
+        ("behind another tab", |h| {
+            dock_in_front(h, LEARN);
+            h.app.run("window.panel.activate", json!({"panel": "layers"})).unwrap();
+            None
+        }),
+        ("in a column collapsed to icons", |h| {
+            h.app.run("window.panel.dock", json!({"panel": LEARN, "icon": true})).unwrap();
+            h.app.ui.open_panel = None;
+            None
+        }),
+        ("floating under Swatches", |h| {
+            let window = float_over_point(h, LEARN);
+            assert_ne!(float_over_point(h, "swatches"), window, "Swatches covers Learn");
+            Some(window)
+        }),
+    ];
+    let drawn = |h: &Harness| h.named(LEARN, Role::TabPanel).is_some();
+    for (place, arrange) in places {
+        for mode in [2, 3] {
+            let mut h = Harness::new();
+            let window = arrange(&mut h);
+            h.app.run("view.screenMode", json!({"mode": mode})).unwrap();
+            h.frames(3);
+            let answer = h.app.run("window.learn", json!({"show": true}));
+            assert_eq!(answer, Ok(json!(mode == 2)), "{place}, mode {mode}");
+            h.frames(3);
+            assert_eq!((h.app.ui.screen_mode, drawn(&h)), (mode, false), "{place}: the mode stays on and hides the panel");
+            if mode == 2 {
+                request_chrome_toggle(&h.ctx, ViewportId::ROOT, ChromeToggle::Panels);
+            } else {
+                h.app.run("view.screenMode", json!({"mode": 0})).unwrap();
+            }
+            h.frames(3);
+            assert!(drawn(&h), "{place}: the panel is drawn after mode {mode}");
+            if window.is_some() {
+                assert_eq!(h.ctx.layer_id_at(POINT), window, "the floating panel is in front after mode {mode}");
+            }
+        }
+    }
+}
+
+/// A floating window that waits for the end of Presentation Mode to come forward no longer does once another workspace, which
+/// has windows of its own, is in use.
+#[test]
+fn another_workspace_ends_the_wait_of_a_floating_panel() {
+    let mut h = Harness::new();
+    float_over_point(&mut h, LEARN);
+    h.app.run("view.presentation", json!({})).unwrap();
+    h.frames(3);
+    h.app.run("window.learn", json!({"show": true})).unwrap();
+    h.frames(3);
+    assert_eq!(h.app.dock_rt.raise.as_deref(), Some(LEARN), "the window waits");
+    h.app.run("window.workspace", json!({"name": "Layout"})).unwrap();
+    assert_eq!(h.app.dock_rt.raise, None);
+}
+
 /// What a command takes to be in view while the window draws and Shift+Tab hides the panels: the tool rails, which stay, and
 /// the panels of a revealed edge. Showing one of those leaves the other panels hidden.
 #[test]
@@ -434,10 +497,14 @@ fn learn_works_at_the_revealed_edge() {
 }
 
 /// The command of Shift+Tab, run while the shell of the window draws a pass, knows that the panels are hidden and answers
-/// that it shows them.
+/// that it shows them. The shell stands in an env scope, as the app shows it: the scope is part of the shell's egui id,
+/// and the shell keeps what it hides under that id.
 #[test]
 fn shift_tab_run_during_the_pass_shows_the_panels_it_hid() {
-    use craft::ui::{runtime::env::WindowKey, shell::AppShell};
+    use craft::ui::{
+        runtime::env::{WindowKey, with_env},
+        shell::AppShell,
+    };
 
     let mut h = Harness::new();
     h.hide_panels(ChromeToggle::PanelsKeepTools);
@@ -446,12 +513,11 @@ fn shift_tab_run_during_the_pass_shows_the_panels_it_hid() {
     let mut answer = None;
     crate::testing::part_frame(&mut h.app, &h.ctx, input, |app, ui| {
         begin_shell_pass(app, ui.ctx());
-        AppShell::new(WindowKey::main())
-            .body(|_, cx, app: &mut VectorcraftApp| {
-                note_shell(app, cx.shell().as_ref());
-                answer.get_or_insert_with(|| app.run("window.panels", json!({})));
-            })
-            .show(ui, app);
+        let shell = AppShell::new(WindowKey::main()).body(|_, cx, app: &mut VectorcraftApp| {
+            note_shell(app, cx.shell().as_ref());
+            answer.get_or_insert_with(|| app.run("window.panels", json!({})));
+        });
+        with_env(ui, |_| {}, |ui| shell.show(ui, app));
         end_shell_pass(app);
     });
     assert_eq!(answer, Some(Ok(json!(true))));

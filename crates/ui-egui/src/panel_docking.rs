@@ -80,7 +80,7 @@ const BESIDE_DOCK: SplitSize = SplitSize::Ratio(0.5);
 pub(crate) struct Runtime {
     /// Where the dock area floats panels, as it was last drawn.
     space: Option<FloatSpace<String>>,
-    /// A panel a command showed: its floating window comes forward on the next frame.
+    /// A panel a command showed: its floating window comes forward in the first pass that shows it ([`take_raise`]).
     raise: Option<String>,
     /// A click whose press and release came in one pass opened a flyout: the next pass takes the focus off its icon.
     release_keys: bool,
@@ -177,10 +177,12 @@ pub(crate) fn ask_float_room(app: &mut VectorcraftApp, ui: &egui::Ui, panel: &st
     }
 }
 
-/// Ends a [`FloatGrowth`] when another workspace layout replaces the one its window opened in: a window of the new layout
-/// keeps the height it was saved with.
-pub(crate) fn end_float_growth(app: &mut VectorcraftApp) {
+/// Ends what commands still ask of a floating window when another workspace layout replaces the one the window is in: its
+/// [`FloatGrowth`], since a window of the new layout keeps the height it was saved with, and the request to bring it
+/// forward ([`take_raise`]).
+pub(crate) fn end_float_requests(app: &mut VectorcraftApp) {
     app.dock_rt.float_growth = None;
+    app.dock_rt.raise = None;
 }
 
 /// Makes the window of a [`MEASURED_FLOATS`] panel that was just floated as much taller as its content asked for, inside
@@ -1361,8 +1363,9 @@ pub(crate) fn flyout_tab(layout: &Layout<String>, panel: &str) -> Option<String>
 /// shows as `window.panel` shows it, and a group minimized to its title bar opens. One that can be seen already
 /// ([`visible`]) stays open: an open flyout that lies over it closes ([`reveal_now`]), and a floating panel comes in
 /// front of the others. A flyout keeps the name of the icon that opened it after another of its tabs is clicked, so a
-/// panel whose flyout is open with another tab in front comes to the front of it. In Presentation Mode the panel comes to
-/// the front of its group and shows when the mode ends.
+/// panel whose flyout is open with another tab in front comes to the front of it. Presentation Mode and Full Screen Mode
+/// stay on: the panel comes to the front of its group and shows when the mode ends, and in Full Screen Mode also once Tab
+/// shows the panels.
 pub(crate) fn reveal_panel(app: &mut VectorcraftApp, panel: &str) -> Result<Value, String> {
     // A tool rail (the Tools panel, a toolbar made with New Toolbar) comes back as a Window-menu panel does.
     let id = panel_id(panel).ok_or_else(|| format!("unknown panel `{panel}`"))?;
@@ -2666,6 +2669,15 @@ pub(crate) fn continue_move(app: &mut VectorcraftApp, panel: &str, grab: egui::V
     app.dock_rt.hand_over = Some((panel.to_owned(), grab));
 }
 
+/// Takes the panel whose floating window a command asked to bring forward ([`reveal_now`]), in the first pass that shows
+/// the window. The request waits while a full screen mode hides the window, and while a bar that is drawn before the dock
+/// has asked for the hidden panels, which the next pass shows.
+fn take_raise(app: &mut VectorcraftApp, shell: Option<&ShellCx>) -> Option<String> {
+    let panel = app.dock_rt.raise.as_deref()?;
+    let shown = app.ui.screen_mode < 3 && shell.is_none_or(|shell| place_shown(layout_of(&app.ui), shell, panel));
+    app.dock_rt.raise.take_if(|_| shown)
+}
+
 /// Draw the canvas, the tool rails and the panels below the bars, and apply what the user did to
 /// them. Tab and Shift+Tab hide the panels through the window's shell; Shift+Tab keeps the rails.
 /// Presentation Mode hides every panel and rail; the canvas stays. `shell` gives the visibility of this pass, which
@@ -2677,9 +2689,7 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui, shell: Option<&S
     if std::mem::take(&mut app.dock_rt.release_keys) {
         focus::release_keyboard(&ctx);
     }
-    // The window of a panel that a bar showed in this pass, while the panels are hidden, comes forward in the next one.
-    let queued = app.dock_rt.queued_in_pass;
-    let raise = app.dock_rt.raise.take_if(|_| !queued);
+    let raise = take_raise(app, shell);
     // A tab let go outside the window floats in the pass after its session ended.
     let drag_now = dock_drag(&ctx);
     let dragging = std::mem::replace(&mut app.dock_rt.dragged, drag_now) || drag_now;

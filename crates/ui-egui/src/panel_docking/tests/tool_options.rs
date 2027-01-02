@@ -21,7 +21,8 @@ fn double_click(h: &mut Harness, tool: &str) {
     double_click_after(h, tool, |_| {});
 }
 
-/// [`double_click`] with `prepare` run right before the pass that takes the last release.
+/// [`double_click`] with `prepare` run right before the pass that takes the second press, which the rail counts as the
+/// double-click.
 fn double_click_after(h: &mut Harness, tool: &str, prepare: impl FnOnce(&Harness)) {
     let label = vectorcraft_tools::tool_info(tool).map(|tool| tl!(tool.label)).expect("a known tool");
     let rail = h.app.dock_rt.columns.iter().find(|(panel, _)| panel == crate::toolbar::TOOLS).map(|(_, rect)| *rect).expect("the Tools rail");
@@ -35,8 +36,8 @@ fn double_click_after(h: &mut Harness, tool: &str, prepare: impl FnOnce(&Harness
         .unwrap_or_else(|| panic!("{tool} is on the rail"));
     h.frame(vec![Event::PointerMoved(at), button(at, true)]);
     h.frame(vec![button(at, false)]);
-    h.frame(vec![button(at, true)]);
     prepare(h);
+    h.frame(vec![button(at, true)]);
     h.frame(vec![button(at, false)]);
     h.frames(6);
     assert_eq!(h.app.session.tool_id(), tool, "the click chooses the tool");
