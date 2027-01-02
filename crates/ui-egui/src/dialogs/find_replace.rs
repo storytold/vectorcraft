@@ -22,7 +22,7 @@
 
 use craft::text::find::FindOptions;
 use craft::text::ui::find::{FindCheck, FindReplaceDialog, FindRequest, FindTab, ReplaceButtons};
-use craft::ui::dialog::StackDialog;
+use craft::ui::dialog::{DialogHost, StackDialog};
 use serde_json::{Map, Value, json};
 use vectorcraft_doc::{NodeId, NodeKind};
 
@@ -408,15 +408,15 @@ fn take_action(params: &mut Value) -> Result<Option<String>, String> {
 /// The open dialog as `ui.inspect` lists it, `{id, parent, key, fields}` with its `action`, or null.
 fn listed(app: &VectorcraftApp) -> Value {
     let Some(dialogs) = app.dialogs() else { return Value::Null };
-    let mut open = dialogs.with(|host| craft::automation::dialogs::inspect(host));
-    show_action(app, &mut open);
-    let id = dialogs.with(|host| host.get::<FindReplaceDialog>().map(|d| d.id().value().to_string()));
-    open.as_array().and_then(|open| open.iter().find(|d| id.as_deref().is_some_and(|id| d["id"] == id)).cloned()).unwrap_or(Value::Null)
+    dialogs.with(|host| {
+        let id = host.get::<FindReplaceDialog>().map(StackDialog::id);
+        id.map_or(Value::Null, |id| crate::control::shown_dialog(app, host, id))
+    })
 }
 
-/// Adds the `action` field to the open Find and Replace dialog in `ui.inspect`'s `dialogs`.
-pub(crate) fn show_action(app: &VectorcraftApp, dialogs: &mut Value) {
-    let Some(id) = app.dialogs().and_then(|d| d.with(|host| host.get::<FindReplaceDialog>().map(|d| d.id().value().to_string()))) else { return };
+/// Adds the `action` field to the Find and Replace dialog of `host` in `dialogs`, the list of open dialogs a reply shows.
+pub(crate) fn show_action(app: &VectorcraftApp, host: &DialogHost, dialogs: &mut Value) {
+    let Some(id) = host.get::<FindReplaceDialog>().map(|d| d.id().value().to_string()) else { return };
     let action = app.ui.find_action.clone().unwrap_or_else(|| "find".into());
     let shown = dialogs.as_array_mut().and_then(|open| open.iter_mut().find(|d| d["id"] == id.as_str()));
     if let Some(fields) = shown.and_then(|d| d.get_mut("fields")).and_then(Value::as_object_mut) {

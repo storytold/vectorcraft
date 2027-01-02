@@ -58,9 +58,15 @@ fn reset_puts_the_defaults_back_and_cancel_keeps_the_saved_options() {
         assert!(!is_open(&panel.app()), "{tool}");
         assert_eq!(panel.app().session.tool_options_of(tool), saved, "{tool}: Cancel keeps the saved options");
 
-        // `ui.dialogReset` does the same, and OK stores the defaults.
+        // `ui.dialogReset` does the same and answers with the window as `ui.inspect` lists it. OK stores the defaults.
         open(&mut panel, tool);
-        panel.app().run("ui.dialogReset", json!({})).unwrap();
+        let reset = panel.app().run("ui.dialogReset", json!({})).unwrap();
+        let ctx = panel.ctx().clone();
+        let listed = crate::control::inspect(&panel.app(), &ctx)["dialogs"].as_array().and_then(|open| open.last().cloned());
+        assert_eq!(Some(&reset), listed.as_ref(), "{tool}: the reply is the open window");
+        for key in shown(&panel).keys() {
+            assert_eq!(reset["fields"][key], defaults[key], "{tool}: {key} in the reply");
+        }
         press(&mut panel, "OK");
         assert!(!is_open(&panel.app()), "{tool}");
         assert_eq!(panel.app().session.tool_options_of(tool), defaults, "{tool}: OK stores the defaults");

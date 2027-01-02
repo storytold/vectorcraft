@@ -147,7 +147,12 @@ fn the_save_summary_button_writes_the_summary() {
     });
     std::sync::Arc::make_mut(&mut app.session.doc_mut().unwrap().doc).title = "project.v2".into();
     app.run("file.export.pdf", json!({})).unwrap();
-    let untouched = line_count(&summary(&app));
+    let untouched = summary(&app);
+    let words = app.host.words().set::<PdfExportWords>();
+    let thumbnails = |file: &[u8]| {
+        let text = String::from_utf8(file.to_vec()).expect("UTF-8");
+        lines_not_in(&text, &untouched).iter().filter(|line| line.contains(words.thumbnails.as_str())).count()
+    };
     set_field(&app, "thumbnails", json!(true));
     // The button is in the Summary section, which the user opens first.
     set_field(&app, "section", json!("summary"));
@@ -158,7 +163,7 @@ fn the_save_summary_button_writes_the_summary() {
         let w = written.borrow();
         assert_eq!(w.len(), 1, "written once");
         assert_eq!(w[0].0, format!("/tmp/{name}"));
-        assert!(line_count(&String::from_utf8(w[0].1.clone()).unwrap()) > untouched);
+        assert_eq!(thumbnails(&w[0].1), 1, "the changed option has a line");
     }
     assert!(is_open(&app), "the dialog stays open");
     // Canceled: nothing written, no status, the dialog stays.
@@ -188,7 +193,7 @@ fn the_save_summary_button_writes_the_summary() {
     let d = downloads.borrow();
     assert_eq!(d.len(), 1);
     assert_eq!(d[0].0, name);
-    assert!(line_count(&String::from_utf8(d[0].1.clone()).unwrap()) > untouched);
+    assert_eq!(thumbnails(&d[0].1), 1, "the changed option has a line");
 }
 
 /// Record the files handed to the system's viewer, without opening another app.

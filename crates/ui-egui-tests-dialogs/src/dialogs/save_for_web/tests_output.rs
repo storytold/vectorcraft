@@ -158,7 +158,7 @@ fn browse_fills_the_background_image() {
 }
 
 /// `ui.inspect` leaves out a page background the request may not read, remembered, in a preset and in the open dialog, and
-/// `ui.dialog.set` leaves it out of the dialog it answers with.
+/// `ui.dialog.set` and `ui.dialogReset` leave it out of the dialog they answer with.
 #[test]
 fn inspect_leaves_out_a_background_outside_the_read_roots() {
     let dir = vectorcraft_testkit::TempDir::new("sfw-output-roots");
@@ -183,8 +183,12 @@ fn inspect_leaves_out_a_background_outside_the_read_roots() {
         // A set of another field answers with the whole dialog.
         let reply = confine(roots.as_ref(), || crate::testing::control_reply(&mut app, "ui.dialog.set", json!({"field": "comments", "value": true})));
         assert_eq!((reply["ok"].clone(), reply.to_string().contains("backdrop.png")), (json!(true), shown > 0), "{reply}");
+        // So does a reset, which puts the changed field back.
+        let reset = confine(roots.as_ref(), || app.run("ui.dialogReset", json!({}))).unwrap();
+        assert_eq!((reset["fields"]["comments"].clone(), reset.to_string().contains("backdrop.png")), (json!(false), shown > 0), "{reset}");
         let kept = fields(&app).expect("the dialog is open")["backgroundImage"].clone();
         assert_eq!(kept, o["backgroundImage"], "the dialog keeps the file");
+        edit(&mut app, "comments", json!(true));
         // OK of such a request keeps it as well.
         confine(roots.as_ref(), || confirm(&mut app));
         assert_eq!((remembered(&app, "comments"), remembered(&app, "backgroundImage")), (json!(true), o["backgroundImage"].clone()));

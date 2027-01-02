@@ -673,7 +673,9 @@ pub(crate) fn settings(
         });
         if id == "pdf" {
             Field::new(tl!("PDF Preset:")).show(ui, |ui, _| {
-                let current = mine.get("preset").and_then(Value::as_str).unwrap_or_default().to_string();
+                // The export finds a preset in any case, and the settings keep the name they were given.
+                let named = mine.get("preset").and_then(Value::as_str).unwrap_or_default();
+                let current = fileio::pdf::listed_name(named, presets).unwrap_or(named).to_string();
                 if let Some(p) =
                     Select::new(tl!("PDF Preset:"), Bind::given(current), &pdf_presets).id_salt("efs-pdf-preset").show(ui).events.committed()
                 {

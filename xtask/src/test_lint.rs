@@ -191,8 +191,8 @@
 //! - `unread-params`: a command of the engine whose params text cannot be read, so no parameter given to
 //!   it is checked ([`unread_params`]). `cargo xtask command-params` reports each hit of the workspace.
 //! - `unknown-command`: a command run by an id that no command has, when the run has to succeed or its
-//!   refusal is dropped ([`unknown_command`]). `cargo xtask command-params` reports each hit of the
-//!   workspace.
+//!   refusal is dropped, and such an id with its parameters in the app's code that ships
+//!   ([`unknown_command`]). `cargo xtask command-params` reports each hit of the workspace.
 //! - `session-fonts`: a test about composite fonts that lays out type of two sessions without
 //!   lending the fonts of each document ([`session_fonts`]).
 //! - `bare-refusal`: a loop over commands that checks the refusal of a bad parameter without the
@@ -1263,7 +1263,7 @@ impl Rule {
                 "start the text with the `{…}` of the parameters and each entry in it with a key, and put a note that has a comma between brackets: `{ids? (two or more objects, in any order)}`. The app does not check the parameters of a command whose text cannot be read"
             }
             Rule::UnknownCommand => {
-                "use the id that a `cmd!(…)` of `crates/engine/src` declares; in a test of the refusal, check the error with `unwrap_err()`"
+                "use the id that a `cmd!(…)` of `crates/engine/src` declares, or for `app.run` one that `crates/mcp/src/ui_catalog.rs` lists; in a test of the refusal, check the error with `unwrap_err()`"
             }
             Rule::SessionFonts => {
                 "hold `FontDb::global().lend_document_composite_fonts(&doc.composite_fonts)` while the type of a document is laid out: the font database keeps those of the session before"

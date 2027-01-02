@@ -92,18 +92,22 @@ pub(crate) fn can_reset_top(app: &VectorcraftApp) -> bool {
     host.with(|h| h.can_reset_by_id(top))
 }
 
-/// `ui.dialogReset`: resets the options dialog open over Preferences, otherwise the top dialog.
+/// `ui.dialogReset`: resets the options dialog open over Preferences, otherwise the top dialog → the dialog as
+/// `ui.inspect` lists it, with its fields after the reset.
 pub(crate) fn reset_top(app: &mut VectorcraftApp) -> Result<Value, String> {
     super::tool_options::sync(app);
     let Some(ctx) = app.ui_ctx.clone() else { return Err("no dialog open".into()) };
-    let reset = match crate::prefs_dialog::reset_options(app, &ctx) {
-        Some(reset) => reset,
+    let shown = match crate::prefs_dialog::reset_options(app, &ctx) {
+        Some(reset) => reset.then(|| crate::prefs_dialog::inspect_options(app).unwrap_or(Value::Null)),
         None => {
             let (Some(host), Some(top)) = (app.dialogs(), reset_target(app)) else { return Err("no dialog open".into()) };
-            host.with(|h| h.reset_by_id(&ctx, top))
+            if let Some(why) = super::save_pdf::reset_refusal(app, top) {
+                return Err(why);
+            }
+            host.with(|h| h.reset_by_id(&ctx, top).then(|| crate::control::shown_dialog(app, h, top)))
         }
     };
-    if reset { Ok(Value::Null) } else { Err("the dialog has no Reset".into()) }
+    shown.ok_or_else(|| "the dialog has no Reset".into())
 }
 
 /// Pushes the app's facts into the dialogs that convert against them (Create Object Mosaic against the selected

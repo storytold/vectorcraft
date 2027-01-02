@@ -4099,8 +4099,12 @@ omit it to write text from the whole document unless `selectedOnly` or `exportSe
 
 In the Save PDF dialog, `ui.dialogReset {}` (Cancel while Alt, or Option on macOS, is held) puts every option back to
 the chosen preset's settings, clears the passwords, and leaves the dialog open with its preset, path, artboard range and
-section; `answer_dialog {action: "cancel"}` still closes it without saving. If the chosen saved preset was deleted
-while the dialog is open, `ui.dialogReset` returns an error naming it and leaves every field, passwords included, as it is.
+section; `answer_dialog {action: "cancel"}` still closes it without saving. The reply of `ui.dialogReset`, for this and
+every other dialog, is the dialog as `ui.inspect` lists it, with its fields after the reset. For a dialog without a Reset
+it returns the error `the dialog has no Reset`. Some dialogs return that error as well when their fields already have the
+values that Reset sets. If the chosen saved preset was deleted or renamed while the Save PDF dialog is open,
+`ui.dialogReset` returns an error naming it and leaves every field, passwords included, as it is. With no preset chosen,
+it also returns an error and changes nothing.
 
 Raster exports default to the document's raster effects resolution. An explicit `scale` sets pixels per
 point (72 times that value in ppi); `options.ppi` wins over either scale option. CLI `run --export` and

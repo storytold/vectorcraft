@@ -4,6 +4,7 @@
 use serde_json::{Value, json};
 
 use crate::Session;
+use crate::cmd::fileio::pdf::{find_preset, listed_name};
 use vectorcraft_pdf::{APP, default_preset_name};
 
 fn session() -> Session {
@@ -83,6 +84,38 @@ fn saved_presets_apply_wherever_a_preset_is_named() {
     assert_eq!(s.execute("pdf.preset.save", &json!({})).unwrap()["name"], "PDF Preset 1");
     assert_eq!(s.execute("pdf.preset.delete", &json!({"name": "locked"})).unwrap()["deleted"], "Locked");
     assert!(is_bad_params(s.execute("document.exportPdf", &json!({"preset": "Locked"}))), "deleted");
+}
+
+/// A list of the presets finds the one that a name stands for as the export finds it: in any case, with spaces around the
+/// name, and `default` for the app default.
+#[test]
+fn a_list_of_presets_finds_the_preset_the_export_finds() {
+    let mut s = session();
+    for name in ["Web", "Web 2", "Café Web"] {
+        s.execute("pdf.preset.save", &json!({"name": name})).unwrap();
+    }
+    let default = default_preset_name(APP);
+    let names = names(&mut s);
+    for (given, listed) in [
+        ("Press Quality", Some("Press Quality")),
+        ("press quality", Some("Press Quality")),
+        ("  PRESS QUALITY ", Some("Press Quality")),
+        ("pdf/x-4:2010", Some("PDF/X-4:2010")),
+        ("default", Some(default.as_str())),
+        (" Default ", Some(default.as_str())),
+        ("web", Some("Web")),
+        ("WEB 2", Some("Web 2")),
+        ("cafÉ web", None),
+        ("café WEB", Some("Café Web")),
+        ("We b", None),
+        ("Web 3", None),
+        ("", None),
+        ("  ", None),
+    ] {
+        assert_eq!(listed_name(given, &names), listed, "{given:?}");
+        assert_eq!(find_preset(given, &s.prefs.pdf_presets).map(|p| p.name).as_deref(), listed, "{given:?} in the export");
+    }
+    assert_eq!(listed_name("Web", &[]), None, "no presets");
 }
 
 #[test]
