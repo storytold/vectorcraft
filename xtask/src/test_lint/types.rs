@@ -234,14 +234,18 @@ const ITEMS: &[&[u8]] =
 /// of a field, a variant, a parameter or an arm. The last one of a list ends at the bracket that closes the list.
 fn item_end(m: &[u8], from: usize) -> usize {
     let mut at = after_visibility(m, after_attributes(m, from, m.len()));
-    let is_item = ITEMS.contains(&&m[at..at + name_len(m, at)]);
+    let first = &m[at..at + name_len(m, at)];
+    let is_item = ITEMS.contains(&first);
+    // Whether a value comes before `at`: after a `=`, except the one of a `type`, and in the guard of an arm.
+    let mut is_value = false;
     while let Some(&c) = m.get(at) {
         match c {
             b';' | b')' | b']' | b'}' => return at,
             b',' if !is_item => return at,
             b'{' => return matching(m, at).unwrap_or(m.len()),
             b'(' | b'[' => at = matching(m, at).unwrap_or(m.len()),
-            b'<' if opens_arguments(&m[from..at]) => {
+            b'=' => is_value |= first != b"type",
+            b'<' if opens_arguments(&m[from..at], is_value || !is_item && !words(m, b"if", from, at).is_empty()) => {
                 at = angle_end(m, at);
                 continue;
             }
@@ -253,11 +257,11 @@ fn item_end(m: &[u8], from: usize) -> usize {
 }
 
 /// Whether a `<` after `before` opens generic arguments (`Row<{ 4 }>`, `: <T as Kit>::Row`) and is no comparison
-/// (`a < b`) and no part of a shift.
-fn opens_arguments(before: &[u8]) -> bool {
+/// (`a < b`) and no part of a shift. In a value, arguments come only after `::` or start a path, as `a<b` compares.
+fn opens_arguments(before: &[u8], is_value: bool) -> bool {
     let code = before.trim_ascii_end();
     let after_operand = code.last().is_some_and(|&c| name_byte(c) || matches!(c, b')' | b']' | b'?' | b'"' | b'\''));
-    !code.ends_with(b"<") && (code.len() == before.len() || !after_operand)
+    !code.ends_with(b"<") && (!after_operand || !is_value && code.len() == before.len())
 }
 
 /// Reads one type from left to right.
@@ -735,6 +739,10 @@ mod tests {
             ("#[allow(dead_code)]\nfn kept<A, B>(a: A, b: B) where A: Copy, B: Row<{ 4 }> {\n    HERE();\n}\n", true),
             ("#[allow(dead_code)]\npub(crate) const A: [u8; 2] = [1, 2];\nfn HERE() {}\n", false),
             ("fn kept() {\n    #[allow(dead_code)]\n    let a = b < c;\n    HERE();\n}\n", false),
+            ("fn kept() {\n    #[allow(dead_code)]\n    let a = b<c;\n    HERE();\n}\n", false),
+            ("fn kept() {\n    #[allow(dead_code)]\n    let a: Row<{ 4 }, u8> = made::<Row<{ 4 }>>(b, HERE);\n}\n", true),
+            ("fn kept() {\n    match a {\n        #[allow(dead_code)]\n        Some(b) if b<c => 1,\n        HERE => 2,\n    }\n}\n", false),
+            ("#[allow(dead_code)]\ntype Kept = Row<{ 4 }, HERE>;\n", true),
         ] {
             let at = src.find("HERE").unwrap();
             assert_eq!(turned_off(&mask(src), DEAD_CODE, at), is_off, "{src}");

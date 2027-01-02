@@ -18,7 +18,7 @@ use super::command_params::{Params, after, literal, parameter};
 use super::command_specs::{Code, Spec, declares};
 use super::flow::{Callable, arguments, callables};
 use super::shared_process::enclosing_brace;
-use super::types::name_len;
+use super::types::{name_len, plain_name};
 use super::{
     calls_at, closure_body_start, contains, enclosing_block, enclosing_open, is_ident, mask, matching, norm, parallel, skip_ws, statement_end,
     use_leaves, without_leading_attributes, words,
@@ -31,23 +31,60 @@ const ENGINE_SRC: &str = "crates/engine/src";
 pub(super) fn needed(files: &[(String, String)], codes: &[Code], specs: &[Spec]) -> Params {
     let runs: Vec<(&Spec, String)> = specs.iter().map(|spec| (spec, norm(&codes[spec.code].m[spec.run.0..spec.run.1]))).collect();
     let wanted: HashSet<&str> = runs.iter().filter_map(|(_, run)| name_of(run)).collect();
+    let found = parallel::map(files, |(path, src)| if declares(path) { asking(src, &wanted) } else { vec![] });
+    let mut placed = vec![];
+    for ((path, _), found) in files.iter().zip(found) {
+        placed.extend(found.into_iter().map(|(modules, name, keys)| (in_modules(path, &modules), name, keys)));
+    }
     let mut functions = Functions::new();
-    for ((path, _), found) in files.iter().zip(parallel::map(files, |(path, src)| if declares(path) { asking(src, &wanted) } else { vec![] })) {
-        for (name, keys) in found {
-            functions.entry(name).or_default().push((path.as_str(), keys));
-        }
+    for (path, name, keys) in &placed {
+        functions.entry(name.clone()).or_default().push((path.as_str(), keys.clone()));
     }
     let imports = parallel::map(codes, |code| scoped_imports(&code.m));
     let keys = |(spec, run): &(&Spec, String)| {
-        let visible: Vec<&str> = imports[spec.code].iter().filter(|(scope, _)| scope.contains(&spec.run.0)).map(|(_, path)| path.as_str()).collect();
-        let keys = of_run(&functions, &codes[spec.code].path, run, &visible)?;
+        let (code, at) = (&codes[spec.code], spec.run.0);
+        let (modules, _) = inline_modules(&code.m, at);
+        // A module does not have the names of the one around it.
+        let start = modules.last().map_or(0, |(open, _)| open + 1);
+        let can_use = |scope: &Range<usize>| scope.start >= start && scope.contains(&at);
+        let visible: Vec<&str> = imports[spec.code].iter().filter(|(scope, _)| can_use(scope)).map(|(_, path)| path.as_str()).collect();
+        let names: Vec<String> = modules.into_iter().map(|(_, name)| name).collect();
+        let keys = of_run(&functions, &in_modules(&code.path, &names), run, &visible)?;
         (!keys.is_empty()).then(|| (spec.id.clone(), keys.clone()))
     };
     runs.iter().filter_map(keys).collect()
 }
 
-/// The functions of each name: the file of each, and the keys that it needs.
+/// The functions of each name: the file of each, as [`in_modules`] gives it, and the keys that it needs.
 type Functions<'a> = HashMap<String, Vec<(&'a str, BTreeSet<String>)>>;
+
+/// The modules with a block around `at`, the outer one first: the `{` and the name of each. Also whether nothing
+/// else, such as a function or an `impl`, is around `at`.
+fn inline_modules(m: &[u8], at: usize) -> (Vec<(usize, String)>, bool) {
+    let (mut modules, mut is_direct) = (vec![], true);
+    for open in std::iter::successors(enclosing_brace(m, at), |&open| enclosing_brace(m, open)) {
+        let module = words(m, b"mod", 0, open).last().map(|&at| plain_name(m, skip_ws(m, at + "mod".len())));
+        match module.filter(|&(from, to)| from < to && skip_ws(m, to) == open) {
+            Some((from, to)) => modules.push((open, String::from_utf8_lossy(&m[from..to]).into_owned())),
+            None => is_direct = false,
+        }
+    }
+    modules.reverse();
+    (modules, is_direct)
+}
+
+/// The file that would hold the `modules` of the file `path` if each had a file of its own.
+fn in_modules(path: &str, modules: &[String]) -> String {
+    match folder_of(path).filter(|_| !modules.is_empty()) {
+        Some(folder) => format!("{folder}/{}.rs", modules.join("/")),
+        None => path.to_owned(),
+    }
+}
+
+/// The folder with the modules of the file `path`.
+fn folder_of(path: &str) -> Option<&str> {
+    if path == "crates/engine/src/lib.rs" { Some(ENGINE_SRC) } else { path.strip_suffix("/mod.rs").or_else(|| path.strip_suffix(".rs")) }
+}
 
 /// The last name of the path `run`. `None` for a closure.
 fn name_of(run: &str) -> Option<&str> {
@@ -95,7 +132,7 @@ fn of_run<'f>(functions: &'f Functions, path: &str, run: &str, imports: &[&str])
     let relative = way.strip_prefix("self::").unwrap_or(way);
     let Some((modules, _)) = relative.rsplit_once("::") else { return only(&own) };
     let module = modules.replace("::", "/");
-    let folder = if path == "crates/engine/src/lib.rs" { ENGINE_SRC } else { path.strip_suffix("/mod.rs").or_else(|| path.strip_suffix(".rs"))? };
+    let folder = folder_of(path)?;
     let below = in_module(&format!("{folder}/{module}"));
     if !below.is_empty() {
         return only(&below);
@@ -106,13 +143,7 @@ fn of_run<'f>(functions: &'f Functions, path: &str, run: &str, imports: &[&str])
 
 /// The module of a path from the crate or a parent.
 fn qualified_module(path: &str, way: &str) -> Option<String> {
-    let (mut folder, mut rest) = if let Some(rest) = way.strip_prefix("crate::") {
-        (ENGINE_SRC, rest)
-    } else {
-        let module =
-            if path == "crates/engine/src/lib.rs" { ENGINE_SRC } else { path.strip_suffix("/mod.rs").or_else(|| path.strip_suffix(".rs"))? };
-        (module, way)
-    };
+    let (mut folder, mut rest) = if let Some(rest) = way.strip_prefix("crate::") { (ENGINE_SRC, rest) } else { (folder_of(path)?, way) };
     while let Some(after) = rest.strip_prefix("super::") {
         if folder == ENGINE_SRC {
             return None;
@@ -129,9 +160,9 @@ fn only<'f>(found: &[&'f (&str, BTreeSet<String>)]) -> Option<&'f BTreeSet<Strin
     if let [one] = found { Some(&one.1) } else { None }
 }
 
-/// The functions of `src` among `wanted`, each with the keys that it needs. One inside a module, an `impl` or another
-/// function is not what the file's own name or an import leads to, so it is left out.
-fn asking(src: &str, wanted: &HashSet<&str>) -> Vec<(String, BTreeSet<String>)> {
+/// The functions of `src` among `wanted`: the inline modules around each, its name, and the keys that it needs. One
+/// inside an `impl` or another function is not what a name or an import leads to, so it is left out.
+fn asking(src: &str, wanted: &HashSet<&str>) -> Vec<(Vec<String>, String, BTreeSet<String>)> {
     // Masking each file takes long. After a comment, the name is known only in the masked text.
     let can_be_wanted = |(at, word): (usize, &str)| {
         let rest = src[at + word.len()..].trim_start();
@@ -142,9 +173,13 @@ fn asking(src: &str, wanted: &HashSet<&str>) -> Vec<(String, BTreeSet<String>)> 
     }
     let m = mask(src);
     let all = callables(&m);
-    let is_own = |c: &Callable| c.scope.is_none() && wanted.contains(c.name.as_str()) && enclosing_brace(&m, c.span.0).is_none();
-    let own = all.iter().enumerate().filter(|(_, c)| is_own(c));
-    own.map(|(index, c)| (c.name.clone(), keys(src, &m, &all, index))).collect()
+    let named = all.iter().enumerate().filter(|(_, c)| c.scope.is_none() && wanted.contains(c.name.as_str()));
+    let own = |(index, c): (usize, &Callable)| {
+        let (modules, is_direct) = inline_modules(&m, c.span.0);
+        let modules = modules.into_iter().map(|(_, name)| name).collect();
+        is_direct.then(|| (modules, c.name.clone(), keys(src, &m, &all, index)))
+    };
+    named.filter_map(own).collect()
 }
 
 /// The keys that the function `index` of `all` needs in its second parameter.
@@ -378,7 +413,7 @@ fn create(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!(y))
 }
 "#;
-        assert_eq!(asking(src, &["create"].into()), [("create".to_owned(), BTreeSet::from(["y".to_owned()]))]);
+        assert_eq!(asking(src, &["create"].into()), [(vec![], "create".to_owned(), BTreeSet::from(["y".to_owned()]))]);
     }
 
     #[test]
@@ -393,11 +428,37 @@ fn create(s: &mut Session, p: &Value) -> Result<Value> {
         assert_eq!(found, HashMap::from([("b.make".to_owned(), BTreeSet::from(["y".to_owned()]))]));
     }
 
+    /// A command in a module with a block uses the function of that module, and not the one of the file around it.
+    #[test]
+    fn a_handler_is_found_in_the_module_of_its_command() {
+        let handler = |key: &str| format!("fn create(s: &mut Session, p: &Value) -> Result<Value> {{\n    s.make(f64_req(p, {key:?}, C)?)\n}}\n");
+        let command = |id: &str, run: &str| {
+            format!("pub fn specs() -> Vec<CommandSpec> {{\n    vec![cmd!({id:?}, \"Make\", [], None, \"{{x?, y?, z?}}\", ok, {run})]\n}}\n")
+        };
+        let src = [
+            handler("x"),
+            command("b.file", "create"),
+            format!("mod own {{\n{}{}}}\n", handler("y"), command("b.own", "create")),
+            format!("mod outer {{\nmod r#inner {{\n{}{}}}\n}}\n", handler("z"), command("b.inner", "create")),
+            format!("mod above {{\n{}}}\n", command("b.above", "super::create")),
+            format!("mod imported {{\nuse super::own::create;\n{}}}\n", command("b.imported", "create")),
+            // This one does not compile without an import, so nothing is known of it.
+            format!("mod unknown {{\n{}}}\n", command("b.unknown", "create")),
+        ];
+        let files = [("crates/engine/src/cmd/chart.rs".to_owned(), src.concat())];
+        let (codes, specs) = specs(&files);
+        let found = needed(&files, &codes, &specs);
+        let keys = [("b.file", "x"), ("b.own", "y"), ("b.inner", "z"), ("b.above", "x"), ("b.imported", "y")];
+        assert_eq!(found, keys.map(|(id, key)| (id.to_owned(), BTreeSet::from([key.to_owned()]))).into());
+    }
+
     /// The keys that the function `create` needs, or `None` when `src` has no such function of its own.
     fn asked(src: &str) -> Option<Vec<String>> {
-        match &asking(src, &["create"].into())[..] {
+        let mut found = asking(src, &["create"].into());
+        found.retain(|(modules, ..)| modules.is_empty());
+        match &found[..] {
             [] => None,
-            [(name, keys)] if name == "create" => Some(keys.iter().cloned().collect()),
+            [(_, name, keys)] if name == "create" => Some(keys.iter().cloned().collect()),
             more => panic!("{more:?}"),
         }
     }
@@ -450,7 +511,7 @@ fn create(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(serde_json::json! (vec![format!("{}", str_req(p, "name", C)?)]))
 }
 "#;
-        assert_eq!(asking(src, &["create"].into()), [("create".to_owned(), BTreeSet::from(["name".to_owned()]))]);
+        assert_eq!(asking(src, &["create"].into()), [(vec![], "create".to_owned(), BTreeSet::from(["name".to_owned()]))]);
     }
 
     #[test]

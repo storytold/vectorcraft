@@ -438,7 +438,7 @@ fn each_checked(file: &File, m: &[u8], (from, close): Span, object: &str, runs: 
     let before = m[..from].trim_ascii_end();
     let before = before.strip_suffix(b"&").unwrap_or(before).trim_ascii_end();
     // What comes after an adapter that leaves out keys does not get each one.
-    let cut = leaves_out_keys(m, close + 1, object);
+    let cut = leaves_out_keys(m, (from, close), object);
     let arguments: Vec<Span> = arguments.into_iter().filter(|&(from, _)| cut.is_none_or(|cut| from < cut)).collect();
     if let Some(head) = before.strip_suffix(b"in").filter(|head| head.last().is_some_and(u8::is_ascii_whitespace)) {
         if cut.is_some() {
@@ -457,15 +457,22 @@ fn each_checked(file: &File, m: &[u8], (from, close): Span, object: &str, runs: 
     checked.then_some(true).or(cut.map(|_| false))
 }
 
-/// The end of the first call after the list that ends at `at` that leaves out some of its keys, as `take(0)` does. One
-/// that reads `object` in its argument leaves out the params that were not given, which need no check.
-fn leaves_out_keys(m: &[u8], at: usize, object: &str) -> Option<usize> {
+/// The end of the first call after the `list` that leaves out some of its keys, as `take(0)` does. One that reads
+/// `object` in its argument leaves out the params that were not given, which need no check.
+fn leaves_out_keys(m: &[u8], (from, list_end): Span, object: &str) -> Option<usize> {
+    let (at, keys) = (list_end + 1, split_args(m, from + 1, list_end).len());
     let end = chain(m, at).0;
     calls_at(m, at, end).into_iter().filter(|(call, ..)| enclosing_open(m, *call) == enclosing_open(m, at)).find_map(|(call, name, method)| {
         let open = skip_turbofish(m, skip_ws(m, call + name.len()));
         let close = matching(m, open)?;
-        let leaves_out = method && PARTIAL.contains(&name.as_str()) && words(m, object.as_bytes(), open, close).is_empty();
-        leaves_out.then_some(close)
+        let count = std::str::from_utf8(&m[open + 1..close]).ok().and_then(|count| count.trim().parse::<usize>().ok());
+        let keeps_all = match (name.as_str(), count) {
+            ("take", Some(count)) => count >= keys,
+            ("skip", Some(count)) => count == 0,
+            ("step_by", Some(count)) => count == 1,
+            _ => !words(m, object.as_bytes(), open, close).is_empty(),
+        };
+        (method && PARTIAL.contains(&name.as_str()) && !keeps_all).then_some(close)
     })
 }
 
@@ -610,6 +617,7 @@ mod tests {
             "    for key in [\"copy\"] {\n        switch_or(params, key, false, C)?;\n    }\n    let copy = bool_or(p, \"copy\", false);",
             // An iterator that leaves out keys before the check.
             "    for key in [\"copy\"].iter().take(0) {\n        switch_or(p, key, false, C)?;\n    }\n    let copy = bool_or(p, \"copy\", false);",
+            "    for key in [\"big\", \"copy\"].iter().take(1) {\n        switch_or(p, key, false, C)?;\n    }\n    let copy = bool_or(p, \"copy\", false);",
             "    for key in [\"copy\", \"big\"].iter().rev().skip(1) {\n        switch_or(p, key, false, C)?;\n    }\n    let copy = bool_or(p, \"copy\", false);",
             "    [\"copy\"].iter().filter(|key| known(key)).try_for_each(|key| check(p, key))?;\n    let copy = bool_or(p, \"copy\", false);",
             "    check_switches(p, [\"copy\"].iter().take(0), C)?;\n    let copy = bool_or(p, \"copy\", false);",
@@ -682,6 +690,7 @@ mod tests {
             "    match str_param(p, \"axis\") {\n        None if p.get(\"axis\") // omitted\n            .is_none() => \"both\",\n        Some(axis) => axis,\n        _ => return Err(bad(C, \"axis\")),\n    }",
             // A loop that reads each param or gives it to a check.
             "    for key in &[\"size\", \"x\"] {\n        if let Some(v) = p.get(key) {\n            size_of(v)?;\n        }\n    }\n    let size = p.get(\"size\").and_then(Value::as_f64).unwrap_or(12.0);",
+            "    for key in [\"big\", \"copy\"].iter().skip(0).step_by(1).take(2) {\n        switch_or(p, key, false, C)?;\n    }\n    let copy = bool_or(p, \"copy\", false);",
             "    for key in [\"copy\"].iter().filter(|key| p.get(key).is_some()) {\n        switch_or(p, key, false, C)?;\n    }\n    let copy = bool_or(p, \"copy\", false);",
             "    [\"copy\"].iter().try_for_each(|key| check(p, key)).map(|()| rows.iter().take(1))?;\n    let copy = bool_or(p, \"copy\", false);",
             "    if let None = str_param(p, \"axis\") {\n        return Err(bad(C, \"axis\"));\n    }\n    let axis = str_param(p, \"axis\").unwrap_or(\"vertical\");",

@@ -12,8 +12,8 @@
 //! Types are told apart by their names and fields: the rule reports an initializer that has every older
 //! field and none that the type never had. It leaves out one that fits another type of the name, a
 //! declaration that moved to another file, a name that a file declares twice, and one whose path leads to a
-//! crate outside the workspace. Where a file gives the name to another type, with an import or with a `type`, only
-//! a path with modules names the type of the workspace. The rule reads a variant only after the name of its enum
+//! crate outside the workspace. In a block or a file that gives the name to another type, with an import or with a
+//! `type`, only a path with modules names the type of the workspace. The rule reads a variant only after the name of its enum
 //! (`Kind::Sized { … }`). It knows another name of a type (`use shape::Shape as S;` or `type S = Shape;`) within the
 //! block or file that declares it.
 
@@ -255,17 +255,22 @@ struct Names<'a> {
     m: &'a [u8],
     imports: &'a [(usize, String)],
     name: &'a str,
-    /// Whether the name without modules is the type. An import or a `type` can give the name to another one.
-    is_own: bool,
+    /// Where the name without modules is another type, as [`given_away`] finds it.
+    given_away: Vec<Range<usize>>,
     others: Vec<(String, Range<usize>)>,
 }
 
 impl Names<'_> {
     /// Whether `path` is the type. Its own name can have modules before it, and another name has none.
     fn has(&self, path: &str, at: usize) -> bool {
-        let is_own = || if path == self.name { self.is_own } else { !is_foreign(self.m, self.imports, path, false) };
+        let is_own = || if path == self.name { !is_in(&self.given_away, at) } else { !is_foreign(self.m, self.imports, path, false) };
         last_name(path) == self.name && is_own() || self.others.iter().any(|(other, scope)| other == path && scope.contains(&at))
     }
+}
+
+/// Whether one of the `scopes` holds `at`.
+fn is_in(scopes: &[Range<usize>], at: usize) -> bool {
+    scopes.iter().any(|scope| scope.contains(&at))
 }
 
 /// The names that `m` declares with `type`, each with its place and the path of its type without arguments. The
@@ -288,9 +293,9 @@ fn type_aliases(m: &[u8]) -> Vec<(usize, String, String)> {
 }
 
 /// The other names that `m` gives the type `name` of the workspace: `S` for `use shape::Shape as S;` and for
-/// `type S = Shape;`. A name that also stands for another type somewhere in the file is left out. `is_own`: the
-/// name alone is that type in the file.
-fn aliases(m: &[u8], imports: &[(usize, String)], name: &str, is_own: bool) -> Vec<(String, Range<usize>)> {
+/// `type S = Shape;`. A name that also stands for another type somewhere in the file is left out. `given_away`:
+/// where the name alone is another type.
+fn aliases(m: &[u8], imports: &[(usize, String)], name: &str, given_away: &[Range<usize>]) -> Vec<(String, Range<usize>)> {
     let mut found = vec![];
     let mut declared: Vec<String> = declared(m).into_iter().map(|(name, _)| name).collect();
     for (at, import) in imports {
@@ -299,13 +304,13 @@ fn aliases(m: &[u8], imports: &[(usize, String)], name: &str, is_own: bool) -> V
         let Some(alias) = renamed.filter(|alias| !matches!(*alias, "" | "_")) else { continue };
         // `use Shape as S;` names the type that the file already has.
         let path = import.rsplit_once("::").map(|(path, _)| path);
-        if path.map_or(is_own, |path| !is_foreign(m, imports, &format!("{path}::{name}"), true)) {
+        if path.map_or_else(|| !is_in(given_away, *at), |path| !is_foreign(m, imports, &format!("{path}::{name}"), true)) {
             found.push((alias.to_owned(), *at));
         }
     }
     for (at, alias, path) in type_aliases(m) {
         declared.push(alias.clone());
-        let is_here = if path == name { is_own } else { last_name(&path) == name && !is_foreign(m, imports, &path, false) };
+        let is_here = if path == name { !is_in(given_away, at) } else { last_name(&path) == name && !is_foreign(m, imports, &path, false) };
         if is_here {
             found.push((alias, at));
         }
@@ -319,23 +324,26 @@ fn aliases(m: &[u8], imports: &[(usize, String)], name: &str, is_own: bool) -> V
     found.iter().filter(|(alias, _)| is_only(alias)).filter_map(scoped).collect()
 }
 
-/// Whether `m` gives the name to another type, with an import (`use other::Shape;`, `use other::Size as Shape;`)
-/// or with a `type` (`type Shape = Size;`).
-fn is_given_away(m: &[u8], imports: &[(usize, String)], name: &str) -> bool {
+/// The blocks, or the file, where `m` gives the name to another type, with an import (`use other::Shape;`,
+/// `use other::Size as Shape;`) or with a `type` (`type Shape = Size;`).
+fn given_away(m: &[u8], imports: &[(usize, String)], name: &str) -> Vec<Range<usize>> {
     let is_name = |at: usize| &m[at..at + name_len(m, at)] == name.as_bytes();
     let renames = |at: usize| words(m, b"as", at, statement_end(m, at)).into_iter().any(|at| is_name(skip_ws(m, at + "as".len())));
     let is_another = |path: &str| last_name(path) != name || is_foreign(m, imports, path, false);
-    import_of(imports, name).is_some_and(|import| is_foreign(m, imports, import, true))
-        || words(m, b"use", 0, m.len()).into_iter().any(renames)
-        || type_aliases(m).iter().any(|(_, alias, path)| alias == name && is_another(path))
+    let brings = |import: &str| import.strip_suffix(name).is_some_and(|path| path.ends_with("::")) && is_foreign(m, imports, import, true);
+    let brought = imports.iter().filter(|(_, import)| brings(import)).map(|(at, _)| *at);
+    let renamed = words(m, b"use", 0, m.len()).into_iter().filter(|&at| renames(at));
+    let aliased = type_aliases(m).into_iter().filter(|(_, alias, path)| alias == name && is_another(path)).map(|(at, ..)| at);
+    brought.chain(renamed).chain(aliased).filter_map(|at| import_scope(m, at)).collect()
 }
 
 /// Each `name { … }` of `m` that writes all its fields: where its name is, and the fields.
 fn initializers(m: &[u8], name: &str) -> Vec<(usize, BTreeSet<String>)> {
     let (last, of_enum) = (last_name(name), name.split_once("::").map(|(of_enum, _)| of_enum));
     let (imports, of_file) = (imports_at(m).collect::<Vec<_>>(), of_enum.unwrap_or(last));
-    let is_own = !is_given_away(m, &imports, of_file);
-    let names = &Names { m, imports: &imports, name: of_file, is_own, others: aliases(m, &imports, of_file, is_own) };
+    let given_away = given_away(m, &imports, of_file);
+    let others = aliases(m, &imports, of_file, &given_away);
+    let names = &Names { m, imports: &imports, name: of_file, given_away, others };
     // Whether the word `name` at `at`, with the names `path` before it, is the type or the variant.
     let is_type = |name: &str, path: &str, at: usize| {
         let owner = path.strip_suffix("::").unwrap_or_default();
@@ -525,6 +533,11 @@ mod tests {
             "type Shape = Other; let a = crate::shape::Shape { w, h }; let b = Shape { w, h };",
             "type Shape = crate::shape::Shape<u8>; let a = Shape { w, h };",
             "impl Draw for A { type Shape = Other; }\nfn f() { Shape { w, h } }",
+            // Only the block with the `type` or the import gives the name to another type.
+            "mod a { type Shape = Other; }\nfn f() { Shape { w, h } }",
+            "fn a() { type Shape = Other; let a = Shape { w, h }; }\nfn f() { Shape { w, h } }",
+            "mod a { use other::Shape; }\nfn f() { Shape { w, h } }",
+            "mod a { use other::Size as Shape; }\nfn f() { Shape { w, h } }",
         ] {
             assert_eq!(fields(src, "Shape"), ["h w"], "{src}");
         }

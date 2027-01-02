@@ -6347,6 +6347,7 @@ fn runs_with_assertion_uncached(b: &[u8], from: usize, to: usize, start: usize, 
 
 /// Finds the last non-whitespace byte of the closure body after the parameters opened at `pipe`.
 fn closure_body_end(b: &[u8], pipe: usize, to: usize) -> Option<usize> {
+    // A comma in the type after `->`, as in `Cow<'static, str>`, does not end the closure.
     let body = closure_body_start(b, closure_params_end(b, pipe, to)?, to);
     let mut after = body;
     while after < to && !matches!(b[after], b',' | b';' | b')' | b']' | b'}') {
