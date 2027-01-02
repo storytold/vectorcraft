@@ -291,6 +291,10 @@ pub struct PositionedGlyph {
     /// It stays in the layout for the caret, at the path's start with no advance or width, and its
     /// ligature carets stand there too.
     pub off_path: bool,
+    /// Type on a path whose Spacing isn't 0: how far along the path the glyph's advance starts as it
+    /// is drawn. Each glyph is centered in the step that it takes along the path, which the spacing
+    /// makes longer or shorter than its advance. `None` for other type.
+    pub path_at: Option<f64>,
 }
 
 /// How a glyph on a path is bent along it: a point of its pen space (x along its advance from its
@@ -1334,8 +1338,34 @@ pub fn selection_quads(layout: &TextLayout, a: usize, b: usize) -> Vec<[Point; 4
     out
 }
 
-/// How far along the path from the line's start the caret for byte `byte` stands among `glyphs`, the
-/// line of type on a path: the advances of the glyphs before it and its place in its own cluster
+/// Where the glyphs of one cluster, `cluster`, start and end along the path as they are drawn
+/// ([`PositionedGlyph::path_at`]). Glyphs without an advance (marks) don't measure the cluster while
+/// another one does, as in [`path_cluster_end`]. `None` when the glyphs don't tell.
+fn drawn_on_path(cluster: &[PositionedGlyph]) -> Option<(f64, f64)> {
+    let mut wide = cluster.iter().filter(|g| g.advance > 1e-9);
+    let first = wide.next().or_else(|| cluster.first())?;
+    let last = wide.next_back().unwrap_or(first);
+    Some((first.path_at?, last.path_at? + last.advance))
+}
+
+/// How far along the path the caret in front of the last cluster of `glyphs` counts as standing, for type
+/// whose Spacing draws the glyphs closer together or further apart. It is where the caret is drawn, and not
+/// before the caret in front of an earlier cluster, which a much wider glyph can be drawn back over: so the
+/// caret stops at each character. A cluster after a negative advance does stand before the one in front of it.
+fn front_on_path(glyphs: &[PositionedGlyph]) -> f64 {
+    let (mut furthest, mut goes_back) = (f64::NEG_INFINITY, false);
+    for cluster in glyphs.chunk_by(|a, b| a.byte == b.byte && a.len == b.len) {
+        let Some((start, end)) = drawn_on_path(cluster) else { continue };
+        let front = if cluster.first().is_some_and(|g| g.rtl) { end } else { start };
+        furthest = if goes_back { front } else { furthest.max(front) };
+        goes_back = end < start;
+    }
+    furthest
+}
+
+/// How far along the path the caret for byte `byte` stands among `glyphs`, the line of type on a path:
+/// where the glyphs are drawn ([`drawn_on_path`], [`front_on_path`]), or else, from the line's start, the
+/// advances of the glyphs before it, and its place in its own cluster
 /// ([`PositionedGlyph::caret_offset`]). A cluster drawn with several glyphs is measured whole.
 fn place_on_path(glyphs: &[PositionedGlyph], byte: usize) -> f64 {
     let covers = |g: &PositionedGlyph| g.byte <= byte && g.byte + g.len > byte;
@@ -1349,10 +1379,17 @@ fn place_on_path(glyphs: &[PositionedGlyph], byte: usize) -> f64 {
     let Some((g, (before, after))) = glyphs.get(i).zip(glyphs.split_at_checked(i)) else { return 0.0 };
     let same = |o: &&PositionedGlyph| o.byte == g.byte && o.len == g.len;
     let length = |part: &[PositionedGlyph]| part.iter().map(|g| g.advance).sum::<f64>();
-    let (line, start) = before.split_at(i - before.iter().rev().take_while(same).count());
-    let cluster = length(start) + after.iter().take_while(same).map(|g| g.advance).sum::<f64>();
-    let along = if inside { g.caret_offset(byte, cluster) } else { cluster };
-    length(line) + if g.rtl { cluster - along } else { along }
+    let (from, to) = (i - before.iter().rev().take_while(same).count(), i + after.iter().take_while(same).count());
+    let (Some(line), Some(cluster)) = (glyphs.get(..from), glyphs.get(from..to)) else { return 0.0 };
+    let drawn = drawn_on_path(cluster);
+    let (start, end) = drawn.unwrap_or_else(|| {
+        let start = length(line);
+        (start, start + length(cluster))
+    });
+    let along = if inside { g.caret_offset(byte, end - start) } else { end - start };
+    let at = if g.rtl { end - along } else { start + along };
+    // No caret of a left-to-right cluster counts as standing before the one in front of it.
+    if drawn.is_some() && inside && (byte == g.byte || !g.rtl) { at.max(front_on_path(glyphs.get(..to).unwrap_or_default())) } else { at }
 }
 
 /// Whether the caret for byte `a` stands to the right of the one for byte `b`. On a path, whether it

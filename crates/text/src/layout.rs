@@ -829,6 +829,7 @@ impl Ctx<'_> {
             warichu: g.wari.map(|w| w.start),
             warichu_line: g.wari.map_or(0.0, |w| w.across),
             off_path: false,
+            path_at: None,
         });
     }
 

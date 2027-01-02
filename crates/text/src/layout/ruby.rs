@@ -563,6 +563,7 @@ fn ruby_glyph(g: &PositionedGlyph, m: Affine, run: usize, byte: usize, line: usi
         warichu: None,
         warichu_line: 0.0,
         off_path: false,
+        path_at: None,
     }
 }
 

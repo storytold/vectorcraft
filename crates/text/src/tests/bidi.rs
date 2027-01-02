@@ -174,6 +174,7 @@ fn lines_of_clusters(lines: &[&[(usize, usize, f64)]], rtl: bool) -> TextLayout 
                 warichu: None,
                 warichu_line: 0.0,
                 off_path: false,
+                path_at: None,
             });
             x += advance;
         }
@@ -266,6 +267,14 @@ fn arrows_follow_a_path_the_way_it_runs() {
         assert_eq!(arrow_steps(&l, start, true, 3), right, "right, right to left: {rtl}");
         assert_eq!(arrow_steps(&l, end, false, 3), left, "left, right to left: {rtl}");
     }
+    // Two right-to-left ligatures of 20 that Spacing sets 10 apart: the caret inside the right one is drawn
+    // to the left of the front of the left one.
+    let mut l = lines_of_clusters(&[&[(2, 2, 20.0), (0, 2, 20.0)]], true);
+    l.on_path = true;
+    for (g, (at, inner)) in l.glyphs.iter_mut().zip([(-5.0, 3), (5.0, 1)]) {
+        (g.path_at, g.carets) = (Some(at), vec![(inner, 0.8)]);
+    }
+    assert_eq!((arrow_steps(&l, 0, false, 4), arrow_steps(&l, 4, true, 4)), (vec![2, 1, 3, 4], vec![3, 1, 2, 0]));
 }
 
 #[test]
