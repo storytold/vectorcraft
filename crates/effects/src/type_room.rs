@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use craft_geom::{Affine, BezPath, Rect, Shape};
 use vectorcraft_doc::depth::MAX_DEPTH;
-use vectorcraft_doc::live::{generation_refusals, undoing_failed_work, without_second_charge};
+use vectorcraft_doc::live::{generation_refusals, shows_hidden_members, undoing_failed_work, without_second_charge};
 use vectorcraft_doc::symbol_overrides::instance_art;
 use vectorcraft_doc::{Appearance, AppearanceItem, MAX_INLINE_DEPTH, MAX_SYMBOL_NODES, Node, NodeKind, SymbolBoxes, TextObject, charge_symbol_art};
 use vectorcraft_text::{FontDb, PositionedGlyph, TextLayout};
@@ -34,12 +34,14 @@ pub fn draws_type_live(n: &Node) -> bool {
 /// ([`crate::vector_bevel_art`])? Not in a group or layer that shows a clipping path of type, which the
 /// effect leaves as it is.
 fn bevels_type(n: &Node) -> bool {
-    /// Is `n`, or a shown object in it, a clip group or clipping layer that type clips?
-    fn clips_by_type(n: &Node) -> bool {
+    /// Is `n`, or an object in it that is visible or that the steps of a blend can show, a clip group or
+    /// clipping layer that type clips? `in_blend` is as for [`shows_hidden_members`].
+    fn clips_by_type(n: &Node, in_blend: bool) -> bool {
+        let in_blend = shows_hidden_members(n, in_blend);
         n.clipping_path().is_some_and(|path| may_draw_type(path))
-            || n.children().is_some_and(|members| members.iter().any(|c| c.visible && clips_by_type(c)))
+            || n.children().is_some_and(|members| members.iter().any(|c| (c.visible || in_blend) && clips_by_type(c, in_blend)))
     }
-    crate::has_vector_bevel(n) && !clips_by_type(n)
+    crate::has_vector_bevel(n) && !clips_by_type(n, false)
 }
 
 /// Do effects that reshape the type in `n`, or perspective, draw it as outlines?
@@ -421,6 +423,36 @@ mod tests {
         let placed = Cell::new(used);
         FindType::new(Drawing { symbols, left_out: &|_| false, placed: &placed, copied: &Cell::new(0) }).each(n);
         placed.get() - used
+    }
+
+    /// A Vector Bevel outlines the type in a group unless a clip group that type clips shows in it. A hidden one
+    /// shows in the steps of a blend, which one with a single key does not make.
+    #[test]
+    fn a_bevel_leaves_type_live_when_blend_steps_show_a_hidden_type_clip() {
+        let clipped = |id, visible| {
+            let text = TextObject::point(craft_geom::Point::new(3.0, 40.0), "H", CharStyle::default());
+            let text = Node::new(NodeId(id + 1), NodeKind::Text(Box::new(text)));
+            let mut n = Node::new(NodeId(id), NodeKind::Group { children: vec![Arc::new(text)], clip: true });
+            n.visible = visible;
+            Node::group(NodeId(id + 2), vec![Arc::new(n)])
+        };
+        let empty = || Node::group(NodeId(20), vec![]);
+        let blend = |keys: Vec<Node>| {
+            let children = keys.into_iter().map(Arc::new).collect();
+            Node::new(NodeId(30), NodeKind::Blend { children, spec: Default::default() })
+        };
+        let cases = [
+            ("a visible clip group", clipped(10, true), false),
+            ("a hidden clip group", clipped(10, false), true),
+            ("a hidden clip group in a key of a blend", blend(vec![clipped(10, false), empty()]), false),
+            ("a hidden clip group in the only key of a blend", blend(vec![clipped(10, false)]), true),
+        ];
+        for (what, member, outlined) in cases {
+            let mut group = Node::group(NodeId(1), vec![Arc::new(member)]);
+            let bevel = vectorcraft_doc::Effect { id: crate::VECTOR_BEVEL.into(), params: serde_json::json!({}), visible: true };
+            group.appearance.effects.push(bevel);
+            assert_eq!(outlines_type(&group), outlined, "{what}");
+        }
     }
 
     /// A repeat whose copies do not fit uses up what is left for copies, and the type of a symbol beside it is

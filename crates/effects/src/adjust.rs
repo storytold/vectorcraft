@@ -15,6 +15,7 @@ use std::sync::Arc;
 
 use serde_json::Value;
 use vectorcraft_doc::color::{Color, Paint};
+use vectorcraft_doc::live::shows_hidden_members;
 use vectorcraft_doc::recolor::{ColorVisitor, Reach, recolor_node, replace_links};
 use vectorcraft_doc::swatches::walk_with_masks;
 use vectorcraft_doc::{Appearance, AppearanceItem, ColorMode, Document, Effect, ImageBlob, Node, NodeKind};
@@ -743,19 +744,22 @@ fn holds_unrecolored(n: &Node) -> bool {
     found
 }
 
-/// [`holds_unrecolored`] for what `n` draws: a hidden member of a group or layer does not count.
-fn draws_unrecolored(n: &Node) -> bool {
+/// [`holds_unrecolored`] for what `n` draws: a hidden member of a group or layer counts only when the steps of
+/// a blend can show it. `in_blend` is as for [`shows_hidden_members`]. The steps do not show what is hidden in
+/// an opacity mask.
+fn draws_unrecolored(n: &Node, in_blend: bool) -> bool {
+    let in_steps = shows_hidden_members(n, in_blend);
     matches!(n.kind, NodeKind::SymbolInstance { .. } | NodeKind::PlacedDocument(_))
         || has_inline_graphics(n)
-        || n.extras().mask.as_deref().is_some_and(|mask| draws_unrecolored(&mask.art))
-        || drawn_members(n).any(|c| draws_unrecolored(c))
+        || n.extras().mask.as_deref().is_some_and(|mask| draws_unrecolored(&mask.art, false))
+        || drawn_members(n, in_steps).any(|c| draws_unrecolored(c, in_steps))
 }
 
-/// The members of `n` that its art can come from: the visible ones and its clipping path. Every member of a
-/// live object counts, as a blend also makes its steps from hidden objects.
-fn drawn_members(n: &Node) -> impl Iterator<Item = &Arc<Node>> {
-    let (live, clip) = (vectorcraft_doc::live::is_live(n), n.clipping_path_index());
-    n.children().into_iter().flatten().enumerate().filter(move |(i, c)| live || c.visible || clip == Some(*i)).map(|(_, c)| c)
+/// The members of `n` that its art can come from: the visible ones and its clipping path, and with `hidden`
+/// ([`shows_hidden_members`]) the others too. Every member of a live object counts.
+fn drawn_members(n: &Node, hidden: bool) -> impl Iterator<Item = &Arc<Node>> {
+    let (all, clip) = (hidden || vectorcraft_doc::live::is_live(n), n.clipping_path_index());
+    n.children().into_iter().flatten().enumerate().filter(move |(i, c)| all || c.visible || clip == Some(*i)).map(|(_, c)| c)
 }
 
 /// Is `n` type with inline graphics?
@@ -807,11 +811,19 @@ pub(crate) fn outlines_unrecolored(n: &Node) -> bool {
 /// adjustment when no member at any depth makes a Rendered 3D image. A member with a Vector Bevel is
 /// recolored first: its bevel is made after the effects around it. The members are recolored all the same
 /// in a group whose copies carry Crop Marks and can keep type as type: the marks above such copies are not
-/// told apart from the art, and would take the adjustments. Hidden members of groups and layers do not count.
+/// told apart from the art, and would take the adjustments. Hidden members of groups and layers count only when
+/// the steps of a blend in `n` can show them. For an `n` that is itself in a blend, use
+/// [`adjusts_evaluated_art_in`].
 ///
 /// Without a document, only a later path-only effect identifies a Rendered fallback, and an instance whose
 /// Transform effects ask for more copies than an image can have places none.
 pub fn adjusts_evaluated_art(doc: Option<&Document>, n: &Node) -> bool {
+    adjusts_evaluated_art_in(doc, n, false)
+}
+
+/// [`adjusts_evaluated_art`] of `n` where it is: with `in_blend`, the steps of a blend around `n` can show its
+/// hidden members too ([`shows_hidden_members`]).
+pub fn adjusts_evaluated_art_in(doc: Option<&Document>, n: &Node, in_blend: bool) -> bool {
     /// Is `n` a group or layer with an effect that combines its members or reshapes the instances in it?
     fn reshapes(n: &Node) -> bool {
         matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. })
@@ -829,14 +841,14 @@ pub fn adjusts_evaluated_art(doc: Option<&Document>, n: &Node) -> bool {
         }
     }
     /// Is `n` a solid that shows art which [`recolor_node`] leaves as it is, or a live object that reshapes such art?
-    fn reshapes_shown(n: &Node) -> bool {
+    fn reshapes_shown(n: &Node, in_blend: bool) -> bool {
         let reshapes_live = || {
             matches!(n.kind, NodeKind::Envelope { .. })
                 || crate::group::reaches_instances(&n.appearance.effects)
                 || crate::reshape::boundary_effects(n).is_some_and(crate::group::reaches_instances)
         };
         let solid = crate::has_solid(n) || crate::has_revolve(n);
-        (solid || vectorcraft_doc::live::is_live(n) && reshapes_live()) && draws_unrecolored(n)
+        (solid || vectorcraft_doc::live::is_live(n) && reshapes_live()) && draws_unrecolored(n, in_blend)
     }
     /// What the 3D effects of the members seen so far draw, until one makes a Rendered image.
     #[derive(Default)]
@@ -845,19 +857,21 @@ pub fn adjusts_evaluated_art(doc: Option<&Document>, n: &Node) -> bool {
         rendered: bool,
     }
     /// Does `n`, with the places `around` that the objects around it give it, hold such an object?
-    /// When it does not, `solids` tells what the 3D effects in it draw, at any depth.
-    fn holds_reshaped(doc: Option<&Document>, n: &Node, around: Spread, solids: &mut Solids) -> bool {
+    /// When it does not, `solids` tells what the 3D effects in it draw, at any depth. `in_blend` is as for
+    /// [`shows_hidden_members`].
+    fn holds_reshaped(doc: Option<&Document>, n: &Node, around: Spread, in_blend: bool, solids: &mut Solids) -> bool {
         // An instance in a live object places no images.
         let around = if vectorcraft_doc::live::is_live(n) { Spread::MANY } else { around.in_group(n) };
-        drawn_members(n).any(|c| {
-            if reshapes(c) || becomes_paths(doc, c, around) || reshapes_shown(c) {
+        let in_blend = shows_hidden_members(n, in_blend);
+        drawn_members(n, in_blend).any(|c| {
+            if reshapes(c) || becomes_paths(doc, c, around) || reshapes_shown(c, in_blend) {
                 return true;
             }
             if !solids.rendered && crate::exports_three_d(c) {
                 solids.rendered = crate::rendered::makes_image(doc, c);
                 solids.shaded |= !solids.rendered;
             }
-            holds_reshaped(doc, c, around, solids)
+            holds_reshaped(doc, c, around, in_blend, solids)
         })
     }
     let moves_reshaped = || {
@@ -865,7 +879,7 @@ pub fn adjusts_evaluated_art(doc: Option<&Document>, n: &Node) -> bool {
         matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. })
             && crate::has_geometry(&n.appearance.effects)
             && !(crate::marks::has_carried_crop_marks(n) && crate::bake::may_keep_moved_type(n))
-            && (holds_reshaped(doc, n, Spread::ONE, &mut solids) || (solids.shaded && !solids.rendered))
+            && (holds_reshaped(doc, n, Spread::ONE, in_blend, &mut solids) || (solids.shaded && !solids.rendered))
     };
     if !has_adjustment(n) || crate::addons::halftone::has_halftone(n) {
         return false;
@@ -879,27 +893,29 @@ pub fn adjusts_evaluated_art(doc: Option<&Document>, n: &Node) -> bool {
 /// Does group or layer `n` move symbol instances whose Transform effects place their Rasterize images
 /// ([`crate::member_images::may_place_own_images`])? The canvas keeps those instances and recolors what
 /// they draw, so when the color adjustments of `n` recolor its evaluated art
-/// ([`adjusts_evaluated_art`]), the art to recolor is that of [`crate::drawn_container`].
-pub(crate) fn moves_placed_instances(doc: Option<&Document>, n: &Node) -> bool {
+/// ([`adjusts_evaluated_art`]), the art to recolor is that of [`crate::drawn_container`]. `in_blend` is as
+/// for [`adjusts_evaluated_art_in`].
+pub(crate) fn moves_placed_instances(doc: Option<&Document>, n: &Node, in_blend: bool) -> bool {
     /// Does `n`, with the places `around` that the objects around it give it, hold such an instance outside
     /// live objects?
-    fn holds_placed(doc: Option<&Document>, n: &Node, around: Spread) -> bool {
+    fn holds_placed(doc: Option<&Document>, n: &Node, around: Spread, in_blend: bool) -> bool {
         if vectorcraft_doc::live::is_live(n) {
             return false;
         }
         let around = around.in_group(n);
         let placed = |c: &Node| matches!(c.kind, NodeKind::SymbolInstance { .. }) && crate::member_images::may_place_own_images(doc, c, around);
-        drawn_members(n).any(|c| placed(c) || holds_placed(doc, c, around))
+        let in_blend = shows_hidden_members(n, in_blend);
+        drawn_members(n, in_blend).any(|c| placed(c) || holds_placed(doc, c, around, in_blend))
     }
-    !crate::has_pathfinder(n) && !crate::group::reaches_instances(&n.appearance.effects) && holds_placed(doc, n, Spread::ONE)
+    !crate::has_pathfinder(n) && !crate::group::reaches_instances(&n.appearance.effects) && holds_placed(doc, n, Spread::ONE, in_blend)
 }
 
 /// The art that the effects of group or layer `n` make of it ([`crate::evaluate_container`]), for
-/// [`adjust_evaluated_art`] when [`adjusts_evaluated_art`] is true. A symbol instance whose Transform
-/// effects place its Rasterize image then stays an instance in the art, as on the canvas
-/// ([`crate::drawn_container`]), and takes the color adjustments with the rest of the art.
-pub fn evaluate_to_adjust(doc: Option<&Document>, n: &Node) -> Option<Node> {
-    let placing = moves_placed_instances(doc, n) && adjusts_evaluated_art(doc, n);
+/// [`adjust_evaluated_art`] when [`adjusts_evaluated_art_in`] is true with the same `in_blend`. A symbol
+/// instance whose Transform effects place its Rasterize image then stays an instance in the art, as on the
+/// canvas ([`crate::drawn_container`]), and takes the color adjustments with the rest of the art.
+pub fn evaluate_to_adjust(doc: Option<&Document>, n: &Node, in_blend: bool) -> Option<Node> {
+    let placing = moves_placed_instances(doc, n, in_blend) && adjusts_evaluated_art_in(doc, n, in_blend);
     if placing { crate::drawn_container(doc, n) } else { crate::evaluate_container(doc, n) }
 }
 

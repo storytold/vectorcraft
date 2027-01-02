@@ -4,6 +4,8 @@ use serde_json::{Value, json};
 use vectorcraft_color::{BlendMode, Color, Paint};
 use vectorcraft_doc::{CharStyle, Effect, NodeId, SliceKind, SliceOptions, TextObject};
 
+use crate::adjust::adjusts_evaluated_art;
+
 /// Type tests need glyph outlines, which only the optional craft-fonts build input provides.
 fn skip_without_craft_fonts() -> bool {
     let skip = vectorcraft_text::CRAFT_FONTS.is_empty();
@@ -409,7 +411,7 @@ fn a_placed_image_of_an_instance_takes_the_adjustment_beside_a_reshaped_one() {
 /// makes a Rendered image, and when a 3D effect shades a member and no member makes a Rendered image. An
 /// instance that stays one, as it does when its Transform effect places at most 64 Rasterize images of it or
 /// when the boundary of a Repeater only moves its copies, does not count, and neither does a live object
-/// without instances or a hidden member.
+/// without instances or a hidden member, unless the steps of a blend can show that member.
 #[test]
 fn a_moving_groups_adjustment_waits_for_the_instances_that_become_paths() {
     let mark = instance(52, "Mark", craft_geom::Affine::IDENTITY);
@@ -434,6 +436,10 @@ fn a_moving_groups_adjustment_waits_for_the_instances_that_become_paths() {
         Node::new(NodeId(51), kind)
     };
     let blend = |n: Node| Node::new(NodeId(51), NodeKind::Blend { children: vec![Arc::new(n)], spec: Default::default() });
+    let steps = |n: Node| {
+        let children = vec![Arc::new(n), Arc::new(blue_square(57, 10.0))];
+        Node::new(NodeId(58), NodeKind::Blend { children, spec: Default::default() })
+    };
     let repeater = |n: Node, (id, params): &(&str, serde_json::Value)| distorted_repeater_of(60, n, 100.0, fx(id, params.clone()));
     let beside_shaded = |n: Node| {
         let shaded = with_effects(blue_square(54, 100.0), std::slice::from_ref(&extrude));
@@ -453,6 +459,8 @@ fn a_moving_groups_adjustment_waits_for_the_instances_that_become_paths() {
         let members = vec![Arc::new(blue_square(53, 10.0)), Arc::new(hidden(n))];
         with_effects(Node::group(NodeId(56), members), std::slice::from_ref(&extrude))
     };
+    let holding_hidden = |n: Node| Node::group(NodeId(59), vec![Arc::new(blue_square(53, 10.0)), Arc::new(hidden(n))]);
+    let reshaped = with_effects(mark.clone(), std::slice::from_ref(&offset));
     let cases = [
         ("a plain instance", mark.clone(), false),
         ("a Repeater of an instance with a reshaping boundary", repeater(mark.clone(), &offset), true),
@@ -494,6 +502,17 @@ fn a_moving_groups_adjustment_waits_for_the_instances_that_become_paths() {
         ("an envelope of a placed document", warped(file), true),
         ("an envelope of an instance", warped(mark.clone()), true),
         ("an envelope of a path", warped(blue_square(53, 10.0)), false),
+        ("a group with a hidden reshaped instance", holding_hidden(reshaped.clone()), false),
+        ("a blend with a hidden reshaped instance in a key", steps(holding_hidden(reshaped.clone())), true),
+        (
+            "a blend with a hidden reshaped instance in a group in a key",
+            steps(Node::group(NodeId(56), vec![Arc::new(holding_hidden(reshaped.clone()))])),
+            true,
+        ),
+        ("a blend of one key with a hidden reshaped instance", blend(holding_hidden(reshaped.clone())), false),
+        ("a blend with a hidden instance in an envelope that is a key", steps(warped(holding_hidden(mark.clone()))), false),
+        ("a reshaped blend with a hidden instance in a key", with_effects(steps(holding_hidden(mark.clone())), std::slice::from_ref(&offset)), true),
+        ("a blend with a solid of a hidden instance in a key", steps(beside_rendered(solid_beside_hidden(mark.clone()))), true),
         ("a blend of an instance", blend(mark.clone()), false),
         ("a reshaped blend of an instance", with_effects(blend(mark), std::slice::from_ref(&offset)), true),
         ("a reshaped blend of a path", with_effects(blend(blue_square(53, 10.0)), &[offset]), false),
@@ -502,6 +521,13 @@ fn a_moving_groups_adjustment_waits_for_the_instances_that_become_paths() {
     for (what, member, art) in cases {
         let group = with_effects(Node::group(NodeId(50), vec![Arc::new(member)]), &effects);
         assert_eq!(adjusts_evaluated_art(None, &group), art, "{what}");
+    }
+    // The group is itself a key of a blend, or a hidden member of it stays hidden.
+    for in_blend in [true, false] {
+        let group = with_effects(holding_hidden(reshaped.clone()), &effects);
+        assert_eq!(adjusts_evaluated_art_in(None, &group, in_blend), in_blend, "a hidden reshaped instance, in a blend: {in_blend}");
+        let group = with_effects(holding_hidden(image.clone()), &effects);
+        assert_eq!(moves_placed_instances(None, &group, in_blend), in_blend, "a hidden image of an instance, in a blend: {in_blend}");
     }
 }
 
@@ -903,7 +929,7 @@ fn copies_out_of_reach_do_not_count_as_images_of_an_instance() {
     d.symbols.push(vectorcraft_doc::Symbol { name: "Mark".into(), art: Arc::new(blue_square(60, 10.0)), dynamic: false });
     let answers = [&growing, &moving].map(|n| [Some(&d), None].map(|d| adjusts_evaluated_art(d, n)));
     assert_eq!(answers, [[false, true], [true, true]]);
-    assert!(crate::adjust::moves_placed_instances(Some(&d), &growing));
+    assert!(crate::adjust::moves_placed_instances(Some(&d), &growing, false));
     let drawn = crate::drawn_container(Some(&d), &growing).unwrap();
     assert!(matches!(drawn.children().unwrap()[0].kind, NodeKind::SymbolInstance { .. }), "the canvas keeps the instance");
 }
