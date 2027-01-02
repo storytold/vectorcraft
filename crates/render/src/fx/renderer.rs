@@ -2734,7 +2734,7 @@ impl Renderer {
             let fine = (!pixels && self.shows_thin(f)).then(|| crate::thin::smooth_clip(f.view, g, Outline::Fill(rule))).flatten();
             let smooth = fine.is_some();
             let (clip, clip_rule) = match fine {
-                Some(fine) => (Cow::Owned(fine), rule),
+                Some(fine) => (fine, rule),
                 None => self.widened(f.view, f, Cow::Borrowed(g), Outline::Fill(rule)),
             };
             ctx.set_fill_rule(fill_rule(clip_rule));

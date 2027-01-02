@@ -102,12 +102,12 @@ impl Renderer {
         let view = *ctx.transform();
         let smooth = match (self.shows_thin(f), thin_line) {
             (false, _) => None,
-            (true, true) => Some(crate::thin::finely(view, path)),
+            (true, true) => Some(crate::thin::finely(view, Cow::Borrowed(path))),
             (true, false) => crate::thin::smooth_clip(view, path, outline),
         };
         ctx.set_fill_rule(fill_rule(outline.rule()));
         self.count_painted(ctx, view, path, made);
-        crate::thin::with_smooth_edges(ctx, smooth.is_some(), |ctx| ctx.push_clip_layer(smooth.as_ref().unwrap_or(path)));
+        crate::thin::with_smooth_edges(ctx, smooth.is_some(), |ctx| ctx.push_clip_layer(smooth.as_deref().unwrap_or(path)));
     }
 
     /// The least width that frame `f` draws stroke `st` with under the transform `xf`. In a supersampled
@@ -525,7 +525,7 @@ impl Renderer {
             ctx.set_paint(peniko::Color::BLACK);
             if self.thin_side(f, xf, st, width) {
                 // Hard edges would leave all or nothing of a side in a pixel.
-                let fine = crate::thin::finely(*ctx.transform(), &self.banded(bp));
+                let fine = crate::thin::finely(*ctx.transform(), self.banded(bp));
                 ctx.set_fill_rule(fill_rule(rule));
                 crate::thin::with_smooth_edges(ctx, true, |ctx| self.fill_counted(ctx, &fine, made));
             } else {

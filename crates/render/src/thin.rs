@@ -45,8 +45,23 @@ const UNSEEN: f64 = 1.0 / 64.0;
 /// How far a flattened curve can be from the curve, in pixels.
 const TOLERANCE: f64 = 0.02;
 
-/// How far the lines that a shape with smooth edges is drawn with can be from its curves, in pixels.
+/// How far the lines that a shape with smooth edges is drawn with can be from its curves, in pixels, however
+/// small the shape is.
 const FINE: f64 = 0.005;
+
+/// How far the drawing library's own lines can be from a curve, in pixels.
+const COARSE: f64 = 0.25;
+
+/// How far the lines of a shape can be from its curves, as a part of its area for each pixel of its edges.
+/// Lines on the inner side of every curve leave out less than this part of the area.
+const LOSS: f64 = 0.04;
+
+/// The most lines that the curves of a path are made into with one tolerance for each shape. In a path that
+/// needs more, and more than [`CURVE_LINES`] for each curve, no curve gets more than those.
+const MAX_LINES: usize = 1 << 16;
+
+/// The lines that a curve gets in a path of very many. A quarter of a round dot needs no more at any size.
+const CURVE_LINES: u32 = 8;
 
 /// The most subpaths of a path whose holes are looked for. In a path with more of them that run both
 /// ways, those that run against the largest one stay as they are.
@@ -107,7 +122,7 @@ pub(crate) enum Outline {
 /// are, and the thinner ones, which smooth edges show.
 struct Parts<'p> {
     hard: Option<(Cow<'p, BezPath>, FillRule)>,
-    smooth: Option<(BezPath, FillRule)>,
+    smooth: Option<(Cow<'p, BezPath>, FillRule)>,
 }
 
 /// Which shapes of a path are thinner than a pixel.
@@ -116,6 +131,8 @@ enum Split {
     None,
     /// All of them, or some of a path that is not taken apart.
     All,
+    /// Some that are left where the subpaths overlap, in a path that is not taken apart.
+    Overlaps,
     /// The path in pixels without its thin shapes, and those alone, both filled with the nonzero rule.
     Some(BezPath, BezPath),
 }
@@ -123,19 +140,34 @@ enum Split {
 /// The parts of `path`, drawn under the transform `view`.
 fn parts(view: Affine, path: Cow<'_, BezPath>, outline: Outline) -> Parts<'_> {
     let rule = outline.rule();
-    match split(&(view * &*path), outline) {
-        Split::None => return Parts { hard: Some((path, rule)), smooth: None },
-        Split::Some(hard, smooth) => {
-            let back = view.inverse();
-            let (hard, smooth) = (back * hard, back * smooth);
-            if hard.is_finite() && smooth.is_finite() {
-                let smooth = finely(view, &smooth);
-                return Parts { hard: Some((Cow::Owned(hard), FillRule::NonZero)), smooth: Some((smooth, FillRule::NonZero)) };
+    let fine = {
+        let pixels = view * &*path;
+        let shapes = Shapes::new(&pixels, outline);
+        match shapes.split() {
+            Split::None => return Parts { hard: Some((path, rule)), smooth: None },
+            Split::Some(hard, smooth) => {
+                let back = view.inverse();
+                let fine = Shapes::new(&smooth, Outline::Fill(FillRule::NonZero)).finely();
+                let (hard, smooth) = (back * hard, back * fine.unwrap_or(smooth));
+                if hard.is_finite() && smooth.is_finite() {
+                    let owned = |path| Some((Cow::Owned(path), FillRule::NonZero));
+                    return Parts { hard: owned(hard), smooth: owned(smooth) };
+                }
+                shapes.finely()
             }
+            Split::All => shapes.finely(),
+            Split::Overlaps => in_lines(&pixels, &[]),
         }
-        Split::All => {}
+    };
+    Parts { hard: None, smooth: Some((placed(view, fine, path), rule)) }
+}
+
+/// `fine`, in the pixels of `view`, in the space of `path`, or `path` when there is none.
+fn placed<'p>(view: Affine, fine: Option<BezPath>, path: Cow<'p, BezPath>) -> Cow<'p, BezPath> {
+    match fine.map(|fine| view.inverse() * fine) {
+        Some(fine) if fine.is_finite() => Cow::Owned(fine),
+        _ => path,
     }
-    Parts { hard: None, smooth: Some((finely(view, &path), rule)) }
 }
 
 /// Fill `path` in the space that `ctx` draws in, with its paint: `draw` fills a path with the rule that is
@@ -175,62 +207,167 @@ pub(crate) fn with_smooth_edges(ctx: &mut RenderContext, smooth: bool, draw: imp
 
 /// `path` to clip to with smooth edges, filled by the rule it has: when it has a shape thinner than a pixel
 /// under the transform `view`.
-pub(crate) fn smooth_clip(view: Affine, path: &BezPath, outline: Outline) -> Option<BezPath> {
-    has_smooth_shapes(view, path, outline).then(|| finely(view, path))
+pub(crate) fn smooth_clip<'p>(view: Affine, path: &'p BezPath, outline: Outline) -> Option<Cow<'p, BezPath>> {
+    let pixels = view * path;
+    let shapes = Shapes::new(&pixels, outline);
+    let fine = match shapes.split() {
+        Split::None => return None,
+        Split::All => shapes.finely(),
+        Split::Overlaps | Split::Some(..) => in_lines(&pixels, &[]),
+    };
+    Some(placed(view, fine, Cow::Borrowed(path)))
 }
 
 /// Check whether the path has any shapes drawn with smooth edges under the transform `view`.
 pub(crate) fn has_smooth_shapes(view: Affine, path: &BezPath, outline: Outline) -> bool {
-    split(&(view * path), outline) != Split::None
+    Shapes::new(&(view * path), outline).split() != Split::None
 }
 
-/// `path` with its curves as lines that follow them closely in the pixels of `view`. Curves are otherwise
-/// drawn as lines up to a quarter of a pixel from them, which leaves out much of a small dot.
-pub(crate) fn finely(view: Affine, path: &BezPath) -> BezPath {
+/// `path` with its curves as lines within [`FINE`] of them in the pixels of `view`, to cut a line that is
+/// thin itself along its edge. Curves are otherwise drawn as lines up to [`COARSE`] from them.
+pub(crate) fn finely(view: Affine, path: Cow<'_, BezPath>) -> Cow<'_, BezPath> {
+    let fine = in_lines(&(view * &*path), &[]);
+    placed(view, fine, path)
+}
+
+/// The point that each element of `path` starts at.
+fn starts(path: &BezPath) -> impl Iterator<Item = Point> {
+    path.elements().iter().scan((Point::ZERO, Point::ZERO), |(start, at), el| {
+        let from = *at;
+        if let PathEl::MoveTo(p) = *el {
+            *start = p;
+        }
+        *at = el.end_point().unwrap_or(*start);
+        Some(from)
+    })
+}
+
+/// How far the line between the ends of `el`, which starts at `from`, can be from it, zero for a line. Divided
+/// into `n` parts of the same length in its parameter, a curve is within `1 / (n * n)` of this from their lines.
+fn bend(from: Point, el: PathEl) -> f64 {
+    let turn = |a: Point, b: Point, c: Point| ((a - b) + (c - b)).hypot();
+    match el {
+        PathEl::QuadTo(a, p) => turn(from, a, p) / 4.0,
+        PathEl::CurveTo(a, b, p) => 0.75 * turn(from, a, b).max(turn(a, b, p)),
+        _ => 0.0,
+    }
+}
+
+/// `path`, in pixels, with its curves as lines. `tolerances` has how far those of each element can be from
+/// it, and [`FINE`] applies to elements without one. A curve that can be [`COARSE`] away stays a curve, which
+/// the drawing library makes into its own lines. `None` when all curves stay. Past [`MAX_LINES`], curves that
+/// need more than [`CURVE_LINES`] get fewer.
+fn in_lines(path: &BezPath, tolerances: &[f64]) -> Option<BezPath> {
+    let edges = || {
+        let tolerances = tolerances.iter().copied().chain(std::iter::repeat(FINE));
+        path.elements().iter().zip(starts(path)).zip(tolerances).map(|((el, from), tolerance)| (*el, from, bend(from, *el), tolerance))
+    };
+    let (mut curves, mut lines) = (0_usize, 0.0_f64);
+    for (_, _, bend, tolerance) in edges().filter(|(_, _, bend, _)| *bend > 0.0) {
+        curves += 1;
+        lines += (bend / tolerance).sqrt().ceil();
+    }
+    let many = lines > curves.saturating_mul(CURVE_LINES as usize).max(MAX_LINES) as f64;
     let mut fine = BezPath::new();
-    craft_geom::flatten((view * path).iter(), FINE, |el| fine.push(el));
-    let fine = view.inverse() * fine;
-    if fine.is_finite() { fine } else { path.clone() }
-}
-
-/// `path`, in pixels, taken apart into its thin and its other shapes.
-fn split(path: &BezPath, outline: Outline) -> Split {
-    let rings = rings(path);
-    let shapes = shapes(path, &rings, outline);
-    let thin = |path: &BezPath, rings: &[Ring], shape: &[usize], outline| flat_thin(path, rings, shape, outline).is_some();
-    let count = shapes.iter().filter(|shape| thin(path, &rings, shape, outline)).count();
-    let rule = match outline {
-        Outline::Stroke { .. } => return if count > 0 { Split::All } else { Split::None },
-        Outline::Fill(rule) => rule,
-    };
-    if count > 0 && count == shapes.len() {
-        return Split::All;
-    }
-    if !may_have_thin(path, &rings, &shapes, rule) {
-        return Split::None;
-    }
-    let Some(clean) = cleaned(path, &rings, rule) else {
-        return if count > 0 { Split::All } else { Split::None };
-    };
-    let rings = self::rings(&clean);
-    let outline = Outline::Fill(FillRule::NonZero);
-    let shapes = self::shapes(&clean, &rings, outline);
-    let thin: Vec<bool> = shapes.iter().map(|shape| thin(&clean, &rings, shape, outline)).collect();
-    if !thin.contains(&true) {
-        return Split::None;
-    }
-    // Rings of no shape are holes whose shape was not looked for.
-    if !thin.contains(&false) || shapes.iter().map(Vec::len).sum::<usize>() < rings.len() {
-        return Split::All;
-    }
-    let (mut hard, mut smooth) = (BezPath::new(), BezPath::new());
-    for (shape, thin) in shapes.iter().zip(thin) {
-        let part = if thin { &mut smooth } else { &mut hard };
-        for &i in shape {
-            part.extend(clean.elements()[rings[i].elements.clone()].iter().copied());
+    let mut divided = false;
+    for (el, from, bend, tolerance) in edges() {
+        let tolerance = if many { tolerance.max(bend / f64::from(CURVE_LINES * CURVE_LINES)) } else { tolerance };
+        if bend > 0.0 && tolerance < COARSE {
+            divided = true;
+            craft_geom::flatten([PathEl::MoveTo(from), el], tolerance, |line| {
+                if matches!(line, PathEl::LineTo(_)) {
+                    fine.push(line);
+                }
+            });
+        } else {
+            fine.push(el);
         }
     }
-    Split::Some(hard, smooth)
+    divided.then_some(fine)
+}
+
+/// A path in pixels with its subpaths and the shapes that they outline.
+struct Shapes<'p> {
+    path: &'p BezPath,
+    outline: Outline,
+    rings: Vec<Ring>,
+    shapes: Vec<Vec<usize>>,
+}
+
+impl<'p> Shapes<'p> {
+    fn new(path: &'p BezPath, outline: Outline) -> Self {
+        let rings = rings(path);
+        let shapes = shapes(path, &rings, outline);
+        Self { path, outline, rings, shapes }
+    }
+
+    /// Whether each of the shapes is thin.
+    fn thin(&self) -> impl Iterator<Item = bool> {
+        self.shapes.iter().map(|shape| flat_thin(self.path, &self.rings, shape, self.outline).is_some())
+    }
+
+    /// The path taken apart into its thin and its other shapes.
+    fn split(&self) -> Split {
+        let count = self.thin().filter(|thin| *thin).count();
+        let rule = match self.outline {
+            Outline::Stroke { .. } => return if count > 0 { Split::All } else { Split::None },
+            Outline::Fill(rule) => rule,
+        };
+        if count > 0 && count == self.shapes.len() {
+            return Split::All;
+        }
+        if !may_have_thin(self.path, &self.rings, &self.shapes, rule) {
+            return Split::None;
+        }
+        let Some(clean) = cleaned(self.path, &self.rings, rule) else {
+            return if count > 0 { Split::All } else { Split::None };
+        };
+        let clean = Shapes::new(&clean, Outline::Fill(FillRule::NonZero));
+        let thin: Vec<bool> = clean.thin().collect();
+        if !thin.contains(&true) {
+            return Split::None;
+        }
+        // Rings of no shape are holes whose shape was not looked for.
+        if !thin.contains(&false) || clean.shapes.iter().map(Vec::len).sum::<usize>() < clean.rings.len() {
+            return Split::Overlaps;
+        }
+        let (mut hard, mut smooth) = (BezPath::new(), BezPath::new());
+        for (shape, thin) in clean.shapes.iter().zip(thin) {
+            let part = if thin { &mut smooth } else { &mut hard };
+            for &i in shape {
+                part.extend(clean.path.elements()[clean.rings[i].elements.clone()].iter().copied());
+            }
+        }
+        Split::Some(hard, smooth)
+    }
+
+    /// The path with its curves as lines ([`in_lines`]) that are close to them for how much area each shape has
+    /// inside its edges: a line half a pixel from the edge of a dot leaves out most of it, and little of a
+    /// wide band.
+    fn finely(&self) -> Option<BezPath> {
+        in_lines(self.path, &self.tolerances())
+    }
+
+    /// How far the lines that each element of the path is drawn with can be from it, in pixels.
+    fn tolerances(&self) -> Vec<f64> {
+        let times = if matches!(self.outline, Outline::Stroke { half: true }) { 2.0 } else { 1.0 };
+        let within = |(area, length): (f64, f64)| {
+            let wide = area / length;
+            if wide > 0.0 { (LOSS * wide / times).clamp(FINE, COARSE) } else { FINE }
+        };
+        let mut out = vec![FINE; self.path.elements().len()];
+        // A ring of no shape is measured alone.
+        for ring in &self.rings {
+            out[ring.elements.clone()].fill(within((ring.area.abs(), ring.length)));
+        }
+        for shape in &self.shapes {
+            let tolerance = within(whole(shape.iter().map(|&i| (self.rings[i].area, self.rings[i].length)), self.outline));
+            for &i in shape {
+                out[self.rings[i].elements.clone()].fill(tolerance);
+            }
+        }
+        out
+    }
 }
 
 /// A thin straight strip, in pixels.
@@ -943,6 +1080,11 @@ mod tests {
 
     fn filled(path: &BezPath, x: f64, y: f64) -> bool {
         path.winding(Point::new(x, y)) != 0
+    }
+
+    /// `path`, in pixels, taken apart into its thin and its other shapes.
+    fn split(path: &BezPath, outline: Outline) -> Split {
+        Shapes::new(path, outline).split()
     }
 
     /// The rectangle, its corners in the opposite order when `reversed`.
@@ -1673,10 +1815,128 @@ mod tests {
         }
     }
 
+    fn dot(diameter: f64) -> BezPath {
+        craft_geom::kurbo::Circle::new((5.0, 5.0), diameter / 2.0).to_path(1e-3)
+    }
+
+    /// What `path` is filled with, all of it with smooth edges.
+    fn smooth(path: &BezPath, outline: Outline) -> BezPath {
+        let Parts { hard: None, smooth: Some((lines, _)) } = parts(Affine::IDENTITY, Cow::Borrowed(path), outline) else {
+            panic!("all of the path has smooth edges")
+        };
+        lines.into_owned()
+    }
+
+    fn curves(path: &BezPath) -> usize {
+        path.elements().iter().filter(|el| matches!(el, PathEl::QuadTo(..) | PathEl::CurveTo(..))).count()
+    }
+
+    /// A band `width` tall along `n` bows, whose two sides have a curve for each bow.
+    fn bows(n: u32, width: f64) -> BezPath {
+        let mut band = BezPath::new();
+        band.move_to((0.0, 0.0));
+        for x in (0..n).map(|i| f64::from(i) * 40.0) {
+            band.curve_to((x + 10.0, 8.0), (x + 30.0, 8.0), (x + 40.0, 0.0));
+        }
+        band.line_to((f64::from(n) * 40.0, width));
+        for x in (0..n).rev().map(|i| f64::from(i) * 40.0) {
+            band.curve_to((x + 30.0, 8.0 + width), (x + 10.0, 8.0 + width), (x, width));
+        }
+        band.close_path();
+        band
+    }
+
+    /// The lines that dots, a thin ring and a hairline are drawn with leave out less than 1/25 of them.
+    #[test]
+    fn small_shapes_keep_their_area_in_lines() {
+        let stroke = |path: BezPath, width| {
+            let style = craft_geom::kurbo::Stroke::new(width);
+            craft_geom::kurbo::stroke(path, &style, &Default::default(), 1e-3)
+        };
+        let ring = stroke(craft_geom::kurbo::Circle::new((30.0, 30.0), 20.0).to_path(1e-3), 0.5);
+        let mut bow = BezPath::new();
+        bow.move_to((0.0, 0.0));
+        bow.curve_to((0.0, 40.0), (40.0, 60.0), (80.0, 60.0));
+        let line = Outline::Stroke { half: false };
+        for (what, path, outline) in [
+            ("half a pixel wide", dot(0.5), FILL),
+            ("a pixel and a half wide", dot(1.5), FILL),
+            ("a ring", ring, line),
+            ("a hairline", stroke(bow, 0.8), line),
+        ] {
+            let lines = smooth(&path, outline);
+            assert!(curves(&path) > 1 && curves(&lines) == 0, "{what}: {} curves", curves(&lines));
+            let (all, left) = (path.area().abs(), lines.area().abs());
+            assert!((left - all).abs() < LOSS * all, "{what}: {left} of {all}");
+        }
+    }
+
+    /// The curves of a wide outline that has smooth edges for a dot in it stay as they are, and those of a
+    /// narrower one get fewer lines than a hairline's.
+    #[test]
+    fn a_wide_shape_beside_a_dot_is_not_drawn_finely() {
+        let line = Outline::Stroke { half: false };
+        let drawn = |width: f64| {
+            let mut path = bows(50, width);
+            path.extend(Affine::translate((0.0, -30.0)) * dot(0.5));
+            let lines = smooth(&path, line);
+            (curves(&lines), lines.elements().len() / curves(&path))
+        };
+        assert_eq!(drawn(40.0).0, 100, "the dot alone is made into lines");
+        let ((narrow, few), (hairline, many)) = (drawn(8.0), drawn(0.8));
+        assert_eq!((narrow, hairline), (0, 0));
+        assert!(few > 1 && 2 * few <= many, "{few} lines for each curve of the narrow shape, {many} of the hairline");
+    }
+
+    /// A long hairline gets a bounded number of lines for each curve, and a dot in the same path all of its own.
+    #[test]
+    fn a_path_of_very_many_curves_gets_few_lines_for_each() {
+        let line = Outline::Stroke { half: false };
+        let drawn = |n: u32| {
+            let mut path = bows(n, 0.8);
+            path.extend(Affine::translate((0.0, -30.0)) * dot(0.5));
+            let lines = smooth(&path, line);
+            assert_eq!(curves(&lines), 0, "{n} bows");
+            let last = rings(&lines).pop().expect("the dot");
+            (lines.elements().len() / curves(&path), last.area.abs())
+        };
+        let ((short, whole), (long, kept)) = (drawn(50), drawn(2000));
+        let most = CURVE_LINES as usize + 1;
+        assert!(short > most && long > 1 && long <= most, "{short} lines for each of 100 curves, {long} of 4,000");
+        assert!((whole - dot(0.5).area().abs()).abs() < LOSS * whole && (kept - whole).abs() < 1e-9, "{kept} of {whole}");
+    }
+
+    /// Two discs of which only thin crescents are filled, and a disc that cuts a thin line along its edge, are
+    /// drawn with lines that stay close to their edges, however wide the discs are.
+    #[test]
+    fn edges_that_leave_thin_parts_are_followed_closely() {
+        let disc = |x: f64| craft_geom::kurbo::Circle::new((x, 30.0), 20.0).to_path(1e-3);
+        let mut discs = disc(30.0);
+        discs.extend(disc(30.4));
+        let crescents = Outline::Fill(FillRule::EvenOdd);
+        assert_eq!(split(&discs, crescents), Split::Overlaps);
+        let cut = finely(Affine::IDENTITY, Cow::Owned(disc(30.0))).into_owned();
+        for (path, lines) in [(&discs, smooth(&discs, crescents)), (&disc(30.0), cut)] {
+            assert_eq!(curves(&lines), 0);
+            let off = (path.area() - lines.area()).abs();
+            assert!(off > 0.0 && off < FINE * path.perimeter(1e-3), "{off}");
+        }
+    }
+
+    /// A curve with a control point too far away to measure stays a curve.
+    #[test]
+    fn a_curve_without_a_finite_length_stays() {
+        let mut path = dot(0.5);
+        path.move_to((0.0, 0.0));
+        path.curve_to((f64::MAX, f64::MAX), (-f64::MAX, f64::MAX), (1.0, 0.0));
+        let lines = in_lines(&path, &[]).expect("the dot is made into lines");
+        assert_eq!(curves(&lines), 1);
+        assert_eq!(lines.elements().last(), path.elements().last());
+    }
+
     /// A dot in the corner between four pixels covers half of each.
     #[test]
     fn a_small_dot_covers_the_pixels_round_it() {
-        let dot = |d: f64| craft_geom::kurbo::Circle::new((5.0, 5.0), d / 2.0).to_path(1e-3);
         assert_eq!(widened(&dot(2.5), FILL), None);
         for path in [dot(0.4), rect(Rect::new(4.8, 4.8, 5.2, 5.2), false)] {
             let wide = widened(&path, FILL).expect("a dot under a pixel is widened");
