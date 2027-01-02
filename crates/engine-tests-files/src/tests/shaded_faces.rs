@@ -595,7 +595,8 @@ fn an_export_tells_when_a_group_inside_resource_art_reshapes_faces() {
 /// The art of a scatter, art or pattern brush counts for each file that shows a stroke with the brush, like the art of a
 /// symbol: the brush can be the only thing with a 3D effect, and the art of an art brush can be a group that reshapes the
 /// faces of an object in it. A stroke that is hidden or that uses no brush gives no reason. Neither does a stroke in the
-/// art of a brush, which draws without a brush of its own, nor a start tile, which a closed path does not draw. A hidden
+/// art of a brush, which draws without a brush of its own, nor a start tile, which a closed path does not draw, nor a
+/// scatter brush on a path that is too short for its first copy, unless an effect makes the path longer. A hidden
 /// object counts for a file with an editing copy and for a version 7 `.ai` file, which holds it in a hidden layer. An
 /// object off the artboard counts only for a file with an editing copy, which a PDF with such an object has by default.
 /// The objects in the art of a brush can all have the same id, as they have here.
@@ -621,6 +622,9 @@ fn an_export_tells_of_the_shaded_faces_in_the_art_of_the_brushes_it_draws_with()
         n
     };
     let scatter = |art: Node| BrushKind::Scatter(Scatter { art, ..Default::default() });
+    // The first copy needs a path of 100 pt. The path is 80 pt long, and 160 pt with the offset.
+    let sparse = || BrushKind::Scatter(Scatter { art: square(with_graphic()), spacing: (1000.0, 1000.0), ..Default::default() });
+    let wider = || effects::new_effect("path.offsetPath", &json!({"offset": 10})).unwrap();
     let art_brush = |art: Node| BrushKind::Art(ArtBrush { art, ..Default::default() });
     let pattern = |side: Node, start: Option<Node>| BrushKind::Pattern(PatternBrush { side, start, ..Default::default() });
     let mut wrong = vec![];
@@ -628,6 +632,9 @@ fn an_export_tells_of_the_shaded_faces_in_the_art_of_the_brushes_it_draws_with()
         ("a scatter brush that images show", scatter(square(image())), "over", [[0, 0], [0, 0]]),
         ("a scatter brush", scatter(square(with_graphic())), "over", [[1, 0], [1, 0]]),
         ("a scatter brush with an offset", scatter(square(reshaped())), "over", [[0, 1], [0, 1]]),
+        ("a scatter brush on a path too short for a copy", sparse(), "over", [[0, 0], [0, 0]]),
+        ("a scatter brush on a path that its object makes longer", sparse(), "wider", [[1, 0], [1, 0]]),
+        ("a scatter brush on a path that its group makes longer", sparse(), "in a wider group", [[1, 0], [1, 0]]),
         ("an art brush", art_brush(square(with_graphic())), "over", [[1, 0], [1, 0]]),
         ("an art brush with a group that reshapes", art_brush(group_around(image())), "over", [[0, 1], [0, 1]]),
         ("an art brush that holds a stroke with another brush", art_brush(brushed("Inner")), "over", [[0, 0], [0, 0]]),
@@ -652,6 +659,15 @@ fn an_export_tells_of_the_shaded_faces_in_the_art_of_the_brushes_it_draws_with()
             n.visible = place != "hidden";
             if place == "off" {
                 n.transform(Affine::translate((400.0, 0.0)), false);
+            }
+            if place == "wider" {
+                n.appearance.effects = vec![wider()];
+            }
+            if place == "in a wider group" {
+                let n = d.remove(first).unwrap();
+                let mut group = Node::group(d.alloc_id(), vec![n]);
+                group.appearance.effects = vec![wider()];
+                d.insert(d.default_layer(), 0, group).unwrap();
             }
             Ok(())
         })
