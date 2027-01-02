@@ -13893,8 +13893,8 @@ paths made into guides stay.
 Without `ids`, a selected member of a compound shape stands for the compound shape when a visible 3D effect is on the
 shape itself, unless the member is targeted by its circle in the Layers panel. An effect on a fill or stroke of the shape
 does not count. Paths of a compound path stand for the compound path, which can stand for a compound shape around it in
-the same way. With `ids`, a path of a compound path stands for the compound path, and every other id is taken as given.
-Objects without a visible 3D effect do not change.
+the same way. With `ids`, an object inside another one of the list is left out first, also when the outer one has no 3D
+effect. A path of a compound path then stands for the compound path, and every other id is taken as given. Objects without a visible 3D effect do not change.
 It is one undo step and returns `{ids}`, the groups. It is an error, and nothing changes, when nothing is selected or given, when no object
 has a visible 3D effect, when an object's solid can't be built or the canvas draws its source art in its place, or when one object's wireframe has more than
 1,000,000 edges.
@@ -16509,14 +16509,15 @@ blend mode or that a raster effect changes, but the command looks only at the se
 taken into account: an object that overprints in a group with it counts as showing the art below that group, so a trap on it can be left out. The live effect doesn't tell apart what a group with opacity or a blend mode
 holds: an object in it counts as see-through to the others in it as well, so a trap on it can be left out where the object hides more of that ink. In PDF/A-2
 files, which are written without overprint mode 1, a trap still replaces the process inks it doesn't have.
-A trap of or into a gradient is made only when it adds an ink at one of the points compared, which are spread around the
-trap and at its corners. It then follows the whole edge, also where it adds nothing. An ink that one stop of an overprinting gradient has
+A trap of or into a gradient whose inks are compared is made only when it adds an ink at one of the points compared, which
+are spread around the trap and at its corners. It then follows the whole edge, also where it adds nothing. An ink that one stop of an overprinting gradient has
 replaces the same ink below all along the gradient. Between a gradient and a solid color, a trap that has less of an ink than the color
 or a stop of the gradient that it lies on is therefore a gradient too, also when a solid color spreads: its stops have the most of
 each ink that either has. Between two gradients, and where the ink amounts below are not known or the art below shows through, the trap
 leaves out an ink that it would lower at one of these points, and it always leaves out such a spot ink. In a narrow strip
 between two of the points, such a trap can still lower an ink below it. A gradient that has RGB or
-Lab stops without a spot swatch, or that is Perceptual or mixed around the hue wheel, spreads with its own colors. These traps do not keep clear of
+Lab stops without a spot swatch, or that is Perceptual or mixed around the hue wheel, spreads with its own colors and
+without this comparison, and so does a trap between a gradient and a pattern. These traps do not keep clear of
 objects below the one they lie on. When the command finds no
 other edge, it fails with "no edges of different colours meet".
 
@@ -17362,8 +17363,9 @@ its swatch is no longer a spot color, the stop loses its process plates and show
 A spot stop separates on its plate. A linear or radial gradient whose stops are all tints of one spot ink (or
 paper white, 0 %) exports to PDF as a Separation shading, and one that mixes spot inks with each other or with other
 colors exports as a DeviceN shading of the spot and process inks. In the art of an overprinting brush stroke or in
-overprinting pattern tiles, a gradient of one spot ink that covers other art is a DeviceN shading too, and a PDF/A export
-writes it in process colors, with a warning. A spot swatch named exactly `Cyan`, `Magenta`,
+overprinting pattern tiles, a gradient of one spot ink that knocks out other art of the same stroke or tiles is a DeviceN
+shading too, and a PDF/A export writes it in process colors, with a warning. One that blends with that art stays a
+Separation shading. A spot swatch named exactly `Cyan`, `Magenta`,
 `Yellow` or `Black` (the case counts) prints in its gradients on the process plate of that name: its tint is layered
 over the amount a stop has there already, and a gradient of that swatch alone is a DeviceN shading of the process ink,
 so it shows in the plate's color. Other spot inks beside it keep their plates. When that swatch has no solid color, it is
