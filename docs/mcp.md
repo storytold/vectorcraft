@@ -17790,7 +17790,8 @@ half of that box are enough. Any other link, such as one on a part of a line of 
 object it covers, becomes a rectangle without a fill or stroke that has the address as its URL and the name
 `<Hyperlink>`. The rectangle is on top of the page's layer, or on a top layer named Hyperlinks in a file with layers, and
 it does not move with the object below it. Where two links with different addresses overlap, the upper one becomes a
-rectangle too when its object lies below the lower link. Where two such links do not overlap, the box of one's object
+rectangle too when its object lies below the lower link, or when the box of its object is smaller than its area and
+would leave a part of that area to the lower link. Where two such links do not overlap, the box of one's object
 can still reach into the area of the other link. Whether they overlap or not, the upper link becomes a rectangle when
 the object in front would cover more than a quarter of the other link's area in addition to what its own link covers of
 that area. A link inside a lower link with the same address is left out when that address still opens on at least three
@@ -17801,10 +17802,13 @@ An import compares the areas of links with the boxes of objects and with each ot
 still has to be compared after that becomes such a rectangle, also where it fits an object or repeats another link, so it
 does not move with that object.
 A file that opens from its editing data has only the URLs of that data, also on type and art that it takes from its
-pages. The import leaves out links to pages and files, relative addresses, scripts and the other kinds of annotations.
-It also leaves out, with a warning, an address that is not valid in the encoding that its byte order mark names, and one
+pages. The import leaves out links to pages and files, scripts and the other kinds of annotations.
+A relative address is resolved against the base address in the file's catalog (`/URI /Base`), and the object gets the
+whole address. The import leaves out, with a warning, a relative address in a file without an `http:` or `https:` base
+address, an address that is not valid in the encoding that its byte order mark names, and one
 that takes more than 32,767 bytes after percent encoding. That encoding writes each byte of a space, a control character
 or a character past ASCII as three, so an address that is shorter in the file can be too long.
+An address with a control character in it becomes a URL in percent encoding.
 The same warning covers the links past the first 200,000 annotations, 50,000 link areas or 16 MB of addresses of a
 file, and the rectangles past the number of objects that an import can make. A file that opens from its editing data
 does not give this warning, and neither does a PDF that is placed in that data, as the links of their pages are not
