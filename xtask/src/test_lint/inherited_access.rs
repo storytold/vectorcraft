@@ -200,8 +200,13 @@ impl Code<'_> {
                 return left;
             }
         }
+        self.body_around(at)
+    }
+
+    /// The body of the innermost function or closure that has the code at `at`.
+    fn body_around(&self, at: usize) -> Span {
         let around = self.bodies.iter().copied().filter(|&(from, to)| from <= at && at <= to);
-        around.max_by_key(|&(from, _)| from).unwrap_or((0, m.len()))
+        around.max_by_key(|&(from, _)| from).unwrap_or((0, self.file.m.len()))
     }
 
     /// Each `break`, `continue` and `return` that leaves the loop, the block with a label, the closure or the function
@@ -229,8 +234,8 @@ impl Code<'_> {
     fn returns_open_list(&self, body: Span, protections: &[usize]) -> bool {
         let m = &self.file.m;
         let (reads, known) = (self.marks(body, READS), &self.branches.taken);
-        // The value of a `break` out of a block with a label can be the result too.
-        let blocks = self.blocks.iter().filter(|&&(open, close)| body.0 < open && close < body.1);
+        // The value of a `break` out of a block with a label can be the result too, but not out of one in a closure.
+        let blocks = self.blocks.iter().filter(|&&(open, _)| self.body_around(open) == body);
         let values = blocks.flat_map(|&block| self.exits(block));
         let results: Vec<Span> = self.exits(body).into_iter().chain(values).chain([block_tail(m, body.0, body.1 + 1)]).collect();
         let lists = lists(m, body, &reads, known);
@@ -760,6 +765,7 @@ mod tests {
             // A `break` gives the value of a block with a label.
             (format!("let out = 'shown: {{ if on {{ break 'shown text({read}); }} {protect} text({read}) }}; out"), 1),
             (format!("{protect} let out = 'shown: {{ if on {{ break 'shown text({read}); }} text({read}) }}; out"), 0),
+            (format!("let old = || 'old: {{ if on {{ break 'old text({read}); }} String::new() }}; keep(old()); {protect} text({read})"), 0),
             ("text(Command::new(\"icacls\").arg(file).args([\"/inheritance:r\"]).output().unwrap())".to_owned(), 0),
             ("text(Command::new(\"powershell\").args([\"(Get-Acl .).Sddl\", \"D:P\"]).output().unwrap())".to_owned(), 0),
         ] {
