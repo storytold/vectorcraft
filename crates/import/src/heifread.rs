@@ -8,7 +8,7 @@ pub(super) use decoder::{active_sps, picture_bytes, sps_signal, sps_size};
 #[cfg(feature = "heif")]
 pub(super) use decoder::{decode, quarter_turned, with_exif};
 
-/// The brands heic-rs 0.1.4 reads: HEVC-coded images and image sequences (ISO/IEC 23008-12 annex
+/// The brands heic-rs 0.2.1 reads: HEVC-coded images and image sequences (ISO/IEC 23008-12 annex
 /// B) and the general image and sequence brands.
 const BRANDS: [&[u8; 4]; 7] = [b"heic", b"heix", b"heim", b"heis", b"hevc", b"mif1", b"msf1"];
 
@@ -119,7 +119,12 @@ mod decoder {
             return Err(too_large());
         }
         let max_pixels = max_alloc / 4;
-        let decoded = match tile_nclx(&ctx).or_else(|| stream_nclx(&ctx)) {
+        let primary = ctx.meta.primary;
+        // When neither the grid, its first tile nor that tile's stream describes a color, use the
+        // default color. The profile lookup ([`source_profile`]) ignores later tiles' colors too.
+        let grid_fallback = ctx.props(primary).is_ok_and(|p| p.nclx.is_none()) && ctx.grid(primary).is_ok_and(|g| g.is_some());
+        let chosen = tile_nclx(&ctx).or_else(|| stream_nclx(&ctx)).or_else(|| grid_fallback.then(Nclx::default));
+        let decoded = match chosen {
             Some(nclx) => decode_with_nclx(&ctx, nclx, max_pixels),
             None => heic_rs::decode(bytes, &DecodeOptions::default().with_layout(PixelLayout::Rgba8).with_max_pixels(Some(max_pixels))),
         }
@@ -152,7 +157,7 @@ mod decoder {
 
     /// Whether the primary image or its alpha image is neither an HEVC-coded item (`hvc1`, `hev1`)
     /// nor a grid of them, or is a grid with a tile that carries a crop, rotation or mirror. heic-rs
-    /// 0.1.4 decodes any item with an `hvcC` whatever its type, and composes a grid from its tiles
+    /// 0.2.1 decodes any item with an `hvcC` whatever its type, and composes a grid from its tiles
     /// as coded, without their transforms: an encoder that pads tiles smaller than its coding block
     /// (64 × 64 for x265) and crops them back with `clap` gets the wrong pixels.
     fn unsupported_items(ctx: &Context<'_>) -> Option<bool> {
@@ -205,9 +210,10 @@ mod decoder {
     }
 
     /// The first tile's `nclx` when the primary image is a grid without an `nclx` of its own and
-    /// its tiles carry one. heic-rs 0.1.4 converts a grid's samples to RGB with the grid item's
-    /// `nclx` alone, and with its BT.709 limited-range default when the grid has none
-    /// (tbraun96/heic-rs#6).
+    /// its tiles carry one. heic-rs 0.1.4 converted a grid's samples to RGB with the grid item's
+    /// `nclx` alone (tbraun96/heic-rs#6). Since 0.1.5 heic-rs reads the `nclx` on a grid's tiles
+    /// and, without any `colr`, the stream, so this is kept because it takes the first tile's
+    /// `nclx` and hands it to [`decode_with_nclx`].
     fn tile_nclx(ctx: &Context<'_>) -> Option<Nclx> {
         let primary = ctx.meta.primary;
         if ctx.props(primary).ok()?.nclx.is_some() {
@@ -220,7 +226,9 @@ mod decoder {
     /// The color description in the HEVC stream's video usability information (ITU-T H.265
     /// E.2.1) of the primary image, or of its grid's first tile, when neither carries an `nclx`
     /// (a file whose only color box is an ICC profile, or one without a color box). heic-rs 0.1.4
-    /// reads only the container's `nclx` and otherwise converts with BT.709 limited range.
+    /// read only the container's `nclx` and otherwise converted with BT.709 limited range. Since
+    /// 0.1.5 heic-rs reads the stream too, and since 0.2.1 from the SPS the slice uses, so this is
+    /// kept because it follows that same SPS.
     fn stream_nclx(ctx: &Context<'_>) -> Option<Nclx> {
         let primary = ctx.meta.primary;
         if ctx.props(primary).ok()?.nclx.is_some() {
@@ -264,7 +272,7 @@ mod decoder {
         parameter_sets.iter().copied().find(|nal| sps_ids(nal) == Some(sps_id))
     }
 
-    /// The primary image decoded as heic-rs 0.1.4 decodes it (a grid's tiles one after another),
+    /// The primary image decoded as heic-rs 0.2.1 decodes it (a grid's tiles one after another),
     /// with its samples converted to RGBA with `nclx`, the alpha image applied and the image's
     /// rotation, mirror and crop applied.
     fn decode_with_nclx(ctx: &Context<'_>, nclx: Nclx, max_pixels: u64) -> heic_rs::Result<heic_rs::Image> {
@@ -304,17 +312,17 @@ mod decoder {
         heic_rs::transform::apply_all(image, &props.transforms)
     }
 
-    /// The bytes heic-rs 0.1.4 allocates for the coded pictures of `bytes` it decodes (see
+    /// The bytes heic-rs 0.2.1 allocates for the coded pictures of `bytes` it decodes (see
     /// [`picture_bytes_in`]); `None` when they can't be read.
     #[cfg(test)]
     pub(in super::super) fn picture_bytes(bytes: &[u8]) -> Option<u64> {
         picture_bytes_in(&Context::open(bytes).ok()?)
     }
 
-    /// The bytes heic-rs 0.1.4 allocates for the coded pictures it decodes: the primary image's,
+    /// The bytes heic-rs 0.2.1 allocates for the coded pictures it decodes: the primary image's,
     /// or each tile of its grid, and its alpha image's the same way. Each picture is sized by the
     /// largest of its sequence parameter sets (the size the decoder allocates, rounded up to whole
-    /// 64-sample coding blocks), not by the container, and takes three sets of 16-bit planes: the
+    /// 64-sample coding blocks), not by the container, and takes at most three sets of 16-bit planes: the
     /// picture, a filtered copy and the frame returned. `None` when an item's sizes can't be read.
     fn picture_bytes_in(ctx: &Context<'_>) -> Option<u64> {
         let mut total = 0u64;

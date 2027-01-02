@@ -49,12 +49,12 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 tiff = { workspace = true }
 tiny-skia = { version = "0.12", default-features = false, features = ["std", "png-format"] }
-# Pure Rust, no unsafe; pinned at the version photocraft-heif uses.
-heic-rs = { version = "=0.1.4", default-features = false, features = ["std"], optional = true }
+# Pure Rust, no unsafe.
+heic-rs = { version = "=0.2.1", default-features = false, features = ["std"], optional = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 # The tiles of a HEIC photo decode in parallel on native; wasm stays single-threaded.
-heic-rs = { version = "=0.1.4", default-features = false, features = ["std", "parallel"], optional = true }
+heic-rs = { version = "=0.2.1", default-features = false, features = ["std", "parallel"], optional = true }
 rayon = { version = "1.12", optional = true }
 # The parts of a large turned TIFF until its rows are put together.
 tempfile = "3"

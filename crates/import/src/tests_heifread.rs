@@ -41,7 +41,7 @@ fn alpha_10_bit_and_grid_images_keep_their_pixels() {
 #[test]
 fn a_grid_of_cropped_tiles_is_refused() {
     // 32 × 32 quadrants as a 2 × 2 grid of 16 × 16 tiles, each coded 64 × 64 and cropped back
-    // with its own clap, which heic-rs 0.1.4 leaves out when it composes the grid.
+    // with its own clap, which heic-rs 0.2.1 leaves out when it composes the grid.
     let error = load::raster_image(GRID16).err().unwrap().to_string();
     assert!(error.contains("kind of image that can't be read"), "{error}");
 }
@@ -55,6 +55,77 @@ fn a_grid_without_its_own_color_box_uses_its_tiles() {
     assert_eq!(&GRID[565..571], &[0, 1, 3, 1, 0x85, 3], "item 1 with three associations, the last colr");
     tiles_only[570] = 1;
     assert_quadrants(&decoded(&tiles_only), 128, "colr on the tiles only");
+}
+
+#[cfg(feature = "heif")]
+#[test]
+fn a_later_tiles_color_does_not_apply_to_the_whole_grid() {
+    use super::heifread::sps_signal;
+    use heic_rs::{Nclx, context::Context};
+
+    // The 2 × 2 grid fixture with the video signal removed from its HEVC stream.
+    const FIXTURE: &[u8] = include_bytes!("../../engine/tests/fixtures/heif/quadrants-grid-no-stream-color.heic");
+
+    let ipma = FIXTURE.windows(4).position(|w| w == b"ipma").unwrap() + 4;
+    // ipma version and flags (4), entry count (4), then item 1 (the grid) and items 2 to 5.
+    assert_eq!(
+        &FIXTURE[ipma..ipma + 42],
+        &[
+            0, 0, 0, 0, 0, 0, 0, 5, //
+            0, 1, 3, 1, 0x85, 3, //
+            0, 2, 4, 0x82, 3, 4, 5, //
+            0, 3, 4, 0x82, 3, 4, 5, //
+            0, 4, 4, 0x82, 3, 4, 5, //
+            0, 5, 4, 0x82, 3, 4, 5,
+        ]
+    );
+    let grid_colr = ipma + 13;
+    let tile_colr = [ipma + 18, ipma + 25, ipma + 32, ipma + 39];
+    let colr = FIXTURE.windows(8).position(|w| w == b"colrnclx").unwrap() + 8;
+
+    // The reference: the grid itself names the default, BT.709 limited range, and no tile has a
+    // color box.
+    let mut reference = FIXTURE.to_vec();
+    reference[colr..colr + 7].copy_from_slice(&[0, 1, 0, 13, 0, 1, 0]);
+    for at in tile_colr {
+        reference[at] = 4;
+    }
+    let want = decoded(&reference);
+
+    let mut unlabelled = reference.clone();
+    unlabelled[grid_colr] = 1;
+    let ctx = Context::open(&unlabelled).unwrap();
+    assert_eq!(ctx.declared_nclx(1).unwrap(), None);
+    for tile in 2..=5 {
+        let props = ctx.props(tile).unwrap();
+        let sps = props.hvcc.unwrap().parameter_sets().into_iter().find(|nal| nal[0] >> 1 & 0x3f == 33).unwrap();
+        assert_eq!(sps_signal(sps), None, "tile {tile}'s stream signals no color");
+    }
+    assert!(decoded(&unlabelled) == want, "a grid with no color uses the default");
+
+    // Only the second tile carries an nclx: full-range BT.601, as sRGB and as Display P3.
+    for primaries in [1, 12] {
+        let mut later = unlabelled.clone();
+        later[tile_colr[1]] = 3;
+        later[colr..colr + 7].copy_from_slice(&[0, primaries, 0, 13, 0, 6, 0x80]);
+        let ctx = Context::open(&later).unwrap();
+        let (_, tiles) = ctx.grid(1).unwrap().unwrap();
+        assert_eq!(ctx.props(1).unwrap().nclx, None);
+        assert_eq!(ctx.props(tiles[0]).unwrap().nclx, None);
+        let declared = ctx.declared_nclx(1).unwrap().unwrap();
+        assert_ne!(declared, Nclx::default());
+        assert_eq!(ctx.props(tiles[1]).unwrap().nclx, Some(declared));
+
+        let got = decoded(&later);
+        assert_eq!(got.dimensions(), (128, 128));
+        assert!(got == want, "a later tile's nclx (primaries {primaries}) changed the grid's pixels");
+        assert!(shown(&later) == shown(&reference));
+
+        // The same color description on the grid itself still applies.
+        let mut own = reference.clone();
+        own[colr..colr + 7].copy_from_slice(&[0, primaries, 0, 13, 0, 6, 0x80]);
+        assert!(decoded(&own) != want, "the grid's own nclx applies");
+    }
 }
 
 #[cfg(feature = "heif")]
