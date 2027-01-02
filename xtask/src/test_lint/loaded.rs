@@ -23,7 +23,7 @@ use super::plugin_time::uncommented;
 use super::types::{DEAD_CODE, TYPE_COMPLEXITY, WARNINGS, turned_off, turned_on};
 use super::{
     File, Hit, InlineRoute, ModuleIndex, Rule, allows, cfg_attr_paths, ident_char, inline_routes, is_allowed, join_path, mask, matching, name_at,
-    parallel, path_attr, read_all, read_small, skip_ws, source_whitespace, unescape, words,
+    owns_its_dir, parallel, path_attr, read_all, read_small, skip_ws, source_whitespace, unescape, words,
 };
 
 /// The lints that a rule reads an `allow` of.
@@ -252,6 +252,11 @@ fn may_load(src: &str) -> bool {
     // `include !` with a space or a comment before the `!` is the same.
     let includes = |(at, word): (usize, &str)| src[at + word.len()..].trim_start_matches(source_whitespace).starts_with(['!', '/']);
     src.match_indices("include").any(includes) || src.match_indices("mod").any(declares)
+}
+
+/// The files that the `mod name;` declarations in the file `path` can load. Some may not exist.
+pub(super) fn module_files(path: &str, src: &str, m: &[u8]) -> Vec<Load> {
+    declared(&Visit { file: path.to_owned(), in_own_folder: owns_its_dir(path), package: String::new() }, src, m)
 }
 
 /// The files that the `mod name;` declarations load.

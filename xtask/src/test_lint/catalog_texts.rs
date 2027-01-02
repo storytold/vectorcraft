@@ -228,7 +228,8 @@ fn packages_that_ship(metadata: &Value) -> HashSet<&str> {
 }
 
 /// The sources of the crates of craft-libs whose code can ship, from `metadata`, the output of `cargo metadata`.
-/// Each crate is named as a folder of `craft-libs/crates`, so that the module files of two crates stay apart.
+/// Each crate is named as a folder of `craft-libs/crates`, so that the module files of two crates stay apart. The tests
+/// are among them. They show which files only tests include.
 fn shared(metadata: &Value) -> Result<Vec<(String, String)>, String> {
     let source = format!("git+{REPO}?");
     let used = packages_that_ship(metadata);
@@ -240,7 +241,7 @@ fn shared(metadata: &Value) -> Result<Vec<(String, String)>, String> {
         }
         let Some(folder) = Path::new(text("manifest_path")).parent() else { continue };
         let mut files = vec![];
-        crate::grant_sites::sources(folder, &mut files);
+        crate::grant_sites::sources_and_tests(folder, &mut files);
         let inside = files.iter().filter_map(|file| file.strip_prefix(folder).ok());
         let inside: Vec<String> = inside.map(|path| path.to_string_lossy().replace('\\', "/")).collect();
         let sources = read_all(folder, &inside).map_err(|e| format!("{}: {e}", folder.display()))?;
@@ -742,13 +743,16 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         })
     }
 
-    /// The crates of craft-libs are found by their source, and their tests are left out.
+    /// The crates of craft-libs are found by their source. The texts of their tests, and of a file that only tests include,
+    /// do not count.
     #[test]
     fn a_text_of_a_shared_crate_counts() {
         let folder = tempfile::tempdir().unwrap();
         for (path, text) in [
-            ("dials/src/lib.rs", "mod knob;\n"),
+            ("dials/src/lib.rs", "mod knob;\n#[cfg(test)]\nmod tests;\n"),
             ("dials/src/knob.rs", "const TITLE: &str = \"Knob\";\n"),
+            ("dials/src/tests.rs", "include!(\"fixture.rs\");\n"),
+            ("dials/src/fixture.rs", "const TITLE: &str = \"Only Tests\";\n"),
             ("dials/tests/knob.rs", "const TITLE: &str = \"Tested\";\n"),
             ("other/src/lib.rs", "const TITLE: &str = \"Other\";\n"),
         ] {
@@ -762,11 +766,12 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         let mut sources = shared(&metadata(folder.path(), &[app, ("dials", Some(&source), &[]), other])).unwrap();
         sources.sort();
         let paths: Vec<&str> = sources.iter().map(|(path, _)| path.as_str()).collect();
-        assert_eq!(paths, ["craft-libs/crates/dials/src/knob.rs", "craft-libs/crates/dials/src/lib.rs"]);
+        let expected = ["src/fixture.rs", "src/knob.rs", "src/lib.rs", "src/tests.rs", "tests/knob.rs"];
+        assert_eq!(paths, expected.map(|path| format!("craft-libs/crates/dials/{path}")));
 
-        let catalogs = [(format!("{CATALOGS}de.tsv"), rows(&["Knob", "Other", "Tested"]))];
+        let catalogs = [(format!("{CATALOGS}de.tsv"), rows(&["Knob", "Only Tests", "Other", "Tested"]))];
         let found = check(&Input { sources: &sources, catalogs: &catalogs, built: &[], known: "", base: None }).unwrap();
-        assert_eq!(texts(&found), ["Other", "Tested"]);
+        assert_eq!(texts(&found), ["Only Tests", "Other", "Tested"]);
 
         let error = shared(&metadata(folder.path(), &[app, other])).unwrap_err();
         assert!(error.contains(REPO), "{error}");
