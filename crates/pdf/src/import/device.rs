@@ -1207,6 +1207,7 @@ impl<'a> Device<'a> for Builder<'_> {
         self.layer_begins = false;
         // The span's glyphs are all known: its replacement goes to the lines and styles they cover.
         if self.actual.ending() {
+            self.actual.keep_hyphen();
             self.place_span();
         }
         // A span whose replacement names characters its glyphs in a kept font didn't draw: the

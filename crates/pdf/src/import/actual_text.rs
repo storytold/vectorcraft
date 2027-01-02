@@ -242,6 +242,21 @@ impl ActualText {
         self.owner.is_some() && self.empty
     }
 
+    /// The owner's span ends, before its glyphs are placed. A soft hyphen that replaces one visible hyphen,
+    /// all that the span draws, marks where a line breaks a word (ISO 32000-1, 14.8.2.2.3). The hyphen is its
+    /// own text then, as a soft hyphen in type shows nothing inside a line.
+    pub(super) fn keep_hyphen(&mut self) {
+        if !self.gathering || self.replacement != "\u{ad}" {
+            return;
+        }
+        let waiting = &self.waiting.glyphs;
+        let Some(first) = waiting.first().filter(|g| matches!(g.own.as_str(), "-" | "\u{2010}")) else { return };
+        // A glyph that is filled and stroked is there twice.
+        if waiting.iter().any(SpanGlyph::seen) && waiting.iter().all(|g| g.own == first.own && g.origin() == first.origin()) {
+            self.replacement.clone_from(&first.own);
+        }
+    }
+
     pub(super) fn set(&mut self, bytes: &[u8]) -> bool {
         if self.active() {
             return true;
