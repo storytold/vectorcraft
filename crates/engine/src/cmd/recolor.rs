@@ -446,7 +446,8 @@ impl<'a> Theme<'a> {
         }
         // The object to measure, where its own box counts: a live object, or a layer or group that paints.
         let live = matches!(n.kind, NodeKind::Blend { .. } | NodeKind::Envelope { .. } | NodeKind::Repeat(_));
-        let measures = (area.is_some() || self.clip.is_some()) && (live || !n.appearance.items.is_empty());
+        let moved = self.refused.is_some() && moves_members(n);
+        let measures = (area.is_some() || self.clip.is_some()) && (live || moved || !n.appearance.items.is_empty());
         let drawn = if measures { self.without_templates(n) } else { Cow::Borrowed(n) };
         let touches = area.is_none_or(|r| self.touches(&drawn, r));
         match &n.kind {
@@ -558,6 +559,11 @@ impl<'a> Theme<'a> {
         if matches!(n.kind, NodeKind::Compound { .. }) {
             return;
         }
+        let refused = self.refused;
+        if moved {
+            // The members are drawn elsewhere than they lie: `shows` has reported them with the group.
+            self.refused = None;
+        }
         // A clip group's clipping path paints whole, over the art it clips: it is read in the
         // marquee as given and under the clip groups around it alone.
         let clip_at = n.clipping_path_index();
@@ -567,7 +573,7 @@ impl<'a> Theme<'a> {
         }
         // Use the same glyph outlines, fill rules and evaluated effects as rendering. The
         // marquee stays unchanged; `shows` intersects it with this precise clipping region.
-        let outer = (self.clip.clone(), self.refused);
+        let outer = (self.clip.clone(), refused);
         if let Some(first) = clip_child {
             self.clip_to(closed_regions(vectorcraft_render::effects::clip_outline(first).into_iter().collect()));
         }
@@ -594,20 +600,13 @@ impl<'a> Theme<'a> {
     }
 
     /// Notes that the palette is incomplete when `n` paints, in `area` when given, where the clipping
-    /// regions around it may show it but cannot be combined.
+    /// regions around it may show it but cannot be combined. `n` is measured where its effects draw it, and
+    /// a group or layer whose effects move its members counts with them.
     fn note_refused(&self, n: &Node, area: Option<Rect>) {
-        let Some(refused) = self.refused else { return };
-        let paints = match &n.kind {
-            NodeKind::Image(_)
-            | NodeKind::Mesh(_)
-            | NodeKind::SymbolInstance { .. }
-            | NodeKind::Blend { .. }
-            | NodeKind::Envelope { .. }
-            | NodeKind::Repeat(_) => true,
-            _ => shown_paints(n).any(|p| !matches!(p, Paint::None)),
-        };
+        let Some(refused) = self.refused.filter(|_| !self.clip_work_limited.get()) else { return };
+        let paints = if moves_members(n) { holds_paint(n) } else { paints_itself(n) };
         let meets = |b: Rect| b.overlaps(refused) && area.is_none_or(|r| r.overlaps(b.intersect(refused)));
-        if paints && n.visual_bounds_with(&self.boxes).is_some_and(meets) {
+        if paints && vectorcraft_render::painted_bounds_within_limit(&self.boxes, n).is_some_and(meets) {
             self.clip_work_limited.set(true);
         }
     }
@@ -949,6 +948,33 @@ fn measuring_without_template_layers(d: &Document, left: &mut usize) -> Option<D
         }
     }
     Some(measured)
+}
+
+/// Is `n` a group or layer with a visible effect that draws its members elsewhere than they lie?
+fn moves_members(n: &Node) -> bool {
+    matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) && vectorcraft_render::effects::has_geometry(&n.appearance.effects)
+}
+
+/// Does `n` paint, the members of a group or layer left aside?
+fn paints_itself(n: &Node) -> bool {
+    match &n.kind {
+        NodeKind::Image(_)
+        | NodeKind::Mesh(_)
+        | NodeKind::SymbolInstance { .. }
+        | NodeKind::Blend { .. }
+        | NodeKind::Envelope { .. }
+        | NodeKind::Repeat(_) => true,
+        _ => shown_paints(n).any(|p| !matches!(p, Paint::None)),
+    }
+}
+
+/// Does `n` or a visible object in it paint?
+fn holds_paint(n: &Node) -> bool {
+    if !n.visible || n.opacity <= 0.0 || matches!(n.kind, NodeKind::Path { guide: true, .. }) {
+        return false;
+    }
+    // A compound path paints its members.
+    paints_itself(n) || !matches!(n.kind, NodeKind::Compound { .. }) && n.children().into_iter().flatten().any(|c| holds_paint(c))
 }
 
 /// Does `n` have a fill item that paints: visible, not fully transparent and not None?
@@ -2364,7 +2390,8 @@ mod tests {
     }
 
     /// Clipping regions too complex to combine leave their art out and are reported, unlike regions that lie
-    /// apart. Art that the regions would hide anyway, or that paints nothing, is not reported.
+    /// apart. Art that the regions would hide anyway, or that paints nothing, is not reported. An object
+    /// counts where its effects, or those of the group around it, draw it.
     #[test]
     fn clipping_regions_that_cannot_be_combined_are_reported() {
         // 1,100 bars across and 1,100 down: 4,840,000 pairs of their edges can cross.
@@ -2377,6 +2404,18 @@ mod tests {
         let red = square(&mut d, 20.0, Paint::solid(RED));
         let outside = square(&mut d, 200.0, Paint::solid(RED));
         let unpainted = square(&mut d, 20.0, Paint::None);
+        let moved = |n: &Node, by: f64| {
+            let mut n = n.clone();
+            n.appearance.effects.push(vectorcraft_doc::Effect { id: "distort.transform".into(), params: json!({"moveH": by}), visible: true });
+            n
+        };
+        let mut group = |n: &Arc<Node>| Node::group(d.alloc_id(), vec![n.clone()]);
+        let (inside_group, outside_group) = (group(&red), group(&outside));
+        // The unpainted member places the group in the region, where its red member is hidden.
+        let mut hidden_group = group(&unpainted);
+        hidden_group.children_mut().unwrap().push(Arc::new(Node { visible: false, ..Node::clone(&red) }));
+        let moved_out = [moved(&red, 180.0), moved(&inside_group, 180.0), moved(&hidden_group, 1.0)];
+        let moved_in = [moved(&outside, -180.0), moved(&outside_group, -180.0)];
         let square = |x: f64| (Rect::new(x, 0.0, x + 100.0, 100.0).to_path(0.1), FillRule::NonZero);
         let bars = (craft_geom::PathData::new(bars).to_bezpath(), FillRule::NonZero);
         for (outer, inner, limited) in [
@@ -2389,12 +2428,15 @@ mod tests {
             t.clip = Some(outer);
             t.clip_to(vec![inner]);
             assert_eq!(t.clip, Some(vec![]), "limited: {limited}");
-            for hidden in [&outside, &unpainted] {
+            for hidden in [&*outside, &*unpainted].into_iter().chain(&moved_out) {
                 t.read(hidden, None, 0);
+                assert!(!t.clip_work_limited.get(), "no art was left out yet: {:?}", hidden.id);
             }
-            assert!(!t.clip_work_limited.get(), "no art was left out yet");
-            t.read(&red, None, 0);
-            assert_eq!((t.clip_work_limited.get(), t.objects), (limited, 0));
+            for shown in std::iter::once(&*red).chain(&moved_in) {
+                t.clip_work_limited.set(false);
+                t.read(shown, None, 0);
+                assert_eq!((t.clip_work_limited.get(), t.objects), (limited, 0), "{:?}", shown.id);
+            }
         }
     }
 
