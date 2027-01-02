@@ -1,6 +1,8 @@
 //! The data that objects keep and `.ai` files are written without: their attributes and the fold angles
 //! that a graph keeps for its marks and lines.
 
+use std::collections::HashSet;
+
 use vectorcraft_brush::stored_art::StoredArt;
 use vectorcraft_doc::{Document, GraphSpec, Node, ObjectAttributes};
 
@@ -30,7 +32,7 @@ pub(crate) fn has_object_data(doc: &Document) -> bool {
 /// Does `art`, or an opacity mask in it, hold an object that keeps such data ([`keeps_data`])?
 fn holds_kept_data(art: &Node) -> bool {
     let mut found = false;
-    vectorcraft_doc::swatches::walk_with_masks(art, &mut |n| found |= keeps_data(n));
+    vectorcraft_doc::swatches::walk_with_masks_once(art, &mut HashSet::new(), &mut |n| found |= keeps_data(n));
     found
 }
 

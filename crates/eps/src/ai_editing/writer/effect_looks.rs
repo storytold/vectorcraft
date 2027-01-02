@@ -14,13 +14,14 @@
 //! The pixels have the document's raster effects resolution, or a lower one for a large object.
 //! RGB images in CMYK looks give a warning. A zero-radius Feather or Gaussian Blur adds no pixels.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use craft_geom::{Affine, Rect, Vec2, shapes};
 use craft_image_codecs::{ChannelLayout, EncodeOptions, Format, Image, PngCompression, SampleType, encode};
 use serde_json::json;
 use vectorcraft_color::{BlendMode, Color, Paint};
-use vectorcraft_doc::swatches::walk_with_masks;
+use vectorcraft_doc::swatches::walk_with_masks_once;
 use vectorcraft_doc::{
     Appearance, AppearanceItem, ColorMode, Document, Effect, ImageBlob, ImageObject, Knockout, LayerColor, Node, NodeId, NodeKind, OpacityMask,
 };
@@ -251,9 +252,9 @@ impl Writer<'_> {
         let affected = |n: &Node| raster(&n.appearance.effects) || n.appearance.items.iter().any(|i| i.visible() && raster(i.effects()));
         let own = affected(orig);
         // The look holds the members of a group without their effects.
-        let mut members = false;
+        let (mut members, mut seen) = (false, HashSet::new());
         for c in orig.children().into_iter().flatten() {
-            walk_with_masks(c, &mut |c| members |= c.visible && affected(c));
+            walk_with_masks_once(c, &mut seen, &mut |c| members |= c.visible && affected(c));
         }
         if !(own || members) || vectorcraft_render::painted_bounds(self.doc, n).is_none() {
             return None;

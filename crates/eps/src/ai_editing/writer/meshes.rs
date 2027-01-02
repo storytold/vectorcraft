@@ -46,7 +46,7 @@ use vectorcraft_color::swatch::{REGISTRATION, Swatch};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::live::{GradientMesh, H_DOWN, H_LEFT, H_RIGHT, H_UP, MeshPoint};
 use vectorcraft_doc::overprint::is_white;
-use vectorcraft_doc::swatches::walk_with_masks;
+use vectorcraft_doc::swatches::walk_with_mask_uses;
 use vectorcraft_doc::{ColorMode, Document, Node, NodeId, NodeKind};
 
 use super::copies::anchor_count;
@@ -562,12 +562,13 @@ pub(super) fn patch_objects(m: &GradientMesh) -> usize {
 /// How many meshes `doc` holds on its layers and in its symbols' art, their opacity masks' art
 /// included, by id, in each place one is written ([`Writer::art_place`]).
 pub(in crate::ai_editing) fn own_meshes(doc: &Document) -> HashMap<NodeId, [usize; 2 * PLACES]> {
-    let mut own = HashMap::new();
+    let mut own: HashMap<NodeId, [usize; 2 * PLACES]> = HashMap::new();
     let roots = doc.layers.iter().map(|n| (n, 0)).chain(doc.symbols.iter().map(|s| (&s.art, PLACES)));
     for (n, place) in roots {
-        walk_with_masks(n, &mut |n| {
+        walk_with_mask_uses([&**n], &mut |n, uses| {
             if matches!(n.kind, NodeKind::Mesh(_)) {
-                own.entry(n.id).or_insert([0; 2 * PLACES]).iter_mut().skip(place).take(PLACES).for_each(|left| *left += 1);
+                let places = own.entry(n.id).or_default().iter_mut().skip(place).take(PLACES);
+                places.for_each(|left| *left = left.saturating_add(uses));
             }
         });
     }

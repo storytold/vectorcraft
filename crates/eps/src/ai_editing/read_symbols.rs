@@ -5,8 +5,8 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use vectorcraft_doc::repeater_template::template_name_in;
-use vectorcraft_doc::swatches::walk_with_masks;
-use vectorcraft_doc::{Document, Node, NodeId, NodeKind};
+use vectorcraft_doc::swatches::walk_with_masks_once;
+use vectorcraft_doc::{ChangedMasks, Document, Node, NodeId, NodeKind};
 
 /// Show the symbols of the document again in place of their copies in `doc`, which is baked, and take
 /// out the copies that nothing shows then. A copy whose baked art draws otherwise than its symbol's
@@ -29,8 +29,9 @@ pub(super) fn join<'a>(
     names.of.retain(|copy, _| !differing.contains(*copy));
     names.put_back_roots(doc, |tree| tree.is_written());
     let mut styled: Vec<(Tree, &mut Arc<Node>)> = styled.collect();
+    let mut masks = HashMap::new();
     for (tree, n) in &mut styled {
-        if let Some(new) = names.put_back(n, *tree) {
+        if let Some(new) = names.put_back(n, *tree, &mut masks) {
             **n = new;
         }
     }
@@ -93,8 +94,11 @@ struct Names<'a> {
 impl Names<'_> {
     /// [`Self::put_back`] for each of [`Document::art_roots`] of `doc` whose [`Tree`] is `wanted`.
     fn put_back_roots(&self, doc: &mut Document, wanted: impl Fn(Tree) -> bool) {
-        let put_back = |(root, tree): (&Arc<Node>, Tree)| if wanted(tree) { self.put_back(root, tree) } else { None };
-        let changed: Vec<Option<Arc<Node>>> = doc.art_roots().zip(trees(doc)).map(put_back).collect();
+        let (mut changed, mut masks) = (vec![], HashMap::new());
+        for (root, tree) in doc.art_roots().zip(trees(doc)) {
+            changed.push(if wanted(tree) { self.put_back(root, tree, &mut masks) } else { None });
+        }
+        drop(masks);
         for (root, new) in doc.art_roots_mut().zip(changed) {
             if let Some(new) = new {
                 *root = new;
@@ -104,14 +108,15 @@ impl Names<'_> {
 
     /// `n`, which is in the art `tree`, with the symbols in place of their copies in every instance in
     /// it, or `None` when nothing changes. A source of a repeat that had no name of its own loses the one
-    /// that [`Document::read_symbols_apart`] gave it.
-    fn put_back(&self, n: &Node, tree: Tree) -> Option<Arc<Node>> {
+    /// that [`Document::read_symbols_apart`] gave it. `masks` holds the changed art of the opacity masks for the
+    /// other objects of the same art that have them, while the copies to take out stay the same.
+    fn put_back<'t>(&'t self, n: &Node, tree: Tree<'t>, masks: &mut HashMap<Tree<'t>, ChangedMasks>) -> Option<Arc<Node>> {
         // The art of a copy has the sources of its symbol's.
         let tree = match tree {
             Tree::Symbol(name) => Tree::Symbol(self.copies.get(name).map_or(name, |symbol| symbol.as_str())),
             tree => tree,
         };
-        self.put_back_in(n, self.sources.get(&tree))
+        self.put_back_in(n, self.sources.get(&tree), masks.entry(tree).or_default())
     }
 
     /// Whether a source of a repeat, in art that has `sources`, had no name before it got `name` with a
@@ -126,7 +131,7 @@ impl Names<'_> {
     }
 
     /// [`Self::put_back`] for `n` in art that has `sources`.
-    fn put_back_in(&self, n: &Node, sources: Option<&Sources>) -> Option<Arc<Node>> {
+    fn put_back_in(&self, n: &Node, sources: Option<&Sources>, masks: &mut ChangedMasks) -> Option<Arc<Node>> {
         let mut new: Option<Node> = None;
         if let NodeKind::SymbolInstance { symbol, .. } = &n.kind
             && let Some(name) = self.of.get(symbol.as_str())
@@ -134,13 +139,14 @@ impl Names<'_> {
         {
             *symbol = (*name).into();
         }
-        if let Some(art) = n.extras().mask.as_deref().and_then(|m| self.put_back_in(&m.art, sources))
+        let mask = n.extras().mask.as_deref();
+        if let Some(art) = mask.and_then(|m| masks.changed(&m.art, |art, masks| self.put_back_in(art, sources, masks)))
             && let Some(mask) = new.get_or_insert_with(|| n.clone()).extras_if_any().and_then(|e| e.mask.as_mut())
         {
             mask.art = art;
         }
         for (i, c) in n.children().into_iter().flatten().enumerate() {
-            let Some(mut changed) = self.put_back_in(c, sources) else { continue };
+            let Some(mut changed) = self.put_back_in(c, sources, masks) else { continue };
             // A source that still shows a copy, with other art changed in its opacity mask, keeps the name.
             let shows_symbol_again = matches!(&c.kind, NodeKind::SymbolInstance { symbol, .. } if self.of.contains_key(symbol.as_str()));
             if matches!(n.kind, NodeKind::Repeat(_))
@@ -163,7 +169,7 @@ fn repeat_sources(doc: &Document) -> HashMap<Tree<'_>, Sources> {
     let mut found: HashMap<Tree, Sources> = HashMap::new();
     for (root, tree) in doc.art_roots().zip(trees(doc)) {
         let sources = found.entry(tree).or_default();
-        walk_with_masks(root, &mut |n| {
+        walk_with_masks_once(root, &mut HashSet::new(), &mut |n| {
             if !matches!(n.kind, NodeKind::Repeat(_)) {
                 return;
             }
@@ -178,9 +184,10 @@ fn repeat_sources(doc: &Document) -> HashMap<Tree<'_>, Sources> {
     found
 }
 
-/// Call `f` with the symbol of every instance in `n`, the art of opacity masks included.
-fn each_symbol<'a>(n: &'a Node, f: &mut dyn FnMut(&'a str)) {
-    walk_with_masks(n, &mut |n| {
+/// Call `f` with the symbol of every instance in `n`, the art of opacity masks included except that of those in
+/// `seen` ([`walk_with_masks_once`]).
+fn each_symbol<'a>(n: &'a Node, seen: &mut HashSet<*const Node>, f: &mut dyn FnMut(&'a str)) {
+    walk_with_masks_once(n, seen, &mut |n| {
         if let NodeKind::SymbolInstance { symbol, .. } = &n.kind {
             f(symbol);
         }
@@ -196,11 +203,24 @@ fn arts_by_name(doc: &Document) -> HashMap<&str, &Arc<Node>> {
     arts
 }
 
-/// The symbols of the instances in `n`, in the order that [`each_symbol`] finds them.
-fn symbols_in(n: &Node) -> Vec<&str> {
-    let mut found = vec![];
-    each_symbol(n, &mut |symbol| found.push(symbol));
-    found
+/// Two opacity masks, by the addresses of their art, in trees that stay in memory and unchanged.
+type MaskPair = (*const Node, *const Node);
+
+/// Call `f` with the symbols that an instance in `a` and the one in its place in `b` show. Both have the same
+/// objects ([`same_art`]), the art of opacity masks included. Two masks in the same place are looked at once
+/// however many objects have them, and `seen` holds them.
+fn each_symbol_pair<'a>(a: &'a Node, b: &'a Node, seen: &mut HashSet<MaskPair>, f: &mut dyn FnMut(&'a str, &'a str)) {
+    if let (NodeKind::SymbolInstance { symbol, .. }, NodeKind::SymbolInstance { symbol: other, .. }) = (&a.kind, &b.kind) {
+        f(symbol, other);
+    }
+    if let (Some(mask), Some(other)) = (a.extras().mask.as_deref(), b.extras().mask.as_deref())
+        && seen.insert((Arc::as_ptr(&mask.art), Arc::as_ptr(&other.art)))
+    {
+        each_symbol_pair(&mask.art, &other.art, seen, f);
+    }
+    for (c, other) in a.children().into_iter().flatten().zip(b.children().into_iter().flatten()) {
+        each_symbol_pair(c, other, seen, f);
+    }
 }
 
 /// The copies in `names` whose art in `doc` is not that of their symbols, and those that show one of
@@ -210,24 +230,28 @@ fn differing(doc: &Document, names: &Names) -> HashSet<String> {
     let arts = arts_by_name(doc);
     let mut found: Vec<&str> = vec![];
     let mut holders: HashMap<&str, Vec<&str>> = HashMap::new();
+    let mut masks = HashMap::new();
     for (&copy, &name) in &names.of {
         let (Some(art), Some(own)) = (arts.get(copy), arts.get(name)) else {
             found.push(copy);
             continue;
         };
         // The symbol's own art shows copies too, in the instances that an appearance in it reads.
-        let (joined, own_joined) = (names.put_back(art, Tree::Symbol(copy)), names.put_back(own, Tree::Symbol(name)));
-        if !same_art(joined.as_deref().unwrap_or(art), own_joined.as_deref().unwrap_or(own)) {
+        let (joined, own_joined) = (names.put_back(art, Tree::Symbol(copy), &mut masks), names.put_back(own, Tree::Symbol(name), &mut masks));
+        if !same_art(joined.as_deref().unwrap_or(art), own_joined.as_deref().unwrap_or(own), &mut HashSet::new()) {
             found.push(copy);
             continue;
         }
         // Both have the same instances in the same order. Two that show different symbols show a symbol
         // and its copy, and are the same only when that copy goes.
-        for (shown, own_shown) in symbols_in(art).into_iter().zip(symbols_in(own)).filter(|(shown, own_shown)| shown != own_shown) {
+        each_symbol_pair(art, own, &mut HashSet::new(), &mut |shown, own_shown| {
+            if shown == own_shown {
+                return;
+            }
             for symbol in [shown, own_shown].into_iter().filter(|symbol| names.of.contains_key(*symbol)) {
                 holders.entry(symbol).or_default().push(copy);
             }
-        }
+        });
     }
     let mut differing = HashSet::new();
     while let Some(copy) = found.pop() {
@@ -239,30 +263,38 @@ fn differing(doc: &Document, names: &Names) -> HashSet<String> {
 }
 
 /// Whether `a` and `b` are the same art but for the ids of the objects in them: baking gives the art it
-/// makes new ones.
-fn same_art(a: &Node, b: &Node) -> bool {
-    a == b || without_ids(a) == without_ids(b)
+/// makes new ones. Two opacity masks in the same place are compared once however many objects have them, and
+/// `compared` holds them: one pair that differs makes the whole art differ.
+fn same_art(a: &Node, b: &Node, compared: &mut HashSet<MaskPair>) -> bool {
+    if std::ptr::eq(a, b) {
+        return true;
+    }
+    let (mut masks, mut others) = (vec![], vec![]);
+    without_ids(a, &mut masks) == without_ids(b, &mut others)
+        && masks.len() == others.len()
+        && masks.iter().zip(&others).all(|(a, b)| !compared.insert((Arc::as_ptr(a), Arc::as_ptr(b))) || same_art(a, b, compared))
 }
 
 /// The art tree `root` with every id 0, and with the places of the objects in the tree where an object
-/// names others by their ids. The art of an opacity mask is a tree of its own.
-fn without_ids(root: &Node) -> Node {
+/// names others by their ids. The art of an opacity mask is a tree of its own: it is added to `masks`, and the
+/// mask has an empty group in its place.
+fn without_ids(root: &Node, masks: &mut Vec<Arc<Node>>) -> Node {
     let (mut places, mut place) = (HashMap::new(), u64::MAX);
     root.walk(&mut |n| {
         // An id that repeats names the first object that has it.
         places.entry(n.id).or_insert(NodeId(place));
         place -= 1;
     });
-    without_ids_in(root, &places)
+    without_ids_in(root, &places, masks)
 }
 
 /// [`without_ids`] for `n`, in a tree whose objects have the `places` by their ids.
-fn without_ids_in(n: &Node, places: &HashMap<NodeId, NodeId>) -> Node {
+fn without_ids_in(n: &Node, places: &HashMap<NodeId, NodeId>, masks: &mut Vec<Arc<Node>>) -> Node {
     let mut new = Node { id: NodeId(0), ..n.clone() };
     let name = |id: &mut NodeId| *id = places.get(id).copied().unwrap_or(*id);
     if let Some(e) = new.extras_if_any() {
         if let Some(mask) = e.mask.as_mut() {
-            mask.art = Arc::new(without_ids(&mask.art));
+            masks.push(std::mem::replace(&mut mask.art, Arc::new(Node::group(NodeId(0), vec![]))));
         }
         if let Some(bounds) = e.clip_paint_bounds.as_mut() {
             bounds.rename(places);
@@ -286,7 +318,7 @@ fn without_ids_in(n: &Node, places: &HashMap<NodeId, NodeId>) -> Node {
         }
     }
     for c in new.children_mut().into_iter().flatten() {
-        *c = Arc::new(without_ids_in(c, places));
+        *c = Arc::new(without_ids_in(c, places, masks));
     }
     new
 }
@@ -298,15 +330,15 @@ fn shown_copies<'a>(doc: &'a Document, copies: &HashMap<String, String>, styled:
     let symbols = doc.layers.len()..doc.layers.len() + doc.symbols.len();
     let own_symbols = doc.symbols.iter().filter(|s| !copies.contains_key(&s.name)).map(|s| &*s.art);
     let others = doc.art_roots().enumerate().filter(|(i, _)| !symbols.contains(i)).map(|(_, root)| &**root);
-    let mut found: Vec<&str> = vec![];
+    let (mut found, mut seen): (Vec<&str>, _) = (vec![], HashSet::new());
     for root in others.chain(own_symbols) {
-        each_symbol(root, &mut |symbol| found.push(symbol));
+        each_symbol(root, &mut seen, &mut |symbol| found.push(symbol));
     }
     let mut styled_in: HashMap<&str, Vec<&Node>> = HashMap::new();
     for (tree, n) in styled {
         match tree {
             Tree::Symbol(name) if copies.contains_key(name) => styled_in.entry(name).or_default().push(n),
-            _ => each_symbol(n, &mut |symbol| found.push(symbol)),
+            _ => each_symbol(n, &mut seen, &mut |symbol| found.push(symbol)),
         }
     }
     let mut shown = HashSet::new();
@@ -315,10 +347,10 @@ fn shown_copies<'a>(doc: &'a Document, copies: &HashMap<String, String>, styled:
             continue;
         }
         if let Some(art) = arts.get(symbol) {
-            each_symbol(art, &mut |symbol| found.push(symbol));
+            each_symbol(art, &mut seen, &mut |symbol| found.push(symbol));
         }
         for n in styled_in.get(symbol).into_iter().flatten() {
-            each_symbol(n, &mut |symbol| found.push(symbol));
+            each_symbol(n, &mut seen, &mut |symbol| found.push(symbol));
         }
     }
     shown

@@ -74,7 +74,8 @@ impl Fold {
         if !sizes.iter().all(|v| v.is_finite() && *v > 0.0) || !(cell.x0.is_finite() && cell.y0.is_finite()) {
             return None;
         }
-        if def.art.iter().any(|n| depth(n) >= vectorcraft_doc::MAX_DEPTH) {
+        let mut masks = HashMap::new();
+        if def.art.iter().any(|n| depth(n, &mut masks) >= vectorcraft_doc::MAX_DEPTH) {
             return None;
         }
         let slack = SLACK.min(1e-4 * cell.width().min(cell.height()));
@@ -175,16 +176,16 @@ fn measured(n: &Node) -> bool {
 fn objects<'a>(n: &'a Node, doc: &'a Document, level: u32, counted: &mut HashMap<(&'a str, u32), usize>) -> usize {
     let mut total = 0usize;
     let mut used = vec![];
-    vectorcraft_doc::swatches::walk_with_masks(n, &mut |c| {
-        total += 1;
+    vectorcraft_doc::swatches::walk_with_mask_uses([n], &mut |c, uses| {
+        total = total.saturating_add(uses);
         if let NodeKind::SymbolInstance { symbol, .. } = &c.kind {
-            used.push(symbol.as_str());
+            used.push((symbol.as_str(), uses));
         }
     });
     if level >= MAX_NEST {
         return total;
     }
-    for name in used {
+    for (name, uses) in used {
         let count = match counted.get(&(name, level)) {
             Some(&count) => count,
             None => {
@@ -193,15 +194,25 @@ fn objects<'a>(n: &'a Node, doc: &'a Document, level: u32, counted: &mut HashMap
                 count
             }
         };
-        total = total.saturating_add(count);
+        total = total.saturating_add(count.saturating_mul(uses));
     }
     total
 }
 
-/// How many levels of objects `n` holds, itself and its opacity masks' art included.
-fn depth(n: &Node) -> usize {
-    let members = n.children().into_iter().flatten().map(|c| depth(c)).max().unwrap_or(0);
-    1 + members.max(n.extras().mask.as_ref().map_or(0, |m| depth(&m.art)))
+/// How many levels of objects `n` holds, itself and its opacity masks' art included. `masks` keeps the levels
+/// of the art of each mask, by the address of the art, which stays in memory and unchanged.
+fn depth(n: &Node, masks: &mut HashMap<*const Node, usize>) -> usize {
+    let members = n.children().into_iter().flatten().map(|c| depth(c, masks)).max().unwrap_or(0);
+    let Some(mask) = n.extras().mask.as_ref() else { return 1 + members };
+    let levels = match masks.get(&Arc::as_ptr(&mask.art)) {
+        Some(&levels) => levels,
+        None => {
+            let levels = depth(&mask.art, masks);
+            masks.insert(Arc::as_ptr(&mask.art), levels);
+            levels
+        }
+    };
+    1 + members.max(levels)
 }
 
 /// Does `a` moved by `d` draw what `b` draws, their points at most `slack` apart? For objects
