@@ -757,7 +757,8 @@ impl GradientTool {
                     (json!({ "action": "remove", "index": index }), None)
                 } else {
                     g.in_place = p == g.at || stops.get(*index).is_some_and(|s| s.offset == t);
-                    (json!({ "index": index, "offset": t }), Some(move_stop(stops, *index, t).1))
+                    let at = if g.in_place { *index } else { move_stop(stops, *index, t).1 };
+                    (json!({ "index": index, "offset": t }), Some(at))
                 };
                 g.stop = Some(at);
                 ("paint.editGradient", Self::stop_params(cx, stop))

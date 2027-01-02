@@ -546,6 +546,25 @@ fn a_drag_back_to_its_start_edits_no_gradient() {
     }
 }
 
+/// Of two stops that lie close together, the upper one is pressed on the far side of the other one. The drag back to
+/// that place leaves the pressed stop selected.
+#[test]
+fn a_drag_back_to_its_start_leaves_the_pressed_stop_selected() {
+    let mut stops = three();
+    (stops[0].offset, stops[1].offset) = (0.4, 0.405);
+    let (d, s) = graded(stops);
+    let p = paint();
+    let cx = cx(&d, &s, &p);
+    let row = Annotator::of(&cx).unwrap().stop_point(&cx, 0).unwrap().y;
+    let (pressed, away) = (Point::new(139.0, row), Point::new(155.0, row));
+    let mut t = GradientTool::default();
+    t.pointer(&cx, &ev(PointerKind::Down, pressed));
+    let moved = t.pointer(&cx, &ev(PointerKind::Drag, away));
+    assert_eq!(one_stop(preview(&moved), "offset").0, Some(1), "the pressed stop moves: {moved:?}");
+    t.pointer(&cx, &ev(PointerKind::Drag, pressed));
+    assert_eq!(t.pointer(&cx, &ev(PointerKind::Up, pressed)), [Action::Cancel, GradientTool::select_stop(1)]);
+}
+
 #[test]
 fn a_click_inside_the_art_applies_the_gradient_from_there() {
     let (d, id) = doc_with_rect();
