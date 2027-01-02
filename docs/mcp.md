@@ -4971,7 +4971,8 @@ with a dot on it across the bar (drag it to change the aspect ratio); dragging t
 The dot inside the centre ring is the focal point, where the first stop sits: drag it for an off-centre radial, back
 onto the centre to centre it. `paint.setGradientGeom` sets the same things directly (`aspect` in %, `focal` in
 document coordinates or `null`; `start`/`end` may be left out), and they export as SVG `fx`/`fy` and PDF two-point
-radial shadings:
+radial shadings. A `focal` outside the ellipse that is drawn is pulled inside it. The ellipse of scaled type is drawn
+in the type's own space, so the limits of its ratio count there and not on the page:
 
 ```json
 {"name":"run_command","arguments":{"command":"paint.setGradientGeom","params":{"aspect":60,"focal":[130,140]}}}
@@ -4982,7 +4983,9 @@ A radial `gradient` given to `paint.setFill`, `paint.setStroke` or another comma
 targets instead. Its `focalOffset`, `[along, across]`, places the focal point there: `along` is a fraction of the
 radius along the vector and `across` a fraction of the radius across it, 90 degrees clockwise from the vector. A point
 outside the ellipse is pulled inside. `focalOffset` is an error with `start` and `end`, with `focal` and for the
-other kinds. New art takes the gradient without the aspect ratio and focal point, unless a swatch gives them or
+other kinds. A `gradient` keeps an `aspect` past the limits of an edit, as art that was stretched or opened from a file can have one. Only a ratio that is too small or too large to draw is held: a radial gradient's to 0.1% to 1,000,000%, and that of the other kinds to 1e-12 to 1e12 times the vector.
+`paint.editGradient` and `paint.setGradientGeom` hold the one they are given to 0.5% to 32,767%.
+New art takes the gradient without the aspect ratio and focal point, unless a swatch gives them or
 `paint.setFill` or `paint.setStroke` has `fitGradient: true`. A radial gradient dragged from the Gradient panel or a Fill/Stroke proxy onto art keeps its focal point and aspect ratio this way:
 
 ```json
@@ -13542,7 +13545,8 @@ or with a blend mode, lets the overprinting paint in it keep the inks below the 
 (`isolate`) it does not, and the paint overprints only inside it. Brush art below 100% opacity on an overprinting stroke
 keeps the inks below too, or knocks out with a warning when the art isolates blending. Where opaque pieces of the brush
 art of one overprinting stroke overlap, each keeps the inks of the ones below it, so their inks add up. Fills and strokes
-at 0% opacity do not overprint. These are VectorCraft's own rules.
+that draw nothing, at 0% opacity or in a gradient whose stops are all clear, do not overprint, but brush art on such a
+gradient stroke does. These are VectorCraft's own rules.
 In a PDF/A file every image colored with a spot color or [Registration] is written in process
 colors without the spot inks, whether or not it overprints, and an overprinting spot, gray or CMYK color knocks out the
 art below it, each with a warning. The previews and printed separations show a colorized image knocking out when it has

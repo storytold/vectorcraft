@@ -16,7 +16,7 @@ use vectorcraft_doc::inks::{StopPlates, spot_color, swatch_ink, tree_blends_on_s
 use vectorcraft_doc::live::GradientMesh;
 use vectorcraft_doc::overprint::DiscardWhite;
 use vectorcraft_doc::placed_document::{MAX_PLACED_READS, ReadDocument};
-use vectorcraft_doc::separated::{InkPlate, MAX_PLATES, MAX_SAMPLES, Separated};
+use vectorcraft_doc::separated::{InkPlate, MAX_NAME, MAX_PLATES, MAX_SAMPLES, Separated};
 use vectorcraft_doc::swatches::{node_paints, override_paints};
 use vectorcraft_doc::symbol_overrides::root_shown;
 use vectorcraft_doc::{Appearance, AppearanceItem, ColorMode, Document, Effect, ImageBlob, Node, NodeKind, OpacityMask, RasterColorModel};
@@ -78,21 +78,23 @@ impl FlattenedSpots {
     }
 
     /// [`Self::of`] for a job that prints the plates `separated`, and the Registration of `art` when a
-    /// plate goes without it ([`SpotPlates::conflict`]). Art in Registration prints on all of them.
+    /// plate goes without it ([`SpotPlates::conflict`], or a name longer than [`MAX_NAME`], for which an
+    /// image has no plate). Art in Registration prints on all the others.
     pub fn for_plates(d: &Document, art: &Node, converted: &BTreeSet<String>, separated: &SpotPlates) -> (FlattenedSpots, FlattenedSpots) {
         let SpotPlates { inks: separated, conflict } = separated;
-        let conflicting_plates = *conflict;
-        let registration = conflicting_plates || !separated.is_empty();
+        let has_plate = |ink: &SpotPlate| ink.name.len() <= MAX_NAME;
+        let lacks_plates = *conflict || !separated.iter().all(has_plate);
+        let registration = lacks_plates || !separated.is_empty();
         let on_process_plates = registration.then(|| REGISTRATION.to_owned()).into_iter().collect();
         let mut found = Found { converted: Some(converted), on_process_plates, ..Default::default() };
         if !found.visit(d, art, true) {
             // The visit stopped before it saw all of the art.
             let mixed = paints_spots(d, art, Some(converted), !separated.is_empty());
-            let missed = conflicting_plates && (found.registration || paints_spots(d, art, None, true));
+            let missed = lacks_plates && (found.registration || paints_spots(d, art, None, true));
             let mixed_if = |mixed: bool| if mixed { Self::Mixed } else { Self::None };
             return (mixed_if(mixed), mixed_if(missed));
         }
-        let missed = if conflicting_plates && found.registration {
+        let missed = if lacks_plates && found.registration {
             let (symbols, patterns) = (found.symbols.clone(), found.patterns.clone());
             Self::Kept(Spots { inks: vec![REGISTRATION.to_owned()], symbols, patterns, image_plates: true, ..Default::default() })
         } else {
@@ -112,7 +114,7 @@ impl FlattenedSpots {
         }
         if found.registration && !separated.is_empty() {
             let own: BTreeSet<&str> = inks.iter().map(|ink| output_name(d, d.private_placed_swatches(), ink)).collect();
-            let others = separated.iter().filter(|ink| !own.contains(ink.plate.as_str())).map(|ink| ink.name.clone());
+            let others = separated.iter().filter(|ink| has_plate(ink) && !own.contains(ink.plate.as_str())).map(|ink| ink.name.clone());
             // This many are more than an image holds.
             let others: Vec<String> = others.take(MAX_DEVICE_N).collect();
             inks.extend(others);
@@ -332,8 +334,11 @@ pub struct Spots {
     pub overprinting_plates: BTreeSet<String>,
     /// Whether the art has Registration, which prints its tint on every plate.
     pub registration: bool,
-    /// The job's spot plates that only Registration prints on: the art has none of these inks.
+    /// The job's spot plates that only Registration prints on: the art has none of these inks. Those
+    /// with a name longer than [`MAX_NAME`] are left out, as no image has a plate for one.
     pub other_spots: Vec<String>,
+    /// The plates left out of [`Self::other_spots`] for their names, so that Registration does not print on them.
+    pub lacked_plates: Vec<String>,
 }
 
 impl Spots {
@@ -363,11 +368,9 @@ impl Spots {
         let separates = separate.is_some_and(|s| !s.is_empty());
         let mut found = Found { separate, any_mode: separates, on_process_plates, definitions, ..Default::default() };
         found.visit(d, art, true).then_some(())?;
-        let mut other_spots: Vec<String> = vec![];
-        if found.registration {
-            let unused = separate.into_iter().flatten().filter(|name| !found.inks.contains(*name) && spot_color(d, name).is_some());
-            other_spots.extend(unused.cloned());
-        }
+        let others = |name: &&String| found.registration && !found.inks.contains(*name) && spot_color(d, name).is_some();
+        let (other_spots, lacked_plates): (Vec<String>, Vec<String>) =
+            separate.into_iter().flatten().filter(others).cloned().partition(|name| name.len() <= MAX_NAME);
         let separate = separate.filter(|s| found.inks.is_subset(s));
         if found.needs_plates && separate.is_none() {
             return None;
@@ -388,6 +391,7 @@ impl Spots {
             overprinting_plates,
             registration,
             other_spots,
+            lacked_plates,
             ..Default::default()
         };
         (fits && (!spots.inks.is_empty() || spots.holds_inks())).then_some(spots)
@@ -1264,6 +1268,13 @@ pub struct Plates {
     /// Each spot ink with its [`coverage`].
     spots: Vec<(String, Vec<u8>)>,
     fixed: Option<FixedPlates>,
+}
+
+impl Plates {
+    /// Whether Registration prints in the art: not when all of it is hidden or behind other art.
+    pub fn prints_registration(&self) -> bool {
+        self.fixed.as_ref().is_some_and(|fixed| fixed.every_plate.iter().any(|c| *c > 0))
+    }
 }
 
 /// The amounts of Registration and of the spot swatches named like a process ink. An empty plate has

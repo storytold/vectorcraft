@@ -601,29 +601,39 @@ pub(crate) fn effect_image(out: &mut Document, whole: &Node, holds: Holds, scale
 struct SpotJob<'a> {
     /// The spot inks that it prints on plates of their own ([`spots::Spots::for_plates`]).
     plates: Option<&'a BTreeSet<String>>,
-    /// Where to note that the image mixes a stain by the amounts of each ink.
-    mixes: Option<&'a InkMixes>,
+    /// Where to note how the image differs from its art in the inks that it prints.
+    notes: Option<&'a InkNotes>,
 }
 
-/// Whether an image mixes a stain by the amounts of each ink ([`spots::Spots::mixes_ink_amounts`]).
+/// How an image prints other inks than its art.
 #[derive(Default)]
-struct InkMixes {
+struct InkNotes {
     /// The spot swatches that the job prints in process colors.
     converted: Arc<BTreeSet<String>>,
-    found: Cell<bool>,
+    /// The spot inks that the job has no plate for, as they are set not to print.
+    unprinted: Arc<BTreeSet<String>>,
+    /// Whether it mixes a stain by the amounts of each ink ([`spots::Spots::mixes_ink_amounts`]).
+    mixed: Cell<bool>,
+    /// Whether Registration that prints in it goes without a spot plate of the job ([`spots::Spots::lacked_plates`]).
+    lacks_plate: Cell<bool>,
 }
 
-impl InkMixes {
+impl InkNotes {
     fn of_job(report: Option<&FlattenReport>) -> Self {
-        Self { converted: report.map(|r| Arc::clone(&r.converted)).unwrap_or_default(), found: Cell::default() }
+        report.map_or_else(Self::default, |r| Self { converted: Arc::clone(&r.converted), unprinted: Arc::clone(&r.unprinted), ..Self::default() })
     }
 }
 
 impl SpotJob<'_> {
-    /// Note how the images that keep the inks `found` in `art` mix the stains in it.
-    fn note_mixes(self, d: &Document, art: &Node, found: &spots::Spots) {
-        if let Some(mixes) = self.mixes.filter(|mixes| !mixes.found.get()) {
-            mixes.found.set(found.mixes_ink_amounts(d, art, &mixes.converted));
+    /// Note how the images that keep the inks `found` in `art` mix the stains in it, and whether they lack
+    /// a plate for the Registration that prints in them, if any does (`registration`).
+    fn note_inks(self, d: &Document, art: &Node, found: &spots::Spots, registration: bool) {
+        let Some(notes) = self.notes else { return };
+        if registration && found.lacked_plates.iter().any(|name| !notes.unprinted.contains(name)) {
+            notes.lacks_plate.set(true);
+        }
+        if !notes.mixed.get() {
+            notes.mixed.set(found.mixes_ink_amounts(d, art, &notes.converted));
         }
     }
 }
@@ -658,9 +668,8 @@ fn effect_image_with_cache(
     let whole_object = matches!(holds, Holds::Everything | Holds::PlacedCopies);
     if whole_object
         && let Some(found) = spots::Spots::for_plates(out, whole, job.plates)
-        && let Some(images) = effect_images_in_spots(out, whole, &found, (region, scale, anti_alias), &look, ink_amounts)
+        && let Some(images) = effect_images_in_spots(out, whole, &found, (region, scale, anti_alias), &look, ink_amounts, job)
     {
-        job.note_mixes(out, whole, &found);
         return Some(images);
     }
     if effects::render_allowance::refused() {
@@ -764,7 +773,7 @@ fn nest_masked(d: &mut Document, image: Node) -> Node {
 }
 
 /// The images [`effect_image`] makes of `whole` over `region`, keeping the spot inks `found` in it,
-/// the process colors as ink amounts with `ink_amounts`; `None` when an image can't be made.
+/// the process colors as ink amounts with `ink_amounts`, for the job `job`; `None` when an image can't be made.
 fn effect_images_in_spots(
     out: &mut Document,
     whole: &Node,
@@ -772,6 +781,7 @@ fn effect_images_in_spots(
     (region, scale, anti_alias): (Rect, f64, AntiAlias),
     look: &vectorcraft_doc::RasterEffectsSettings,
     ink_amounts: bool,
+    job: SpotJob<'_>,
 ) -> Option<Node> {
     // The plates are drawn in RGB: where the process colors are ink amounts, they are drawn as finely
     // as those are, so each plate and the process image sample the same art.
@@ -799,7 +809,9 @@ fn effect_images_in_spots(
         (spots::Process::Rgba(px.to_straight(), px.width), (px.width, px.height))
     };
     let place = |d: &mut Document, blob: ImageBlob| effect_node(d, blob, size, region, scale);
+    let registration = plates.prints_registration();
     let mut images = spots::group(out, process, plates, found.keeps_process(), &place)?;
+    job.note_inks(out, whole, found, registration);
     // The images have the inks of the mesh pieces, but not those that an effect took from them.
     if let Some(lost) = vectorcraft_doc::existing_mesh_ink_losses(out, whole) {
         images.extras_mut().mesh_ink_sources = Some(lost);
@@ -993,13 +1005,13 @@ fn make_raster_image(
     let whole = effect_art(d, n, below, members);
     let scale = image_scale(d, n);
     if !below {
-        let mixes = InkMixes::of_job(report.as_deref());
-        let job = report.as_deref().map_or_else(SpotJob::default, |r| SpotJob { plates: r.spot_plates.as_ref(), mixes: Some(&mixes) });
+        let notes = InkNotes::of_job(report.as_deref());
+        let job = report.as_deref().map_or_else(SpotJob::default, |r| SpotJob { plates: r.spot_plates.as_ref(), notes: Some(&notes) });
         let holds = if placements_refused { Holds::PlacedCopies } else { Holds::Everything };
         let image = effect_image_with_cache(d, &whole, holds, scale, stored, None, job)?;
         if let Some(report) = report {
             report.record_svg_previews(d, &whole, std::slice::from_ref(&image));
-            report.record_ink_mix(d, &image, mixes.found.get());
+            report.record_ink_notes(d, &image, &notes);
         }
         return Some(image);
     }
@@ -1174,10 +1186,10 @@ fn rasterize_effect_image(
         "addAround": r.add_around,
     });
     let placement_cost = |image: &Node| added.saturating_mul(image.count_with_masks());
-    let mixes = InkMixes::of_job(report.as_deref());
-    let noted = report.is_some().then_some(&mixes);
+    let notes = InkNotes::of_job(report.as_deref());
+    let noted = report.is_some().then_some(&notes);
     let mut make = |d: &mut Document, plates: Option<&BTreeSet<String>>| {
-        let image = match rasterize_in_spots(d, &whole, &p, ink_amounts, SpotJob { plates, mixes: noted }) {
+        let image = match rasterize_in_spots(d, &whole, &p, ink_amounts, SpotJob { plates, notes: noted }) {
             Some(image) => image,
             None => {
                 let image =
@@ -1210,9 +1222,9 @@ fn rasterize_effect_image(
             (Some(report), Some(key)) => shared_raster(d, report, key, make),
             (report, _) => make(d, report.and_then(|r| r.spot_plates.as_ref())),
         };
-        // Only the first use of a shared raster looks for mixes, so they are noted before that use can be refused.
+        // Only the first use of a shared raster notes its inks, so they are recorded before that use can be refused.
         if let (Some(report), Some(image)) = (report.as_deref_mut(), &image) {
-            report.record_ink_mix(d, image, mixes.found.get());
+            report.record_ink_notes(d, image, &notes);
         }
         // A shared raster can cost more than the remaining allowance.
         let past_room = image.as_ref().is_some_and(|image| placement_cost(image) > room);
@@ -1311,8 +1323,9 @@ fn rasterize_in_spots(d: &mut Document, whole: &Node, p: &Value, ink_amounts: bo
         (image.blob, image.alpha) = (blob, None);
         image.into_node(d)
     };
+    let registration = plates.prints_registration();
     let mut images = spots::group(d, pixels, plates, found.keeps_process(), &place)?;
-    job.note_mixes(d, whole, &found);
+    job.note_inks(d, whole, &found, registration);
     if let Some(lost) = vectorcraft_doc::existing_mesh_ink_losses(d, whole) {
         images.extras_mut().mesh_ink_sources = Some(lost);
     }
@@ -1659,15 +1672,21 @@ pub(crate) const BLENDS_LOST: &str =
 pub(crate) const INKS_MIXED: &str =
     "raster effects made some partly tinted symbols into images that mix each ink on its own: spot inks can print where the mixed color has none";
 
-/// Whether `art`, whose raster effects are images, shows one of `mixed`, images that mix a stain by the
-/// amounts of each ink, in `regions`. An opacity mask prints no ink of the images in it.
-pub(super) fn writes_ink_mix(art: &Document, regions: &[Rect], hidden: super::fileio::HiddenArtwork, mixed: &BlendLosses) -> bool {
-    if mixed.is_empty() {
+/// The warning for objects whose image lacks a spot plate of the print job, so that Registration in them does
+/// not print there ([`spots::Spots::lacked_plates`]).
+pub(crate) const PLATE_LACKED: &str =
+    "raster effects made some objects into images: Registration in them doesn't print on spot plates with names longer than 255 bytes";
+const _: () = assert!(vectorcraft_doc::separated::MAX_NAME == 255, "the limit that the warning names");
+
+/// Whether `art`, whose raster effects are images, shows one of the images `noted` for the inks that they
+/// print in `regions`. An opacity mask prints no ink of the images in it.
+pub(super) fn writes_noted_inks(art: &Document, regions: &[Rect], hidden: super::fileio::HiddenArtwork, noted: &BlendLosses) -> bool {
+    if noted.is_empty() {
         return false;
     }
     let mut unmasked = art.clone();
     unmasked.edit_nodes_where(|n| n.extras().mask.is_some(), |n| n.extras_mut().mask = None);
-    super::fileio::writes_blend_loss(&unmasked, regions, hidden, mixed)
+    super::fileio::writes_blend_loss(&unmasked, regions, hidden, noted)
 }
 
 /// Does an image of all that `n` paints lose a blend mode: that of a fill or stroke of its own, or of
@@ -3899,7 +3918,15 @@ pub(super) fn flatten_raster_effects_noting(doc: &Document, print: Option<&vecto
 fn flatten_raster_effects_here(doc: &Document, print: Option<&vectorcraft_pdf::PrintSettings>) -> (Option<Document>, LostImages) {
     let mut report = FlattenReport::new(Which::All, doc);
     if let Some(set) = print.filter(|set| set.output.mode.separates()) {
-        let mut plates: BTreeSet<String> = vectorcraft_pdf::print_inks(doc, set).0.into_iter().filter(|ink| ink.spot).map(|ink| ink.name).collect();
+        let (mut plates, mut unprinted) = (BTreeSet::new(), BTreeSet::new());
+        for ink in vectorcraft_pdf::print_inks(doc, set).0.into_iter().filter(|ink| ink.spot) {
+            // The RIP makes the plates of In-RIP Separations, also of inks that don't print here.
+            if !ink.print && set.output.mode == vectorcraft_pdf::OutputMode::Separations {
+                unprinted.insert(ink.name.clone());
+            }
+            plates.insert(ink.name);
+        }
+        report.unprinted = Arc::new(unprinted);
         let spots = doc.spot_ink_names();
         // In a CMYK document without spot inks, the process colors of Registration are its tint already.
         if !spots.is_empty() || doc.color_mode == ColorMode::Rgb {
@@ -4320,7 +4347,7 @@ fn keep_written_losses(
             report.blends_lost.clear();
         }
         // The writer puts spot inks into process colors in a PDF/A file, and tells of it.
-        if opts.settings.standard == vectorcraft_pdf::Standard::PdfA2b || !writes_ink_mix(written, &shown, hidden, &report.inks_mixed) {
+        if opts.settings.standard == vectorcraft_pdf::Standard::PdfA2b || !writes_noted_inks(written, &shown, hidden, &report.inks_mixed) {
             report.inks_mixed.clear();
         }
     }

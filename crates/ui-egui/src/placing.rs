@@ -1257,7 +1257,7 @@ enum Again {
 /// the UI thread, from what was read → whether it does. It also makes the images of an embed whose
 /// files Update Link or a data set read again meanwhile, and reads again the files of those that show
 /// their preview since an undo. Update Link reads again when its earlier reads no longer fit. It skips
-/// explicit targets that lose their links. The read keeps its place: what was started after
+/// objects that lose their links. The read keeps its place: what was started after
 /// it is placed after it. The work runs on the thread that reads placed files, before the reads that wait there.
 fn decode_again(app: &mut VectorcraftApp) -> bool {
     let Some(p) = app.placing.pending.first_mut() else { return false };

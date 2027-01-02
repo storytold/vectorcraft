@@ -3150,6 +3150,70 @@ fn rasterized_objects_keep_the_knockout_of_the_groups_around_them() {
     }
 }
 
+/// A clip group with two overlapping objects at 50%, `top` down the page, whose clipping path has a gradient
+/// stroke that its Transform effect copies.
+fn clip_with_copied_strokes(d: &mut vectorcraft_doc::Document, top: f64) -> Node {
+    use vectorcraft_color::{Gradient, GradientKind, GradientPaint, GradientStop};
+
+    let stops = ["#ff0000", "#0000ff"].into_iter().zip([0.0, 1.0]).map(|(hex, at)| GradientStop::new(at, Color::from_hex(hex).unwrap()));
+    let gradient = GradientPaint::new(Gradient::new(GradientKind::Linear, stops.collect()));
+    let mut look = vectorcraft_doc::Appearance::basic(Paint::None, Paint::Gradient(Box::new(gradient)), 2.0);
+    let params = json!({"moveH": 4, "copies": 1});
+    look.effects.push(vectorcraft_doc::Effect { id: "distort.transform".into(), params, visible: true });
+    let clip = Node::path(d.alloc_id(), craft_geom::shapes::rectangle(Rect::new(10.0, top, 180.0, top + 80.0)), look);
+    let cyan = solid_art(d, Rect::new(20.0, top + 10.0, 120.0, top + 50.0), "#00ffff", 0.5);
+    let gray = solid_art(d, Rect::new(80.0, top + 30.0, 170.0, top + 70.0), "#808080", 0.5);
+    let children = [clip, cyan, gray].into_iter().map(Arc::new).collect();
+    Node::new(d.alloc_id(), NodeKind::Group { children, clip: true })
+}
+
+/// The objects in a clip group whose clipping path paints the copies of a Transform effect knock each other out
+/// after flattening where the page, the layer and the group around the clip group make them do so, and nowhere
+/// else, also beside another clip group where that is different.
+#[test]
+fn flattened_clip_groups_keep_the_knockout_around_them() {
+    use vectorcraft_doc::Knockout;
+
+    let _settings = settings_lock();
+    for (page, layer, group) in [
+        (false, Knockout::On, Knockout::Neutral),
+        (false, Knockout::Neutral, Knockout::On),
+        (true, Knockout::Off, Knockout::Neutral),
+        (true, Knockout::Neutral, Knockout::Off),
+        (false, Knockout::Neutral, Knockout::Neutral),
+    ] {
+        for both in [false, true] {
+            let case = format!("page {page}, layer {layer:?}, group {group:?}, both flattened: {both}");
+            let mut ids = vec![];
+            let mut s = session_with(|d| {
+                d.page_knockout = page;
+                Arc::make_mut(&mut d.layers[0]).knockout = layer;
+                let (inside, beside) = (clip_with_copied_strokes(d, 10.0), clip_with_copied_strokes(d, 110.0));
+                ids = vec![inside.id.0, beside.id.0];
+                let mut around = Node::group(d.alloc_id(), vec![Arc::new(inside)]);
+                around.knockout = group;
+                vec![Arc::new(around), Arc::new(beside)]
+            });
+            ids.truncate(1 + usize::from(both));
+            // In each clip group, the cyan art alone, the gray art over it, and the gray art alone.
+            let points = [10.0, 110.0].map(|top| [(40.0, top + 20.0), (100.0, top + 40.0), (150.0, top + 60.0)]).concat();
+            let before = colors_at(&s, &points);
+            let beside = layer.resolve(page);
+            for (at, knocks_out) in [(0, group.resolve(beside)), (3, beside)] {
+                assert_eq!(color_distance(before[at + 1], before[at + 2]) <= 2, knocks_out, "{case}: {before:?}");
+            }
+            let groups = |s: &Session| ids.iter().map(|&id| s.doc().unwrap().doc.node(NodeId(id)).cloned()).collect::<Vec<_>>();
+            let whole = groups(&s);
+            _ = flatten(&mut s, json!({"ids": ids, "preserveAlpha": true}));
+            let flattened = whole.iter().zip(&groups(&s)).filter(|(old, new)| old.is_some() && old != new).count();
+            assert_eq!(flattened, 1 + usize::from(both), "{case}: each selected clip group is flattened");
+            let after = colors_at(&s, &points);
+            assert_eq!((before.len(), after.len()), (6, 6), "{case}");
+            assert!(before.iter().zip(&after).all(|(a, b)| color_distance(*a, *b) <= 8), "{case}: {before:?} became {after:?}");
+        }
+    }
+}
+
 /// Two objects of a group and one above the group become one image. The knockout of the group holds for
 /// its own objects alone, and that of the page for the group and the object above it.
 #[test]

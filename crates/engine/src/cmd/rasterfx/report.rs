@@ -64,6 +64,8 @@ pub(super) struct FlattenReport {
     pub spot_plates: Option<BTreeSet<String>>,
     /// The spot swatches that separations print in process colors.
     pub converted: Arc<BTreeSet<String>>,
+    /// The spot inks that separations make no plate for, as they are set not to print.
+    pub unprinted: Arc<BTreeSet<String>>,
     /// The names of the symbols and patterns and the keys of the placed files that only opacity masks
     /// show ([`super::masks::own_definitions`]).
     pub mask_definitions: BTreeSet<String>,
@@ -155,6 +157,8 @@ pub(super) struct FlattenReport {
     pub blends_lost: BlendLosses,
     /// The images that mix a stain by the amounts of each ink ([`super::INKS_MIXED`]).
     pub inks_mixed: BlendLosses,
+    /// The images that lack a spot plate of the print job for the Registration in them ([`super::PLATE_LACKED`]).
+    pub plates_lacked: BlendLosses,
     /// The object being staged whose image has nothing under it in an object that isolates its
     /// blending, so that it loses no blend mode.
     pub alone: Option<NodeId>,
@@ -391,6 +395,7 @@ impl FlattenReport {
             shadow_cache: None,
             spot_plates: Default::default(),
             converted: Default::default(),
+            unprinted: Default::default(),
             mask_definitions: Default::default(),
             mask_sources: HashMap::new(),
             file: None,
@@ -438,6 +443,7 @@ impl FlattenReport {
             reshaping: false,
             blends_lost: Default::default(),
             inks_mixed: Default::default(),
+            plates_lacked: Default::default(),
             alone: None,
             prepared_masks: HashMap::new(),
             mask_order: VecDeque::new(),
@@ -702,7 +708,7 @@ impl FlattenReport {
     }
 
     pub fn record_svg_previews(&mut self, doc: &Document, source: &Node, images: &[Node]) {
-        if self.svg_previews.is_none() && self.blends_lost.is_empty() && self.inks_mixed.is_empty() {
+        if self.svg_previews.is_none() && [&self.blends_lost, &self.inks_mixed, &self.plates_lacked].iter().all(|noted| noted.is_empty()) {
             return;
         }
         let (fallbacks, inputs) = super::super::fonts::rasterized_fallbacks(doc, source);
@@ -712,6 +718,9 @@ impl FlattenReport {
         // An image in process colors alone puts no spot ink where the mixed color has none.
         if inputs.iter().any(|key| self.inks_mixed.contains_key(key)) {
             images.iter().filter(|image| has_ink_image(image)).for_each(|image| note_images(&mut self.inks_mixed, doc, image));
+        }
+        if inputs.iter().any(|key| self.plates_lacked.contains_key(key)) {
+            images.iter().for_each(|image| note_images(&mut self.plates_lacked, doc, image));
         }
         let Some(report) = &mut self.svg_previews else { return };
         let mut sources = PreviewSources {
@@ -747,10 +756,13 @@ impl FlattenReport {
         note_images(&mut self.blends_lost, doc, image);
     }
 
-    /// Note that `image` mixes a stain by the amounts of each ink, if it is `mixed`.
-    pub fn record_ink_mix(&mut self, doc: &Document, image: &Node, mixed: bool) {
-        if mixed {
+    /// Note how `image` prints other inks than its art, as `notes` says.
+    pub fn record_ink_notes(&mut self, doc: &Document, image: &Node, notes: &super::InkNotes) {
+        if notes.mixed.get() {
             note_images(&mut self.inks_mixed, doc, image);
+        }
+        if notes.lacks_plate.get() {
+            note_images(&mut self.plates_lacked, doc, image);
         }
     }
 

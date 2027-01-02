@@ -1350,22 +1350,61 @@ fn determinant(m: [f64; 4]) -> (f64, i32) {
 }
 
 impl GradientGeom {
-    /// The aspect ratios a command or a plug-in may set, by size (a conic's may be negative). A
-    /// transform can take a placement's aspect past them.
+    /// The aspect ratios an edit of a gradient or a plug-in may set, by size (a conic's may be negative).
+    /// A transform can take a placement's aspect past them, and a gradient that is given whole keeps the
+    /// one it has, within [`Self::clamp_drawn_aspect`].
     pub const ASPECT_RANGE: std::ops::RangeInclusive<f64> = 0.005..=327.67;
+
+    /// The aspect ratios, by size, whose extent is drawn from finite numbers and is not flat.
+    pub const DRAWN_ASPECT_RANGE: std::ops::RangeInclusive<f64> = 1e-12..=1e12;
+
+    /// The aspect ratios with which the circle of a radial gradient is squashed ([`Self::radial_squash`]). The
+    /// single-precision numbers of a PDF file and of the canvas still hold such a squash at any angle.
+    pub const SQUASH_RANGE: std::ops::RangeInclusive<f64> = 1e-3..=1e4;
 
     /// Aspect `a` with its size held to [`Self::ASPECT_RANGE`] and its sign kept.
     pub fn clamp_aspect(a: f64) -> f64 {
-        a.abs().clamp(*Self::ASPECT_RANGE.start(), *Self::ASPECT_RANGE.end()).copysign(a)
+        Self::hold_aspect(a, &Self::ASPECT_RANGE)
     }
 
-    /// This placement as a gradient of `kind` uses it. A negative aspect mirrors a conic's sweep.
+    /// Aspect `a` with its size held to the ratios that a gradient of `kind` is drawn with and its sign kept: to
+    /// [`Self::SQUASH_RANGE`] for a radial one and to [`Self::DRAWN_ASPECT_RANGE`] for the others.
+    pub fn clamp_drawn_aspect(kind: GradientKind, a: f64) -> f64 {
+        Self::hold_aspect(a, if kind == GradientKind::Radial { &Self::SQUASH_RANGE } else { &Self::DRAWN_ASPECT_RANGE })
+    }
+
+    /// Aspect `a` with its size held to `range` and its sign kept.
+    fn hold_aspect(a: f64, range: &std::ops::RangeInclusive<f64>) -> f64 {
+        a.abs().clamp(*range.start(), *range.end()).copysign(a)
+    }
+
+    /// This placement as a gradient of `kind` keeps it. A negative aspect mirrors a conic's sweep.
     /// For the other kinds, which a file can hold with one, it gives the same extent as its size.
-    pub fn drawn_as(mut self, kind: GradientKind) -> Self {
+    pub fn kept_as(mut self, kind: GradientKind) -> Self {
         if kind != GradientKind::Conic {
             self.aspect = self.aspect.abs();
         }
         self
+    }
+
+    /// This placement as a gradient of `kind` is drawn: [`Self::kept_as`], where a radial's aspect outside
+    /// [`Self::SQUASH_RANGE`] is the nearest end of that range, with the focal point at its place in the
+    /// extent ellipse.
+    pub fn drawn_as(self, kind: GradientKind) -> Self {
+        let kept = self.kept_as(kind);
+        if kind != GradientKind::Radial || kept.aspect.is_nan() || Self::SQUASH_RANGE.contains(&kept.aspect) {
+            return kept;
+        }
+        let mut drawn = Self { aspect: Self::clamp_drawn_aspect(kind, kept.aspect), ..kept };
+        // The focal point of a flat ellipse has no place in it to keep.
+        let stretch = if kept.unit_frame().is_some() { drawn.aspect / kept.aspect } else { 1.0 };
+        let along = kept.end - kept.start;
+        let across = Vec2::new(-along.y, along.x);
+        drawn.set_focal(kept.focal.map(|focal| {
+            let from = focal - kept.start;
+            kept.start + along * (from.dot(along) / along.hypot2()) + across * (from.dot(across) / along.hypot2() * stretch)
+        }));
+        drawn
     }
 
     /// Default placement for a bounding box: linear spans the box through the centre at `angle_deg`,
@@ -1583,7 +1622,7 @@ impl GradientGeom {
         if self == other && self.aspect.is_sign_negative() == other.aspect.is_sign_negative() {
             return *self;
         }
-        let (one, other) = (self.drawn_as(kind), other.drawn_as(kind));
+        let (one, other) = (self.kept_as(kind), other.kept_as(kind));
         let mix = |a: f64, b: f64| a + (b - a) * t;
         let (u, v) = (one.end - one.start, other.end - other.start);
         let (from, to) = match (u.hypot() > 1e-9, v.hypot() > 1e-9) {
@@ -1764,15 +1803,13 @@ impl GradientGeom {
     }
 
     /// The map that squashes a radial gradient's circle (centre `start`, radius the vector's
-    /// length) into its extent ellipse: by `aspect` across the vector, about the centre.
+    /// length) into its extent ellipse: by `aspect` across the vector, about the centre. An aspect outside
+    /// [`Self::SQUASH_RANGE`] counts as the nearest end of that range.
     pub fn radial_squash(&self) -> Affine {
         let angle = (self.end - self.start).atan2();
         let c = self.start.to_vec2();
-        Affine::translate(c)
-            * Affine::rotate(angle)
-            * Affine::scale_non_uniform(1.0, self.aspect.max(1e-3))
-            * Affine::rotate(-angle)
-            * Affine::translate(-c)
+        let across = self.aspect.max(*Self::SQUASH_RANGE.start()).min(*Self::SQUASH_RANGE.end());
+        Affine::translate(c) * Affine::rotate(angle) * Affine::scale_non_uniform(1.0, across) * Affine::rotate(-angle) * Affine::translate(-c)
     }
 
     /// Where a radial gradient's first stop sits: its focal point, else its centre.
@@ -1912,7 +1949,7 @@ impl GradientPaint {
         if !kind.is_centered() {
             return None;
         }
-        let Some(geom) = self.geom.filter(|geom| geom.aspect.is_finite()) else { return self.shape.map(|shape| shape.drawn_as(kind)) };
+        let Some(geom) = self.geom.filter(|geom| geom.aspect.is_finite()) else { return self.shape.map(|shape| shape.kept_as(kind)) };
         let shape = Self::on_unit_box(kind, Some(geom));
         (shape.aspect != 1.0 || shape.focal.is_some()).then_some(shape)
     }
@@ -1921,7 +1958,7 @@ impl GradientPaint {
     fn on_unit_box(kind: GradientKind, shape: Option<GradientGeom>) -> GradientGeom {
         let mut geom = GradientGeom::fit(kind, Rect::new(0.0, 0.0, 1.0, 1.0), 0.0);
         if let Some(shape) = shape.filter(|shape| kind.is_centered() && shape.aspect.is_finite()) {
-            let shape = shape.drawn_as(kind);
+            let shape = shape.kept_as(kind);
             geom.aspect = shape.aspect;
             geom.keep_focal_from(&shape);
         }
@@ -2046,16 +2083,22 @@ impl GradientPaint {
         self.gradient.stops = f.stops();
         self.freeform = Some(f);
     }
-    /// The placement the gradient draws with on box `bounds`: its own, or a fit to the box at `angle`
-    /// with the aspect ratio and focal point of `shape`.
+    /// The placement the gradient draws with on box `bounds`: [`Self::placed_on`] as it is drawn
+    /// ([`GradientGeom::drawn_as`]).
     pub fn resolve(&self, bounds: Rect) -> GradientGeom {
+        self.placed_on(bounds).drawn_as(self.gradient.kind)
+    }
+
+    /// The placement the gradient keeps on box `bounds` ([`GradientGeom::kept_as`]): its own, or a fit to
+    /// the box at `angle` with the aspect ratio and focal point of `shape`.
+    pub fn placed_on(&self, bounds: Rect) -> GradientGeom {
         let kind = self.gradient.kind;
         if let Some(geom) = self.geom {
-            return geom.drawn_as(kind);
+            return geom.kept_as(kind);
         }
         let mut geom = GradientGeom::fit(kind, bounds, self.angle);
         if let Some(shape) = self.shape.filter(|shape| kind.is_centered() && shape.aspect.is_finite()) {
-            let shape = shape.drawn_as(kind);
+            let shape = shape.kept_as(kind);
             geom.aspect = shape.aspect;
             geom.keep_focal_from(&shape);
         }
@@ -2076,7 +2119,7 @@ impl GradientPaint {
             return;
         }
         if self.geom.is_none() {
-            self.geom = Some(self.resolve(bounds));
+            self.geom = Some(self.placed_on(bounds));
             self.shape = None;
         }
         self.seed_freeform(bounds, &|_| true);

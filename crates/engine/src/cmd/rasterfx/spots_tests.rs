@@ -7,7 +7,7 @@ use serde_json::json;
 use vectorcraft_color::swatch::REGISTRATION;
 use vectorcraft_color::{BlendMode, Color, Gradient, GradientKind, GradientMethod, GradientPaint, GradientStop, Paint, Swatch};
 use vectorcraft_doc::overprint::DiscardWhite;
-use vectorcraft_doc::separated::{InkPlate, Separated};
+use vectorcraft_doc::separated::{InkPlate, MAX_NAME, Separated};
 use vectorcraft_doc::{
     Appearance, AppearanceItem, BlendSpacing, BlendSpec, CharStyle, ColorMode, Document, Effect, FillLayer, ImageBlob, ImageObject, InlineArt, Node,
     NodeId, NodeKind, OpacityMask, PatternDef, StrokeLayer, Symbol, SymbolOverride, TextKind, TextObject, TextRun,
@@ -630,7 +630,14 @@ fn registration_prints_on_more_spot_plates_than_one_image_holds() {
     assert!(Separated::fits(3000, 3000, 4 + 55) && !Separated::fits(3000, 3000, 4 + 56));
     assert!(Separated::fits(8192, 8192, 4 + other_plates(8192 * 8192)), "the most pixels");
     assert_eq!(found.images(|| 8192 * 8192), 19, "sixteen images with the other plates");
-    let plates = found.plates(&d, &art, &mut |_| Some(vec![255; 4])).unwrap();
+    let printed = plates_of_images(&mut d, &found, &art);
+    separate.retain(|name| name.starts_with("Other"));
+    assert_eq!(printed, separate);
+}
+
+/// The names of the spot plates in the images that print `art`, whose inks are `found`, 2 × 2 pixels large.
+fn plates_of_images(d: &mut Document, found: &Spots, art: &Node) -> BTreeSet<String> {
+    let plates = found.plates(d, art, &mut |_| Some(vec![255; 4])).unwrap();
     let pixels = InkPixels::new(2, 2, vec![0; 16], vec![255; 4]);
     let place = |d: &mut Document, blob: ImageBlob| {
         let key = blob.content_key();
@@ -638,7 +645,7 @@ fn registration_prints_on_more_spot_plates_than_one_image_holds() {
         let image = ImageObject { key, width: 2, height: 2, xf: Affine::IDENTITY, link: None, placement: Default::default(), pixels: None };
         Node::new(d.alloc_id(), NodeKind::Image(Box::new(image)))
     };
-    let images = group(&mut d, Process::Inks(pixels), plates, true, &place).unwrap();
+    let images = group(d, Process::Inks(pixels), plates, true, &place).expect("the images of the art");
     let mut printed = BTreeSet::new();
     images.walk(&mut |n| {
         let NodeKind::Image(im) = &n.kind else { return };
@@ -646,8 +653,53 @@ fn registration_prints_on_more_spot_plates_than_one_image_holds() {
             assert!(printed.insert(name), "one image holds each plate");
         }
     });
-    separate.retain(|name| name.starts_with("Other"));
-    assert_eq!(printed, separate);
+    printed
+}
+
+/// A name of the longest length for a plate of an image, and one that is a byte longer.
+fn names_around_the_limit() -> [String; 2] {
+    let names = ["é".repeat(127) + "x", "é".repeat(128)];
+    assert_eq!(names.each_ref().map(String::len), [MAX_NAME, MAX_NAME + 1]);
+    names
+}
+
+/// Art in Registration keeps its own ink and the plates of the job in a job with a spot ink whose name is too
+/// long for a plate. Only that ink has no plate.
+#[test]
+fn a_name_too_long_for_a_plate_leaves_registration_the_other_plates() {
+    let mut d = document();
+    let [longest, too_long] = names_around_the_limit();
+    let mut separate = BTreeSet::from(["Ink".to_owned(), REGISTRATION.to_owned()]);
+    for name in [&longest, &too_long] {
+        let paint = Paint::solid(Color::rgb(0.0, 0.4, 0.8));
+        d.swatches.push(Swatch { name: name.clone(), paint, global: true, spot: true });
+        separate.insert(name.clone());
+    }
+    let art = Node::group(NodeId(103), vec![Arc::new(square(Paint::registration())), Arc::new(square(ink()))]);
+    let found = Spots::for_plates(&d, &art, Some(&separate)).expect("the art keeps its inks");
+    assert_eq!(found.inks().collect::<Vec<_>>(), ["Ink"]);
+    assert_eq!(found.lacked_plates, [too_long.as_str()]);
+    assert_eq!(plates_of_images(&mut d, &found, &art), BTreeSet::from([longest]));
+    separate.remove(&too_long);
+    assert!(Spots::for_plates(&d, &art, Some(&separate)).unwrap().lacked_plates.is_empty());
+}
+
+/// The same for an image of flattened art, and the plate that goes without the Registration is told.
+#[test]
+fn flattened_registration_goes_without_a_plate_whose_name_is_too_long() {
+    let d = document();
+    let [longest, too_long] = names_around_the_limit();
+    let found = |names: &[&str]| {
+        let inks = names.iter().map(|name| SpotPlate { name: (*name).into(), plate: (*name).into(), color: Color::BLACK }).collect();
+        FlattenedSpots::for_plates(&d, &square(Paint::registration()), &BTreeSet::new(), &SpotPlates { inks, conflict: false })
+    };
+    for (names, told) in [(vec!["Ink", &longest], false), (vec!["Ink", &longest, &too_long], true)] {
+        let (kept, missed) = found(&names);
+        let FlattenedSpots::Kept(kept) = kept else { panic!("the plates of {} inks", names.len()) };
+        assert_eq!(kept.inks().collect::<Vec<_>>(), ["Ink", &longest]);
+        let missed = if let FlattenedSpots::Kept(missed) = &missed { missed.inks().collect() } else { vec![] };
+        assert_eq!(missed, if told { vec![REGISTRATION] } else { vec![] }, "{} inks", names.len());
+    }
 }
 
 /// A stain or an override in a swatch named like a process ink overprints with the objects of the symbol
@@ -705,7 +757,7 @@ fn a_repainted_symbol_overprints_only_with_its_overprinting_objects() {
         let mut out = d.clone();
         let look = out.raster_effects.clone();
         let frame = (page, 1.0, vectorcraft_render::AntiAlias::Art);
-        let images = super::effect_images_in_spots(&mut out, &art, &found, frame, &look, false).unwrap();
+        let images = super::effect_images_in_spots(&mut out, &art, &found, frame, &look, false, super::SpotJob::default()).unwrap();
         let mut amounts = vec![];
         images.walk(&mut |n| {
             let NodeKind::Image(im) = &n.kind else { return };

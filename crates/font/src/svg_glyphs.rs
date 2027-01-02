@@ -339,21 +339,26 @@ mod tests {
         Ok(())
     }
 
-    /// An off-center focal point stays where it is in a stretched radial gradient.
+    /// An off-center focal point stays where it is in a stretched radial gradient, and at its place in the ellipse that
+    /// is drawn when the gradient's own ellipse is too thin to draw.
     #[test]
     fn a_radial_gradient_keeps_its_focal_point() -> Result<(), String> {
-        let mut paint = placed(GradientKind::Radial, 1.);
-        let mut geom = paint.geom.ok_or("No placement")?;
-        geom.aspect = 0.5;
-        let focal = geom.unit_frame().ok_or("No frame")? * Point::new(0.5, 0.25);
-        geom.set_focal(Some(focal));
-        paint.geom = Some(geom);
-        let mut glyphs = letters();
-        glyphs.plan.gradient_sources.insert('C', paint);
-        let layers = art(&compiled(&mut glyphs, &svg_features("A=C@gradient"), "otf")?, 'A')?;
-        let [(_, Paint::Gradient(read))] = layers.as_slice() else { return Err("No gradient".into()) };
-        let read = read.geom.ok_or("No placement")?.focal_point();
-        assert!((read - Point::new(focal.x, -focal.y)).hypot() < 0.01, "{read:?} instead of {focal:?}");
+        for (aspect, drawn) in [(0.5, 0.5), (1e-5, 1e-3)] {
+            let mut paint = placed(GradientKind::Radial, 1.);
+            let mut geom = paint.geom.ok_or("No placement")?;
+            geom.aspect = drawn;
+            let focal = geom.unit_frame().ok_or("No frame")? * Point::new(0.5, 0.25);
+            geom.aspect = aspect;
+            let own = geom.unit_frame().ok_or("No frame")? * Point::new(0.5, 0.25);
+            geom.set_focal(Some(own));
+            paint.geom = Some(geom);
+            let mut glyphs = letters();
+            glyphs.plan.gradient_sources.insert('C', paint);
+            let layers = art(&compiled(&mut glyphs, &svg_features("A=C@gradient"), "otf")?, 'A')?;
+            let [(_, Paint::Gradient(read))] = layers.as_slice() else { return Err("No gradient".into()) };
+            let read = read.geom.ok_or("No placement")?.focal_point();
+            assert!((read - Point::new(focal.x, -focal.y)).hypot() < 0.01, "aspect {aspect}: {read:?} instead of {focal:?}");
+        }
         Ok(())
     }
 

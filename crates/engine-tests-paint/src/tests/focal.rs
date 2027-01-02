@@ -87,6 +87,63 @@ fn the_focal_point_round_trips_through_params_and_the_native_format() {
     assert_eq!(g.geom, Some(want));
 }
 
+/// The params of a radial gradient with an aspect ratio below those it is drawn with give the ratio and the
+/// focal point that it is drawn with, so the art they are set on looks the same.
+#[test]
+fn the_params_of_a_radial_have_the_aspect_and_focal_point_it_is_drawn_with() {
+    let (mut s, id) = radial();
+    let Paint::Gradient(mut g) = s.doc().unwrap().doc.node(id).unwrap().appearance.fill_paint() else { panic!("a gradient fill") };
+    let placed = geom(&s, id);
+    // Halfway across an ellipse that is 0.01 pt across its vector, which is drawn 0.1 pt across.
+    g.geom = Some(GradientGeom { aspect: 1e-4, focal: Some(Point::new(225.0, 200.005)), ..placed });
+    let params = vectorcraft_tools::params::gradient_params(&g);
+    s.execute("paint.setFill", &json!({ "gradient": params })).unwrap();
+    let got = geom(&s, id);
+    assert!((got.aspect - 1e-3).abs() < 1e-12, "{got:?}");
+    assert!(close(got.focal.unwrap(), Point::new(225.0, 200.05)), "{got:?}");
+}
+
+/// The params of a gradient keep an aspect ratio past those that an edit can set, with a vector and
+/// without one. The edits hold the ratio to their limits.
+#[test]
+fn an_aspect_past_the_limits_of_an_edit_round_trips_through_params() {
+    use vectorcraft_color::{Gradient, GradientKind, GradientPaint};
+
+    let (mut s, id) = radial();
+    let near = |a: f64, b: f64| (a - b).abs() <= 1e-12 * b.abs();
+    let cases = [(GradientKind::Radial, 0.001), (GradientKind::Radial, 1000.0), (GradientKind::Diamond, 1000.0), (GradientKind::Conic, -1000.0)];
+    for (kind, aspect) in cases {
+        for placed in [true, false] {
+            let mut g = GradientPaint::new(Gradient { kind, ..Gradient::default() });
+            let shape = GradientGeom { start: Point::ZERO, end: Point::new(1.0, 0.0), aspect, focal: None };
+            if placed {
+                g.geom = Some(GradientGeom { start: Point::new(150.0, 150.0), end: Point::new(250.0, 150.0), ..shape });
+            } else {
+                g.shape = Some(shape);
+            }
+            let params = vectorcraft_tools::params::gradient_params(&g);
+            s.execute("paint.setFill", &json!({"gradient": params})).unwrap();
+            let got = geom(&s, id);
+            assert!(near(got.aspect, aspect), "{kind:?} at {aspect}, placed: {placed}: {got:?}");
+        }
+    }
+    // A ratio whose extent would be flat or not finite is held to the nearest one that is drawn. The canvas squashes the
+    // circle of a radial gradient with fewer digits, so its ratios end earlier.
+    for (kind, percent, held) in
+        [("radial", 1e300, 1e4), ("radial", 1e-4, 1e-3), ("diamond", 1e300, 1e12), ("diamond", 0.0, 1e-12), ("conic", -1e300, -1e12)]
+    {
+        let params = json!({"kind": kind, "aspect": percent, "start": [150, 150], "end": [250, 150]});
+        s.execute("paint.setFill", &json!({"gradient": params})).unwrap();
+        let got = geom(&s, id);
+        assert!(near(got.aspect, held), "{kind} at {percent}%: {got:?}");
+        assert!(got.diamond_frame().is_some(), "{kind} at {percent}%: {got:?} has an extent");
+    }
+    for (command, aspect, held) in [("paint.editGradient", -0.1, -0.005), ("paint.setGradientGeom", -1.0e6, -327.67)] {
+        s.execute(command, &json!({"aspect": aspect})).unwrap();
+        assert!(near(geom(&s, id).aspect, held), "{command}: {:?}", geom(&s, id));
+    }
+}
+
 /// `focalOffset` places the focal point of a gradient without a vector on each object it fits, in
 /// fractions of the ellipse's radii, and a swatch made with it keeps the place.
 #[test]

@@ -2640,19 +2640,28 @@ fn in_groups(items: Vec<(Vec<&Node>, Node)>, depth: usize) -> Vec<Node> {
 }
 
 /// Copies objects `roots` of `src` into an [`isolated_doc`], without the art in them that draws nothing
-/// ([`drawn_root`], which also takes `keeps_wraps`). Beside art of a knockout page, sets
-/// Knockout Group to Off on neutral roots of an edited opacity mask or pattern only if they have
-/// no effective knockout from their enclosing layers or groups.
+/// ([`drawn_root`], which also takes `keeps_wraps`). The layer of the copy is a knockout group when the
+/// page, layers and groups around one of the roots make it an element of such a group
+/// ([`in_knockout_group`](crate::envelope::in_knockout_group)). Neutral roots that are none have Knockout
+/// Group off beside it.
 fn isolated_roots(src: &Document, roots: &[NodeId], keeps_wraps: bool) -> Document {
-    let mixed = roots.iter().any(|id| src.in_knockout_page(*id));
-    let root = |id: &NodeId| {
+    let elements: Vec<bool> = roots.iter().map(|id| crate::envelope::in_knockout_group(src, *id)).collect();
+    let knockout = elements.contains(&true);
+    let root = |(id, element): (&NodeId, &bool)| {
         let mut n = drawn_root(src, *id, keeps_wraps)?;
-        if mixed && n.knockout == Knockout::Neutral && src.is_edited_apart(*id) && !crate::envelope::in_knockout_group(src, *id) {
+        if knockout && !element && n.knockout == Knockout::Neutral {
             n.knockout = Knockout::Off;
         }
         Some(n)
     };
-    isolated_doc(src, roots.iter().filter_map(root).collect())
+    let mut copy = isolated_doc(src, roots.iter().zip(&elements).filter_map(root).collect());
+    let in_knockout_page = copy.layers_in_knockout_page();
+    for layer in &mut copy.layers {
+        if in_knockout_page(layer.id) != knockout {
+            Arc::make_mut(layer).knockout = if knockout { Knockout::On } else { Knockout::Off };
+        }
+    }
+    copy
 }
 
 /// `doc` as a page that is a knockout group or not.
@@ -8923,7 +8932,7 @@ mod tests {
     }
 
     /// Groups of a knockout page and of an opacity mask that is being edited, copied apart from their
-    /// layers, take the knockout of the page only where they had it.
+    /// layers, are in a knockout group only where the page or the layer made them elements of one.
     #[test]
     fn copies_of_edited_mask_art_take_no_knockout_from_the_page() {
         let mut d = Document::new(100.0, 100.0);
@@ -8935,16 +8944,25 @@ mod tests {
             d.insert(Some(layer), 0, group).unwrap()
         });
         d.mask_edit = Some(vectorcraft_doc::MaskEdit { object: on_page, layer: mask });
-        for (mask_knockout, roots, page_knockout, groups) in [
-            (Knockout::Neutral, vec![on_page], true, vec![Knockout::Neutral]),
-            (Knockout::Neutral, vec![in_mask], false, vec![Knockout::Neutral]),
-            (Knockout::Neutral, vec![on_page, in_mask], true, vec![Knockout::Neutral, Knockout::Off]),
-            (Knockout::On, vec![on_page, in_mask], true, vec![Knockout::Neutral, Knockout::Neutral]),
+        let (neutral, on, off) = (Knockout::Neutral, Knockout::On, Knockout::Off);
+        // The Knockout Group of the layers of the page and of the mask, the groups to copy, and whether the page
+        // of the copy, its layer and the groups have it.
+        for (layers, roots, page_knockout, layer, groups) in [
+            ([neutral, neutral], vec![on_page], true, neutral, vec![neutral]),
+            ([neutral, neutral], vec![in_mask], false, neutral, vec![neutral]),
+            ([neutral, neutral], vec![on_page, in_mask], true, neutral, vec![neutral, off]),
+            ([neutral, on], vec![on_page, in_mask], true, neutral, vec![neutral, neutral]),
+            ([neutral, on], vec![in_mask], false, on, vec![neutral]),
+            ([off, neutral], vec![on_page], true, off, vec![neutral]),
+            ([off, neutral], vec![on_page, in_mask], true, off, vec![neutral, neutral]),
+            ([off, on], vec![on_page, in_mask], true, neutral, vec![off, neutral]),
         ] {
-            d.node_mut(mask).unwrap().knockout = mask_knockout;
+            for (id, knockout) in [page, mask].into_iter().zip(layers) {
+                d.node_mut(id).unwrap().knockout = knockout;
+            }
             let copy = isolated_roots(&d, &roots, true);
             let found: Vec<Knockout> = copy.layers[0].children().unwrap().iter().map(|n| n.knockout).collect();
-            assert_eq!((copy.page_knockout, found), (page_knockout, groups), "{mask_knockout:?}, {roots:?}");
+            assert_eq!((copy.page_knockout, copy.layers[0].knockout, found), (page_knockout, layer, groups), "{layers:?}, {roots:?}");
         }
     }
 

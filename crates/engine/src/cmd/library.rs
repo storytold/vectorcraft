@@ -2299,7 +2299,7 @@ fn selected_paint(s: &Session, p: &Value, stroke: bool, cmd: &str) -> Result<Pai
         // document, so that it keeps the direction it shows.
         match paint {
             Paint::Gradient(g) if to_doc != craft_geom::Affine::IDENTITY => {
-                let mut geom = g.resolve(bounds);
+                let mut geom = g.placed_on(bounds);
                 geom.transform(to_doc, g.gradient.kind);
                 Some(Paint::Gradient(Box::new(GradientPaint { geom: Some(geom), ..(**g).clone() })))
             }

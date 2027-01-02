@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 use vectorcraft_color::{BlendMode, Color, GradientKind, GradientStop, Paint};
 
+use crate::coverage::draws_color;
 use crate::{AppearanceItem, Document, ImageBlob, Node, NodeId, NodeKind, StrokeLayer};
 
 /// `Document.unknown` key of files from before per-fill/stroke overprint: the ids of objects
@@ -815,21 +816,31 @@ fn has_own_overprint_flags(n: &Node, images: bool, characters: bool, stored_type
         })
 }
 
-/// Whether a file that keeps overprints marks any paint of `n` itself ([`mode_overprints`]). Characters
-/// have no blend mode of their own. A paint of None, a fill or stroke at 0%, a stroke without a width and a
-/// white that `white` discards are not marked, nor is the paper white of an image, which puts no ink down.
-fn marks_overprint(n: &Node, white: &DiscardWhite) -> bool {
-    let paints = |p: &Paint| !p.is_none() && !white.discards(p);
-    let row = |i: &crate::AppearanceItem| {
-        let drawn = !matches!(i, crate::AppearanceItem::Stroke(s) if s.width <= 0.0);
-        drawn && i.visible() && i.opacity() > 0.0 && i.overprint() && mode_overprints(i.blend()) && paints(i.paint())
+/// Whether fill or stroke `row` puts down a color that could overprint: it is shown, has an opacity above 0%
+/// and a stroke a width, and its paint draws one ([`draws_color`]). Brush art has colors of its own, so a
+/// stroke with a brush puts one down in any paint but None.
+pub fn row_paints(row: &AppearanceItem) -> bool {
+    let draws = match row {
+        AppearanceItem::Stroke(s) if s.width <= 0.0 => false,
+        AppearanceItem::Stroke(s) if s.brush.is_some() => !s.paint.is_none(),
+        row => draws_color(row.paint()),
     };
+    draws && row.visible() && row.opacity() > 0.0
+}
+
+/// Whether a file that keeps overprints marks any paint of `n` itself ([`mode_overprints`]). Characters
+/// have no blend mode of their own. A fill or stroke that puts down no color ([`row_paints`]), also one of
+/// characters, and a white that `white` discards are not marked, nor is the paper white of an image, which
+/// puts no ink down.
+fn marks_overprint(n: &Node, white: &DiscardWhite) -> bool {
+    let row = |i: &AppearanceItem| i.overprint() && mode_overprints(i.blend()) && row_paints(i) && !white.discards(i.paint());
+    let character = |p: &Paint, opacity: f32| opacity > 0.0 && draws_color(p) && !white.discards(p);
     let image = || n.extras().colorize.as_deref().is_some_and(|p| !white.paper_white(p));
     n.appearance.items.iter().any(row)
         || (n.colorize_overprints() && mode_overprints(n.blend) && image())
         || matches!(&n.kind, NodeKind::Text(t) if t.type_path_appearance().is_some_and(|a| a.items.iter().any(row))
-            || t.runs.iter().map(|r| &r.style).any(|c| (c.overprint_fill && paints(&c.fill))
-                || (c.overprint_stroke && c.has_stroke() && paints(&c.stroke))))
+            || t.runs.iter().map(|r| &r.style).any(|c| (c.overprint_fill && character(&c.fill, c.fill_opacity))
+                || (c.overprint_stroke && c.has_stroke() && character(&c.stroke, c.stroke_opacity))))
 }
 
 /// Whether `n`, a member of a knockout group or page that is not its clipping path, knocks out the
