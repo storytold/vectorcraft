@@ -1,7 +1,7 @@
 # Tamil interface terminology and verification
 
-The `ta` catalog (`crates/ui-egui/src/i18n/ta.tsv`, interface name **தமிழ்**) has 11,106 rows:
-4,081 `@msg`, 56 `@msgplural` and 49 `@plural` (2026-12-19). It has every row that the German,
+The `ta` catalog (`crates/ui-egui/src/i18n/ta.tsv`, interface name **தமிழ்**) has 11,493 rows:
+4,081 `@msg`, 56 `@msgplural` and 54 `@plural` (2027-01-02). It has every row that the German,
 French, Spanish and Italian catalogs all have (2026-12-08), and the rows `main`'s translation
 tests ask for. The 167 rows the European catalogs gained were reviewed by a native speaker on
 2026-12-08, and so were the 13 rows `main`'s tests asked for. The 31 Language Packs rows were
@@ -24,6 +24,12 @@ reviewed by a native speaker (25 on 2026-12-08, 6 on 2026-12-19).
 - On 2026-12-12 a native speaker chose new words for Arc, Arch, Bow, Curve, Fold, processor,
   app, desktop app and desktop version (87 rows changed), and one `@id` row gives the Fold
   command its own word. The same words are in craft-i18n.
+- 200 rows were added on 2027-01-02 for menu labels that still showed in English, with the names of
+  the Essentials and Touch workspaces; 26 of them repeat a label without its “…”. They are
+  AI-assisted translations written the same clean-room way. Radhika and Mohan Raj reviewed them in a
+  list the same day, not in the running app, and chose the words of the 133 older rows that changed
+  to match (106 of them for Script). The same rows are in craft-i18n, except that the message about
+  reading the Scripts folder keeps the folder's name here.
 
 ## Style
 
@@ -33,7 +39,10 @@ reviewed by a native speaker (25 on 2026-12-08, 6 on 2026-12-19).
   command ids, parameter names and enum values stay exactly as in English.
 - Hint-bar fragments keep the English leading and trailing spaces, since the hint bar assembles
   sentences from separately translated pieces.
-- The built-in workspace and perspective preset names stay in English, as in the other catalogs.
+- The workspace names Essentials and Touch and the commands that reset a workspace are in Tamil in the
+  Window menu and in Manage Workspaces; the application bar shows workspace names in English. The
+  other built-in workspace names and the perspective preset names stay in English, as in the other
+  catalogs.
 - Tamil counts use `one` for 1 and `other` for everything else (craft-i18n's plural rule for `ta`); `@plural`
   and `@msgplural` rows have two forms.
 
@@ -65,6 +74,10 @@ reviewed by a native speaker (25 on 2026-12-08, 6 on 2026-12-19).
 | Mask | முகமூடி |
 | Pattern / Patterns | வடிவமாதிரி / வடிவமாதிரிகள் (வடிவம் is Shape); Dash Pattern துண்டு வடிவமாதிரி |
 | Trace / Image Trace / Tracing Presets | தடமறி / படத் தடமறிதல் / தடமறிதல் முன்னமைவுகள் |
+| Snap / Snapping | பொருத்து / பொருத்துதல் |
+| Label / Studio | பெயர்க்குறி / கூடம் |
+| Script (code) / Script Console | நிரல்தொடர் / நிரல்தொடர் முனையம் (a writing system is எழுத்துமுறை) |
+| Missing link | விடுபட்ட இணைப்பு (a missing font is காணாத எழுத்துரு) |
 | Find / Locate / Detect | கண்டுபிடி / இருப்பிடத்தைக் கண்டறி / கண்டறி ("not found" is கிடைக்கவில்லை) |
 
 ## Fonts
@@ -84,7 +97,8 @@ reviewed by a native speaker (25 on 2026-12-08, 6 on 2026-12-19).
 - `strings_the_ui_shows_are_in_every_complete_catalog` and `messages_translate_in_every_complete_language`
   check that the catalog has every string and message the interface shows;
   `embedded_names_are_each_catalogs_language_name_row` checks that it names itself தமிழ்.
-- `menu_items_side_by_side_have_different_labels` checks that no two items of one menu share a word.
+- `menu_items_side_by_side_have_different_labels` checks that no two items of one menu
+  and no two tools of one toolbar group share a name.
 - `bundled_catalogs_are_consistent` checks escapes and placeholders.
 - `web_serves_a_face_for_every_offered_language` checks that the web build serves Noto Sans Tamil.
 - `tamil_prefers_fonts_made_for_it` checks the desktop Tamil font order.

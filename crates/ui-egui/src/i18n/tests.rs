@@ -420,6 +420,14 @@ const TERMS: &[(&str, &str, &str, &str)] = &[
     ("pl", "", "Line Art and Text Resolution:", "Rozdzielczość grafiki liniowej i tekstu:"),
     ("uk", "", "Color Library", "Бібліотека кольорів"),
     ("uk", "", "Color Library…", "Бібліотека кольорів…"),
+    // A graph tool has the name of the graph it draws.
+    ("uk", "", "Column Graph", "Стовпчикова діаграма"),
+    ("uk", "", "Column Graph Tool", "Інструмент «Стовпчикова діаграма»"),
+    ("uk", "", "Stacked Column Graph Tool", "Інструмент «Стовпчикова діаграма з накопиченням»"),
+    ("ru", "", "Column Graph", "Столбчатая диаграмма"),
+    ("ru", "", "Column Graph Tool", "Инструмент «Столбчатая диаграмма»"),
+    ("ru", "", "Stacked Column Graph Tool", "Инструмент «Столбчатая диаграмма с накоплением»"),
+    ("ru", "", "Justify all lines", "Выровнять все строки по ширине"),
     ("nl", "", "Bleed", "Afloop"),
     ("bg", "", "Bleed", "Наддаване"),
     ("vi", "", "Bleed", "Tràn lề"),
@@ -433,6 +441,9 @@ const TERMS: &[(&str, &str, &str, &str)] = &[
     ("ko", "", "Include Bleed", "도련 포함"),
     ("ta", "", "Bleed", "வெட்டுக்கு வெளிப் பகுதி"),
     ("ta", "page-box", "Bleed", "வெட்டுக்கு வெளிப் பகுதி"),
+    ("ta", "", "Other Script…", "பிற நிரல்தொடர்…"),
+    ("ta", "", "Add Labels", "பெயர்க்குறிகளைச் சேர்"),
+    ("ta", "", "Missing Links from This Folder", "இந்தக் கோப்புறையிலிருந்து விடுபட்ட இணைப்புகள்"),
     // A field label's colon: French puts a no-break space before it, Chinese and Japanese write a
     // full-width colon.
     ("fr", "", ":", "\u{a0}:"),
@@ -2065,7 +2076,8 @@ fn shown_menu_label(lang: Lang, item: &crate::menus::Node) -> Option<String> {
 
 /// Items side by side in a menu show different labels in every language, so each can be told
 /// from the others. Items with the same English label (the slots of a recent-files list) are
-/// alike in every language.
+/// alike in every language. The tools of one group of the Basic or the Advanced toolbar have
+/// different names too.
 #[test]
 fn menu_items_side_by_side_have_different_labels() {
     use crate::menus::Node;
@@ -2094,13 +2106,27 @@ fn menu_items_side_by_side_have_different_labels() {
         }
     }
     let tree = crate::menus::menu_tree();
+    // The built-in tools only, whatever plug-ins other tests install.
+    let built_in = |id: &&str| *vectorcraft_tools::tool_info(id).unwrap_or_else(|| panic!("{id} is no tool"));
+    let basic = crate::toolbar::BASIC.iter().flat_map(|(_, slots)| slots.iter());
+    let groups: Vec<Vec<vectorcraft_tools::ToolInfo>> =
+        vectorcraft_tools::TOOL_GROUPS.iter().map(|g| g.to_vec()).chain(basic.map(|ids| ids.iter().map(built_in).collect())).collect();
     let mut same = vec![];
     for lang in Lang::all() {
         for (title, items) in &tree {
             walk(lang, title, items, &mut same);
         }
+        for group in &groups {
+            let mut seen = std::collections::BTreeMap::new();
+            for tool in group {
+                let shown = tool_name(lang, tool);
+                if let Some(other) = seen.insert(shown.clone(), tool.label) {
+                    same.push(format!("{}: tools {other:?} and {:?} both show {shown:?}", lang.code(), tool.label));
+                }
+            }
+        }
     }
-    assert!(same.is_empty(), "{} pairs of menu items look alike:\n{}", same.len(), same.join("\n"));
+    assert!(same.is_empty(), "{} pairs of menu items or tools look alike:\n{}", same.len(), same.join("\n"));
 }
 
 /// Whether a menu label shows an id: a dotted command id, inside backticks or outside them, or
