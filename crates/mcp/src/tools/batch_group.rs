@@ -6,6 +6,8 @@ use crate::backend::{Backend, never_ran};
 
 const BEGIN: &str = "edit.undoGroup.begin";
 const END: &str = "edit.undoGroup.end";
+/// The error of a batch whose undo step the app ended, when no step of the batch did.
+pub(crate) const ENDED: &str = "the app ended the batch's undo step before the batch did. Edits made after that are not in it";
 
 /// The undo group that the edits of an atomic batch share.
 pub(super) struct BatchGroup {
@@ -18,6 +20,11 @@ pub(super) struct BatchGroup {
     /// The number of the group or step that the edits belong to: the one that the app began, or the one that was open. `None`
     /// for an app that gives no number.
     number: Option<u64>,
+    /// The number of the group that the app began beside the step that the edits belong to, for the documents that the batch
+    /// opens. `None` when it began none.
+    beside: Option<u64>,
+    /// The numbers of the groups and steps that steps of the batch ended ([`Self::note_ended`]).
+    ended: Vec<u64>,
 }
 
 impl BatchGroup {
@@ -25,7 +32,7 @@ impl BatchGroup {
     /// whether the app began the group, as a cancel does, the group is ended again.
     pub(super) fn begin(b: &mut dyn Backend, label: &Value) -> Result<Self, String> {
         let params = json!({"label": label});
-        let mut group = Self { owner: Some(new_owner()?), began: None, number: None };
+        let mut group = Self { owner: Some(new_owner()?), began: None, number: None, beside: None, ended: Vec::new() };
         let mut begun = group.run(b, BEGIN, params.clone());
         if begun.as_ref().is_err_and(|error| error.contains("unknown parameter `owner`")) {
             group.owner = None;
@@ -34,7 +41,8 @@ impl BatchGroup {
         match begun {
             Ok(reply) => {
                 group.began = reply["began"].as_bool();
-                group.number = reply["number"].as_u64().or_else(|| reply["joined"].as_u64());
+                group.number = reply["joined"].as_u64().or_else(|| reply["number"].as_u64());
+                group.beside = reply["number"].as_u64().filter(|_| group.began == Some(false));
                 Ok(group)
             }
             Err(error) if never_ran(&error) => Err(error),
@@ -44,19 +52,34 @@ impl BatchGroup {
         }
     }
 
-    /// Ends the group, if the app began one: the edits of the batch stay as one undo step. `by_a_step` says whether a step of
-    /// the batch ended the group ([`Self::ended_by`]). The error says that the group may still be open, or that the app
-    /// ended it before the batch did, when no step ended it. When the app began no group, the error says that the step that
-    /// the batch's edits joined is over.
-    pub(super) fn end(&self, b: &mut dyn Backend, by_a_step: bool) -> Result<(), String> {
-        if self.began == Some(false) {
-            return if by_a_step { Ok(()) } else { self.check_joined(b) };
+    /// Ends the group, if the app began one that no step of the batch ended ([`Self::note_ended`]): the edits of the batch stay
+    /// as one undo step. The error says that the group may still be open, or that the app ended it before the batch did, when
+    /// no step ended it. When the batch's edits joined a step, the error says that this step is over, or that the group beside
+    /// it was.
+    pub(super) fn end(&self, b: &mut dyn Backend) -> Result<(), String> {
+        let joined = self.began == Some(false);
+        let by_a_step = self.number.is_some_and(|number| self.ended.contains(&number));
+        // The end of a group that no document opened in closes nothing, so its reply does not tell whether the group was open.
+        let beside = self.beside.filter(|number| !self.ended.contains(number)).map(|number| Self::is_open(b, number));
+        if beside.is_some() || !(joined || by_a_step) {
+            let reply = self.run(b, END, json!({})).map_err(|error| self.left_open(&error))?;
+            if self.began == Some(true) && reply["ended"] == false {
+                return Err(ENDED.into());
+            }
         }
-        let reply = self.run(b, END, json!({})).map_err(|error| self.left_open(&error))?;
-        if self.began == Some(true) && reply["ended"] == false && !by_a_step {
-            return Err("the app ended the batch's undo step before the batch did. Edits made after that are not in it".into());
+        if joined && !by_a_step {
+            self.check_joined(b)?;
         }
-        Ok(())
+        match beside {
+            Some(Ok(false)) => Err(ENDED.into()),
+            Some(Err(error)) => Err(format!("the batch's undo step may have ended before the batch did: {error}")),
+            _ => Ok(()),
+        }
+    }
+
+    /// Whether the app still holds the group or step with the number `number` open.
+    fn is_open(b: &mut dyn Backend, number: u64) -> Result<bool, String> {
+        Ok(b.call("engine.execute", json!({"command": BEGIN, "params": {"joined": number}}))?["open"] == true)
     }
 
     /// An error when the group or step that the edits of the batch joined is over, also when another one is open instead. The
@@ -66,12 +89,11 @@ impl BatchGroup {
     fn check_joined(&self, b: &mut dyn Backend) -> Result<(), String> {
         let unknown = |error: String| format!("the undo step that the batch's edits joined may have ended before the batch did: {error}");
         let open = if let Some(number) = self.number {
-            let reply = b.call("engine.execute", json!({"command": BEGIN, "params": {"joined": number}})).map_err(unknown)?;
-            reply["open"] == true
+            Self::is_open(b, number).map_err(unknown)?
         } else {
             let now = Self::begin(b, &Value::Null).map_err(unknown)?;
             if now.began == Some(true) {
-                now.end(b, false)?;
+                now.end(b)?;
             }
             now.began != Some(true)
         };
@@ -81,17 +103,19 @@ impl BatchGroup {
         Err("the undo step that the batch's edits joined ended before the batch did. Edits made after that are not in it".into())
     }
 
-    /// Whether the command `id` with `params`, which gave `result`, ended the group or step that the edits of the batch belong
-    /// to: an end whose reply has its number among those it closed. An end that came after that group was over closed others
-    /// at most. For a `command.batch`, whether one of its steps ended it. `params` are the ones that the app got, with the
-    /// values of earlier steps in place of their references.
-    pub(super) fn ended_by(&self, id: Option<&str>, params: &Value, result: &Value) -> bool {
+    /// Keeps the numbers of the groups and steps that the command `id` with `params`, a step of the batch, ended: those that
+    /// the reply `result` of an end says it closed. For a `command.batch`, those that its steps ended. `params` are the ones
+    /// that the app got, with the values of earlier steps in place of their references.
+    pub(super) fn note_ended(&mut self, id: Option<&str>, params: &Value, result: &Value) {
         match id {
-            Some(END) => self.number.zip(result["closed"].as_array()).is_some_and(|(number, closed)| closed.contains(&json!(number))),
-            Some("command.batch") => params["commands"].as_array().zip(result["results"].as_array()).is_some_and(|(steps, results)| {
-                steps.iter().zip(results).any(|(step, result)| self.ended_by(step["command"].as_str(), &step["params"], result))
-            }),
-            _ => false,
+            Some(END) => self.ended.extend(result["closed"].as_array().into_iter().flatten().filter_map(Value::as_u64)),
+            Some("command.batch") => {
+                let (steps, results) = (params["commands"].as_array(), result["results"].as_array());
+                for (step, result) in steps.into_iter().flatten().zip(results.into_iter().flatten()) {
+                    self.note_ended(step["command"].as_str(), &step["params"], result);
+                }
+            }
+            _ => {}
         }
     }
 

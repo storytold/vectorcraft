@@ -442,6 +442,8 @@ fn changing_selection_cancels_the_hover_preview_before_selecting() {
     super::apply_preview(&mut app, owner, Preview::Shows("Source Serif 4".into()), None);
     app.run("document.find", serde_json::json!({"text": "Other"})).unwrap();
     assert_eq!(read_font(&app), "Source Serif 4");
+    app.run("edit.undoGroup.begin", serde_json::json!({"joined": 0})).unwrap();
+    assert_eq!(read_font(&app), "Source Serif 4", "a question about an undo step leaves the preview");
     app.run("document.find", serde_json::json!({"text": "Other", "select": true})).unwrap();
     assert_eq!(read_font(&app), "Inter");
     assert!(app.session.active().unwrap().selection.contains(vectorcraft_doc::NodeId(other)));

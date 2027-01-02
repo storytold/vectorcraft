@@ -523,6 +523,26 @@ fn a_native_export_to_a_file_holds_no_copy_of_it() {
     assert!(read.images.values().any(|b| b.bytes.len() == IMAGE), "the selection written to a known file left the image out");
 }
 
+/// The check of the options that an app command passes on to an export copies none of the values, whether the export takes
+/// them or not.
+#[test]
+fn the_check_of_passed_export_options_copies_no_values() {
+    const SIZE: usize = 4 << 20;
+    const DOC: &str = "{path?, …options as document.exportPdf}";
+    let _one = measuring();
+    let check = |params: &serde_json::Value| vectorcraft_engine::cmd::params::check_passed_options(DOC, params).map_err(|error| error.to_string());
+    for (key, refused) in [("path", false), ("dataBase64", true)] {
+        // What the process makes once isn't part of the check.
+        assert_eq!(check(&json!({key: "a"})).is_err(), refused, "{key}");
+        let params = json!({key: "a".repeat(SIZE)});
+        let checked = measure(SIZE, || check(&params));
+        assert_eq!(checked.output.is_err(), refused, "{key}: {:?}", checked.output);
+        let error = checked.output.err().unwrap_or_default();
+        assert_eq!(error.contains("unknown parameter `dataBase64`"), refused, "{key}: {error}");
+        assert!(checked.total < SIZE / 2, "{key}: {} bytes asked for", checked.total);
+    }
+}
+
 /// While one large image opens, its samples and the PNG the document keeps are held once each: a TIFF
 /// takes less than three times its samples beside the file, and a PDF, whose reader may keep a copy of
 /// the file, less than one time more. The image is past the 64 MiB the PDF reader keeps decoded.

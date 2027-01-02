@@ -40,18 +40,32 @@ fn export_as_png_picks_the_file_then_shows_png_options() {
     assert_eq!(&written.borrow()[0].1[16..20], 120u32.to_be_bytes(), "60 pt at 144 ppi");
 }
 
+/// The pixel sizes that PNG Options shows in the accessibility tree.
+fn sizes(app: &mut VectorcraftApp) -> Vec<String> {
+    super::tests::settle(app);
+    let out = super::tests::frame(app, vec![]);
+    let nodes = out.platform_output.accesskit_update.map(|u| u.nodes).unwrap_or_default();
+    nodes.iter().filter_map(|(_, node)| node.label()).filter(|label| label.ends_with(" px")).map(str::to_owned).collect()
+}
+
+/// An export makes at most 64 pixels per point, and PNG Options shows the pixel size that it makes, up to the limit and
+/// past it.
+#[test]
+fn png_options_show_the_pixel_size_at_the_limit_of_the_export() {
+    for (scale, size) in [(2, "120 × 80 px"), (64, "3840 × 2560 px"), (100, "3840 × 2560 px")] {
+        let (mut app, _) = app(1);
+        app.run("file.export.png", json!({"scale": scale})).unwrap();
+        answer_saves(&mut app);
+        assert_eq!(sizes(&mut app), [size], "scale {scale}");
+    }
+}
+
 /// PNG Options' pixel size is in the window's accessibility tree, and it follows the resolution.
 #[test]
 fn png_options_name_the_pixel_size_in_the_accessibility_tree() {
     let (mut app, _) = app(1);
     app.run("file.export.png", json!({})).unwrap();
     answer_saves(&mut app);
-    let sizes = |app: &mut VectorcraftApp| -> Vec<String> {
-        super::tests::settle(app);
-        let out = super::tests::frame(app, vec![]);
-        let nodes = out.platform_output.accesskit_update.map(|u| u.nodes).unwrap_or_default();
-        nodes.iter().filter_map(|(_, node)| node.label()).filter(|label| label.ends_with(" px")).map(str::to_owned).collect()
-    };
     let at_72 = sizes(&mut app);
     assert_eq!(at_72, ["60 × 40 px"]);
     set(&mut app, "ppi", json!(144));

@@ -2,6 +2,7 @@ use craft::automation::ControlChannel;
 use craft::automation::control::REPLY_DEADLINE;
 use craft::automation::screenshot::{DocumentId, Finished, settle_ms};
 use craft::ui::dialog::{DialogId, HeldOk};
+use craft::ui::runtime::motion::Instant;
 use craft::ui::runtime::windows::WindowHost;
 use serde_json::{Value, json};
 use vectorcraft_engine::Session;
@@ -279,7 +280,6 @@ impl VectorcraftApp {
             channel.captures.drain(now, document)
         });
         self.finish_captures(finished);
-        self.end_idle_undo_group(ctx, false);
         let settle = settle_ms(ctx.global_style().animation_time);
         let mut handled = 0usize;
         let mut waiting_for_first_draw = false;
@@ -341,6 +341,9 @@ impl VectorcraftApp {
                 }
                 continue;
             };
+            let arrived = self.arrival(&req);
+            self.end_undo_group_idle_at(ctx, arrived);
+            self.request_arrived = Some(arrived);
             let on_dialog = req.method.starts_with("ui.dialog.");
             if on_dialog {
                 let automated = self.automation_is_acting();
@@ -355,6 +358,7 @@ impl VectorcraftApp {
             } else {
                 self.with_request_origin(|app| control::handle(app, ctx, &req))
             };
+            self.request_arrived = None;
             handled += 1;
             self.note_dialog_paths(true, &req.params, false);
             if on_dialog {
@@ -407,21 +411,20 @@ impl VectorcraftApp {
     /// Ends the undo group that a control client began with an owner ([`Session::undo_group_owner`]) once no control
     /// request has run or waited for [`REPLY_DEADLINE`]: a client that went away in between can't end it. Work that a
     /// request left for a later pass ([`Self::automation_work_waits`]), a script, a plug-in's filter and a value that the
-    /// user drags in the group count as a request that runs. `ran` says whether a request ran in this pass. Called before
-    /// the requests of a pass too, so that one that comes after that time does not run in the group.
+    /// user drags in the group count as a request that runs. `ran` says whether a request ran in this pass. Called after
+    /// the requests of a pass, which can have arrived in time ([`Self::end_undo_group_idle_at`]).
     fn end_idle_undo_group(&mut self, ctx: &egui::Context, ran: bool) {
         if self.session.undo_group_owner().is_none() {
             self.undo_group_heard = None;
+            self.undo_group_wait = None;
             return;
         }
-        let busy = ran
-            || self.deferred_control.is_some()
-            || self.automation_work_waits(&WindowHost::of(ctx))
-            || self.session.script_running()
-            || self.session.undo_group_holds_scope()
-            || crate::plugin_runs::any_running(self);
+        let works = ran || self.undo_group_works(ctx);
         let now = self.instant();
-        let heard = self.undo_group_heard.filter(|_| !busy).unwrap_or(now);
+        let heard = self.undo_group_heard.filter(|_| !works).unwrap_or(now);
+        let waits = self.deferred_control.is_some();
+        self.undo_group_wait = waits.then(|| self.undo_group_wait.unwrap_or((heard, now)));
+        let heard = if waits { now } else { heard };
         let left = REPLY_DEADLINE.saturating_sub(now.saturating_duration_since(heard));
         // A group that could not be ended now waits as long again.
         self.undo_group_heard = (!left.is_zero()).then_some(heard);
@@ -431,10 +434,50 @@ impl VectorcraftApp {
         ctx.request_repaint_after(if left.is_zero() { REPLY_DEADLINE } else { left });
     }
 
+    /// Whether work goes on that can still edit in an undo group with an owner ([`Self::end_idle_undo_group`]).
+    fn undo_group_busy(&self, ctx: &egui::Context) -> bool {
+        self.deferred_control.is_some() || self.undo_group_works(ctx)
+    }
+
+    /// [`Self::undo_group_busy`] without the control request that waits for a later pass.
+    fn undo_group_works(&self, ctx: &egui::Context) -> bool {
+        self.automation_work_waits(&WindowHost::of(ctx))
+            || self.session.script_running()
+            || self.session.undo_group_holds_scope()
+            || crate::plugin_runs::any_running(self)
+    }
+
+    /// Ends the undo group of a control client before a request runs that arrived at `arrived`, [`REPLY_DEADLINE`] or more
+    /// after the last one. A request that arrived earlier and is read later still runs in the group.
+    fn end_undo_group_idle_at(&mut self, ctx: &egui::Context, arrived: Instant) {
+        if self.undo_group_idle_before(arrived).is_some_and(|idle| idle >= REPLY_DEADLINE) && !self.undo_group_busy(ctx) {
+            self.end_owned_undo_group();
+        }
+    }
+
+    /// How long no control request had run or waited when the request that runs now arrived, at `arrived`. The time that
+    /// this request itself waited for a pass that could run it is no activity before it, and no idle time either. `None`
+    /// when nothing was heard yet.
+    fn undo_group_idle_before(&self, arrived: Instant) -> Option<std::time::Duration> {
+        if let Some((heard, since)) = self.undo_group_wait {
+            // A request without a deadline arrived when it was first read ([`Self::arrival`]).
+            return Some(arrived.min(since).saturating_duration_since(heard));
+        }
+        self.undo_group_heard.map(|heard| arrived.saturating_duration_since(heard))
+    }
+
+    /// When `req` arrived, which its deadline is [`REPLY_DEADLINE`] after. A request without a deadline arrives as it is
+    /// read.
+    fn arrival(&self, req: &craft::automation::ControlRequest) -> Instant {
+        let now = self.instant();
+        req.deadline.and_then(|deadline| deadline.checked_sub(REPLY_DEADLINE)).map_or(now, |arrived| arrived.min(now))
+    }
+
     /// Runs the command `id` with `params` for a control request. When an `edit.undoGroup.begin` names an owner, the group
-    /// that another owner left open ends first, once no request has run for [`OWNER_GONE`]. Until then the other owner may
-    /// still make edits in its group, which stays open, and so does the owner's own group. A begin that only asks about a
-    /// step (`joined`) ends no group.
+    /// that another owner left open ends first, when the request arrived [`OWNER_GONE`] or more after the last one and no work
+    /// goes on that can edit in that group ([`Self::undo_group_busy`]). Until then the other owner may still make edits in its
+    /// group, which stays open, and so does the owner's own group. A begin that only asks about a step (`joined`) ends no
+    /// group.
     pub(crate) fn run_for_client(&mut self, id: &str, params: Value) -> Result<Value, String> {
         if id != "edit.undoGroup.begin" || !params["joined"].is_null() {
             return self.run(id, params);
@@ -444,8 +487,9 @@ impl VectorcraftApp {
         if begun["began"] != false || open.is_none() || open == params["owner"].as_str() {
             return Ok(begun);
         }
-        let now = self.instant();
-        if self.undo_group_heard.is_none_or(|heard| now.saturating_duration_since(heard) < OWNER_GONE) {
+        let arrived = self.request_arrived.unwrap_or_else(|| self.instant());
+        let busy = self.ui_ctx.clone().is_some_and(|ctx| self.undo_group_busy(&ctx));
+        if busy || self.undo_group_idle_before(arrived).is_none_or(|idle| idle < OWNER_GONE) {
             return Ok(begun);
         }
         self.end_owned_undo_group();
@@ -469,6 +513,7 @@ impl VectorcraftApp {
         if let Some(waited) = self.deferred_control.take() {
             return Some(waited);
         }
+        self.undo_group_wait = None;
         let mut req = self.channel.as_mut().and_then(ControlChannel::next_request)?;
         self.outside.asked = control::take_any_file(&mut req);
         Some(req)

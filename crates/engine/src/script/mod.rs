@@ -1719,7 +1719,7 @@ impl Session {
         if self.active().is_some() {
             cmd::settle_interaction(self)?;
         }
-        if self.explicit_undo_group.is_some() || self.docs.iter().any(|d| d.undo_group.is_some() || d.interaction.is_some()) {
+        if self.begun_undo_group().is_some() || self.docs.iter().any(|d| d.undo_group.is_some() || d.interaction.is_some()) {
             return Err(EngineError::Other(OPEN_EDIT.to_string()));
         }
         Ok(())

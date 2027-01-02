@@ -348,7 +348,7 @@ fn command_batch(b: &mut dyn Backend, a: &Args) -> Result<ToolResult, String> {
     if label.is_some() && !atomic {
         return Err("`label` names the undo step of an atomic batch: give atomic:true too".into());
     }
-    let group = atomic.then(|| BatchGroup::begin(b, label.unwrap_or(&Value::Null))).transpose()?;
+    let mut group = atomic.then(|| BatchGroup::begin(b, label.unwrap_or(&Value::Null))).transpose()?;
     let (mut completed, mut failed, mut results) = (0, 0, Vec::new());
     // Each step's result (null for a failed one), for later steps' `"$N.path"` references.
     let mut values: Vec<Value> = vec![];
@@ -357,7 +357,8 @@ fn command_batch(b: &mut dyn Backend, a: &Args) -> Result<ToolResult, String> {
     let mut kept_bytes = 0usize;
     // The objects the drawing steps made (#2113).
     let mut created: Vec<Value> = vec![];
-    let mut step_ended_group = false;
+    // The steps whose work goes on after their reply: it can edit after the group ended.
+    let mut background: Vec<usize> = vec![];
     for step in steps {
         let result = vectorcraft_engine::guard::catch_panic(|| {
             let args = step.as_object().ok_or("each step must be an object")?;
@@ -383,7 +384,12 @@ fn command_batch(b: &mut dyn Backend, a: &Args) -> Result<ToolResult, String> {
                 }
                 _ => {
                     let result = b.call("engine.execute", json!({"command":id,"params":params}))?;
-                    step_ended_group |= group.as_ref().is_some_and(|group| group.ended_by(Some(id), &params, &result));
+                    if let Some(group) = &mut group {
+                        group.note_ended(Some(id), &params, &result);
+                        if goes_on(id, &params, &result) {
+                            background.push(results.len());
+                        }
+                    }
                     Ok(result)
                 }
             }
@@ -418,14 +424,33 @@ fn command_batch(b: &mut dyn Backend, a: &Args) -> Result<ToolResult, String> {
         }
     }
     // The steps that ran stay, as one undo step.
-    let group_error = group.and_then(|group| group.end(b, step_ended_group).err());
+    let group_error = group.and_then(|group| group.end(b).err());
     let mut reply = json!({"completed":completed,"failed":failed,"results":results,"created":created});
+    if !background.is_empty() {
+        reply["background"] = json!(background);
+    }
     if let Some(error) = &group_error {
         reply["undoGroupError"] = json!(error);
     }
     let mut r = ToolResult::json(&reply);
     r.is_error = failed > 0 || group_error.is_some();
     Ok(r)
+}
+
+/// Whether the work of `command`, run with `params`, goes on after its `reply`: in the background, or as the handler of a
+/// script palette's event, which the app runs once no undo group is open. A `command.batch` goes on when one of its steps
+/// does.
+fn goes_on(command: &str, params: &Value, reply: &Value) -> bool {
+    let waits = match command {
+        "script.palette.event" => reply["waiting"] == true,
+        "command.batch" => {
+            let steps = params["commands"].as_array().into_iter().flatten();
+            let replies = reply["results"].as_array().into_iter().flatten();
+            steps.zip(replies).any(|(step, reply)| goes_on(step["command"].as_str().unwrap_or_default(), &step["params"], reply))
+        }
+        _ => false,
+    };
+    waits || reply["background"] == true
 }
 
 fn render_preview(b: &mut dyn Backend, a: &Args) -> Result<ToolResult, String> {

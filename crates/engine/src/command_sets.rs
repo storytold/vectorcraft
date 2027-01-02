@@ -63,11 +63,12 @@ pub const DRAWS_NEW_ART: [&str; 13] = [
 /// Artboard tool had selected for its commands and for Paste in Place, in Front and in Back; the artboards and art Cut and Copy took with that
 /// tool chosen; the matched artwork an Artboard tool drag carried; the view's center the app
 /// passes to Edit Symbol; the source box inferred by Free Distort; the characters the Type tool had
-/// selected for Change Case or a library's Place Inline; the open drawings a font collection export lists by index; the
+/// selected for Change Case or a library's Place Inline; the open drawings a font collection export or the begin of an undo group in a batch lists by index; the
 /// neighbors' anchors and curves the Shared Points tool moved and bent with the selected ones; whether
 /// a batch plays on in an action; and the flag that keeps a screen export from writing a second time), and the library New Swatch also added to,
 /// which a replay passes over; an action leaves them out ([`Session::journal_for_action`]).
-const REPLAY_ONLY: [(&str, &str); 58] = [
+const REPLAY_ONLY: [(&str, &str); 59] = [
+    ("edit.undoGroup.begin", "documents"),
     ("command.batch", crate::cmd::fileio::CONTINUES_ACTION),
     ("object.nudge", "with"),
     ("path.moveAnchors", "with"),
@@ -385,10 +386,17 @@ pub(crate) const JOURNALED_READS: &[&str] = &["css.export"];
 /// Queries that find objects and, with some params ([`find_selects`]), select what they find.
 const FINDS: &[&str] = &["document.find", "art.find"];
 
-/// Is `id` with `params` a find that leaves the selection as it is? It goes ahead as the
+/// Is `id` with `params` a find that leaves the selection as it is, or a question whether a step is open
+/// ([`asks_about_a_step`])? It goes ahead as the
 /// queries that only read do, although [`waits_for_tool_edit`] and [`waits_for_plugin_loads`] name the command.
 pub fn only_finds(id: &str, params: &Value) -> bool {
-    FINDS.contains(&id) && !find_selects(id, params)
+    (FINDS.contains(&id) && !find_selects(id, params)) || asks_about_a_step(id, params)
+}
+
+/// Is `id` with `params` an `edit.undoGroup.begin` that only asks whether a group or step is open (`joined`)? It begins
+/// nothing and changes nothing.
+pub(crate) fn asks_about_a_step(id: &str, params: &Value) -> bool {
+    id == "edit.undoGroup.begin" && params.get("joined").is_some_and(|joined| !joined.is_null())
 }
 
 /// Does the query `id` select what it finds with `params`? It is then journaled, waits for the runs that hold the

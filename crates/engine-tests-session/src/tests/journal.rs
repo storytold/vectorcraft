@@ -1793,6 +1793,146 @@ fn a_begin_with_an_owner_joins_the_step_that_is_made_in_the_document() {
     assert_eq!(s.doc().unwrap().doc.node_count(), before);
 }
 
+/// A begin with an owner beside a step that is made in the active document gives the number of a group for the documents that
+/// are opened while that step is open. The edits in each are one undo step with the label of the begin, and the end with that
+/// owner closes it and leaves the step open. The edits in the step's own document belong to the step.
+#[test]
+fn a_begin_beside_a_step_groups_the_edits_in_the_documents_opened_meanwhile() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"created": null})).unwrap();
+    let scope = s.begin_undo_scope().unwrap();
+    let begun = s.execute("edit.undoGroup.begin", &json!({"owner": "batch", "label": "Batch"})).unwrap();
+    let [number, drag] = ["number", "joined"].map(|key| begun[key].as_u64().unwrap());
+    assert_eq!(begun, json!({"began": false, "joined": drag, "number": number}));
+    assert_ne!(number, drag);
+    assert_eq!(s.undo_group_owner(), None, "no document is open in the group yet");
+    s.execute("shape.rectangle", &rect_step(10)["params"]).unwrap();
+    for n in [1, 2] {
+        s.execute("file.new", &json!({"created": null})).unwrap();
+        assert_eq!(s.undo_group_owner(), Some("batch"));
+        for x in [10, 30] {
+            s.execute("shape.rectangle", &rect_step(x)["params"]).unwrap();
+        }
+        assert!(s.documents()[n].undo_group.is_some(), "document {n}");
+    }
+    // In one of those documents, another client joins the group, and in the document of the step the step.
+    let other = json!({"owner": "other"});
+    assert_eq!(s.execute("edit.undoGroup.begin", &other).unwrap(), json!({"began": false, "joined": number}));
+    s.execute("document.activate", &json!({"index": 0})).unwrap();
+    assert_eq!(s.execute("edit.undoGroup.begin", &other).unwrap(), json!({"began": false, "joined": drag}));
+    assert_eq!(s.execute("edit.undoGroup.end", &other).unwrap(), json!({"ended": false}));
+
+    assert_eq!(s.execute("edit.undoGroup.end", &json!({"owner": "batch"})).unwrap(), json!({"ended": true, "closed": [number]}));
+    assert_eq!(undo_groups(&s), (None, vec![true, false, false]), "the step goes on");
+    let labels = |s: &Session, n: usize| s.documents()[n].history.undo.iter().map(|step| step.label.clone()).collect::<Vec<_>>();
+    assert_eq!((labels(&s, 1), labels(&s, 2)), (vec!["Batch".to_string()], vec!["Batch".to_string()]));
+    s.end_undo_scope(scope, false);
+    assert_eq!(labels(&s, 0).len(), 1);
+
+    // The journal has the begin once, after the command that made the first of those documents, and playback gives each of
+    // them the same undo step.
+    let ids: Vec<_> = s.journal.iter().map(|(id, _)| id.as_str()).collect();
+    let begins: Vec<_> = (0..ids.len()).filter(|&n| ids[n] == "edit.undoGroup.begin").collect();
+    assert_eq!(begins.len(), 1, "{ids:?}");
+    assert_eq!(ids[begins[0] - 1], "file.new", "{ids:?}");
+    let r = replayed(&s);
+    assert_eq!(documents(&r), documents(&s));
+    for n in [1, 2] {
+        assert_eq!(labels(&r, n), labels(&s, n), "document {n}");
+    }
+}
+
+/// When one command opens two documents in the group that was begun beside a step, playback of the journal opens the group in
+/// both of them, so the edits made in each are one undo step there too. An end without an owner gives the number of that group
+/// also when no document has opened in it.
+#[test]
+fn playback_opens_a_group_begun_beside_a_step_in_each_document_of_a_batch() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"created": null})).unwrap();
+    let scope = s.begin_undo_scope().unwrap();
+    s.execute("edit.undoGroup.begin", &json!({"owner": "batch", "label": "Batch"})).unwrap();
+    let new = json!({"command": "file.new", "params": {"created": null}});
+    let activate = |index: usize| json!({"command": "document.activate", "params": {"index": index}});
+    s.execute("command.batch", &json!({"commands": [new, new, activate(0)]})).unwrap();
+    for index in [1, 2] {
+        s.execute("command.batch", &json!({"commands": [activate(index), rect_step(10)]})).unwrap();
+        s.execute("shape.rectangle", &rect_step(30)["params"]).unwrap();
+    }
+    s.execute("edit.undoGroup.end", &json!({"owner": "batch"})).unwrap();
+    s.end_undo_scope(scope, false);
+    let r = replayed(&s);
+    for s in [&s, &r] {
+        assert!(s.documents()[0].history.undo.is_empty());
+        for n in [1, 2] {
+            let labels: Vec<_> = s.documents()[n].history.undo.iter().map(|step| step.label.clone()).collect();
+            assert_eq!(labels, ["Batch"], "document {n}");
+        }
+    }
+    let begins: Vec<_> = s.journal.iter().filter(|(id, _)| id == "edit.undoGroup.begin").map(|(_, p)| &p["documents"]).collect();
+    assert_eq!(begins, [&json!([1, 2])]);
+    assert!(s.journal_for_action(0).iter().all(|(id, _)| id != "edit.undoGroup.begin"), "an action names no open documents");
+
+    let scope = s.begin_undo_scope().unwrap();
+    let begun = s.execute("edit.undoGroup.begin", &json!({"owner": "batch"})).unwrap();
+    assert_eq!(s.execute("edit.undoGroup.end", &json!({})).unwrap(), json!({"closed": [begun["number"], begun["joined"]]}));
+    s.end_undo_scope(scope, false);
+
+    // A group that held a document stays open after that document closed and the step is over, as it does in playback.
+    let scope = s.begin_undo_scope().unwrap();
+    s.execute("edit.undoGroup.begin", &json!({"owner": "late"})).unwrap();
+    s.execute("file.new", &json!({"created": null})).unwrap();
+    s.execute("file.close", &json!({})).unwrap();
+    s.end_undo_scope(scope, false);
+    assert_eq!((s.undo_group_owner(), replayed(&s).undo_group_owner()), (Some("late"), Some("late")));
+    assert_eq!(s.execute("edit.undoGroup.end", &json!({"owner": "late"})).unwrap()["ended"], true);
+    assert_eq!(replayed(&s).undo_group_owner(), None);
+
+    // A batch keeps its begin in an action, without the documents of this session.
+    let from = s.journal.len();
+    s.execute("command.batch", &json!({"commands": [{"command": "edit.undoGroup.begin", "params": {"documents": [1]}}]})).unwrap();
+    assert_eq!(s.journal_for_action(from)[0].1["commands"][0]["params"], json!({}));
+}
+
+/// The group that a begin gives beside a step takes in nothing once that step is over, when no document was opened in it: a
+/// document opened after that has undo steps of its own, and the next begin with an owner begins a group of its own. The end
+/// with the first owner closes nothing. A document that is active without a step is added to the group while the step is open.
+#[test]
+fn a_group_beside_a_step_ends_with_the_step_when_it_holds_no_document() {
+    for (next, owner) in [("file.new", None), ("edit.undoGroup.begin", Some("other"))] {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"created": null})).unwrap();
+        let scope = s.begin_undo_scope().unwrap();
+        let number = s.execute("edit.undoGroup.begin", &json!({"owner": "batch"})).unwrap()["number"].clone();
+        let asked = json!({ "joined": number });
+        assert_eq!(s.execute("edit.undoGroup.begin", &asked).unwrap()["open"], true, "{next}");
+        s.end_undo_scope(scope, false);
+        assert_eq!(s.execute("edit.undoGroup.begin", &asked).unwrap()["open"], false, "{next}");
+        let params = if next == "file.new" { json!({"created": null}) } else { json!({"owner": "other"}) };
+        let reply = s.execute(next, &params).unwrap();
+        if owner.is_some() {
+            assert_eq!(reply["began"], true, "{reply}");
+        }
+        assert_eq!(s.undo_group_owner(), owner, "{next}");
+        assert_eq!(s.doc().unwrap().undo_group.is_some(), owner.is_some(), "{next}");
+        assert_eq!(s.execute("edit.undoGroup.end", &json!({"owner": "batch"})).unwrap(), json!({"ended": false}), "{next}");
+        assert_eq!(s.undo_group_owner(), owner, "{next}");
+    }
+
+    let mut s = Session::new();
+    for _ in 0..2 {
+        s.execute("file.new", &json!({"created": null})).unwrap();
+    }
+    let scope = s.begin_undo_scope().unwrap();
+    let begin = json!({"owner": "batch"});
+    let number = s.execute("edit.undoGroup.begin", &begin).unwrap()["number"].clone();
+    s.execute("document.activate", &json!({"index": 0})).unwrap();
+    assert_eq!(s.execute("edit.undoGroup.begin", &begin).unwrap(), json!({"began": false, "joined": number, "added": true}));
+    assert_eq!(undo_groups(&s), (Some("batch"), vec![true, true]));
+    assert_eq!(s.execute("edit.undoGroup.end", &begin).unwrap(), json!({"ended": true, "closed": [number]}));
+    assert_eq!(undo_groups(&s), (None, vec![false, true]), "the step goes on");
+    s.end_undo_scope(scope, false);
+}
+
 /// A panel's live preview in the active document, such as that of a number field, is a step that is being made too: a begin
 /// with an owner begins no group, and the preview stays an undo step of its own. Typing is no such step, and neither is
 /// the interaction that a batch runs its steps in.
@@ -1861,6 +2001,60 @@ fn a_begin_with_an_owner_adds_an_earlier_document_to_the_open_undo_group() {
         assert_eq!(s.execute("edit.undo", &json!({})).unwrap()["undone"], "Mine", "batch: {batch}");
         assert_eq!(s.doc().unwrap().doc.node_count(), before, "batch: {batch}: both rectangles are one undo step");
         assert_eq!(documents(&replayed(&s)), documents(&s), "batch: {batch}");
+    }
+}
+
+/// A begin that puts the first document in a group begun beside a step plays back as the begin of that group, with the
+/// owner and the name that the group has, and not with those of the client that added the document. The end of the group's
+/// owner then closes it in playback too, and a later edit is an undo step of its own. In a batch that opened a document in
+/// the group before, playback opens the group in that document too. A list of documents that the client gave names none of
+/// them.
+#[test]
+fn playback_keeps_the_owner_and_name_of_a_group_that_another_begin_adds_the_first_document_to() {
+    let owner_and_name = [(json!({"owner": "a", "label": "Mine"}), "Mine"), (json!({"owner": "a"}), "Rectangle")];
+    for (first, name) in owner_and_name {
+        for opens in [false, true] {
+            let case = format!("{first}, the batch opens a document: {opens}");
+            let mut s = Session::new();
+            for _ in 0..2 {
+                s.execute("file.new", &json!({"created": null})).unwrap();
+            }
+            let scope = s.begin_undo_scope().unwrap();
+            let number = s.execute("edit.undoGroup.begin", &first).unwrap()["number"].clone();
+            let activate = json!({"command": "document.activate", "params": {"index": 0}});
+            let second = json!({"owner": "b", "label": "Theirs", "documents": []});
+            let reply = if opens {
+                let new = json!({"command": "file.new", "params": {"created": null}});
+                let begin = json!({"command": "edit.undoGroup.begin", "params": second});
+                s.execute("command.batch", &json!({"commands": [new, activate, begin]})).unwrap()["results"][2].clone()
+            } else {
+                s.execute("document.activate", &activate["params"]).unwrap();
+                s.execute("edit.undoGroup.begin", &second).unwrap()
+            };
+            assert_eq!(reply, json!({"began": false, "joined": number, "added": true}), "{case}");
+            let held: &[usize] = if opens { &[2, 0] } else { &[0] };
+            for &index in held {
+                s.execute("document.activate", &json!({ "index": index })).unwrap();
+                for x in [10, 30] {
+                    s.execute("shape.rectangle", &rect_step(x)["params"]).unwrap();
+                }
+            }
+            assert_eq!(s.execute("edit.undoGroup.end", &json!({"owner": "b"})).unwrap(), json!({"ended": false}), "{case}");
+            assert_eq!(s.execute("edit.undoGroup.end", &json!({"owner": "a"})).unwrap()["ended"], true, "{case}");
+            s.execute("shape.rectangle", &rect_step(50)["params"]).unwrap();
+            s.end_undo_scope(scope, false);
+
+            let r = replayed(&s);
+            for (s, which) in [(&s, "live"), (&r, "playback")] {
+                let labels = |n: usize| s.documents()[n].history.undo.iter().map(|step| step.label.clone()).collect::<Vec<_>>();
+                assert_eq!(s.undo_group_owner(), None, "{which}: {case}");
+                assert_eq!(labels(0), [name, "Rectangle"], "{which}: {case}");
+                if opens {
+                    assert_eq!(labels(2), [name], "{which}: {case}");
+                }
+            }
+            assert_eq!(documents(&r), documents(&s), "{case}");
+        }
     }
 }
 
@@ -1989,13 +2183,33 @@ fn a_begin_with_the_number_of_a_step_says_whether_that_step_is_open() {
     for (params, why) in [
         (json!({"joined": -1}), "must be the number"),
         (json!({"joined": "1"}), "must be the number"),
-        (json!({"joined": 1, "owner": "a"}), "goes without `label` and `owner`"),
-        (json!({"joined": 1, "label": "Mine"}), "goes without `label` and `owner`"),
+        (json!({"joined": 1, "owner": "a"}), "goes without `label`, `owner` and `documents`"),
+        (json!({"joined": 1, "label": "Mine"}), "goes without `label`, `owner` and `documents`"),
     ] {
         let error = s.execute("edit.undoGroup.begin", &params).unwrap_err().to_string();
         assert!(error.contains(why), "{params}: {error}");
     }
     assert!(s.documents().iter().all(|st| st.undo_group.is_none()), "no refused begin opened a group");
+}
+
+/// A begin whose `documents` is no list of the indexes of open documents, or goes with `joined`, is an error and opens no
+/// group.
+#[test]
+fn undo_group_begin_rejects_invalid_documents() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"created": null})).unwrap();
+    for (params, why) in [
+        (json!({"documents": 0}), "must be a list of document indexes"),
+        (json!({"documents": [0, "0"]}), "must be a list of document indexes"),
+        (json!({"documents": [-1]}), "must be a list of document indexes"),
+        (json!({"documents": [0.5]}), "must be a list of document indexes"),
+        (json!({"documents": [0, 1]}), "index 1 names no open document"),
+        (json!({"joined": 1, "documents": [0]}), "goes without `label`, `owner` and `documents`"),
+    ] {
+        let error = s.execute("edit.undoGroup.begin", &params).unwrap_err().to_string();
+        assert!(error.contains(why), "{params}: {error}");
+        assert_eq!(undo_groups(&s), (None, vec![false]), "{params}");
+    }
 }
 
 /// The end of a group with an owner closes it in the documents that were created and reopened since the begin too: the next
@@ -2582,23 +2796,29 @@ fn paint_scope_replay_keeps_the_end_of_another_undo_group() {
 }
 
 /// A scope is not taken back when a command that would run again ran before the end of another document's undo group. Its
-/// edits and the journal stay as they are.
+/// edits and the journal stay as they are. So it is when that end canceled the group, whose edits from before the scope then
+/// leave the journal.
 #[test]
 fn paint_scope_replay_refuses_a_command_from_before_the_end_of_another_undo_group() {
-    for joined in [false, true] {
+    for (joined, cancel) in [(false, false), (true, false), (false, true), (true, true)] {
         let mut s = undo_group_in_another_document();
+        s.set_active(1);
+        s.execute("shape.rectangle", &rect_step(50)["params"]).unwrap();
+        s.set_active(0);
         if joined {
             s.begin_undo_group();
         }
         let scope = s.begin_undo_scope().unwrap();
         s.execute("stroke.set", &json!({"weight": 4})).unwrap();
         s.execute("paint.setFill", &json!({"color": "#ff0000"})).unwrap();
-        let entry = s.journal.last().unwrap().clone();
-        s.execute("edit.undoGroup.end", &json!({"owner": "a"})).unwrap();
+        let case = format!("joined: {joined}, cancel: {cancel}");
+        let (entry, entries) = (s.journal.last().unwrap().clone(), s.journal.len());
+        s.execute("edit.undoGroup.end", &json!({"owner": "a", "cancel": cancel})).unwrap();
+        assert_eq!(s.journal.len() <= entries, cancel, "{case}: a cancel takes out the group's edit");
         let (doc, journal) = (s.doc().unwrap().doc.clone(), s.journal.clone());
-        assert!(!s.replay_paint_scope(scope.clone(), &[entry], |_, _, _| true), "joined: {joined}");
-        assert_eq!(s.doc().unwrap().doc, doc, "joined: {joined}");
-        assert_eq!(s.journal, journal, "joined: {joined}");
+        assert!(!s.replay_paint_scope(scope.clone(), &[entry], |_, _, _| true), "{case}");
+        assert_eq!(s.doc().unwrap().doc, doc, "{case}");
+        assert_eq!(s.journal, journal, "{case}");
         s.end_undo_scope(scope, false);
     }
 }
