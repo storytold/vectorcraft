@@ -16376,9 +16376,9 @@ at the back in Minus Front, or a line in front in Minus Back), the error says so
 only when its fill rule gives it an area or the area is too complex to measure. The other open paths cut the filled
 objects they cross along their lines, also a filled even-odd path traced twice, which paints nothing. The live
 `pathfinder.divide` effect does the same and counts a path as filled when it has a visible fill that paints open paths.
-When closing the filled open paths passes the segment limit of the effect, or the paths are too complex to divide at all,
-the group draws its members as they are. The Divide command with open paths among the objects stops with an error and
-leaves the art unchanged when the paths are too many or too complex to map.
+The group draws its members as they are when closing the filled open paths passes the segment limit of the effect, when
+the paths are too complex to divide, and when the open ones are too many or too complex to cut with. The Divide command
+with open paths among the objects stops with an error and leaves the art unchanged when the paths are too many or too complex to map.
 This happens when the paths Divide maps, as it prepares them from the selection, have more than 65,536 segments, have more than 131,072 pieces once cut where
 they meet, or exceed the sweep's work budget, which counts pairs of segments with overlapping bounds.
 When the selected shapes exceed the sweep's work budget together, Unite can work on regions separated by
@@ -16494,8 +16494,12 @@ or a stop of the gradient that it lies on is therefore a gradient too, also when
 each ink that either has. Between two gradients, and where the ink amounts below are not known or the art below shows through, the trap
 leaves out an ink that it would lower at a point along the edge, and it always leaves out such a spot ink. A gradient that has RGB or
 Lab stops without a spot swatch, or that is Perceptual or mixed around the hue wheel, spreads with its own colors. These traps do not keep clear of
-objects below the one they lie on. When the command finds no
-other edge, it fails with "no edges of different colours meet".
+objects below the one they lie on. A command that makes no trap fails and leaves the document as it was. The error is "no
+edges of different colours meet" when they don't. When they do, or are too many or too complex to find out, it says that a trap is not
+needed there, is too thin (less than 0.01 pt) or is not known to add ink, or that one of the fills has Registration or is a
+freeform or contour gradient. With a `tintReduction` of 0 it says instead that a trap adds no ink. The command counts the
+shapes that can get a trap between them, also those inside a selected group. When fewer than two of them have a fill that
+makes traps, the error asks for two or more objects and names the fills that do not count.
 
 Some groups get no traps inside them, because the group would draw a trap wrongly, lose it at the next redraw or change
 its own shape: compound shapes, graphs and other live or generated art, and groups that are locked, have Knockout on,
@@ -16593,16 +16597,14 @@ run: the canvas, exports, `effect.expandAppearance` and `type.createOutlines` ha
 stays editable. The art of color glyphs, inline graphics and the painted frame or path of the type take no part. The
 fills and strokes that the type itself has paint the combined shapes. With a 3D effect it combines the faces instead, and
 type that is a clipping path clips by all its letters. Past the limits of a live Pathfinder, and when the letters
-cross each other too often to combine (with every effect but Hard Mix and Soft Mix), the letters stay as they are, an
-export that draws them says so in its `warnings`, and `type.createOutlines` returns an error and changes nothing.
+cross each other too often to combine, the letters stay as they are, an export that draws them says so in its `warnings`, and `type.createOutlines` returns an error and changes nothing.
 On a path, an image, a symbol instance or a live object without a 3D effect, a Pathfinder effect draws nothing.
 
 On a group or layer, a Pathfinder effect combines its members as they draw. A group or layer inside it with a visible
 Pathfinder effect of its own takes part as the shapes that effect leaves, before the group's geometry effects. When the
 shapes cross each other too often to combine, the group draws its members without the effect, as it does past the limits
 of a live Pathfinder. An export says so in its `warnings`, as it does for a compound shape. In both cases, its members
-take part with their own shapes instead, which count toward the limits of the effect around it. Hard Mix and Soft Mix
-draw nothing of shapes that cross too often to combine.
+take part with their own shapes instead, which count toward the limits of the effect around it.
 Type in the group, and in a compound shape, takes part with its inline graphics where the canvas draws them. Add,
 Intersect, Exclude, Subtract and Minus Back take the letters and the graphics as one shape in the style of the type (in
 the style of the front graphic when the type has no letters), and the other operations take the art of each graphic as

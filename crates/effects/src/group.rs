@@ -2160,7 +2160,7 @@ fn discard_closed_fills(l: &mut Node, closed_by_operation: bool) {
 }
 
 /// Do the `leaves` that `op` takes stay within [`PATHFINDER_MAX_SEGMENTS`] with the edges that
-/// [`operand_geometry`] can add to close them? Past it Divide would leave out its cutting lines.
+/// [`operand_geometry`] can add to close them? Past it the path operations do not cut with open paths.
 fn closing_edges_fit<'a>(op: PathfinderOp, leaves: impl Iterator<Item = &'a Node> + Clone) -> bool {
     if op != PathfinderOp::Divide {
         return true;
@@ -2171,19 +2171,6 @@ fn closing_edges_fit<'a>(op: PathfinderOp, leaves: impl Iterator<Item = &'a Node
     let most: usize = leaves.clone().filter_map(geometry).map(|(path, _)| segments(&path) + open(&path)).sum();
     most <= PATHFINDER_MAX_SEGMENTS
         || leaves.filter_map(|l| operand_geometry(op, l)).map(|(path, ..)| segments(&path)).sum::<usize>() <= PATHFINDER_MAX_SEGMENTS
-}
-
-/// Check an empty Divide result for refusal. Open paths use Divide's cutting map at the effect's
-/// precision. Closed paths use the boolean probe.
-fn refused_divide(op: PathfinderOp, shapes: &[po::Shape], faces: &[po::Shape], precision: f64) -> bool {
-    if op != PathfinderOp::Divide || faces.iter().any(|f| !f.path.is_empty()) {
-        return false;
-    }
-    if po::has_open_path(shapes) {
-        return po::try_pathfinder_with(op, shapes, precision).is_err();
-    }
-    let paths: Vec<(&PathData, FillRule)> = shapes.iter().map(|s| (&s.path, s.rule)).collect();
-    matches!(po::try_boolean_n(&paths, |_| false), Err(po::PathOpsError::TooComplex))
 }
 
 /// The operation that combines a compound shape's member in `mode` with the area below it.
@@ -3312,28 +3299,46 @@ fn operand_shapes(
     Ok((!shapes.is_empty()).then_some(OperandShapes { shapes, sources }))
 }
 
-/// What `op` leaves of `shapes`. The shape that Unite makes has the key of the front shape in it. Fails when
-/// the path operations refuse `op`. A refused Divide leaves nothing instead ([`refused_divide`]). When the
-/// sweep cannot outline some of the pieces, the others stand and the effect is incomplete.
-fn combine_shapes(op: PathfinderOp, shapes: &[po::Shape], weaves: &[po::Weave], precision: f64) -> Result<Vec<po::Shape>, po::PathOpsError> {
-    if op == PathfinderOp::Divide {
-        return Ok(po::pathfinder_woven(op, shapes, weaves, precision));
+/// The pieces that a path operation made, or why it refused the shapes. When the sweep cannot outline some of
+/// the pieces, the others, which `found` gives, stand and the effect is incomplete.
+fn pieces_found<T>(made: Result<Vec<T>, po::PathOpsError>, found: impl FnOnce() -> Vec<T>) -> Result<Vec<T>, po::PathOpsError> {
+    if !matches!(made, Err(po::PathOpsError::Degenerate)) {
+        return made;
     }
+    let found = found();
+    if found.is_empty() {
+        return made;
+    }
+    crate::note_incomplete_effect();
+    Ok(found)
+}
+
+/// What `op` leaves of `shapes`. The shape that Unite makes has the key of the front shape in it. Fails when
+/// the path operations refuse `op`, for Divide also when its open paths are too complex to cut with.
+fn combine_shapes(op: PathfinderOp, shapes: &[po::Shape], weaves: &[po::Weave], precision: f64) -> Result<Vec<po::Shape>, po::PathOpsError> {
     let Some(front) = shapes.last().filter(|_| op == PathfinderOp::Unite) else {
-        let pieces = po::try_pathfinder_woven(op, shapes, weaves, precision);
-        if matches!(pieces, Err(po::PathOpsError::Degenerate)) {
-            let found = po::pathfinder_woven(op, shapes, weaves, precision);
-            if !found.is_empty() {
-                crate::note_incomplete_effect();
-                return Ok(found);
+        if op == PathfinderOp::Divide && po::has_open_path(shapes) {
+            // `try_pathfinder_woven` cuts with open paths too. When they are too complex to cut with,
+            // it succeeds and gives the filled areas without the cuts.
+            let pieces = po::try_pathfinder_with(op, shapes, precision).map_err(|_| po::PathOpsError::TooComplex)?;
+            // Without raised areas, `try_pathfinder_woven` gives the same pieces. Its error is the reason when there are
+            // none. That some have no outline matters only to an evaluation that requires whole effects.
+            if weaves.is_empty() && !pieces.is_empty() && !crate::requires_whole_effects() {
+                return Ok(pieces);
             }
         }
-        return pieces;
+        return pieces_found(po::try_pathfinder_woven(op, shapes, weaves, precision), || po::pathfinder_woven(op, shapes, weaves, precision));
     };
     let refs: Vec<(&PathData, FillRule)> = shapes.iter().map(|s| (&s.path, s.rule)).collect();
     let (united, used) = unite_usable(&refs, precision)?;
     let key = used.map_or(front.key, |i| shapes[i].key);
     Ok(vec![po::Shape::new(united, FillRule::NonZero, key)])
+}
+
+/// The areas of `shapes` that Hard Mix and Soft Mix each give one color, split as `split` says. Fails when the
+/// path operations refuse the shapes.
+fn regions_to_mix(shapes: &[po::Shape], weaves: &[po::Weave], precision: f64, split: po::WovenSplit) -> Result<Vec<po::Region>, po::PathOpsError> {
+    pieces_found(po::try_regions_woven(shapes, weaves, precision, split), || po::regions_woven(shapes, weaves, precision, split))
 }
 
 /// Does `op` give each place the paint of what is in front there, or mix the paint of what lies there
@@ -4071,12 +4076,12 @@ fn faces_of(
     }
     if op == PathfinderOp::SoftMix {
         let rate = mixing_rate(&e.params);
-        let regions = po::regions_woven(&shapes, weaves, options.precision, po::WovenSplit::Order).into_iter();
+        let regions = regions_to_mix(&shapes, weaves, options.precision, po::WovenSplit::Order).ok()?.into_iter();
         let faces = regions.filter(|r| !r.path.is_empty()).map(|r| Arc::new(soft_mix_face(tidy(r.path), &r.sources, rate, &shapes, &sources)));
         return Some(faces.collect());
     }
     if op == PathfinderOp::HardMix {
-        let regions = po::regions_woven(&shapes, weaves, options.precision, po::WovenSplit::Front).into_iter();
+        let regions = regions_to_mix(&shapes, weaves, options.precision, po::WovenSplit::Front).ok()?.into_iter();
         let faces = regions.filter(|r| !r.path.is_empty()).map(|r| Arc::new(hard_mix_face(tidy(r.path), &r.sources, &shapes, &sources)));
         return Some(faces.collect());
     }
@@ -4087,9 +4092,6 @@ fn faces_of(
         crate::note_incomplete_effect();
     }
     let faces = combine_shapes(op, &shapes, weaves, options.precision).ok()?;
-    if refused_divide(op, &shapes, &faces, options.precision) {
-        return None;
-    }
     // Divide and Outline Will Remove Unpainted Artwork: the pieces of members with no visible fill go.
     let unpainted = options.remove_unpainted
         && match op {
