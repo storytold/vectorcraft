@@ -33,7 +33,7 @@ const SAME_POINT: f64 = 1e-6;
 /// stretch. Open subpaths are closed by a line. A part about as thin as the error of path operations can be missed.
 ///
 /// A path with more than [`MAX_CROSSED`] segments, or with crossings that are too tangled, is looked at from top to
-/// bottom instead ([`sweep::winds_both_ways`]). That finds its parts of every size down to the same error. When it
+/// bottom instead ([`sweep::winds_both_ways`]). That finds its parts down to about twice the same error. When it
 /// takes more than half of [`MAX_WORK`], because very many edges lie side by side, about [`PLACES`] places on the
 /// path are looked at, and a part between them can be missed. When these take more than the rest of the work, the
 /// answer is whether the subpaths wind unlike ([`wind_unlike`]).
@@ -283,6 +283,21 @@ mod tests {
             assert!(path.subpaths[0].segment_count() > MAX_CROSSED);
             assert_eq!(winds_both_ways(&path), both, "{corners:?}");
             assert_eq!(swept_each_way(&path), [Some(both); 3], "{corners:?}");
+        }
+    }
+
+    /// Beside a square, the first part is wide enough at one end only. The second leans, and each of its short
+    /// lines moves it to the side by less than its width.
+    #[test]
+    fn narrow_parts_are_found_from_top_to_bottom() {
+        let square = path("M0 10h20v20h-20z").subpaths;
+        let side = |x: f64| (0..=40).map(move |k| Point::new(x + 0.003 * f64::from(k), 0.001 * f64::from(k)));
+        let leaning: Vec<Point> = side(0.0).chain(side(0.05).rev()).collect();
+        for (what, part) in [("tapered", path("M0 0L1 .1L.12 0Z").subpaths), ("leaning", vec![SubPath::polyline(&leaning, true)])] {
+            for (against, part) in [(true, PathData::new(part.clone())), (false, turned(&PathData::new(part)))] {
+                let both = PathData::new(square.iter().chain(&part.subpaths).cloned().collect());
+                assert_eq!([swept(&both), swept(&turned(&both))], [Some(against); 2], "{what}, against the square: {against}");
+            }
         }
     }
 

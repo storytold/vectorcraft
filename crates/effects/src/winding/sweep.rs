@@ -15,16 +15,21 @@ pub(super) const EDGE_WORK: usize = 2 * ELEMENT_WORK;
 const LONGEST_CURVE: f64 = 1e8;
 
 /// Do parts of `outlines`, which are closed, wind opposite ways? A part counts when it has room for an upright
-/// square with sides of about `least`. `None` when the answer takes more than the work `left`, or when a
-/// coordinate is not finite. What is known before the search to take too much uses none of `left`.
+/// square with sides of about twice `least`, and a part without room for one with sides of `least` does not.
+/// `None` when the answer takes more than the work `left`, or when a coordinate is not finite. What is known
+/// before the search to take too much uses none of `left`.
 pub(super) fn winds_both_ways(outlines: &[Outline], least: f64, left: &mut usize) -> Option<bool> {
+    if least <= 0.0 {
+        // All of the outlines lie in one point.
+        return Some(false);
+    }
     let mut edges = edges(outlines, least / 4.0, *left / EDGE_WORK)?;
     let mut heights: Vec<f64> = edges.iter().flat_map(|e| [e.top.y, e.bottom.y]).collect();
     heights.sort_unstable_by(f64::total_cmp);
     heights.dedup();
     let rank = |y: f64| heights.partition_point(|h| *h < y);
-    let visits: usize = edges.iter().map(|e| rank(e.bottom.y) - rank(e.top.y)).sum();
-    if (visits + heights.len()).saturating_mul(EDGE_WORK) > *left {
+    let visits = edges.iter().map(|e| rank(e.bottom.y) - rank(e.top.y)).fold(heights.len(), usize::saturating_add);
+    if visits.saturating_mul(EDGE_WORK) > *left {
         return None;
     }
     edges.sort_unstable_by(|a, b| a.top.y.total_cmp(&b.top.y));
@@ -152,27 +157,37 @@ struct Found {
 struct Side {
     /// Is there a part with enough room?
     seen: bool,
-    /// Upright lines that lie in such a part down to where the search is, from left to right, and those of the
+    /// The columns that lie in such a part down to where the search is, from left to right, and those of the
     /// band before.
-    lines: Vec<Upright>,
-    before: Vec<Upright>,
+    columns: Vec<Column>,
+    before: Vec<Column>,
     /// How many of `before` lie to the left of where the search is.
     passed: usize,
 }
 
+/// The upright area from `from` to `to` that a part covers from `top` down to where the search is.
 #[derive(Clone, Copy)]
-struct Upright {
-    x: f64,
+struct Column {
+    from: f64,
+    to: f64,
     top: f64,
 }
 
 impl Found {
-    /// Look at the band from `top` to `bottom`, in which the sorted edges `active` do not cross. Of a band higher
-    /// than `least`, the middle is enough.
+    /// Look at the band from `top` to `bottom`, in which the sorted edges `active` do not cross. The room between
+    /// two straight edges is widest at one end of the band, so the two ends of a band higher than `least` are enough.
     fn look(&mut self, active: &[Edge], top: f64, bottom: f64, least: f64) {
-        let middle = (top + bottom) / 2.0;
-        let (top, bottom) = if bottom - top > least { (middle - least / 2.0, middle + least / 2.0) } else { (top, bottom) };
-        let follows = top <= self.end;
+        if bottom - top > least {
+            self.look_at(active, top, top + least, least);
+            self.look_at(active, bottom - least, bottom, least);
+        } else {
+            self.look_at(active, top, bottom, least);
+        }
+    }
+
+    /// Look at the whole height from `top` to `bottom`, which is at most `least`.
+    fn look_at(&mut self, active: &[Edge], top: f64, bottom: f64, least: f64) {
+        let follows = top == self.end;
         self.with.next_band(follows);
         self.against.next_band(follows);
         self.end = bottom;
@@ -197,29 +212,35 @@ impl Found {
 impl Side {
     /// Start on a band, which `follows` the one before it without a gap or not.
     fn next_band(&mut self, follows: bool) {
-        std::mem::swap(&mut self.lines, &mut self.before);
-        self.lines.clear();
+        std::mem::swap(&mut self.columns, &mut self.before);
+        self.columns.clear();
         self.passed = 0;
         if !follows {
             self.before.clear();
         }
     }
 
-    /// Take the part between `from` and `to` in the band from `top` to `bottom`. An upright line with half of
-    /// `least` free on both sides goes on through the band, and the longest one is kept.
+    /// Take the part between `from` and `to` in the band from `top` to `bottom`. A column of the band before goes
+    /// on where at least the width `least` of it lies in the part, and the one that starts highest is kept.
+    /// Without one, a column as wide as the part starts here.
     fn take(&mut self, (from, to): (f64, f64), (top, bottom): (f64, f64), least: f64) {
         if self.seen || to - from < least {
             return;
         }
-        let mut line = Upright { x: (from + to) / 2.0, top };
-        while let Some(before) = self.before.get(self.passed).filter(|before| before.x <= to - least / 2.0) {
-            if before.x >= from + least / 2.0 && before.top < line.top {
-                line = *before;
+        let mut column = Column { from, to, top };
+        while let Some(before) = self.before.get(self.passed).filter(|before| before.from < to) {
+            let shared = Column { from: before.from.max(from), to: before.to.min(to), top: before.top };
+            if shared.to - shared.from >= least && shared.top < column.top {
+                column = shared;
+            }
+            if before.to > to {
+                // The next part can lie below this column too.
+                break;
             }
             self.passed += 1;
         }
         // Rounding can make a band of this height a little lower.
-        self.seen = bottom - line.top >= 0.999 * least;
-        self.lines.push(line);
+        self.seen = bottom - column.top >= 0.999 * least;
+        self.columns.push(column);
     }
 }
