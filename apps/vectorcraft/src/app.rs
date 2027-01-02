@@ -179,12 +179,15 @@ impl eframe::App for App {
 impl App {
     /// The window is closing ([`eframe::App::on_exit`]).
     fn exit(&mut self) {
-        #[cfg(target_os = "linux")]
+        #[cfg(not(any(target_os = "macos", windows)))]
         super::linux_stylus::app_closed();
         // The window is closing: saving and teardown are not timed for the hang report, and a report
         // of a stall the interface came back from is removed.
         let log_dir = super::prefs::log_dir().filter(|_| super::prefs::prefs_enabled());
         super::hang_watch::closing(log_dir.as_deref(), &super::hang_watch::CLOSING, &BEACON);
+        // The compositor or the X server went away, or an error ended the window.
+        #[cfg(not(target_os = "macos"))]
+        file_access::unconfined(|| self.app.closes_unasked());
         // A graphics failure in the first frames ends the window here and starts the app again.
         #[cfg(feature = "wgpu")]
         let started_up = self.frames >= super::gpu::STARTUP_FRAMES;
@@ -245,6 +248,10 @@ impl App {
 
     fn logic_frame(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.frames = ctx.cumulative_frame_nr();
+        #[cfg(not(target_os = "macos"))]
+        if super::session_end::in_frame(&mut self.app, ctx) {
+            return;
+        }
         if let Some(why) = self.graphics_loss.take() {
             // eframe can't give a window a new device: the user saves and starts again.
             self.graphics_lost = self.app.graphics_lost(&why);

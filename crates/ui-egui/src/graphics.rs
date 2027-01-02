@@ -72,6 +72,42 @@ impl VectorcraftApp {
         crate::unsaved::close_unseen(self);
     }
 
+    /// The system ends the session, or only asks the app to close (`closes` is false): it can stop the
+    /// process as soon as the host has answered, so recovery copies of the unsaved changes are written
+    /// before this returns. At the end of the session the app then closes without a question
+    /// ([`Self::quits`]), and the next launch offers the copies. Without unsaved changes it keeps none. A
+    /// Shape Builder merge that is still computed is waited for only after the copies are written, when an
+    /// SVG Source draft is applied.
+    pub fn session_ends(&mut self, closes: bool) {
+        crate::unsaved::session_ends(self, closes);
+    }
+
+    /// The window closes. When that was not decided here ([`Self::quits`], [`Self::close_decision`]), the display
+    /// server went away or the window failed, and an update that is ready waits for the next launch. Recovery copies
+    /// of unsaved changes are written as at the end of the session ([`Self::session_ends`]). With nothing unsaved the
+    /// copies that are not needed any more go.
+    pub fn closes_unasked(&mut self) {
+        if self.quits() {
+            return;
+        }
+        if crate::unsaved::any_dirty(self) {
+            self.session_ends(true);
+        } else if !self.close_waits.window_close_accepted {
+            #[cfg(not(target_arch = "wasm32"))]
+            self.leave_pending_update();
+            if self.background.idle() {
+                crate::recovery::forget_all(self);
+            }
+        }
+    }
+
+    /// The system asks whether it may end the session or close the app. Nothing ends yet. The next frame starts
+    /// recovery copies in the background of the documents that changed since their last ones, as Data Recovery does
+    /// when its interval is over, so that little is left to write when [`Self::session_ends`] follows.
+    pub fn session_may_end(&mut self) {
+        crate::recovery::round_soon(self);
+    }
+
     /// Whether the host closes the window now: Quit has nothing left to ask or to wait for, whatever
     /// the status bar shows since.
     pub fn quits(&self) -> bool {

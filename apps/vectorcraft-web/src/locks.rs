@@ -127,7 +127,7 @@ impl WebLocks {
         let granted = Closure::once_into_js(move |_lock: JsValue| until);
         method(&m, "request")?.call2(&m, &name.clone().into(), &granted).ok()?;
         RELEASE.with(|r| r.borrow_mut().insert(name.clone(), release));
-        Some(Box::new(LockHold(name)))
+        Some(Arc::new(LockHold(name)))
     }
 }
 

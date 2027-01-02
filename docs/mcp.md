@@ -26036,9 +26036,20 @@ dialog previews its values, the copy holds the document without the preview, and
 change. A copy also records the document's own file and the files it was read from. When a save changes those while
 edits stay unsaved, such as a `file.saveCopy` over an opened template, the next round writes the copy again. A copy
 goes when its document is saved, reverted or closed, so copies still there after the app quits were left
-by a crash, with one exception. On macOS and Linux, when the folder of a saved file does not answer within two seconds,
-the save succeeds and the copy that the document has stays until that folder has been flushed to the disk, also after the
-document is closed or the app quits. The save does not make a copy: a document that was saved before the app started its
+by a crash, with three exceptions. When the recovery folder does not answer within two seconds as the app quits, or does
+not let the app remove a copy, the copies that are left there are offered at the next start. When Windows, Linux or a BSD ends the session while the app runs (a sign-out, a restart
+or a shutdown), the app writes copies of the changes made since the last ones, with a valid SVG Source draft applied, and
+closes without asking, and the next start offers them; without unsaved changes it leaves none. On Linux and the BSDs it
+does the same for the signals `SIGTERM`, `SIGHUP` and `SIGINT`, unless it was started with the signal ignored (`nohup`),
+and when its display server goes away. A second `SIGTERM`, or a `SIGINT` after any of them, ends the app at once. When an
+installer asks the app to close on Windows, the app writes them too, with a valid SVG Source draft applied to its document as a
+save does unless an edit is in progress, and asks as usual when its window is closed. When Windows or an installer only asks
+whether the session or the app may end, the app agrees and starts copies in the background of the documents that changed since
+their last ones, unless Data Recovery is off. In all these cases the app waits for the recovery folder for about two seconds in
+all. The document in front gets its copy first, then the others, the largest last. When the folder does not answer in that
+time, the next start offers the last periodic copies of the documents that got no new one. On macOS and Linux, when the folder of a saved file
+does not answer within two seconds, the save succeeds and the copy that the document has stays until that folder has been
+flushed to the disk, also after the document is closed or the app quits. The save does not make a copy: a document that was saved before the app started its
 first copy has none to keep. Changes made after such a save go into another copy beside the kept one. That copy goes when
 the document is reverted or closed without saving the changes, and the kept one stays. When no copy has been kept for the
 last save, the copy of the later changes is kept instead. A document that was changed while the save ran still needs its
@@ -26050,6 +26061,11 @@ still not answered an earlier command. A copy whose files could not be read, or 
 like one that a crash left, for example when a power failure brought an older file back. A copy is also listed when the
 app could not note the saved files in it before it quit, whatever the files hold. A command that finds the files as they
 were saved starts the flush of their folders again, and a later command removes the copy once the flush has worked.
+The desktop app removes copies on another thread, so a save or a close does not wait for a recovery folder that does not
+answer. Until such a copy is gone it stays in the folder, and the commands for the copies leave it out. A removal that
+failed is tried again about once a minute. When the app quits, it waits two seconds at most for the removals. A copy that is
+still there after that is offered at the next start. Without the app's window, in a command line or a script, the command
+that makes a copy unneeded also removes it.
 The copies live in the `recoveryFolder` preference's folder (default: `Data Recovery` beside the app's preferences;
 none when the app runs with `VECTORCRAFT_NO_PREFS`) or, on the web, in browser storage. `prefs.set` returns an error
 and changes nothing when a new `recoveryFolder` is missing, is not a folder, can't be listed, or is a folder that a
@@ -28132,7 +28148,9 @@ settings kept for that printer are dropped. When the printer's preferences do no
 instead, the settings kept for that printer stay. While any printer's driver is still being asked for its paper sizes, the command
 waits up to 3 seconds for it to finish and then opens the dialog; when a driver is still being asked after that, the command
 gives an error and opens nothing. With no `printer` given and no printer installed, the command opens the system's printer
-settings without this wait. A job on the default printer takes the settings kept for the printer that is
+settings without this wait. The app cannot write recovery copies while the driver's dialog is open. Documents with changes since
+their last recovery copies therefore get new ones before the dialog opens, also with Data Recovery turned off, and the command
+waits for the recovery folder for about two seconds at most. A job on the default printer takes the settings kept for the printer that is
 the default when it is sent.
 In the app, `file.print` with no params opens the Print dialog, and with params it prints through the system
 (`printer`: a name from `print.printers`, default the system's default printer) or, with `toFile`, a `path` or no printing available, saves the PDF.

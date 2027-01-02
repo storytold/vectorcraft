@@ -283,6 +283,10 @@ pub trait PrintService {
     fn setup(&mut self, _printer: Option<&str>) -> Result<DriverSheet, String> {
         Err("there are no printer settings to open here".into())
     }
+    /// Whether [`Self::setup`] can return only once the user has closed a dialog. The app draws no frame until then.
+    fn setup_waits(&self) -> bool {
+        false
+    }
     /// The driver's paper sizes, in its order, without waiting for a program. The dialog polls
     /// pending lookups and offers its own sizes until the driver returns a nonempty list.
     /// `fresh` is set when the dialog opens or the printer changes: the driver is read again,
@@ -303,10 +307,22 @@ pub enum PrinterLookup<T> {
     Pending,
 }
 
+/// `print.printerSetup`: opens the settings of `printer` → [`sheet_json`]. No frame can write recovery copies while a dialog
+/// holds the app, and the system can end the session then, so the documents that changed, or have an SVG Source draft, get
+/// their copies before it opens.
+pub(crate) fn printer_setup(app: &mut VectorcraftApp, printer: Option<&str>) -> Result<Value, String> {
+    let waits = app.services.print.as_ref().is_some_and(|service| service.setup_waits());
+    if waits {
+        crate::unsaved::keep_and_go_on(app);
+    }
+    let service = app.services.print.as_mut().ok_or("printing isn't available here")?;
+    service.setup(printer).map(|sheet| sheet_json(&sheet))
+}
+
 /// `print.printerSetup`'s answer for the paper and orientation changed in the printer's settings: `width` and `height`
 /// in points for another paper, with `custom: true` for a custom size, and `landscape` for another orientation. Null when
 /// neither changed.
-pub(crate) fn sheet_json(sheet: &DriverSheet) -> Value {
+fn sheet_json(sheet: &DriverSheet) -> Value {
     let mut out = serde_json::Map::new();
     if let Some((width, height)) = sheet.size {
         let points = |um: u32| json!(f64::from(um) * 72.0 / 25_400.0);

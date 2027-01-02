@@ -73,10 +73,16 @@ const BEAT: &str = "heartbeat";
 /// it left in `<left area>` ([`mark_left`]).
 const KEEPS: &str = "keeps-";
 
+mod apart;
+mod beat;
 mod kept;
+mod limit;
 #[cfg(not(target_arch = "wasm32"))]
 mod ownership;
+pub use apart::{CopyWork, CopyWorkDone, copy_work, copy_work_is_left};
+pub use beat::{HEARTBEAT_ROUNDS, Heartbeat, HeartbeatDone, heartbeat, heartbeat_work};
 pub(crate) use kept::{FileVersion, UnflushedFile, saved};
+pub use limit::limited;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 pub(crate) use ownership::BEFORE_RECEIPT;
 
@@ -86,9 +92,8 @@ const MIN_STALE: i64 = 180;
 /// How often a running app refreshes its heartbeat (seconds).
 pub const HEARTBEAT_EVERY: f64 = 60.0;
 
-/// Holds an area while it lives (dropping it releases the lock).
-pub type Hold = Box<dyn std::any::Any + Send + Sync>;
-type SharedHold = Arc<dyn std::any::Any + Send + Sync>;
+/// Holds an area while it or a clone of it lives (dropping the last one releases the lock).
+pub type Hold = Arc<dyn std::any::Any + Send + Sync>;
 type WeakHold = std::sync::Weak<dyn std::any::Any + Send + Sync>;
 
 /// Run `f`, writes that belong together, to its end: canceling the work around it does not stop it.
@@ -97,7 +102,7 @@ fn uncancelable<T>(f: impl FnOnce() -> T) -> T {
 }
 
 /// Finish retiring the same empty, previously owned directory after its lock has closed.
-pub type AfterUnlock = Box<dyn FnOnce() -> std::result::Result<(), String>>;
+pub type AfterUnlock = Box<dyn FnOnce() -> std::result::Result<(), String> + Send>;
 
 /// What [`RecoveryStore::lock`] got.
 pub enum Lock {
@@ -145,12 +150,12 @@ pub trait RecoveryStore: Send + Sync {
     /// Does `hold`, which [`RecoveryStore::lock`] gave for area `area`, still hold it? A lock on a
     /// file or folder that was removed or replaced since holds nothing; when that can't be told now,
     /// it does (default: it does).
-    fn still_held(&self, _area: &str, _hold: &(dyn std::any::Any + Send + Sync)) -> bool {
+    fn still_held(&self, _area: &str, _hold: &Hold) -> bool {
         true
     }
     /// Is it certain that `hold` still holds area `area`? [`RecoveryStore::still_held`] keeps a hold
     /// that can't be checked now; writing or removing entries needs this one (default: the same).
-    fn surely_held(&self, area: &str, hold: &(dyn std::any::Any + Send + Sync)) -> bool {
+    fn surely_held(&self, area: &str, hold: &Hold) -> bool {
         self.still_held(area, hold)
     }
     /// Stores without locks: also hold area `area` in a way other apps can see that lasts exactly as
@@ -187,7 +192,7 @@ pub trait RecoveryStore: Send + Sync {
         true
     }
     /// Retire an empty, owned area. The caller holds the area until this returns.
-    fn retire(&self, area: &str, _hold: Option<&(dyn std::any::Any + Send + Sync)>) -> std::result::Result<Option<AfterUnlock>, String> {
+    fn retire(&self, area: &str, _hold: Option<&Hold>) -> std::result::Result<Option<AfterUnlock>, String> {
         self.remove_area(area);
         Ok(None)
     }
@@ -237,7 +242,7 @@ impl MemoryStore {
         if !self.held.lock().unwrap_or_else(|e| e.into_inner()).insert(area.to_string()) {
             return None;
         }
-        Some(Box::new(MemoryHold { held: self.held.clone(), area: area.to_string() }))
+        Some(Arc::new(MemoryHold { held: self.held.clone(), area: area.to_string() }))
     }
 
     /// Set the clock heartbeats are judged by.
@@ -315,6 +320,11 @@ impl FolderStore {
         Self(folder.into())
     }
 
+    /// The open lock file of `hold`, also when it comes from a store with a limit ([`limit::Limited`]).
+    fn lock_file(hold: &Hold) -> Option<&std::fs::File> {
+        limit::given(hold).downcast_ref::<crate::store::LockedFile>().map(crate::store::LockedFile::file)
+    }
+
     /// Is `part` a plain file or folder name (no separators, not hidden)?
     fn plain(part: &str) -> bool {
         !part.starts_with('.') && std::path::Path::new(part).file_name().is_some_and(|f| f == part)
@@ -322,7 +332,7 @@ impl FolderStore {
 
     /// Is `name` an area's name as [`claim`] makes them (`<digits>-<digits>`)? Other folders in the
     /// recovery folder are no areas.
-    fn area_name(name: &str) -> bool {
+    pub fn area_name(name: &str) -> bool {
         let digits = |p: &str| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit());
         name.split_once('-').is_some_and(|(a, b)| digits(a) && digits(b))
     }
@@ -537,7 +547,7 @@ impl FolderStore {
     /// names that file.
     pub(crate) fn take(file: std::fs::File, path: &std::path::Path) -> std::result::Result<Lock, String> {
         match file.try_lock() {
-            Ok(()) if Self::still_named(&file, path) => Ok(Lock::Held(Box::new(crate::store::LockedFile::new(file)))),
+            Ok(()) if Self::still_named(&file, path) => Ok(Lock::Held(Arc::new(crate::store::LockedFile::new(file)))),
             Ok(()) | Err(std::fs::TryLockError::WouldBlock) => Ok(Lock::Busy),
             // The lock file was removed meanwhile, and locking it failed instead.
             Err(std::fs::TryLockError::Error(_)) if !Self::still_named(&file, path) => Ok(Lock::Busy),
@@ -713,8 +723,8 @@ impl RecoveryStore for FolderStore {
     fn made(&self, area: &str) -> bool {
         self.area(area).is_ok_and(|dir| Self::marked(&dir))
     }
-    fn still_held(&self, area: &str, hold: &(dyn std::any::Any + Send + Sync)) -> bool {
-        let (Some(file), Ok(dir)) = (hold.downcast_ref::<crate::store::LockedFile>().map(crate::store::LockedFile::file), self.area(area)) else {
+    fn still_held(&self, area: &str, hold: &Hold) -> bool {
+        let (Some(file), Ok(dir)) = (Self::lock_file(hold), self.area(area)) else {
             return false;
         };
         let path = dir.join(LOCK_FILE);
@@ -729,13 +739,13 @@ impl RecoveryStore for FolderStore {
             Err(e) => !Self::is_gone(&e),
         }
     }
-    fn surely_held(&self, area: &str, hold: &(dyn std::any::Any + Send + Sync)) -> bool {
-        let (Some(file), Ok(dir)) = (hold.downcast_ref::<crate::store::LockedFile>().map(crate::store::LockedFile::file), self.area(area)) else {
+    fn surely_held(&self, area: &str, hold: &Hold) -> bool {
+        let (Some(file), Ok(dir)) = (Self::lock_file(hold), self.area(area)) else {
             return false;
         };
         Self::still_named(file, &dir.join(LOCK_FILE)) && ownership::lock_matches(&dir, file)
     }
-    fn retire(&self, area: &str, hold: Option<&(dyn std::any::Any + Send + Sync)>) -> std::result::Result<Option<AfterUnlock>, String> {
+    fn retire(&self, area: &str, hold: Option<&Hold>) -> std::result::Result<Option<AfterUnlock>, String> {
         let dir = self.area(area)?;
         if require_mutable(self, area, hold).is_err() {
             return Ok(None);
@@ -791,7 +801,7 @@ struct Own {
     area: String,
     /// What holds the area for the session's lifetime: its lock, else its announcement (stores
     /// without locks that have them).
-    hold: Option<SharedHold>,
+    hold: Option<Hold>,
     /// Held with a heartbeat (stores without locks).
     beats: bool,
 }
@@ -816,10 +826,16 @@ pub struct Recovery {
     marked: BTreeSet<String>,
     /// The copies whose jobs are not done yet.
     slots: Vec<Weak<CopySlot>>,
+    /// The jobs that stored their copy and are not finished ([`finish_written`]).
+    written: Arc<Mutex<Vec<RecoveryJob>>>,
+    /// The heartbeat that another thread runs.
+    beat: beat::Beat,
     /// The saves whose folder is not known to be flushed, with the copies kept for them.
     unflushed: Vec<kept::UnflushedSave>,
     /// A look at saved files that has no answer yet holds a clone of it ([`kept::is_kept`]).
     looking: Arc<()>,
+    /// The work on copies that waits for another thread, in an app that has one for it.
+    apart: apart::Apart,
 }
 
 /// A copy that jobs still have to write or finish. Its name is taken although the store may not have it yet, and an
@@ -835,6 +851,8 @@ struct CopySlot {
     made: AtomicU64,
     /// The number of the last job that stored it.
     stored: AtomicU64,
+    /// The number of the last job that the session finished.
+    finished: AtomicU64,
     /// The document needs the copy no more ([`kept::retire`]). Its jobs then write nothing more, and a newer
     /// job writes a copy with another name.
     retired: AtomicBool,
@@ -868,8 +886,12 @@ impl Recovery {
     }
 }
 
-/// The store copies go to now (see [`Recovery`]), if any.
+/// The store copies go to now (see [`Recovery`]), if any. Its calls keep to the limit of [`limited`].
 pub fn store(s: &Session) -> Option<Arc<dyn RecoveryStore>> {
+    Some(Arc::new(limit::Limited(unlimited_store(s)?)))
+}
+
+fn unlimited_store(s: &Session) -> Option<Arc<dyn RecoveryStore>> {
     if let Some(st) = &s.recovery.store {
         return Some(st.clone());
     }
@@ -943,75 +965,65 @@ fn beating(store: &dyn RecoveryStore, area: &str, stale: i64, mine: Option<i64>)
     at.is_some_and(|t| now.saturating_sub(t) <= stale && Some(t) != mine)
 }
 
-/// Refresh this session's hold on its area (the app does this every [`HEARTBEAT_EVERY`] seconds,
-/// so also on its first frame after its timers were paused): its heartbeat in a store without
-/// locks, and its copies ([`repair`]) → the documents whose copies went missing (write them now),
-/// and those whose only copy is in an area the session left (`keep_hold`). Best effort: a missed
-/// beat only lets another app offer the copies once three intervals have passed. The copies kept for
-/// saves whose folder has been flushed since go ([`kept::settle`]).
-pub fn heartbeat(s: &mut Session) -> Vec<u64> {
-    let mut lost = keep_hold(s);
-    kept::settle(s);
-    // An entry that couldn't be written before, or that was removed since (by the user, a
-    // cleaner), is written now.
-    if let Some(own) = &s.recovery.own
-        && !s.recovery.marked.is_empty()
-        && let Ok(names) = own.store.list()
-    {
-        s.recovery.marked.retain(|n| names.contains(n));
-    }
-    mark_left(s);
-    if let Some(own) = s.recovery.own.as_ref().filter(|o| o.beats) {
-        let _ = beat(own.store.as_ref(), &own.area);
-    }
-    // A copy that was being written when the session left its area finished there. A document
-    // that gets no copy now (a complex one) keeps the copy it has.
-    lost.extend(
-        s.recovery
-            .left
-            .keys()
-            .filter(|&&uid| s.documents().iter().any(|d| d.uid == uid && d.recovery.is_none() && skip_reason(s, d).is_none()))
-            .copied(),
-    );
-    lost.extend(repair(s));
-    lost.sort_unstable();
-    lost.dedup();
-    lost
-}
-
 /// Check that this session's lock still holds its area (stores with locks). The area's lock file,
 /// or the whole area, can be removed while the app runs (by the user, a cleaner, another program),
 /// and then another app can lock the area and offer or delete this session's copies as a crash's.
-/// The area is locked again, made again first if it went (its copies are then written again).
+/// The area is locked again, made again first if it went (its copies are then written again). A lock
+/// that a heartbeat on another thread took again counts as the session's.
 /// When another app holds it now, the session takes a new area, and each copy left in the old one
-/// stays until its document has a copy in the new one. → the documents whose copies must be
-/// written again.
+/// stays until its document has a copy in the new one. A store that does not answer within the limit
+/// ([`limited`]) leaves the session its area, and the next check locks it again. → the documents whose
+/// copies must be written again.
 fn keep_hold(s: &mut Session) -> Vec<u64> {
     drop_left_done(s);
     let Some(own) = &mut s.recovery.own else { return vec![] };
-    if own.beats || own.hold.as_deref().map_or(!own.store.in_folder(), |h| own.store.still_held(&own.area, h)) {
+    if holds(own.store.as_ref(), &own.area, own.hold.as_ref(), own.beats) {
         return vec![];
     }
     let (store, area) = (own.store.clone(), own.area.clone());
     // The lock held is on a file the area no longer has, so it holds nothing: it goes first (a
     // removed file this app still has open can keep a new lock file from being made).
     own.hold = None;
-    if let Ok(Lock::Held(h)) = store.lock(&area)
-        && require_mutable(store.as_ref(), &area, Some(h.as_ref())).is_ok()
-    {
-        own.hold = Some(Arc::from(h));
+    s.recovery.beat.let_go();
+    // A heartbeat on another thread may have locked it first.
+    let again = lock_again(store.as_ref(), &area).or_else(|| s.recovery.beat.locked_again(store.as_ref(), &area));
+    if let Some(hold) = again {
+        own.hold = Some(hold);
         return repair(s);
     }
+    if limit::gave_up() {
+        return vec![];
+    }
+    // When no area can be taken now, the next recovery save says why.
+    let taken = take_area(&store).ok();
+    move_to(s, taken)
+}
+
+/// Whether area `area` of `store` is still held by `hold`, or with a heartbeat (`beats`). Yes when that cannot be told.
+fn holds(store: &dyn RecoveryStore, area: &str, hold: Option<&Hold>, beats: bool) -> bool {
+    beats || hold.map_or(!store.in_folder(), |hold| store.still_held(area, hold))
+}
+
+/// A new lock on area `area`, whose lock file is gone.
+fn lock_again(store: &dyn RecoveryStore, area: &str) -> Option<Hold> {
+    let Ok(Lock::Held(hold)) = store.lock(area) else { return None };
+    require_mutable(store, area, Some(&hold)).is_ok().then_some(hold)
+}
+
+/// The session leaves its area, which another app holds now, for `taken` → the documents whose copies stay in the old
+/// area until they have one in the new area.
+fn move_to(s: &mut Session, taken: Option<Own>) -> Vec<u64> {
+    let Some(own) = std::mem::replace(&mut s.recovery.own, taken) else { return vec![] };
     let mut lost = vec![];
     for st in &mut s.docs {
         if let Some(c) = st.recovery.take() {
-            s.recovery.left.insert(st.uid, (store.clone(), c.file));
+            s.recovery.left.insert(st.uid, (own.store.clone(), c.file));
             lost.push(st.uid);
         }
     }
-    s.recovery.own = None;
-    // test-lint: allow dropped-edit when no area can be taken now, the next recovery save says why
-    let _ = claim(s, &store);
+    // The entries written before are in the area that the session left.
+    s.recovery.marked.clear();
+    mark_left(s);
     lost
 }
 
@@ -1031,7 +1043,10 @@ fn drop_left(s: &mut Session, uid: u64) {
     let Some((store, file)) = s.recovery.left.get(&uid).cloned() else { return };
     if kept::retire(s, uid, &store, &file).is_ok() {
         s.recovery.left.remove(&uid);
-        mark_left(s);
+        // The copy may only wait to be removed. The next heartbeat does this then.
+        if !s.recovery.apart.on() {
+            mark_left(s);
+        }
     }
 }
 
@@ -1039,11 +1054,6 @@ fn drop_left(s: &mut Session, uid: u64) {
 fn slot_of(s: &Session, store: &dyn RecoveryStore, file: &str) -> Option<Arc<CopySlot>> {
     let location = store.location();
     s.recovery.slots.iter().filter_map(Weak::upgrade).find(|slot| slot.file == file && slot.location == location)
-}
-
-/// A copy may have been left because another instance took the lock. Retry after it lets go.
-fn remove_left_copy(store: &dyn RecoveryStore, file: &str) -> std::result::Result<(), String> {
-    holding_left(store, file, || remove_copy_files(store, file))
 }
 
 /// Runs `work` on copy `file` of `store` while this session holds its area: its own one, or another one
@@ -1058,7 +1068,7 @@ fn holding<T>(
     let Some(own) = own.filter(|own| file.split_once('/').is_some_and(|(area, _)| own.area == area)) else {
         return holding_left(store, file, work);
     };
-    require_mutable(store, &own.area, own.hold.as_deref())?;
+    require_mutable(store, &own.area, own.hold.as_ref())?;
     work()
 }
 
@@ -1072,38 +1082,44 @@ fn holding_left<T>(store: &dyn RecoveryStore, file: &str, work: impl FnOnce() ->
         return Err(format!("`{area}` is not an owned recovery area"));
     }
     let Lock::Held(hold) = store.lock(area)? else { return Err(format!("`{area}` is still held")) };
-    require_mutable(store, area, Some(hold.as_ref()))?;
+    require_mutable(store, area, Some(&hold))?;
     work()
 }
 
-/// Record in this session's area each area it left that still holds copies of its documents: an
-/// entry `<own area>/keeps-<left area>`, so another app leaves those copies alone while this one
+/// Record in this session's area each area it left that still holds copies of its documents, or copies that wait to
+/// be removed: an entry `<own area>/keeps-<left area>`, so another app leaves those copies alone while this one
 /// runs ([`keeper`]). The entries of areas that hold none of its copies any more go. Best effort:
 /// an entry not written or removed now is written or removed at the next heartbeat.
 fn mark_left(s: &mut Session) {
     let Some(own) = &s.recovery.own else { return };
-    let (store, area) = (own.store.clone(), own.area.clone());
-    if require_mutable(store.as_ref(), &area, own.hold.as_deref()).is_err() {
-        return;
-    }
-    let want: BTreeSet<String> = s
-        .recovery
+    let want = wanted_marks(s, own);
+    write_marks(own.store.as_ref(), &own.area, own.hold.as_ref(), &mut s.recovery.marked, &want);
+}
+
+/// The entries that [`mark_left`] keeps in the session's area `own`.
+fn wanted_marks(s: &Session, own: &Own) -> BTreeSet<String> {
+    let (store, area) = (own.store.as_ref(), &own.area);
+    s.recovery
         .left
         .values()
         .filter(|(st, _)| st.location() == store.location())
-        .filter_map(|(_, f)| f.split_once('/').map(|(a, _)| a))
-        .filter(|a| *a != area)
+        .map(|(_, f)| f.as_str())
+        .chain(s.recovery.apart.going_from(store))
+        .filter_map(|f| f.split_once('/').map(|(a, _)| a))
+        .filter(|a| *a != area.as_str())
         .map(|a| format!("{area}/{KEEPS}{a}"))
-        .collect();
-    let gone: Vec<String> = s.recovery.marked.difference(&want).cloned().collect();
-    for n in gone {
-        if store.remove(&n).is_ok() {
-            s.recovery.marked.remove(&n);
-        }
+        .collect()
+}
+
+/// Makes the `marked` entries of the area held by `hold` the ones in `want`. What fails stays as it is in `marked`.
+fn write_marks(store: &dyn RecoveryStore, area: &str, hold: Option<&Hold>, marked: &mut BTreeSet<String>, want: &BTreeSet<String>) {
+    if *marked == *want || require_mutable(store, area, hold).is_err() {
+        return;
     }
+    marked.retain(|n| want.contains(n) || store.remove(n).is_err());
     for n in want {
-        if !s.recovery.marked.contains(&n) && store.write(&n, b"").is_ok() {
-            s.recovery.marked.insert(n);
+        if !marked.contains(n) && store.write(n, b"").is_ok() {
+            marked.insert(n.clone());
         }
     }
 }
@@ -1116,12 +1132,17 @@ pub fn repair(s: &mut Session) -> Vec<u64> {
     let Some(names) = s.recovery.own.as_ref().and_then(|o| o.store.list().ok()) else { return vec![] };
     let mut lost = vec![];
     for st in &mut s.docs {
-        if st.recovery.as_ref().is_some_and(|c| !names.iter().any(|n| n.strip_suffix(DOC_EXT) == Some(c.file.as_str()))) {
+        if st.recovery.as_ref().is_some_and(|c| !is_listed(&names, &c.file)) {
             st.recovery = None;
             lost.push(st.uid);
         }
     }
     lost
+}
+
+/// Whether the copy `file` is among the store's entries `names`.
+fn is_listed(names: &[String], file: &str) -> bool {
+    names.iter().any(|n| n.strip_suffix(DOC_EXT) == Some(file))
 }
 
 /// This session's area in `store`, taken now if it has none there yet: a fresh area, held for the
@@ -1144,32 +1165,40 @@ pub fn claim(s: &mut Session, store: &Arc<dyn RecoveryStore>) -> Result<String> 
             release(s);
         }
     }
-    let taken = store.areas().map_err(EngineError::Other)?;
+    let own = take_area(store).map_err(EngineError::Other)?;
+    let area = own.area.clone();
+    s.recovery.own = Some(own);
+    // The entries written before are in the area this session had (released or left).
+    s.recovery.marked.clear();
+    mark_left(s);
+    Ok(area)
+}
+
+/// A fresh area in `store`.
+fn take_area(store: &Arc<dyn RecoveryStore>) -> std::result::Result<Own, String> {
+    let taken = store.areas()?;
     let base = store.now().unwrap_or(0);
     for n in 1..=1000 {
         let area = format!("{base}-{n}");
         if taken.contains(&area) {
             continue;
         }
-        let (hold, beats) = match store.lock(&area).map_err(EngineError::Other)? {
-            Lock::Held(h) if require_mutable(store.as_ref(), &area, Some(h.as_ref())).is_ok() => (Some(Arc::from(h)), false),
+        let (hold, beats) = match store.lock(&area)? {
+            Lock::Held(h) if require_mutable(store.as_ref(), &area, Some(&h)).is_ok() => (Some(h), false),
             Lock::Held(_) | Lock::Busy | Lock::ReadOnly => continue,
             Lock::Unsupported => {
-                beat(store.as_ref(), &area).map_err(EngineError::Other)?;
-                (store.announce(&area).map(Arc::from), true)
+                beat(store.as_ref(), &area)?;
+                (store.announce(&area), true)
             }
         };
-        s.recovery.own = Some(Own { store: store.clone(), area: area.clone(), hold, beats });
-        // The entries written before are in the area this session had (released or left).
-        s.recovery.marked.clear();
-        mark_left(s);
-        return Ok(area);
+        return Ok(Own { store: store.clone(), area, hold, beats });
     }
-    Err(EngineError::Other("no free recovery area".into()))
+    Err("no free recovery area".into())
 }
 
 /// Give up this session's area: its copies, heartbeat and lock go (quitting with nothing unsaved). The
-/// copies of saves whose folder is not known to be flushed stay there ([`kept`]).
+/// copies of saves whose folder is not known to be flushed stay there ([`kept`]). An app that has another thread for
+/// work on copies waits for a store that does not answer as long as it asked for ([`Recovery::work_apart`]).
 pub fn release(s: &mut Session) {
     // Copies left in an area this session had to leave go too.
     let left: Vec<u64> = s.recovery.left.keys().copied().collect();
@@ -1184,15 +1213,24 @@ pub fn release(s: &mut Session) {
         st.recovery = None;
     }
     kept::settle_within(s, kept::QUIT_WAIT);
-    let Some(Own { store, area, hold, beats }) = s.recovery.own.take() else { return };
-    // Its `keeps-` entries go with the area's other entries.
+    // The `keeps-` entries go with the area's other entries.
     s.recovery.marked.clear();
-    let kept = kept::kept_in(s, store.as_ref(), &area);
+    if s.recovery.apart.on() {
+        return apart::release(s);
+    }
+    let Some(own) = s.recovery.own.take() else { return };
+    let kept = kept::kept_in(s, own.store.as_ref(), &own.area);
+    give_up(own, &kept);
+}
+
+/// Removes the area `own` and lets it go. The copies `kept` stay.
+fn give_up(own: Own, kept: &[String]) {
+    let Own { store, area, hold, beats } = own;
     if beats && !kept.is_empty() {
         // Best effort, as in `leave`.
         let _ = store.remove(&format!("{area}/{BEAT}"));
     }
-    if let Err(e) = clear_own_area(store.as_ref(), &area, hold, &kept) {
+    if let Err(e) = clear_own_area(store.as_ref(), &area, hold, kept) {
         // Closing or switching recovery folders must not hide/remove copies we couldn't clean up.
         log::warn!("Could not clean up recovery area {area}: {e}");
     }
@@ -1201,18 +1239,19 @@ pub fn release(s: &mut Session) {
 /// Remove documents before any of their metadata or shared blobs. If a listing or a document
 /// removal fails, no sidecar or blob that a surviving document needs has been removed. The copies
 /// `kept` stay.
-fn clear_own_area(store: &dyn RecoveryStore, area: &str, hold: Option<SharedHold>, kept: &[String]) -> std::result::Result<(), String> {
-    let _turn = WRITES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    require_mutable(store, area, hold.as_deref())?;
+fn clear_own_area(store: &dyn RecoveryStore, area: &str, hold: Option<Hold>, kept: &[String]) -> std::result::Result<(), String> {
+    let _turn = turn(store);
+    require_mutable(store, area, hold.as_ref())?;
     let names = store.list_area(area)?;
     let mine = || names.iter();
     let mut remaining = false;
     for file in mine().filter_map(|n| n.strip_suffix(DOC_EXT)) {
         if !kept.iter().any(|k| k == file) && owns_copy(store, file) {
-            remove_copy_files(store, file)?;
+            unless_gone(store, file, remove_copy_files(store, file))?;
         } else {
-            // Its details and shared images may still be needed, even if they have receipts.
-            remaining = true;
+            // Its details and shared images may still be needed, even if they have receipts. Another thread of this app
+            // can have removed it meanwhile.
+            remaining |= has_copy(store, file);
         }
     }
     if remaining {
@@ -1221,8 +1260,8 @@ fn clear_own_area(store: &dyn RecoveryStore, area: &str, hold: Option<SharedHold
     for n in mine().filter(|n| !n.ends_with(DOC_EXT) && store.owns(n)) {
         store.remove(n)?;
     }
-    require_mutable(store, area, hold.as_deref())?;
-    let after_unlock = store.retire(area, hold.as_deref())?;
+    require_mutable(store, area, hold.as_ref())?;
+    let after_unlock = store.retire(area, hold.as_ref())?;
     drop(hold);
     if let Some(finish) = after_unlock {
         finish()?;
@@ -1233,7 +1272,7 @@ fn clear_own_area(store: &dyn RecoveryStore, area: &str, hold: Option<SharedHold
 
 /// Desktop ownership is positive evidence from the marker plus a current exclusive hold. Other
 /// stores are already scoped to recovery and keep their heartbeat/announcement contract.
-fn require_mutable(store: &dyn RecoveryStore, area: &str, hold: Option<&(dyn std::any::Any + Send + Sync)>) -> std::result::Result<(), String> {
+fn require_mutable(store: &dyn RecoveryStore, area: &str, hold: Option<&Hold>) -> std::result::Result<(), String> {
     if store.made(area) && (!store.in_folder() || hold.is_some_and(|h| store.surely_held(area, h))) {
         Ok(())
     } else {
@@ -1403,24 +1442,43 @@ struct ImageRef {
     proxy: bool,
 }
 
-/// Writes of image entries and their sweeping ([`sweep`]) take turns, in this app (the background
-/// worker and the UI thread), so an image is never swept between being written and named.
-static WRITES: Mutex<()> = Mutex::new(());
+/// Writes of image entries and their sweeping ([`sweep`]) take turns in each store, in this app (the background
+/// threads and the UI thread), so an image is never swept between being written and named. The stores are told apart
+/// by [`RecoveryStore::location`], so one that does not answer holds up no other.
+static WRITES: Mutex<BTreeMap<String, &'static Mutex<()>>> = Mutex::new(BTreeMap::new());
+
+/// What the writers of `store` take turns with. An app has few stores, and each one's stays for as long as it runs.
+fn writes(store: &dyn RecoveryStore) -> &'static Mutex<()> {
+    let mut stores = WRITES.lock().unwrap_or_else(PoisonError::into_inner);
+    stores.entry(store.location()).or_insert_with(|| Box::leak(Box::new(Mutex::new(()))))
+}
+
+/// The turn to write in `store` ([`WRITES`]), once it is free.
+fn turn(store: &dyn RecoveryStore) -> MutexGuard<'static, ()> {
+    writes(store).lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 /// How often [`turn_within`] looks whether the turn is free.
 const TURN_POLL: Duration = Duration::from_millis(5);
 
-/// The turn to write ([`WRITES`]), or an error when another writer still has it after about `wait`.
-fn turn_within(wait: Duration) -> std::result::Result<MutexGuard<'static, ()>, String> {
-    let mut waited = Duration::ZERO;
+/// The [`turn`] to write in `store`, or an error when another writer still has it after about `wait`.
+fn turn_within(store: &dyn RecoveryStore, mut wait: Duration) -> std::result::Result<MutexGuard<'static, ()>, String> {
+    turn_from(store, &mut wait)
+}
+
+/// [`turn_within`], which takes the time that it waited off `left`. With nothing left it takes a turn that is free.
+fn turn_from(store: &dyn RecoveryStore, left: &mut Duration) -> std::result::Result<MutexGuard<'static, ()>, String> {
+    let writes = writes(store);
     loop {
-        match WRITES.try_lock() {
+        match writes.try_lock() {
             Ok(turn) => return Ok(turn),
             Err(TryLockError::Poisoned(e)) => return Ok(e.into_inner()),
-            Err(TryLockError::WouldBlock) if waited >= wait => return Err("an earlier recovery copy is still being written".into()),
+            Err(TryLockError::WouldBlock) if left.is_zero() => return Err("an earlier recovery copy is still being written".into()),
             Err(TryLockError::WouldBlock) => {
-                std::thread::sleep(TURN_POLL);
-                waited += TURN_POLL;
+                // A sleep can take longer than asked.
+                let asked = std::time::Instant::now();
+                std::thread::sleep(TURN_POLL.min(*left));
+                *left = left.saturating_sub(asked.elapsed());
             }
         }
     }
@@ -1477,7 +1535,7 @@ fn store_images(
     store: &dyn RecoveryStore,
     area: &str,
     meta: &mut Meta,
-    images: &BTreeMap<String, &Arc<Vec<u8>>>,
+    images: &BTreeMap<String, Arc<Vec<u8>>>,
 ) -> std::result::Result<usize, String> {
     if images.is_empty() {
         return Ok(0);
@@ -1578,6 +1636,17 @@ pub struct RecoveryJob {
     slot: Arc<CopySlot>,
     /// Its number among the slot's jobs.
     order: u64,
+    /// The session's jobs that stored their copy and are not finished ([`Recovery`]). The session holds the list.
+    written: Weak<Mutex<Vec<RecoveryJob>>>,
+}
+
+/// A document ready to be stored as a recovery copy ([`RecoveryJob::encode`]).
+struct Encoded {
+    /// The document without its images.
+    bytes: Vec<u8>,
+    meta: Meta,
+    /// The images by the names of their entries.
+    images: BTreeMap<String, Arc<Vec<u8>>>,
 }
 
 impl RecoveryJob {
@@ -1591,12 +1660,45 @@ impl RecoveryJob {
     /// (images written now)}`. When a job made later has stored the copy already, or the document was
     /// saved or closed since, the copy stays as it is → `{file, title, superseded: true}`.
     pub fn write(&self) -> std::result::Result<Value, String> {
-        self.write_in(|| Ok(WRITES.lock().unwrap_or_else(PoisonError::into_inner)))
+        self.store_encoded(self.encode()?, |_| false)
     }
 
-    /// [`Self::write`] once `turn` gives the turn to write; its error writes nothing.
-    fn write_in(&self, turn: impl FnOnce() -> std::result::Result<MutexGuard<'static, ()>, String>) -> std::result::Result<Value, String> {
-        let store = self.store.as_ref();
+    /// [`Self::write`] for an app that is about to close: another thread stores the copy, and this one waits for it as
+    /// long as `left` says, which goes down by the time that it took. Nothing is left when there is no answer. The
+    /// other thread then goes on, and [`finish_written`] finishes what it stored. A copy that another job stored
+    /// meanwhile from the same document is not written again.
+    fn write_within(&self, left: &mut Duration) -> std::result::Result<(), String> {
+        if left.is_zero() {
+            return Err(limit::NO_ANSWER.into());
+        }
+        let (job, encoded) = (self.clone(), self.encode()?);
+        let scope = crate::file_access::ScopeHandle::capture();
+        let stored = kept::within(left, move || Some(scope.run(|| job.store_encoded(encoded, |job| job.is_written()).map(drop))));
+        stored.unwrap_or_else(|| {
+            *left = Duration::ZERO;
+            Err(limit::NO_ANSWER.into())
+        })
+    }
+
+    /// What the document's details say, without what belongs to one copy of it.
+    fn details(&self) -> Meta {
+        Meta { saved: None, unresolved_fonts: BTreeSet::new(), before_installed_fonts: false, ..self.meta.clone() }
+    }
+
+    /// Whether another job that is not finished stored the same document with the same details in the same copy.
+    fn is_written(&self) -> bool {
+        let Some(written) = self.written.upgrade() else { return false };
+        let written = written.lock().unwrap_or_else(PoisonError::into_inner);
+        written.iter().any(|job| {
+            Arc::ptr_eq(&job.slot, &self.slot)
+                && job.order == self.slot.stored.load(Ordering::SeqCst)
+                && Arc::ptr_eq(job.save.snapshot(), self.save.snapshot())
+                && job.details() == self.details()
+        })
+    }
+
+    /// Encode the snapshot.
+    fn encode(&self) -> std::result::Result<Encoded, String> {
         let doc = &*super::links::with_previews_apart(self.save.doc());
         // A linked image keeps its preview, as a save writes it (the images in the stored brushes'
         // art counted too).
@@ -1604,7 +1706,7 @@ impl RecoveryJob {
         let mut lean = Document::clone(doc);
         let blobs = std::mem::take(&mut lean.images);
         let enc = self.save.encode_doc(&lean).map_err(|e| e.to_string())?;
-        let bytes = enc.files.first().map(|f| f.1.as_slice()).ok_or("nothing encoded")?;
+        let bytes = enc.files.into_iter().next().map(|f| f.1).ok_or("nothing encoded")?;
         let mut meta = self.meta.clone();
         let mut images = BTreeMap::new();
         for (key, b) in &blobs {
@@ -1614,34 +1716,37 @@ impl RecoveryJob {
             };
             let blob = blob_name(data);
             meta.images.insert(key.clone(), ImageRef { mime: mime.into(), blob: blob.clone(), proxy });
-            images.insert(blob, data);
+            images.insert(blob, data.clone());
         }
+        Ok(Encoded { bytes, meta, images })
+    }
+
+    /// [`Self::write`] for the encoded document. Nothing is written for a job that `is_there` finds in the store already.
+    fn store_encoded(&self, encoded: Encoded, is_there: impl FnOnce(&Self) -> bool) -> std::result::Result<Value, String> {
+        let store = self.store.as_ref();
         let area = self.file.split_once('/').map_or("", |(a, _)| a);
-        let _turn = turn()?;
+        let _turn = turn(store);
         let hold = self.hold.as_ref().and_then(WeakHold::upgrade);
-        require_mutable(store, area, hold.as_deref())?;
+        require_mutable(store, area, hold.as_ref())?;
         // Canceled work stops here. A copy that was started is finished: the session would not know
         // of half a copy, and nothing would replace or remove it.
         vectorcraft_doc::cancel::check().map_err(|e| e.to_string())?;
         if self.superseded() {
             return Ok(json!({ "file": self.file, "title": self.title, "superseded": true }));
         }
-        let stored = uncancelable(|| self.store_copy(store, area, meta, &images, bytes))?;
+        let stored =
+            if is_there(self) { json!({ "file": self.file, "title": self.title }) } else { uncancelable(|| self.store_copy(store, area, encoded))? };
         self.slot.stored.store(self.order, Ordering::SeqCst);
+        if let Some(written) = self.written.upgrade() {
+            written.lock().unwrap_or_else(PoisonError::into_inner).push(self.clone());
+        }
         Ok(stored)
     }
 
-    /// Store the encoded document `bytes` with its details `meta` and `images`, in the held area
-    /// `area`.
-    fn store_copy(
-        &self,
-        store: &dyn RecoveryStore,
-        area: &str,
-        mut meta: Meta,
-        images: &BTreeMap<String, &Arc<Vec<u8>>>,
-        bytes: &[u8],
-    ) -> std::result::Result<Value, String> {
-        let image_bytes = store_images(store, area, &mut meta, images)?;
+    /// Store the `encoded` document with its details and images, in the held area `area`.
+    fn store_copy(&self, store: &dyn RecoveryStore, area: &str, encoded: Encoded) -> std::result::Result<Value, String> {
+        let Encoded { bytes, mut meta, images } = encoded;
+        let image_bytes = store_images(store, area, &mut meta, &images)?;
         let meta_bytes = serde_json::to_vec_pretty(&meta).map_err(|e| e.to_string())?;
         let meta_name = format!("{}{META_EXT}", self.file);
         // The details name the images, so a crash between writing the document and its details
@@ -1658,7 +1763,7 @@ impl RecoveryJob {
             }
             store.write(&meta_name, &serde_json::to_vec_pretty(&both).map_err(|e| e.to_string())?)?;
         }
-        store.write(&format!("{}{DOC_EXT}", self.file), bytes)?;
+        store.write(&format!("{}{DOC_EXT}", self.file), &bytes)?;
         store.write(&meta_name, &meta_bytes)?;
         // Images this copy no longer shows, nor any other.
         sweep(store, area);
@@ -1670,8 +1775,13 @@ impl RecoveryJob {
     /// meanwhile has nothing left to recover: its copy goes at once, or is kept for a save whose folder
     /// is not known to be flushed ([`kept::retire`]). So does a copy written in an
     /// area the session left meanwhile (`keep_hold`), and its document gets a new one. The copy of a job
-    /// made later stays as that job left it.
+    /// made later stays as that job left it, and a job that is finished already changes nothing.
     pub fn finish(self, s: &mut Session) {
+        let done = |job: &RecoveryJob| Arc::ptr_eq(&job.slot, &self.slot) && job.order <= self.order;
+        s.recovery.written.lock().unwrap_or_else(PoisonError::into_inner).retain(|job| !done(job));
+        if self.slot.finished.fetch_max(self.order, Ordering::SeqCst) >= self.order {
+            return;
+        }
         if self.slot.retired.load(Ordering::SeqCst) {
             let stored = self.slot.stored.load(Ordering::SeqCst) == self.order;
             // The job is done with the copy.
@@ -1691,7 +1801,7 @@ impl RecoveryJob {
         }
         let snapshot = self.save.snapshot().clone();
         // As they were when the job was made: a save that finished since can have changed them.
-        let details = Meta { saved: None, unresolved_fonts: BTreeSet::new(), before_installed_fonts: false, ..self.meta };
+        let details = self.details();
         let copy = RecoveryCopy { file: self.file.clone(), doc: snapshot, details };
         let area = self.file.split_once('/').map(|(a, _)| a);
         let current = s.recovery.own.as_ref().is_some_and(|o| o.store.location() == self.store.location() && Some(o.area.as_str()) == area);
@@ -1707,7 +1817,7 @@ impl RecoveryJob {
                 // The copy left there before, unless this one was written over it. Best effort,
                 // as in `retire_own`.
                 if let Some((store, file)) = before.filter(|(old, f)| old.location() != self.store.location() || *f != self.file)
-                    && let Err(e) = remove_left_copy(store.as_ref(), &file)
+                    && let Err(e) = kept::Kept::new(&store, &file).remove(s)
                 {
                     log::warn!("Could not clean up superseded recovery copy {file}: {e}");
                 }
@@ -1802,7 +1912,7 @@ fn recorded_images(store: &dyn RecoveryStore, area: &str, meta: &Meta) -> bool {
 /// Can copy `file` of gone app's area `area`, held by `hold`, be discarded? Listing and discarding
 /// ask the same, so Discard is offered only where it works.
 fn discardable(store: &dyn RecoveryStore, area: &str, file: &str, meta: &Meta, hold: &[Hold]) -> bool {
-    require_mutable(store, area, hold.first().map(|h| h.as_ref())).is_ok() && owns_copy(store, file) && recorded_images(store, area, meta)
+    require_mutable(store, area, hold.first()).is_ok() && owns_copy(store, file) && recorded_images(store, area, meta)
 }
 
 /// Only a verified pair can be retired; an interrupted write is a read-only draft.
@@ -1822,23 +1932,32 @@ fn fresh_name(store: &dyn RecoveryStore, area: &str, stem: &str, taken: &[String
 /// when it has none and a copy is needed) → (jobs, skipped: `[{title, reason}]` for modified
 /// documents that get none).
 pub fn jobs(s: &mut Session, store: &Arc<dyn RecoveryStore>) -> Result<(Vec<RecoveryJob>, Vec<Value>)> {
-    jobs_skipping(s, store, &skip_reason)
+    let Prepared { jobs, skipped, failed } = jobs_skipping(s, store, &skip_reason)?;
+    failed.map_or(Ok((jobs, skipped)), Err)
+}
+
+/// What [`jobs_skipping`] makes.
+struct Prepared {
+    jobs: Vec<RecoveryJob>,
+    /// `[{title, reason}]` for the modified documents that were left out.
+    skipped: Vec<Value>,
+    /// Why the first document that can't get a copy has no job. The others have theirs.
+    failed: Option<EngineError>,
 }
 
 /// [`jobs`] for a round of the app's timer, which leaves out the documents that [`waits_for_fonts`],
 /// except the `overdue` ones (by uid), which an earlier round left out or whose copy is gone: the app
-/// copies the others once the fonts have been read. A copy made as the app closes leaves out none.
-pub fn round_jobs(s: &mut Session, store: &Arc<dyn RecoveryStore>, overdue: &[u64]) -> Result<(Vec<RecoveryJob>, Vec<Value>)> {
+/// copies the others once the fonts have been read. A copy made as the app closes leaves out none. → (jobs, why the
+/// first document that can't get a copy has no job).
+pub fn round_jobs(s: &mut Session, store: &Arc<dyn RecoveryStore>, overdue: &[u64]) -> Result<(Vec<RecoveryJob>, Option<EngineError>)> {
     let waits = |st: &DocState| !overdue.contains(&st.uid) && st.awaits_fonts();
-    jobs_skipping(s, store, &|s, st| skip_reason(s, st).or_else(|| waits(st).then_some("the installed fonts are still being read")))
+    let skip = |s: &Session, st: &DocState| skip_reason(s, st).or_else(|| waits(st).then_some("the installed fonts are still being read"));
+    let Prepared { jobs, failed, .. } = jobs_skipping(s, store, &skip)?;
+    Ok((jobs, failed))
 }
 
 /// [`jobs`] for the documents that `skip` gives no reason to leave out.
-fn jobs_skipping(
-    s: &mut Session,
-    store: &Arc<dyn RecoveryStore>,
-    skip: &dyn Fn(&Session, &DocState) -> Option<&'static str>,
-) -> Result<(Vec<RecoveryJob>, Vec<Value>)> {
+fn jobs_skipping(s: &mut Session, store: &Arc<dyn RecoveryStore>, skip: &dyn Fn(&Session, &DocState) -> Option<&'static str>) -> Result<Prepared> {
     // A lost lock is taken again first: copies that go with it are written again, even of
     // documents unchanged since.
     if s.recovery.own.as_ref().is_some_and(|o| o.store.location() == store.location()) {
@@ -1853,7 +1972,7 @@ fn jobs_skipping(
         .filter_map(|st| skip(s, st).map(|why| json!({ "title": st.title(), "reason": why })))
         .collect();
     if s.documents().iter().all(|st| skip(s, st).is_some()) {
-        return Ok((vec![], skipped));
+        return Ok(Prepared { jobs: vec![], skipped, failed: None });
     }
     let area = claim(s, store)?;
     let mut taken: Vec<String> =
@@ -1861,6 +1980,8 @@ fn jobs_skipping(
     taken.extend(s.documents().iter().filter_map(|d| d.recovery.as_ref()).map(|c| c.file.clone()));
     // A flush removes the copies kept for saves by their names, also when their files are gone by now.
     taken.extend(kept::kept_in(s, store.as_ref(), &area));
+    // So does another thread with the copies that wait to be removed.
+    taken.extend(s.recovery.apart.going_from(store.as_ref()).map(str::to_string));
     let location = store.location();
     s.recovery.slots.retain(|slot| slot.strong_count() > 0);
     // The copies the jobs not done yet write to this area.
@@ -1869,8 +1990,7 @@ fn jobs_skipping(
     taken.extend(slots.iter().map(|slot| slot.file.clone()));
     let native = fileio::format("vectorcraft").ok_or_else(|| EngineError::Other("no native format".into()))?;
     let saved = store.now();
-    let mut out = vec![];
-    for st in s.documents().iter().filter(|st| skip(s, st).is_none()) {
+    let mut prepare = |st: &DocState| -> Result<RecoveryJob> {
         let title = st.title();
         let file = match &st.recovery {
             // The write checks the bytes too, and refuses a replaced file. Reusing its name would
@@ -1893,8 +2013,8 @@ fn jobs_skipping(
             }
         };
         let slot = slots.iter().find(|slot| slot.uid == st.uid && slot.file == file).cloned().unwrap_or_else(|| {
-            let (made, stored, retired) = Default::default();
-            Arc::new(CopySlot { uid: st.uid, file: file.clone(), location: location.clone(), made, stored, retired })
+            let (made, stored, finished, retired) = Default::default();
+            Arc::new(CopySlot { uid: st.uid, file: file.clone(), location: location.clone(), made, stored, finished, retired })
         });
         let order = slot.made.fetch_add(1, Ordering::SeqCst) + 1;
         // Written as a save writes it, links relative to the document's own file.
@@ -1920,10 +2040,24 @@ fn jobs_skipping(
         // The images are filled in as the copy is written.
         let meta = Meta { saved, unresolved_fonts: save.doc().unresolved_fonts.clone(), before_installed_fonts, ..details_of(st) };
         let hold = s.recovery.own.as_ref().and_then(|own| own.hold.as_ref()).map(Arc::downgrade);
-        out.push(RecoveryJob { uid: st.uid, file, title, meta, save, store: store.clone(), hold, slot, order });
+        let written = Arc::downgrade(&s.recovery.written);
+        Ok(RecoveryJob { uid: st.uid, file, title, meta, save, store: store.clone(), hold, slot, order, written })
+    };
+    let (mut jobs, mut failed) = (vec![], None);
+    for st in s.documents().iter().filter(|st| skip(s, st).is_none()) {
+        match prepare(st) {
+            Ok(job) => jobs.push(job),
+            Err(e) => {
+                failed.get_or_insert(e);
+                // The store does not answer for the other documents either.
+                if limit::gave_up() {
+                    break;
+                }
+            }
+        }
     }
-    s.recovery.slots.extend(out.iter().map(|job| Arc::downgrade(&job.slot)));
-    Ok((out, skipped))
+    s.recovery.slots.extend(jobs.iter().map(|job| Arc::downgrade(&job.slot)));
+    Ok(Prepared { jobs, skipped, failed })
 }
 
 /// Keep the sidecar if unlinking its document fails.
@@ -1935,6 +2069,18 @@ fn remove_copy_files(store: &dyn RecoveryStore, file: &str) -> std::result::Resu
     }
     store.remove(&format!("{file}{DOC_EXT}"))?;
     store.remove(&format!("{file}{META_EXT}"))
+}
+
+/// Whether `store` still has the copy `file`. Yes when that cannot be told.
+fn has_copy(store: &dyn RecoveryStore, file: &str) -> bool {
+    let area = file.split_once('/').map_or("", |(area, _)| area);
+    let entry = format!("{file}{DOC_EXT}");
+    store.list_area(area).map_or(true, |names| names.contains(&entry))
+}
+
+/// What came of removing the copy `file` from `store`: it worked also when the copy is gone for another reason.
+fn unless_gone(store: &dyn RecoveryStore, file: &str, removed: std::result::Result<(), String>) -> std::result::Result<(), String> {
+    removed.or_else(|e| if has_copy(store, file) { Err(e) } else { Ok(()) })
 }
 
 /// Document `uid` needs its copy `file` in this session's area no more ([`kept::retire`]). Best effort: a
@@ -1978,27 +2124,80 @@ pub(crate) fn save_copies(s: &mut Session) -> Result<()> {
     Ok(())
 }
 
-/// Writes a copy of every document that needs one now, for an app that is about to close: a copy that
-/// another thread is writing holds it for about `wait` at most, and then this is an error. A copy that
-/// can't be written leaves the other documents theirs, and the first such error comes back.
-pub fn save_within(s: &mut Session, wait: Duration) -> std::result::Result<(), String> {
+/// Writes a copy of every document that needs one now, for an app that is about to close. It waits for the
+/// store, and for a copy that another thread is writing, for about `left` at most, and then this is an error.
+/// All its waits together take their time off `left`, so that several calls can share one limit. Encoding the
+/// documents does not count. If the document in front needs a copy, it is written first. The other copies are
+/// written from smallest to largest. A copy that can't be written leaves the other documents theirs, and the
+/// first such error comes back. A store that gives no answer is not asked again, and what it still does later
+/// is complete or changes nothing. The copies that wait to be removed ([`copy_work`]) go in the time that is left.
+pub fn save_within(s: &mut Session, left: &mut Duration) -> std::result::Result<(), String> {
     let store = store(s).ok_or("no recovery store")?;
     // Nothing is asked of a store that does not answer the other writer.
-    drop(turn_within(wait)?);
-    let (jobs, _) = jobs(s, &store).map_err(|e| e.to_string())?;
-    let (mut result, mut held) = (Ok(()), false);
-    for job in jobs {
-        let written = job.write_in(|| turn_within(wait).inspect_err(|_| held = true));
-        if held {
-            return written.map(|_| ());
-        }
-        match written {
-            Ok(_) => job.finish(s),
-            Err(e) => result = result.and(Err(format!("{}: {e}", job.title))),
+    drop(turn_from(store.as_ref(), left)?);
+    limited(left, || finish_written(s));
+    // When the document in front is already known to need a copy, it gets its own turn first.
+    let front = s.active().filter(|st| skip_reason(s, st).is_none()).map(|st| st.uid);
+    let turns: &[bool] = if front.is_some() { &[true, false] } else { &[false] };
+    let mut result = Ok(());
+    for &in_front in turns {
+        let skip = |s: &Session, st: &DocState| {
+            skip_reason(s, st).or_else(|| ((Some(st.uid) == front) != in_front).then_some("another turn writes its copy"))
+        };
+        result = result.and(write_turn(s, &store, left, &skip));
+        if left.is_zero() && result.is_err() {
+            return result;
         }
     }
-    forget_clean(s);
+    limited(left, || forget_clean(s));
+    apart::run_within(s, left);
     result
+}
+
+/// Writes the copies of the documents that `skip` gives no reason to leave out for [`save_within`].
+/// The document in front goes first, and the others go from smallest to largest.
+fn write_turn(
+    s: &mut Session,
+    store: &Arc<dyn RecoveryStore>,
+    left: &mut Duration,
+    skip: &dyn Fn(&Session, &DocState) -> Option<&'static str>,
+) -> std::result::Result<(), String> {
+    let Prepared { mut jobs, failed, .. } = limited(left, || jobs_skipping(s, store, skip)).map_err(|e| e.to_string())?;
+    let front = s.active().map(|st| st.uid);
+    jobs.sort_by_cached_key(|job| (Some(job.uid) != front, size_of_copy(job.save.doc())));
+    let mut result = failed.map_or(Ok(()), |e| Err(e.to_string()));
+    for job in jobs {
+        match job.write_within(left) {
+            Ok(()) => limited(left, || job.finish(s)),
+            Err(e) => {
+                result = result.and(Err(format!("{}: {e}", job.title)));
+                if left.is_zero() {
+                    return result;
+                }
+            }
+        }
+    }
+    result
+}
+
+/// The session finishes the jobs that stored their copy on another thread and did not come back to it ([`RecoveryJob::finish`]),
+/// so that no document that has its copy gets another one.
+pub fn finish_written(s: &mut Session) {
+    let written = s.recovery.written.lock().unwrap_or_else(PoisonError::into_inner).clone();
+    for job in written {
+        job.finish(s);
+    }
+}
+
+/// About how large the recovery copy of `doc` gets, to tell the larger of two copies.
+fn size_of_copy(doc: &Document) -> usize {
+    /// A few numbers and names for each object.
+    const OBJECT: usize = 300;
+    // A linked image is there with its preview.
+    let linked = super::links::with_brush_art(doc).linked_only_images();
+    let bytes = |key: &String, image: &ImageBlob| image.proxy.as_ref().filter(|_| linked.contains(key)).unwrap_or(&image.bytes).len();
+    let images: usize = doc.images.iter().map(|(key, image)| bytes(key, image)).sum();
+    object_count(doc).saturating_mul(OBJECT).saturating_add(images)
 }
 
 /// Document `uid` was saved, reverted or closed: its recovery copy goes, or is kept for a save whose
@@ -2153,7 +2352,7 @@ fn holder(s: &Session, store: &dyn RecoveryStore, area: &str) -> Owner {
 /// area is removed while it is still held, so an app taking a new area of that name meanwhile
 /// finds it held or gone and takes the next name.
 fn tidy(store: &dyn RecoveryStore, area: &str, hold: Vec<Hold>) -> std::result::Result<(), String> {
-    tidy_in(|| Ok(WRITES.lock().unwrap_or_else(PoisonError::into_inner)), store, area, hold)
+    tidy_in(|| Ok(turn(store)), store, area, hold)
 }
 
 /// [`tidy`] once `turn` gives the turn to write; its error removes nothing.
@@ -2163,7 +2362,7 @@ fn tidy_in(
     area: &str,
     hold: Vec<Hold>,
 ) -> std::result::Result<(), String> {
-    let held = hold.first().map(|h| h.as_ref());
+    let held = hold.first();
     if require_mutable(store, area, held).is_err() {
         return Ok(());
     }
@@ -2193,7 +2392,7 @@ fn tidy_after_removal(s: &mut Session, store: &dyn RecoveryStore, file: &str) {
     let Some((area, _)) = file.split_once('/') else { return };
     let mut hold = vec![];
     if owner(s, store, area, &mut hold, false, &[]) == Owner::Gone
-        && let Err(e) = tidy_in(|| turn_within(Duration::ZERO), store, area, hold)
+        && let Err(e) = tidy_in(|| turn_within(store, Duration::ZERO), store, area, hold)
     {
         log::warn!("Could not clean up recovery data: {e}");
     }
@@ -2237,10 +2436,14 @@ fn discover(store: &dyn RecoveryStore, area: &str, warnings: &mut Vec<String>) -
 }
 
 fn list(s: &mut Session, _: &Value) -> Result<Value> {
+    list_within(s, kept::LOOK_WAIT)
+}
+
+/// `file.recovery.list`, which waits for `wait` at most for saved files and for another writer.
+fn list_within(s: &mut Session, mut wait: Duration) -> Result<Value> {
     let store = need_store(s, "file.recovery.list")?;
     let open = open_copies(s);
     let left = left_copies(s, store.as_ref());
-    let mut wait = kept::LOOK_WAIT;
     let mut warnings = vec![];
     let mut rows = vec![];
     for area in store.areas().map_err(EngineError::Other)? {
@@ -2267,9 +2470,9 @@ fn list(s: &mut Session, _: &Value) -> Result<Value> {
                 "open": (who == Owner::Mine && open.contains(f)) || left.contains(f), "running": who == Owner::Running, "copyOnly": copy_only,
             }));
         }
-        // A gone app's empty area is tidied away.
+        // A gone app's empty area stays for the next list if the turn to write is still busy when the wait ends.
         if who == Owner::Gone && copies.is_empty() {
-            cleanup(tidy(store.as_ref(), &area, hold), &mut warnings);
+            cleanup(tidy_in(|| turn_from(store.as_ref(), &mut wait), store.as_ref(), &area, hold), &mut warnings);
         }
     }
     kept::settle(s);
@@ -2289,7 +2492,7 @@ fn targets(s: &mut Session, shared: &Arc<dyn RecoveryStore>, cmd: &str, p: &Valu
     let mut copies = vec![];
     for area in store.areas().map_err(EngineError::Other)? {
         if let Some(names) = discover(store, &area, warnings) {
-            copies.extend(copies_in(&names));
+            copies.extend(copies_in(&names).into_iter().filter(|(_, f)| !s.recovery.apart.goes(store, f)));
         }
     }
     if let Some(f) = file
@@ -2395,9 +2598,8 @@ fn restore_one(s: &mut Session, store: &Arc<dyn RecoveryStore>, file: &str, from
         );
     }
     // The images, from the entries of the copy's area.
-    let mut copy_only = require_mutable(store.as_ref(), from, hold.first().map(|h| h.as_ref())).is_err()
-        || !owns_copy(store.as_ref(), file)
-        || (store.in_folder() && missing_details);
+    let mut copy_only =
+        require_mutable(store.as_ref(), from, hold.first()).is_err() || !owns_copy(store.as_ref(), file) || (store.in_folder() && missing_details);
     let mut blobs: BTreeMap<String, Arc<Vec<u8>>> = BTreeMap::new();
     for (key, r) in &meta.images {
         vectorcraft_doc::cancel::check()?;
@@ -2460,6 +2662,7 @@ fn restore_one(s: &mut Session, store: &Arc<dyn RecoveryStore>, file: &str, from
     let area = claim(s, store)?;
     let mut taken: Vec<String> = copies_in(&store.list_area(&area).map_err(EngineError::Other)?).into_iter().map(|(_, f)| f).collect();
     taken.extend(open_copies(s));
+    taken.extend(s.recovery.apart.going_from(store.as_ref()).map(str::to_string));
     let stem = file.rsplit('/').next().unwrap_or(file);
     name_restored(&mut doc, &mut meta, stem);
     let preferred = format!("{area}/{stem}");
@@ -2469,15 +2672,14 @@ fn restore_one(s: &mut Session, store: &Arc<dyn RecoveryStore>, file: &str, from
         preferred
     };
     {
-        let _turn = WRITES.lock().unwrap_or_else(|e| e.into_inner());
+        let _turn = turn(store.as_ref());
         // A cancellation before publication leaves the source available. Once the first destination
         // write starts, finish the copy and report its outcome instead of returning Cancelled.
         vectorcraft_doc::cancel::check()?;
-        let dest = s.recovery.own.as_ref().and_then(|own| own.hold.as_deref());
+        let dest = s.recovery.own.as_ref().and_then(|own| own.hold.as_ref());
         require_mutable(store.as_ref(), &area, dest).map_err(EngineError::Other)?;
-        let images = blobs.iter().map(|(key, data)| (key.clone(), data)).collect();
         uncancelable(|| {
-            store_images(store.as_ref(), &area, &mut meta, &images)?;
+            store_images(store.as_ref(), &area, &mut meta, &blobs)?;
             let meta_bytes = serde_json::to_vec_pretty(&meta).map_err(|e| e.to_string())?;
             // The details go first: a crash in between leaves no copy without them (a copy is its
             // document entry), and the copy in the old area stays whole.
@@ -2488,7 +2690,7 @@ fn restore_one(s: &mut Session, store: &Arc<dyn RecoveryStore>, file: &str, from
     }
     // The copy's images in an owned old area go with that area once no copy is left there.
     if !copy_only {
-        let result = require_mutable(store.as_ref(), from, hold.first().map(|h| h.as_ref())).and_then(|()| remove_copy_files(store.as_ref(), file));
+        let result = require_mutable(store.as_ref(), from, hold.first()).and_then(|()| remove_copy_files(store.as_ref(), file));
         cleanup(result, &mut warnings);
     }
     // Bind only after the copy's external resources and linked files have been restored.
@@ -2575,7 +2777,7 @@ fn discard(s: &mut Session, p: &Value) -> Result<Value> {
     let mut warnings = vec![];
     for (area, files, hold) in targets(s, &store, C, p, true, &mut warnings)? {
         for f in files {
-            require_mutable(store.as_ref(), &area, hold.first().map(|h| h.as_ref())).map_err(EngineError::Other)?;
+            require_mutable(store.as_ref(), &area, hold.first()).map_err(EngineError::Other)?;
             remove_copy_files(store.as_ref(), &f).map_err(EngineError::Other)?;
             discarded.push(f);
         }

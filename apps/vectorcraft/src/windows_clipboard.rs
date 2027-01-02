@@ -11,7 +11,8 @@ use super::windows_input::InputWindows;
 
 /// The app's viewport hooks on Windows. They keep the record of the app's windows, which
 /// `windows_input::msg_hook` reads too, and before egui reads a viewport's frame they put in what
-/// was typed in its window and match its key presses with the clipboard's state at the press.
+/// was typed in its window and match its key presses with the clipboard's state at the press. They
+/// also have `windows_session_end` watch the main window.
 #[derive(Default)]
 pub(crate) struct Hooks {
     contexts: Mutex<egui::ViewportIdMap<Context>>,
@@ -34,6 +35,9 @@ impl ViewportHooks for Hooks {
             && let RawWindowHandle::Win32(handle) = handle.as_raw()
         {
             self.windows.lock().unwrap_or_else(std::sync::PoisonError::into_inner).created(viewport, handle.hwnd.get() as usize);
+            if viewport == ViewportId::ROOT {
+                super::windows_session_end::watch(windows::Win32::Foundation::HWND(handle.hwnd.get() as *mut std::ffi::c_void));
+            }
         }
     }
 

@@ -55,8 +55,12 @@ impl QuittingWindow for winit::window::Window {
 }
 
 /// Takes the main window and the floating windows `x11` lists off screen: a Wayland main window is
-/// unmapped and any other main window hidden, and `unmap_x11` unmaps the floating windows.
-pub(crate) fn off_screen<W: QuittingWindow + ?Sized>(main: Option<&W>, x11: &[u32], unmap_x11: impl FnOnce(&[u32])) {
+/// unmapped and any other main window hidden, and `unmap_x11` unmaps the floating windows. With the X server `gone` no
+/// window is on screen, and winit panics when it is asked to hide one.
+pub(crate) fn off_screen<W: QuittingWindow + ?Sized>(gone: bool, main: Option<&W>, x11: &[u32], unmap_x11: impl FnOnce(&[u32])) {
+    if gone {
+        return;
+    }
     if let Some(window) = main {
         if window.is_wayland() {
             window.unmap();
@@ -72,10 +76,11 @@ pub(crate) fn off_screen<W: QuittingWindow + ?Sized>(main: Option<&W>, x11: &[u3
 /// [`off_screen`] with the running app's main window and the floating windows [`Hooks`] recorded.
 /// Runs on quit, before eframe drops the app.
 pub(crate) fn before_teardown(main: Option<&winit::window::Window>) {
+    let gone = super::unix_session_end::display_gone();
     #[cfg(target_os = "linux")]
-    off_screen(main, &CHILD_WINDOWS.x11(), unmap_x11);
+    off_screen(gone, main, &CHILD_WINDOWS.x11(), unmap_x11);
     #[cfg(not(target_os = "linux"))]
-    off_screen(main, &[], |_| {});
+    off_screen(gone, main, &[], |_| {});
 }
 
 /// The X11 windows of floating panels and documents, by viewport, while eframe holds them.
@@ -202,8 +207,17 @@ mod tests {
     fn quit(wayland: Option<bool>, x11: &[u32]) -> Vec<String> {
         let done = RefCell::new(Vec::new());
         let window = wayland.map(|wayland| Window { wayland, done: &done });
-        off_screen(window.as_ref(), x11, |ids| done.borrow_mut().push(format!("unmap x11 {ids:?}")));
+        off_screen(false, window.as_ref(), x11, |ids| done.borrow_mut().push(format!("unmap x11 {ids:?}")));
         done.into_inner()
+    }
+
+    /// Without the X server no request is sent for a window.
+    #[test]
+    fn quitting_leaves_the_windows_of_an_x_server_that_is_gone() {
+        let done = RefCell::new(Vec::new());
+        let window = Window { wayland: false, done: &done };
+        off_screen(true, Some(&window), &[7], |_| done.borrow_mut().push("unmap x11".into()));
+        assert!(done.borrow().is_empty(), "{done:?}");
     }
 
     /// winit cannot hide a Wayland window: quitting unmaps it, and never only asks winit to hide it.

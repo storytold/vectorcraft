@@ -48,7 +48,7 @@ mod hang_watch;
 mod launch_profile;
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 mod linux_malloc;
-#[cfg(target_os = "linux")]
+#[cfg(not(any(target_os = "macos", windows)))]
 mod linux_stylus;
 mod logging;
 #[cfg(target_os = "macos")]
@@ -75,11 +75,15 @@ mod profile_root;
 #[cfg(not(any(target_os = "macos", windows)))]
 mod quit_windows;
 mod screen_density;
+#[cfg(any(not(target_os = "macos"), test))]
+mod session_end;
 #[cfg(not(target_os = "macos"))]
 mod single_instance;
 #[cfg(windows)]
 mod system_fonts;
 mod tablet;
+#[cfg(not(any(target_os = "macos", windows)))]
+mod unix_session_end;
 mod window_frame;
 mod windows_alt_codes;
 #[cfg(windows)]
@@ -91,6 +95,8 @@ mod windows_display_size;
 #[cfg(any(windows, test))]
 mod windows_explorer_icons;
 mod windows_input;
+#[cfg(any(windows, test))]
+mod windows_session_end;
 mod windows_stylus;
 mod windows_symbol_chars;
 mod windows_tablet;
@@ -1197,11 +1203,11 @@ fn main() -> std::process::ExitCode {
     let min_frame = None;
     // A panic that ends the window (egui-wgpu's own, #502) is caught here: never a crash.
     let run = |options: eframe::NativeOptions, app_creator: eframe::AppCreator<'_>| {
-        #[cfg(target_os = "linux")]
+        #[cfg(not(any(target_os = "macos", windows)))]
         {
             linux_stylus::run_native(vectorcraft_ui_egui::os_window::name(), options, app_creator)
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(any(target_os = "macos", windows))]
         {
             eframe::run_native(vectorcraft_ui_egui::os_window::name(), options, app_creator)
         }
@@ -1299,6 +1305,11 @@ fn main() -> std::process::ExitCode {
                 let wayland_pen = wayland_reader.map(|reader| reader.start(ctx));
                 app.host = Arc::new(host);
                 app.adopt_context(&cc.egui_ctx);
+                #[cfg(not(any(target_os = "macos", windows)))]
+                unix_session_end::watch(session_end::note(), {
+                    let ctx = cc.egui_ctx.clone();
+                    move || ctx.request_repaint()
+                });
                 // A nightly is updated by the Launcher: it never checks for a stable release, which
                 // would install this program's own updater over the nightly build.
                 app.set_startup_update_check(!nightly);
@@ -1324,8 +1335,11 @@ fn main() -> std::process::ExitCode {
                 // Data Recovery copies live next to the preferences too (none for runs without
                 // preferences, such as agents' test runs, unless the recoveryFolder preference is set).
                 if std::env::var_os("VECTORCRAFT_NO_PREFS").is_none() {
-                    app.session.recovery.set_default_folder(folder("Data Recovery"));
+                    app.session.recovery.set_default_folder(folder(prefs_dir::profile::RECOVERY_DIR));
                 }
+                // The frames hand the removal of copies to other threads. When the app closes it waits for a folder
+                // that does not answer for two seconds.
+                app.session.recovery.work_apart(std::time::Duration::from_secs(2));
                 let graphics_loss = GraphicsLoss::default();
                 #[cfg(feature = "wgpu")]
                 if let Some(rs) = &cc.wgpu_render_state {

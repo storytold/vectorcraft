@@ -187,11 +187,378 @@ impl RecoveryStore for HeldStore {
     }
 }
 
-/// A recovery copy that does not end holds neither the second close of a window without graphics nor Quit Without
-/// Waiting, which asks about the document that has no copy.
+/// The end of the session keeps copies of unsaved changes and closes without the question, also when that is open. A
+/// request that the app closes keeps them too, and the close after it asks. Without unsaved changes there are no copies.
+#[test]
+fn the_end_of_the_session_keeps_copies_of_unsaved_changes() {
+    for (edited, asked, closes) in
+        [(true, false, true), (true, true, true), (true, false, false), (true, true, false), (false, false, true), (false, false, false)]
+    {
+        let case = format!("edited: {edited}, asked: {asked}, closes: {closes}");
+        let mut app = app(Gate::default()).0;
+        let store = recovery(&mut app);
+        app.now_override = Some(0.0);
+        app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+        if edited {
+            rect(&mut app);
+        }
+        frame(&mut app);
+        if asked {
+            assert!(matches!(app.close_decision(), CloseDecision::Hold), "{case}");
+        }
+        assert_eq!(copies(&store), 0, "{case}: before");
+        app.session_ends(closes);
+        assert_eq!((copies(&store), app.quits()), (usize::from(edited), closes), "{case}");
+        let goes = matches!(app.close_decision(), CloseDecision::Close);
+        assert_eq!((goes, asks_to_save(&app)), (closes || !edited, asked || edited && !closes), "{case}: the close after it");
+        assert_eq!(copies(&store), usize::from(edited), "{case}: after the close");
+    }
+}
+
+/// A window that closes before the person was asked (the display server went away) leaves a copy of the unsaved changes.
+/// After the answer Don't Save it leaves none, and without changes it leaves none and does not count as the end of the
+/// session.
+#[test]
+fn a_window_that_closes_unasked_keeps_copies_of_unsaved_changes() {
+    for (edited, answered, kept) in [(true, false, 1), (true, true, 0), (false, false, 0)] {
+        let case = format!("edited: {edited}, answered: {answered}");
+        let mut app = app(Gate::default()).0;
+        let store = recovery(&mut app);
+        app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+        if edited {
+            rect(&mut app);
+        }
+        frame(&mut app);
+        if answered {
+            assert!(matches!(app.close_decision(), CloseDecision::Hold), "{case}");
+            answer(&mut app, CloseAnswer::DontSave);
+            assert!(app.quits(), "{case}");
+        }
+        app.closes_unasked();
+        assert_eq!((copies(&store), app.quits()), (kept, edited), "{case}");
+    }
+}
+
+/// Without unsaved changes, a close that the app allowed can install a ready update. A window that goes on its own leaves
+/// the update for the next launch.
+#[test]
+#[cfg(not(target_arch = "wasm32"))]
+fn a_clean_window_keeps_its_updater_only_after_an_accepted_close() {
+    use crate::updates_ui::{close_dialogs_for_test, has_updater_for_test};
+
+    for accepted in [false, true] {
+        let mut app = app(Gate::default()).0;
+        close_dialogs_for_test(&mut app);
+        assert!(has_updater_for_test(&app));
+
+        if accepted {
+            assert!(matches!(app.close_decision(), CloseDecision::Close));
+        }
+        app.closes_unasked();
+
+        assert_eq!(has_updater_for_test(&app), accepted, "accepted close: {accepted}");
+    }
+}
+
+/// A recovery store whose removal of a copy waits for the gate, on a thread other than the interface's.
+struct HeldRemoval {
+    memory: MemoryStore,
+    gate: Gate,
+    interface: std::thread::ThreadId,
+    /// The interface's thread removed a copy.
+    on_interface: std::sync::atomic::AtomicBool,
+}
+
+impl RecoveryStore for HeldRemoval {
+    fn list(&self) -> Result<Vec<String>, String> {
+        self.memory.list()
+    }
+    fn read(&self, name: &str) -> Result<Vec<u8>, String> {
+        self.memory.read(name)
+    }
+    fn write(&self, name: &str, bytes: &[u8]) -> Result<(), String> {
+        self.memory.write(name, bytes)
+    }
+    fn remove(&self, name: &str) -> Result<(), String> {
+        if name.ends_with(".vectorcraft") {
+            if std::thread::current().id() == self.interface {
+                self.on_interface.store(true, std::sync::atomic::Ordering::SeqCst);
+            } else {
+                self.gate.wait();
+            }
+        }
+        self.memory.remove(name)
+    }
+    fn location(&self) -> String {
+        self.memory.location()
+    }
+    fn lock(&self, area: &str) -> Result<vectorcraft_engine::cmd::recovery::Lock, String> {
+        self.memory.lock(area)
+    }
+}
+
+/// A save is done, and the interface draws frames, while the removal of the document's recovery copy waits for the
+/// recovery folder. The copy is gone once the folder has answered.
+#[test]
+fn a_save_does_not_wait_for_the_recovery_folder() {
+    let (file, removal) = (Gate::default(), Gate::default());
+    let mut app = app(file.clone()).0;
+    let store = Arc::new(HeldRemoval {
+        memory: MemoryStore::default(),
+        gate: removal.clone(),
+        interface: std::thread::current().id(),
+        on_interface: false.into(),
+    });
+    app.session.recovery.set_store(store.clone());
+    app.session.recovery.work_apart(std::time::Duration::from_secs(600));
+    crate::recovery::set_checked(&mut app, true);
+    app.now_override = Some(0.0);
+    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    rect(&mut app);
+    app.run("file.recovery.save", json!({})).unwrap();
+    assert_eq!(copies(&store.memory), 1);
+    app.run("file.save", json!({"path": A})).unwrap();
+    release(&mut app, &file);
+    assert!(!app.session.active().unwrap().has_unsaved_work() && app.background.idle(), "{}", app.ui.status);
+    assert_eq!((copies(&store.memory), app.background.looking_up()), (1, true), "the folder has not answered");
+    removal.open();
+    background::wait_lookups(&mut app);
+    assert_eq!(copies(&store.memory), 0, "the folder has answered");
+    assert!(!store.on_interface.load(std::sync::atomic::Ordering::SeqCst));
+}
+
+/// While the removal of a copy waits, the window asks for a frame at the heartbeat, which tries failed work again, also
+/// with Data Recovery off. With nothing left to do it asks for none.
+#[test]
+fn a_removal_that_waits_keeps_the_heartbeat_with_data_recovery_off() {
+    let (file, removal) = (Gate::default(), Gate::default());
+    let mut app = app(file.clone()).0;
+    let store = Arc::new(HeldRemoval {
+        memory: MemoryStore::default(),
+        gate: removal.clone(),
+        interface: std::thread::current().id(),
+        on_interface: false.into(),
+    });
+    app.session.recovery.set_store(store.clone());
+    app.session.recovery.work_apart(std::time::Duration::from_secs(600));
+    crate::recovery::set_checked(&mut app, true);
+    app.now_override = Some(0.0);
+    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    rect(&mut app);
+    app.run("file.recovery.save", json!({})).unwrap();
+    app.session.prefs.autosave_recovery = false;
+    app.run("file.save", json!({"path": A})).unwrap();
+    release(&mut app, &file);
+    assert_eq!((copies(&store.memory), app.background.looking_up()), (1, true), "the folder has not answered");
+    let beat = vectorcraft_engine::cmd::recovery::HEARTBEAT_EVERY;
+    assert_eq!(crate::recovery::frame(&mut app, 1.0), Some(beat - 1.0));
+    removal.open();
+    background::wait_lookups(&mut app);
+    assert_eq!(copies(&store.memory), 0);
+    assert_eq!(crate::recovery::frame(&mut app, 2.0), None);
+}
+
+/// A recovery store whose list waits for the gate once `held` is set.
+struct HeldList {
+    memory: MemoryStore,
+    gate: Gate,
+    held: std::sync::atomic::AtomicBool,
+    /// How many lists waited.
+    waited: std::sync::atomic::AtomicUsize,
+    entered: std::sync::mpsc::Sender<()>,
+}
+
+impl RecoveryStore for HeldList {
+    fn list(&self) -> Result<Vec<String>, String> {
+        use std::sync::atomic::Ordering::SeqCst;
+        if self.held.load(SeqCst) {
+            self.waited.fetch_add(1, SeqCst);
+            let _ = self.entered.send(());
+            self.gate.wait();
+        }
+        self.memory.list()
+    }
+    fn read(&self, name: &str) -> Result<Vec<u8>, String> {
+        self.memory.read(name)
+    }
+    fn write(&self, name: &str, bytes: &[u8]) -> Result<(), String> {
+        self.memory.write(name, bytes)
+    }
+    fn remove(&self, name: &str) -> Result<(), String> {
+        self.memory.remove(name)
+    }
+    fn location(&self) -> String {
+        self.memory.location()
+    }
+    fn lock(&self, area: &str) -> Result<vectorcraft_engine::cmd::recovery::Lock, String> {
+        self.memory.lock(area)
+    }
+}
+
+/// The heartbeat asks the recovery folder on another thread. Frames go on without its answer and start no second heartbeat.
+/// Once the answer says that a copy is gone, the document gets a new one.
+#[test]
+fn a_frame_does_not_wait_for_the_heartbeat() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let (file, folder) = (Gate::default(), Gate::default());
+    let mut app = app(file.clone()).0;
+    let (entered, lists) = std::sync::mpsc::channel();
+    let store = Arc::new(HeldList { memory: MemoryStore::default(), gate: folder.clone(), held: false.into(), waited: 0.into(), entered });
+    app.session.recovery.set_store(store.clone());
+    app.session.recovery.work_apart(std::time::Duration::from_secs(600));
+    // No round of copies is due in this test.
+    app.session.prefs.autosave_interval = 60;
+    crate::recovery::set_checked(&mut app, true);
+    app.now_override = Some(0.0);
+    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    rect(&mut app);
+    app.run("file.recovery.save", json!({})).unwrap();
+    for name in store.memory.list().unwrap() {
+        store.memory.remove(&name).unwrap();
+    }
+    store.held.store(true, SeqCst);
+    let beat = vectorcraft_engine::cmd::recovery::HEARTBEAT_EVERY;
+    crate::recovery::frame(&mut app, beat);
+    lists.recv().unwrap();
+    crate::recovery::frame(&mut app, 2.0 * beat);
+    assert!(app.background.looking_up(), "the folder has not answered");
+    store.held.store(false, SeqCst);
+    folder.open();
+    background::wait_lookups(&mut app);
+    assert_eq!((store.waited.load(SeqCst), copies(&store.memory)), (1, 0), "the folder has answered");
+    crate::recovery::frame(&mut app, 2.0 * beat + 1.0);
+    release(&mut app, &file);
+    assert_eq!(copies(&store.memory), 1, "{}", app.ui.status);
+}
+
+/// The copies made when the app closes without a question, an installer asks it to close, or a printer's settings are about
+/// to hold it, have the SVG Source draft in them, also of a document without other changes that is not in front. A draft that
+/// is not valid leaves the copy of the document's other changes.
+#[test]
+fn copies_made_without_a_question_hold_the_svg_source_draft() {
+    for (how, valid, edited) in [
+        ("the session ends", true, true),
+        ("the session ends", true, false),
+        ("the session ends", false, true),
+        ("the graphics are lost", true, false),
+        ("an installer asks", true, true),
+        ("an installer asks", true, false),
+        ("an installer asks", false, true),
+        ("a printer's settings open", true, true),
+        ("a printer's settings open", true, false),
+        ("a printer's settings open", false, true),
+    ] {
+        let case = format!("{how}, valid: {valid}, edited: {edited}");
+        let gate = Gate::default();
+        let mut app = app(gate.clone()).0;
+        let store = recovery(&mut app);
+        app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+        app.run("path.create", json!({"d": "M10 10 L50 10"})).unwrap();
+        if !edited {
+            app.run("file.save", json!({"path": A})).unwrap();
+            release(&mut app, &gate);
+        }
+        assert_eq!(app.session.active().unwrap().is_dirty(), edited, "{case}");
+        crate::panels::svg_source::stage_draft_for_test(&mut app, |source| {
+            if valid { source.replace("L50 10", "L70 10") } else { source.replace("</svg>", "") }
+        });
+        app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+        let front = app.session.active().unwrap().uid;
+        match how {
+            "the session ends" => app.session_ends(true),
+            "an installer asks" => app.session_ends(false),
+            "a printer's settings open" => crate::unsaved::keep_and_go_on(&mut app),
+            _ => app.close_without_questions(),
+        }
+        let names = store.list().unwrap();
+        let copy = names.iter().find(|n| n.ends_with(".vectorcraft")).unwrap_or_else(|| panic!("{case}: no copy"));
+        let doc = vectorcraft_format::load(&store.read(copy).unwrap()).unwrap();
+        assert_eq!(vectorcraft_svg::source::project(&doc).source.contains("L70 10"), valid, "{case}");
+        assert_eq!(app.quits(), !["an installer asks", "a printer's settings open"].contains(&how), "{case}");
+        assert_eq!(app.session.active().unwrap().uid, front, "{case}: the document in front stays there");
+    }
+}
+
+/// An edit in progress goes on when an installer asks the app to close, and the draft of another document then stays in
+/// its editor.
+#[test]
+fn an_installers_request_leaves_an_edit_in_progress() {
+    let mut app = app(Gate::default()).0;
+    recovery(&mut app);
+    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    app.run("path.create", json!({"d": "M10 10 L50 10"})).unwrap();
+    let drafted = app.session.active().unwrap().uid;
+    crate::panels::svg_source::stage_draft_for_test(&mut app, |source| source.replace("L50 10", "L70 10"));
+    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    app.run("path.create", json!({"d": "M10 10 L50 10"})).unwrap();
+    app.run("select.all", json!({})).unwrap();
+    app.begin_interaction("Move").unwrap();
+    app.session.preview("object.transform", &json!({"matrix": [1, 0, 0, 1, 12, 5], "copy": false})).unwrap();
+    app.session_ends(false);
+    assert!(app.session.in_interaction(), "the edit ended");
+    assert!(app.ui.svg_source_editor.dirty_for(drafted), "the draft was applied");
+    app.session.cancel_interaction().unwrap();
+    app.session_ends(false);
+    assert!(!app.ui.svg_source_editor.dirty_for(drafted), "the draft was not applied");
+}
+
+/// All the work of one frame shares one limit for the recovery folder: after a call without an answer the folder is not
+/// asked again in that frame, and the next frame asks it.
+#[test]
+fn the_work_of_a_frame_shares_one_limit_for_the_recovery_folder() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let mut app = app(Gate::default()).0;
+    let (folder, (entered, _lists)) = (Gate::default(), std::sync::mpsc::channel());
+    let store = Arc::new(HeldList { memory: MemoryStore::default(), gate: folder.clone(), held: true.into(), waited: 0.into(), entered });
+    app.session.recovery.set_store(store.clone());
+    crate::recovery::set_checked(&mut app, true);
+    let names = |app: &mut VectorcraftApp| {
+        crate::recovery::in_time(app, |s| vectorcraft_engine::cmd::recovery::store(s).unwrap().list().map(|names| names.len()).ok())
+    };
+    app.recovery.store_wait = Some(std::time::Duration::from_millis(20));
+    let without_answer = names(&mut app);
+    // From here on the folder answers.
+    app.recovery.store_wait = None;
+    store.held.store(false, SeqCst);
+    folder.open();
+    let same_frame = names(&mut app);
+    crate::recovery::frame(&mut app, 0.0);
+    let next_frame = names(&mut app);
+    assert_eq!([without_answer, same_frame, next_frame], [None, None, Some(0)]);
+}
+
+/// The heartbeat takes over a copy that was stored after the app stopped waiting for it, also with Data Recovery off. The
+/// document keeps it while it has unsaved changes, and without them the copy goes.
+#[test]
+fn the_heartbeat_takes_over_a_late_copy_with_data_recovery_off() {
+    use vectorcraft_engine::cmd::recovery::{HEARTBEAT_EVERY, round_jobs, store};
+    for edited in [true, false] {
+        let mut app = app(Gate::default()).0;
+        let memory = recovery(&mut app);
+        crate::recovery::set_checked(&mut app, true);
+        app.now_override = Some(0.0);
+        app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+        rect(&mut app);
+        let folder = store(&app.session).unwrap();
+        // Nobody finishes the job.
+        round_jobs(&mut app.session, &folder, &[]).unwrap().0[0].write().unwrap();
+        app.session.prefs.autosave_recovery = false;
+        if !edited {
+            app.run("edit.undo", json!({})).unwrap();
+        }
+        let active = app.session.active().unwrap();
+        assert_eq!((active.has_unsaved_work(), active.recovery.is_some(), copies(&memory)), (edited, false, 1), "edited: {edited}, before");
+        crate::recovery::frame(&mut app, HEARTBEAT_EVERY);
+        let known = app.session.active().unwrap().recovery.is_some();
+        assert_eq!((known, copies(&memory)), (edited, usize::from(edited)), "edited: {edited}");
+    }
+}
+
+/// A recovery copy that does not end holds neither the second close of a window without graphics, nor the end of the
+/// session, nor Quit Without Waiting, which asks about the document that has no copy.
 #[test]
 fn a_stuck_recovery_copy_does_not_hold_the_app() {
-    for quit in [false, true] {
+    for (quit, session) in [(false, false), (false, true), (true, false)] {
         let gate = Gate::default();
         let mut app = app(Gate::default()).0;
         let (entered, stores) = std::sync::mpsc::sync_channel(1);
@@ -205,6 +572,8 @@ fn a_stuck_recovery_copy_does_not_hold_the_app() {
         crate::recovery::tick(&mut app, 0.0);
         assert_eq!(crate::recovery::tick(&mut app, 1e6), 1);
         stores.recv().unwrap();
+        // The copy waits for the gate now. What was asked before it had the time of a busy computer.
+        app.recovery.store_wait = Some(std::time::Duration::from_millis(20));
         if quit {
             app.run("app.quit", json!({})).unwrap();
             age(&mut app);
@@ -212,11 +581,15 @@ fn a_stuck_recovery_copy_does_not_hold_the_app() {
             press(&mut app, PromptChoice::Alternate);
             assert!(asks_to_save(&app) && !app.quits());
         } else {
-            app.close_without_questions();
-            app.close_without_questions();
+            if session {
+                app.session_ends(true);
+            } else {
+                app.close_without_questions();
+                app.close_without_questions();
+            }
             assert!(matches!(app.close_decision(), CloseDecision::Close));
         }
-        assert!(!store.listed.load(std::sync::atomic::Ordering::SeqCst), "quit: {quit}");
+        assert!(!store.listed.load(std::sync::atomic::Ordering::SeqCst), "quit: {quit}, the end of the session: {session}");
         gate.open();
     }
 }

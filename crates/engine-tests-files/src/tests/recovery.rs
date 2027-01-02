@@ -1088,7 +1088,7 @@ fn populated_area_cannot_be_retired() {
     // Simulate retirement being reached with files still present after a failed list/unlink.
     drop(old);
     let cmd::recovery::Lock::Held(hold) = store.lock(&area).unwrap() else { panic!("expected a held area") };
-    assert!(store.retire(&area, Some(hold.as_ref())).unwrap().is_none());
+    assert!(store.retire(&area, Some(&hold)).unwrap().is_none());
     assert!(root.join(&area).join(".vectorcraft-recovery-area").is_file());
     assert!(root.join(&area).join(".lock").is_file());
     drop(hold);
@@ -2066,10 +2066,79 @@ fn a_copy_that_fails_before_closing_leaves_the_others_theirs() {
         s.doc_mut().unwrap().path = Some(path.into());
         s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 5, "height": 5})).unwrap();
     }
-    let failed = cmd::recovery::save_within(&mut s, std::time::Duration::from_secs(60)).unwrap_err();
+    let failed = cmd::recovery::save_within(&mut s, &mut std::time::Duration::from_secs(60)).unwrap_err();
     assert!(failed.contains("disk error"), "{failed}");
     let copies = copies(store.as_ref());
     assert!(copies.len() == 1 && copies[0].starts_with("good"), "{copies:?}");
+}
+
+/// A store in memory whose first document says that it is being written and then waits until the test lets it go.
+struct HoldsFirst {
+    memory: MemoryStore,
+    began: std::sync::mpsc::Sender<()>,
+    go: std::sync::Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+}
+
+impl RecoveryStore for HoldsFirst {
+    fn list(&self) -> std::result::Result<Vec<String>, String> {
+        self.memory.list()
+    }
+    fn read(&self, name: &str) -> std::result::Result<Vec<u8>, String> {
+        self.memory.read(name)
+    }
+    fn write(&self, name: &str, bytes: &[u8]) -> std::result::Result<(), String> {
+        if name.ends_with(".vectorcraft")
+            && let Some(go) = self.go.lock().unwrap().take()
+        {
+            self.began.send(()).unwrap();
+            go.recv().unwrap();
+        }
+        self.memory.write(name, bytes)
+    }
+    fn remove(&self, name: &str) -> std::result::Result<(), String> {
+        self.memory.remove(name)
+    }
+    fn location(&self) -> String {
+        self.memory.location()
+    }
+    fn lock(&self, area: &str) -> std::result::Result<cmd::recovery::Lock, String> {
+        self.memory.lock(area)
+    }
+}
+
+/// The copies made before the app closes wait for another writer out of one limit: a call that used it up leaves
+/// nothing for the next one. Once the other writer is done, a call with time left writes the newer copy.
+#[test]
+fn copies_before_closing_share_the_limit_of_their_waits() {
+    use std::time::Duration;
+    let (began, begins) = std::sync::mpsc::channel();
+    let (go, goes) = std::sync::mpsc::channel();
+    let store = Arc::new(HoldsFirst { memory: MemoryStore::default(), began, go: Some(goes).into() });
+    let mut s = Session::new();
+    s.recovery.set_store(store.clone());
+    s.execute("file.new", &json!({"width": 50, "height": 50})).unwrap();
+    s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 5, "height": 5})).unwrap();
+    let shared: Arc<dyn RecoveryStore> = store.clone();
+    let (mut jobs, _) = cmd::recovery::jobs(&mut s, &shared).unwrap();
+    let job = jobs.pop().unwrap();
+    let other = std::thread::spawn(move || (job.write(), job));
+    begins.recv_timeout(Duration::from_secs(60)).expect("the other writer is at its document");
+
+    let mut left = Duration::from_millis(20);
+    for call in ["the first call", "the next call"] {
+        assert!(cmd::recovery::save_within(&mut s, &mut left).is_err(), "{call}");
+        assert_eq!(left, Duration::ZERO, "{call}");
+    }
+
+    go.send(()).unwrap();
+    let (written, job) = other.join().unwrap();
+    written.unwrap();
+    job.finish(&mut s);
+    s.execute("shape.ellipse", &json!({"x": 10, "y": 10, "width": 5, "height": 5})).unwrap();
+    cmd::recovery::save_within(&mut s, &mut Duration::from_secs(60)).unwrap();
+    let st = s.doc().unwrap();
+    let stored = store.read(&format!("{}.vectorcraft", st.recovery.as_ref().unwrap().file)).unwrap();
+    assert_eq!(vectorcraft_format::load(&stored).unwrap().node_count(), st.doc.node_count());
 }
 
 /// A pending save writes an older snapshot. Its completion must keep the newer recovery copy,
