@@ -134,6 +134,11 @@ const DIRECT: &[Direct<'_>] = &[
     ("crates/engine/src/cmd/fileio/access.rs", &[("metadata_of_written", 1)], "the file was just written"),
     ("crates/engine/src/cmd/fileio/action_batch.rs", &[("create", 1), ("check_unchanged", 2)], "the caller checks the path of the error log"),
     (
+        "crates/engine/src/cmd/fileio/own_file.rs",
+        &[("write_atomic", 2)],
+        "the apps' own writers check the path first, and the other path is the document's own file",
+    ),
+    (
         "crates/engine/src/cmd/fileio/action_batch.rs",
         &[
             ("check", 3),
