@@ -825,7 +825,7 @@ impl Found {
     fn has_room(&self) -> bool {
         use super::place::document::file_room;
         self.bytes.is_some()
-            || ProbeReads::bytes(ProbeReads::key(self).as_ref()).is_some()
+            || ProbeReads::retain_for(self)
             || vectorcraft_doc::source::free_memory().is_none()
             || self.size <= file_room(self.size) as u64
     }
@@ -950,8 +950,22 @@ impl ProbeReads {
         PROBE_READS.with(|n| n.set(n.get() + 1));
     }
 
+    /// Whether this file's bytes are already held. Drop the cache's unrelated most-recent
+    /// buffer on a miss, before the caller asks the system how much memory remains.
+    fn retain_for(f: &Found) -> bool {
+        let cached = Self::bytes(Self::key(f).as_ref()).is_some();
+        if !cached {
+            Self::release_last();
+        }
+        cached
+    }
+
     fn before_read() {
         Self::count_read();
+        Self::release_last();
+    }
+
+    fn release_last() {
         PROBED.with(|p| {
             if let Some(p) = p.borrow_mut().as_mut() {
                 p.last = None;
@@ -8972,6 +8986,63 @@ mod tests {
         let mut small = hashed();
         small.size = 5;
         assert_eq!(with_free(Some(0), None, || small.holds_what_was_hashed()), Some(true));
+    }
+
+    /// The timestamp-only comparison of a previous file leaves a temporary buffer in the cache.
+    /// Neither admission check for the next file should measure free memory while that buffer is held.
+    #[test]
+    fn an_unchanged_file_releases_its_temporary_bytes_before_admitting_the_next_link() {
+        use super::super::place::document::MAX_FILE;
+        use vectorcraft_doc::source::{SPARE_MEMORY, with_free};
+
+        let dir = Folder::new("link-probe-room");
+        let paths = [dir.file("first.pdf"), dir.file("second.pdf")];
+        let page = |ink| pdf(&[PdfPage::new(100.0, 50.0, ink)], None);
+        let old = page("0 g 0 0 10 10 re f");
+        let new = page("1 g 0 0 10 10 re f");
+        let mut s = session();
+        for path in &paths {
+            write(path, &old);
+            set_time(path, 1_000_000_000, 0);
+            s.execute("file.place", &json!({"path": path, "link": true})).unwrap();
+        }
+        set_time(&paths[0], 1_000_000_010, 0);
+        write(&paths[1], &new);
+        set_time(&paths[1], 1_000_000_010, 0);
+        let doc = &s.doc().unwrap().doc;
+        let groups = groups(doc, None);
+        let first = groups.iter().find(|g| g.link.path == paths[0]).unwrap();
+        let second = groups.iter().find(|g| g.link.path == paths[1]).unwrap();
+        let _scope = ProbeReads::begin();
+        let retain_first = || {
+            let (status, found) = probe_with_bytes(first, LinkBase::default(), true);
+            assert!(status == Status::Ok, "the first file has not changed its contents");
+            let retained = Arc::downgrade(&found.unwrap().bytes.unwrap());
+            assert!(retained.upgrade().is_some(), "only the cache now holds the temporary read");
+            retained
+        };
+        // Simulate the next file being past the ordinary size limit, without allocating hundreds
+        // of megabytes. The free-memory budget fits just this file and the normal reserve.
+        let mut large = found_at(paths[1].clone()).unwrap();
+        large.size = MAX_FILE as u64 + 1;
+        let free = Some(SPARE_MEMORY + large.size);
+
+        let prior = retain_first();
+        assert!(with_free(free, None, || large.has_room()));
+        assert!(prior.upgrade().is_none(), "the placed-document room check must release the previous buffer before reading");
+
+        let prior = retain_first();
+        let room = ReadRoom::of(doc, &groups);
+        assert!(with_limit(0, || with_free(free, None, || room.admits(second, &large))));
+        assert!(prior.upgrade().is_none(), "the document-open room check must also release that buffer");
+
+        // Both checks have dropped the transient bytes, not the first file's remembered fingerprint.
+        assert!(ProbeReads::hash(ProbeReads::key(&found_at(paths[0].clone()).unwrap()).as_ref()).is_some());
+        let id = second.ids[0];
+        let updated = s.execute("links.update", &json!({})).unwrap();
+        assert_eq!(updated["updated"], json!([id.0]), "{updated}");
+        let (link, _, _) = linked(s.doc().unwrap().doc.node(id).unwrap()).unwrap();
+        assert_eq!(link.hash.as_deref(), Some(hash_bytes(&new).as_str()));
     }
 
     /// Placement keeps a settled time while the file matches the read stamp.

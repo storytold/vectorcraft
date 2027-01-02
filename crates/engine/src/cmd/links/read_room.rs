@@ -6,7 +6,7 @@ use std::path::Path;
 use vectorcraft_doc::source::need_memory;
 use vectorcraft_doc::{Document, ImageBlob, MAX_RASTER_ALLOC};
 
-use super::{Found, Group, LinkPlace, ReadAs, Resolved, anchor_links, link_place, previewing, read_blob};
+use super::{Found, Group, LinkPlace, ProbeReads, ReadAs, Resolved, anchor_links, link_place, previewing, read_blob};
 
 /// Bytes that the linked files of a document may take in memory together as it is read, a limit of
 /// VectorCraft's own. A file past it is read only when the free memory is known and has room for it. The
@@ -73,7 +73,13 @@ impl ReadRoom {
     pub(super) fn admits(&self, g: &Group, f: &Found) -> bool {
         let more = if f.bytes.is_some() { 0 } else { f.size };
         let read = g.document.is_none() && self.images.contains(&g.read_as(&f.path));
-        read || self.held.saturating_add(f.size) <= limit() || need_memory(more).is_ok()
+        if read || self.held.saturating_add(f.size) <= limit() {
+            return true;
+        }
+        // The previous comparison may have kept a file that is not needed for this read.
+        // Measure the free memory only after releasing that temporary buffer.
+        ProbeReads::retain_for(f);
+        need_memory(more).is_ok()
     }
 
     /// Counts `blob`, read for `g` from the file at `path`. Each page of a placed document has a copy of
