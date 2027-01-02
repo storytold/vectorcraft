@@ -401,6 +401,12 @@ pub(crate) enum HiddenArtwork {
 /// Only the ordinary groups and layers whose artwork can appear in the file supply resource
 /// references. Other containers keep their construction inputs, including a clip or trace source.
 fn resource_reference_art(node: &Arc<Node>, hidden: HiddenArtwork) -> Option<Arc<Node>> {
+    reference_art(node, hidden, false)
+}
+
+/// [`resource_reference_art`]. With `places`, an empty hidden group takes the place of each object left out
+/// of `node`, so the objects after it keep their places, which the changes of a symbol instance name.
+fn reference_art(node: &Arc<Node>, hidden: HiddenArtwork, places: bool) -> Option<Arc<Node>> {
     let layer = matches!(node.kind, NodeKind::Layer { .. });
     if !node.visible && hidden != HiddenArtwork::Included && !(layer && matches!(hidden, HiddenArtwork::PdfLayers | HiddenArtwork::Layers)) {
         return None;
@@ -414,7 +420,12 @@ fn resource_reference_art(node: &Arc<Node>, hidden: HiddenArtwork) -> Option<Arc
     let kept: Vec<_> = children
         .iter()
         .enumerate()
-        .filter_map(|(i, child)| if clip == Some(i) || (source && i == 0) { Some(child.clone()) } else { resource_reference_art(child, hidden) })
+        .filter_map(|(i, child)| {
+            if clip == Some(i) || (source && i == 0) {
+                return Some(child.clone());
+            }
+            reference_art(child, hidden, places).or_else(|| places.then(|| Arc::new(empty_hidden(child))))
+        })
         .collect();
     if kept.len() == children.len() && kept.iter().zip(children).all(|(a, b)| Arc::ptr_eq(a, b)) {
         return Some(node.clone());
@@ -422,6 +433,13 @@ fn resource_reference_art(node: &Arc<Node>, hidden: HiddenArtwork) -> Option<Arc
     let mut copy = Node::clone(node);
     *copy.children_mut()? = kept;
     Some(Arc::new(copy))
+}
+
+/// An empty hidden group with the id of `n`, to take its place.
+fn empty_hidden(n: &Node) -> Node {
+    let mut empty = Node::group(n.id, vec![]);
+    empty.visible = false;
+    empty
 }
 
 /// `node` with an empty hidden group in place of each hidden clipping path in its ordinary groups and
@@ -433,13 +451,7 @@ fn without_hidden_clips(node: &Node) -> Option<Node> {
     let clip = node.clipping_path().filter(|clip| !clip.visible).and(node.clipping_path_index());
     let mut out: Option<Node> = None;
     for (i, child) in node.children()?.iter().enumerate() {
-        let changed = if clip == Some(i) {
-            let mut empty = Node::group(child.id, vec![]);
-            empty.visible = false;
-            Some(empty)
-        } else {
-            without_hidden_clips(child)
-        };
+        let changed = if clip == Some(i) { Some(empty_hidden(child)) } else { without_hidden_clips(child) };
         if let Some(changed) = changed
             && let Some(slot) = out.get_or_insert_with(|| node.clone()).children_mut().and_then(|children| children.get_mut(i))
         {
@@ -449,10 +461,15 @@ fn without_hidden_clips(node: &Node) -> Option<Node> {
     out
 }
 
-/// [`resource_reference_art`] without the disabled opacity masks and the hidden clipping paths in it,
+/// [`resource_reference_art`] as [`shown_reference`] leaves it.
+fn shown_node(node: &Arc<Node>, hidden: HiddenArtwork) -> Option<Arc<Node>> {
+    Some(shown_reference(resource_reference_art(node, hidden)?, hidden))
+}
+
+/// `shown`, made by [`reference_art`], without the disabled opacity masks and the hidden clipping paths in it,
 /// and without the hidden objects in the art of the other masks. The root of a mask's art shows also
 /// when it is hidden.
-fn shown_node(node: &Arc<Node>, hidden: HiddenArtwork) -> Option<Arc<Node>> {
+fn shown_reference(mut shown: Arc<Node>, hidden: HiddenArtwork) -> Arc<Node> {
     fn has_mask(n: &Node) -> bool {
         n.extras().mask.is_some() || n.children().is_some_and(|ch| ch.iter().any(|c| has_mask(c)))
     }
@@ -472,14 +489,13 @@ fn shown_node(node: &Arc<Node>, hidden: HiddenArtwork) -> Option<Arc<Node>> {
         }
         n.children_mut().into_iter().flatten().for_each(show_masks);
     }
-    let mut shown = resource_reference_art(node, hidden)?;
     if hidden != HiddenArtwork::Included
         && let Some(changed) = without_hidden_clips(&shown)
     {
         shown = Arc::new(changed);
     }
     show_masks(&mut shown);
-    Some(shown)
+    shown
 }
 
 /// `doc` with the art over `regions` that `hidden` lets the file hold. An empty region list includes
@@ -491,8 +507,8 @@ pub(crate) fn shown_art(doc: &Document, regions: &[craft_geom::Rect], hidden: Hi
         if regions.is_empty() { doc.clone() } else { art_over_regions(doc, regions, &mut vectorcraft_render::Renderer::new(), ArtboardCrop::Shown) };
     out.layers = shown(&out.layers);
     for symbol in &mut out.symbols {
-        if let Some(art) = shown_node(&vectorcraft_doc::symbol_overrides::root_shown(&symbol.art), hidden) {
-            symbol.art = art;
+        if let Some(art) = reference_art(&vectorcraft_doc::symbol_overrides::root_shown(&symbol.art), hidden, true) {
+            symbol.art = shown_reference(art, hidden);
         }
     }
     for pattern in &mut out.patterns {

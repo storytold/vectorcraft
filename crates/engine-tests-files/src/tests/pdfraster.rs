@@ -535,14 +535,16 @@ fn svg_tiny_names_a_symbols_reduced_image_only_in_a_mask_that_an_image_draws() {
     }
 }
 
-/// Add an instance of a new symbol to `d` whose art holds a group of `member`. The group has the first
-/// opacity in the symbol and the second in the instance. It is rasterized itself, or is in a rasterized group
-/// when `inside`.
+/// Add an instance of a new symbol to `d` whose art holds a hidden object and, above it, a group of `member`.
+/// The group has the first opacity in the symbol and the second in the instance. It is rasterized itself, or
+/// is in a rasterized group when `inside`.
 fn add_changed_image(d: &mut Document, member: &Node, inside: bool, [stored, given]: [f32; 2]) {
     let mut changed = Node::group(d.alloc_id(), vec![Arc::new(member.clone())]);
     changed.opacity = stored;
-    let (image, path) = if inside { (Node::group(d.alloc_id(), vec![Arc::new(changed)]), vec![0, 0]) } else { (changed, vec![0]) };
-    let art = Node::group(d.alloc_id(), vec![Arc::new(with(image, rasterize()))]);
+    let (image, path) = if inside { (Node::group(d.alloc_id(), vec![Arc::new(changed)]), vec![1, 0]) } else { (changed, vec![1]) };
+    let mut hidden = rect(d, Rect::new(20.0, 20.0, 40.0, 40.0), Color::BLACK);
+    hidden.visible = false;
+    let art = Node::group(d.alloc_id(), vec![Arc::new(hidden), Arc::new(with(image, rasterize()))]);
     d.symbols.push(vectorcraft_doc::Symbol { name: "Changed".into(), art: Arc::new(art), dynamic: true });
     let mut instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Changed".into(), xf: Affine::IDENTITY });
     instance.extras_mut().symbol_overrides = vec![vectorcraft_doc::SymbolOverride { path, opacity: Some(given), ..Default::default() }];
