@@ -8,9 +8,9 @@ use craft_geom::{Affine, PathData, Rect};
 use vectorcraft_doc::source::{Chunks, with_art_chunk, with_free};
 use vectorcraft_doc::{Appearance, Document, Node, NodeId};
 
-use super::graphics::{GState, NO_MEMORY_FOR_ART, Out, SavedSize, TOO_MUCH};
+use super::graphics::{FAR_AWAY, GState, NO_MEMORY_FOR_ART, Out, SavedSize, TOO_MUCH};
 use super::interp::{Interp, NO_MEMORY, max_ops, with_live_limit, with_ops_limit};
-use super::obj::{Obj, PsError, Res, live_bytes};
+use super::obj::{Obj, Op, PsError, Res, live_bytes};
 use super::text::KernAppearances;
 
 /// An interpreter that ran `src`, and how that ended.
@@ -521,6 +521,28 @@ fn glyphs_stay_when_there_is_no_room_for_their_group() {
     assert_eq!(kept, [(Some("abc"), Some(3))]);
     assert_eq!(it.out.warnings, [TOO_MUCH]);
     it.release();
+}
+
+/// An operator that fails after an object without room ends the program as one that doesn't fail does.
+#[test]
+fn an_operator_that_fails_past_the_room_for_art_ends_the_program() {
+    for (full, expected) in [(true, PsError::Quit), (false, PsError::Ps("stackunderflow", "pop".into()))] {
+        let out = Out::new(Document::new(100.0, 100.0), Affine::IDENTITY, Rect::new(0.0, 0.0, 100.0, 100.0));
+        let mut it = Interp::new(b"", GState::default(), out);
+        it.out.full = full;
+        assert_eq!(it.op(Op::Pop), Err(expected), "full: {full}");
+        it.release();
+    }
+}
+
+/// An object too far away is not in the document, so it takes none of the room for objects and anchors.
+#[test]
+fn an_object_too_far_away_takes_no_room() {
+    let square = |x: f64| Node::path(NodeId(1), craft_geom::shapes::rectangle(Rect::new(x, 0.0, x + 10.0, 10.0)), Appearance::default_art());
+    let mut out = Out::new(Document::new(100.0, 100.0), Affine::IDENTITY, Rect::new(0.0, 0.0, 100.0, 100.0));
+    out.saved = SavedSize { objects: SavedSize::MOST.objects - 1, anchors: 0 };
+    assert_eq!([5e6, 0.0, 0.0].map(|x| out.push(square(x), &[]).is_some()), [false, true, false]);
+    assert_eq!(out.warnings, [FAR_AWAY, TOO_MUCH]);
 }
 
 /// An object that is no path has no anchors in the document, so it takes none of the room for anchors.

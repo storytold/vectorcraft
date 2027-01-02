@@ -1323,8 +1323,9 @@ impl<'a> Interp<'a> {
         self.nested_ops += counted;
         let done = self.op_inner(op);
         self.nested_ops -= counted;
-        // What follows is not read either: it could fail, and a file whose program failed shows its preview.
-        if self.out.full && done.is_ok() {
+        // What follows is not read either: it could fail, and a file whose program failed shows its preview. The
+        // operator itself can fail too after the object that had no room.
+        if self.out.full {
             return Err(PsError::Quit);
         }
         done.map_err(|e| match e {

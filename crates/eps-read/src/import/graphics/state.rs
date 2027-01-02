@@ -890,14 +890,22 @@ impl Out {
         let chain = self.chain(clips);
         let anchors = node.path_data().map(|p| p.subpaths.iter().map(|s| s.anchors.len()).sum::<usize>());
         self.elements = self.elements.saturating_add(anchors.unwrap_or(1) + chain.len());
-        let before = self.drawn.last().map(|(chain, _)| chain.as_slice()).unwrap_or_default();
-        self.saved = self.saved.plus(SavedSize::of(anchors.unwrap_or(0), &chain, before)).plus(SavedSize::of_mask(&node));
+        // The document doesn't hold an object that is too far away.
+        let is_near = node.visual_bounds().is_none_or(sane);
+        if is_near {
+            let before = self.drawn.last().map(|(chain, _)| chain.as_slice()).unwrap_or_default();
+            self.saved = self.saved.plus(SavedSize::of(anchors.unwrap_or(0), &chain, before)).plus(SavedSize::of_mask(&node));
+        }
         if let Some(note) = self.past_room() {
             self.full = true;
             self.warn(note);
             return None;
         }
-        self.place(node, chain)
+        if !is_near {
+            self.warn(FAR_AWAY);
+            return None;
+        }
+        Some(self.place(node, chain))
     }
 
     /// Add `group`, which holds objects taken out of those drawn, under `clips` (in the groups open). It counts
@@ -906,16 +914,16 @@ impl Out {
         self.merge = None;
         let chain = self.chain(clips);
         self.elements = self.elements.saturating_add(1);
+        if !group.visual_bounds().is_none_or(sane) {
+            self.warn(FAR_AWAY);
+            return;
+        }
         self.saved = self.saved.plus(SavedSize { objects: 1, anchors: 0 });
         self.place(group, chain);
     }
 
-    /// Add `node` under `chain`; `None` when it is too far away.
-    fn place(&mut self, mut node: Node, chain: Vec<Arc<Clip>>) -> Option<NodeId> {
-        if !node.visual_bounds().is_none_or(sane) {
-            self.warn(FAR_AWAY);
-            return None;
-        }
+    /// Add `node` under `chain`.
+    fn place(&mut self, mut node: Node, chain: Vec<Arc<Clip>>) -> NodeId {
         node.id = self.doc.alloc_id();
         let id = node.id;
         if !self.unsure_clips.is_empty() {
@@ -923,7 +931,7 @@ impl Out {
             self.warn_unsure(Unsure::together(&each));
         }
         self.drawn.push((chain, node));
-        Some(id)
+        id
     }
 
     /// [`Self::push`] for an object in the colors `colors`, which count toward the color mode the document
