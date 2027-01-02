@@ -679,7 +679,7 @@ fn a_progressive_jpeg_is_charged_for_its_decoder_coefficients() {
         out
     };
     let settings = json!({"compression": {"color": {"compression": "zip"}}});
-    // The baseline frame fits; the progressive one's coefficients (32 × 32 × 3 × 2 bytes) don't.
+    // The baseline frame fits; the progressive one's coefficients (16 blocks × 3 × 136 bytes) don't.
     let baseline = export_with_image_limits(&image_doc(jpeg(false), "image/jpeg", (16, 16)), settings.clone(), 1 << 20, 4096);
     assert_eq!(image_sizes(&baseline.bytes), [(16, 16)], "{:?}", baseline.warnings);
     let decodes = crate::images::TEST_RECODE_DECODES.get();
@@ -794,7 +794,9 @@ fn tiff_jpeg_strip_storage_shares_the_budget_while_fitting() {
     assert_eq!(vectorcraft_doc::cmyk::tiff_jpeg_chunk_bytes(&bytes), Some((raster, jpeg.len() as u64)));
     assert_eq!(vectorcraft_doc::cmyk::tiff_jpeg_chunk_bytes(&rgb_image(256, ImageFormat::Tiff)), Some((0, 0)));
     // A progressive strip, and one whose first scan carries fewer components than its frame, also
-    // hold two bytes a coefficient for each of the three components of the whole strip.
+    // hold the coefficients of the three components of the whole strip: 136 bytes a block of 64 in a
+    // progressive frame, and 256 in a sequential one.
+    let blocks = 256 * 256 / 64 * 3;
     let segment = |marker: u8| {
         let mut at = 2;
         while jpeg[at + 1] != marker {
@@ -802,17 +804,18 @@ fn tiff_jpeg_strip_storage_shares_the_budget_while_fitting() {
         }
         at
     };
-    let coefficients = 256 * 256 * 2 * 3;
     let mut progressive = jpeg.clone();
     progressive[segment(0xc0) + 1] = 0xc2;
     let chunks = vectorcraft_doc::cmyk::tiff_jpeg_chunk_bytes(&rgb_tiff_strip(Some(7), &progressive));
-    assert_eq!(chunks, Some((raster + coefficients, jpeg.len() as u64)));
+    assert_eq!(chunks, Some((raster + blocks * 136, jpeg.len() as u64)));
     let mut separate = jpeg.clone();
     let scan = segment(0xda);
     assert_eq!(separate[scan + 4], 3);
     separate[scan + 4] = 1;
     let chunks = vectorcraft_doc::cmyk::tiff_jpeg_chunk_bytes(&rgb_tiff_strip(Some(7), &separate));
-    assert_eq!(chunks, Some((raster + coefficients, jpeg.len() as u64)));
+    assert_eq!(chunks, Some((raster + blocks * 256, jpeg.len() as u64)));
+    // Sizes past 64 bits are refused.
+    assert_eq!(vectorcraft_doc::cmyk::jpeg_coefficient_bytes((u32::MAX, u32::MAX), 255, false), None);
     // With JPEGTables holding the headers before the scan, the frame read from the tables counts.
     let split = |jpeg: &[u8]| {
         let scan = segment(0xda);
@@ -824,7 +827,7 @@ fn tiff_jpeg_strip_storage_shares_the_budget_while_fitting() {
     let (baseline, len) = split(&jpeg);
     assert_eq!(vectorcraft_doc::cmyk::tiff_jpeg_chunk_bytes(&baseline), Some((raster, len)));
     let (mut shared, len) = split(&progressive);
-    assert_eq!(vectorcraft_doc::cmyk::tiff_jpeg_chunk_bytes(&shared), Some((raster + coefficients, len)));
+    assert_eq!(vectorcraft_doc::cmyk::tiff_jpeg_chunk_bytes(&shared), Some((raster + blocks * 136, len)));
     // Tables that run past the end of the file can't be read.
     let tables_count = 8 + 2 + 10 * 12 + 4;
     let past = shared.len() as u32;
@@ -1578,7 +1581,7 @@ fn jpeg_metadata_copies_are_reserved_before_decoder_construction() {
         ("between scans", with_segment(progressive.clone(), second_scan(&progressive), 0xe1, b"Exif\0\0"), 1),
     ];
     for (what, bytes, copies) in cases {
-        let coefficients = if what == "between scans" { 32 * 32 * 3 * 2 } else { 0 };
+        let coefficients = if what == "between scans" { 16 * 3 * 136 } else { 0 };
         let base = bytes.len() as u64 + coefficients + 4096;
         let d = image_doc(bytes.clone(), "image/jpeg", (16, 16));
         if copies > 0 {
@@ -1607,11 +1610,15 @@ fn sequential_jpeg_scans_share_the_coefficient_budget() {
     assert!(image::load_from_memory(&jpeg).is_ok());
     let settings = json!({"compression": {"color": {"compression": "zip"}}});
     let d = image_doc(jpeg.clone(), "image/jpeg", (16, 16));
-    let before = crate::images::TEST_RECODE_CONSTRUCTS.get();
-    let refused = export_with_image_limits(&d, settings.clone(), 256, 4096);
-    assert!(has_budget_warning(&refused, "16 × 16"));
-    assert!(image_sizes(&refused.bytes).is_empty());
-    assert_eq!(crate::images::TEST_RECODE_CONSTRUCTS.get(), before);
+    // The coefficients take 16 blocks × 3 × 256 bytes, which is four bytes a coefficient. The second
+    // budget has room for two bytes a coefficient beside the pixels and the row buffers.
+    for budget in [4096, jpeg.len() as u64 + 14_000] {
+        let before = crate::images::TEST_RECODE_CONSTRUCTS.get();
+        let refused = export_with_image_limits(&d, settings.clone(), 256, budget);
+        assert!(has_budget_warning(&refused, "16 × 16"), "{budget}: {:?}", refused.warnings);
+        assert!(image_sizes(&refused.bytes).is_empty(), "{budget}");
+        assert_eq!(crate::images::TEST_RECODE_CONSTRUCTS.get(), before, "{budget}");
+    }
     let written = export_with_image_limits(&d, settings.clone(), 256, 32 << 10);
     assert_eq!(image_sizes(&written.bytes), [(16, 16)], "{:?}", written.warnings);
     jpeg.truncate(scan + 5);

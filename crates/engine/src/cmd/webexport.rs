@@ -819,17 +819,6 @@ pub struct Optimized {
     pub colors: Vec<TableColor>,
     /// The colour table's colours that became transparent.
     pub mapped: Vec<[u8; 3]>,
-    /// For [`preview`]: the same pixels in a file every decoder reads (a JPEG with optimised
-    /// Huffman tables decodes wrongly in the `image` crate's decoder; a baseline one of the same
-    /// quality has the same pixels). Empty when `bytes` serves.
-    display: Vec<u8>,
-}
-
-impl Optimized {
-    /// The file the preview decodes ([`decode`]).
-    pub fn display(&self) -> &[u8] {
-        if self.display.is_empty() { &self.bytes } else { &self.display }
-    }
 }
 
 /// `#rrggbb`.
@@ -880,15 +869,6 @@ fn long_packet_warning(doc: &Document, s: &WebSettings) -> Option<&'static str> 
 
 /// Encode straight RGBA pixels (`w`×`h`) as `s` says; `doc` gives the metadata.
 pub fn optimize(doc: &Document, rgba: &[u8], w: u32, h: u32, s: &WebSettings) -> std::result::Result<Optimized, String> {
-    encode(doc, rgba, w, h, s, false)
-}
-
-/// [`optimize`] for the dialog's preview: also what [`Optimized::display`] decodes.
-pub fn preview_image(doc: &Document, rgba: &[u8], w: u32, h: u32, s: &WebSettings) -> std::result::Result<Optimized, String> {
-    encode(doc, rgba, w, h, s, true)
-}
-
-fn encode(doc: &Document, rgba: &[u8], w: u32, h: u32, s: &WebSettings, preview: bool) -> std::result::Result<Optimized, String> {
     if rgba.len() as u64 != u64::from(w) * u64::from(h) * 4 || w == 0 || h == 0 {
         return Err("Save for Web: the image is empty".into());
     }
@@ -911,10 +891,6 @@ fn encode(doc: &Document, rgba: &[u8], w: u32, h: u32, s: &WebSettings, preview:
                 (false, false) => jpeg::Method::Baseline,
             };
             let o = jpeg::JpegOptions { color_model: jpeg::ColorModel::Rgb, method, scans: 3, embed_icc: s.embed_profile };
-            if preview && method == jpeg::Method::Optimized {
-                let baseline = jpeg::JpegOptions { method: jpeg::Method::Baseline, embed_icc: false, ..o.clone() };
-                out.display = jpeg::encode(&rgb, w, h, s.quality, None, &baseline)?;
-            }
             let mut file = jpeg::encode(&rgb, w, h, s.quality, Some(72.0), &o)?;
             if let Some(xmp) = jpeg_packet(doc, s).filter(|xmp| fits_jpeg(xmp)) {
                 file = jpeg::with_xmp(file, &xmp)?;
@@ -1179,7 +1155,7 @@ fn clear_dropped(ix: &mut Indexed, rgba: &[u8], o: &PaletteOptions, kept: &[[u8;
 
 /// An optimised image as straight RGBA → `(pixels, width, height)` (the dialog's preview).
 pub fn decode(o: &Optimized) -> std::result::Result<(Vec<u8>, u32, u32), String> {
-    let img = craft_image_codecs::decode(o.display()).map_err(|e| format!("the optimised image can't be read back: {e}"))?;
+    let img = craft_image_codecs::decode(&o.bytes).map_err(|e| format!("the optimised image can't be read back: {e}"))?;
     let (w, h) = img.dimensions();
     Ok((img.to_rgba8(), w, h))
 }
