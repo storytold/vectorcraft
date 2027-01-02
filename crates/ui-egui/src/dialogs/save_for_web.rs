@@ -3,7 +3,7 @@
 //!
 //! The dialog owns its settings and draws; this module answers what it asks for, once per frame
 //! ([`pump`]): the encoded pictures of its panes ([`webexport::render`] and
-//! [`webexport::preview_image`], decoded back, so the previews are what Save writes), the colour
+//! [`webexport::optimize`], decoded back, so the previews are what Save writes), the colour
 //! table edits ([`color_table`]), the preset list (`webExport.presets.*`), Optimize to File Size…
 //! (`webExport.optimizeToFileSize`), Preview in Browser (`file.saveForWeb.browser`) and the path
 //! of Save…. Output Settings… opens [`output_settings`]. Save… remembers the settings and writes the
@@ -619,13 +619,13 @@ fn original_texture(ctx: &egui::Context, key: &str, r: &WebRender) -> SizedTextu
 fn encoded(app: &mut VectorcraftApp, s: &WebSettings) -> Result<Optimized, String> {
     let (_, r) = render_for(app, s)?;
     let st = app.session.active().ok_or("no document")?;
-    webexport::preview_image(&st.doc, &r.rgba, r.width, r.height, s)
+    webexport::optimize(&st.doc, &r.rgba, r.width, r.height, s)
 }
 
 /// The pane of `wanted`: `s`'s optimised image decoded back, as a picture of the pump's textures.
 fn optimise(ctx: &egui::Context, doc: &Document, r: &WebRender, key: &str, s: &WebSettings, wanted: &WantedVariant) -> WebVariant {
     let (index, revision) = (wanted.index, wanted.request.revision);
-    let decoded = webexport::preview_image(doc, &r.rgba, r.width, r.height, s).and_then(|o| webexport::decode(&o).map(|d| (o, d)));
+    let decoded = webexport::optimize(doc, &r.rgba, r.width, r.height, s).and_then(|o| webexport::decode(&o).map(|d| (o, d)));
     let (o, (px, w, h)) = match decoded {
         Ok(d) => d,
         Err(e) => return WebVariant::failed(index, revision, e),

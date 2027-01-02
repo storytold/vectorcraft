@@ -286,17 +286,18 @@ fn jpeg_size_grows_with_quality() {
     let yellow = |p: [u8; 4]| p[0] > 240 && p[1] > 240 && p[2] < 20;
     let img = pixels(&one(&mut t, json!({"format": "jpg", "quality": 100, "matte": "#ffff00", "optimized": false})));
     assert!(yellow(img.get_pixel(30, 20).0), "{:?}", img.get_pixel(30, 20));
-    // The preview shows the pixels of an optimised file (decoded from a baseline twin: the
-    // `image` crate misreads some optimised Huffman tables).
-    let st = cmd::webexport::WebSettings { format: cmd::webexport::WebFormat::Jpg, quality: 90, matte: "#ffff00".into(), ..Default::default() };
-    let doc = &t.doc().unwrap().doc;
-    let r = cmd::webexport::render(doc, &st, false).unwrap();
-    let o = cmd::webexport::preview_image(doc, &r.rgba, r.width, r.height, &st).unwrap();
-    assert_eq!(o.bytes, cmd::webexport::optimize(doc, &r.rgba, r.width, r.height, &st).unwrap().bytes, "the file is the one Save writes");
-    let (px, w, h) = cmd::webexport::decode(&o).unwrap();
-    assert_eq!((w, h), (40, 30));
-    let at = (20 * 40 + 30) * 4;
-    assert!(yellow([px[at], px[at + 1], px[at + 2], px[at + 3]]), "{:?}", &px[at..at + 4]);
+    // The preview shows the pixels of the file that Save writes. At these qualities the file has fewer samples of the
+    // color differences or as many as of the brightness, and a scan for each component.
+    for quality in [60, 90] {
+        let st = cmd::webexport::WebSettings { format: cmd::webexport::WebFormat::Jpg, quality, matte: "#ffff00".into(), ..Default::default() };
+        let doc = &t.doc().unwrap().doc;
+        let r = cmd::webexport::render(doc, &st, false).unwrap();
+        let o = cmd::webexport::optimize(doc, &r.rgba, r.width, r.height, &st).unwrap();
+        let (px, w, h) = cmd::webexport::decode(&o).unwrap();
+        assert_eq!((w, h), (40, 30));
+        let at = (20 * 40 + 30) * 4;
+        assert!(yellow([px[at], px[at + 1], px[at + 2], px[at + 3]]), "quality {quality}: {:?}", &px[at..at + 4]);
+    }
     // Progressive frames, and the sRGB profile when asked.
     let prog = one(&mut t, json!({"format": "jpg", "progressive": true, "embedProfile": true}));
     assert!(prog.windows(2).any(|w| w == [0xFF, 0xC2]));

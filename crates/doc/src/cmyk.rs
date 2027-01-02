@@ -6122,8 +6122,8 @@ mod tests {
     /// CMYK and YCCK JPEGs of many sizes, samplings and qualities, baseline and progressive, with
     /// and without Adobe's marker and an ICC profile, read the inks, size, component count and
     /// profile the zune-jpeg reader read; so do gray and RGB JPEGs (no inks) and cut-off files.
-    /// The frames it panicked on (progressive 4:2:0 CMYK, whose C, M and Y `jpeg-encoder` writes at
-    /// 1×1 and K at 2×2) read as no inks.
+    /// Every whole CMYK and YCCK file has its inks, a progressive 4:2:0 one with them, whose C, M and Y
+    /// `jpeg-encoder` writes at 1×1 and K at 2×2.
     #[test]
     fn cmyk_jpegs_read_as_the_zune_reader_read_them() {
         use jpeg_encoder::{ColorType, Encoder, SamplingFactor};
@@ -6134,7 +6134,7 @@ mod tests {
             let (w, h) = d.dimensions()?;
             Some((u32::try_from(w).ok()?, u32::try_from(h).ok()?, usize::from(d.info()?.components), d.icc_profile().filter(|i| !i.is_empty())))
         };
-        let (mut files, mut read, mut panicked) = (0, 0, 0);
+        let mut files = 0;
         for (i, (w, h)) in [(1u16, 1u16), (7, 3), (16, 16), (33, 31), (100, 77)].into_iter().enumerate() {
             let n = usize::from(w) * usize::from(h);
             let px: Vec<u8> = (0..n * 4).map(|k| ((k * 2_654_435_761 + i * 97) >> 7) as u8).collect();
@@ -6155,16 +6155,12 @@ mod tests {
                     }
                     let samples = if ty == ColorType::Luma { &px[..n] } else { &px[..] };
                     e.encode(samples, w, h, ty).unwrap();
+                    let has_inks = matches!(ty, ColorType::Cmyk | ColorType::CmykAsYcck);
                     let cut = out[..out.len() * 2 / 3].to_vec();
-                    for file in [out, cut] {
+                    for (file, whole) in [(out, true), (cut, false)] {
                         let b = ImageBlob::new("image/jpeg", file.clone());
-                        // The zune-jpeg reader panicked on some subsampled CMYK frames; those
-                        // read as no inks now.
-                        let inks = std::panic::catch_unwind(|| zune_inks(&file)).unwrap_or_else(|_| {
-                            panicked += 1;
-                            None
-                        });
-                        read += usize::from(inks.is_some());
+                        let inks = zune_inks(&file);
+                        assert!(!whole || inks.is_some() == has_inks, "{w}x{h} {ty:?} q{q}: the inks of the whole file");
                         assert_eq!(b.cmyk(), inks, "{w}x{h} {ty:?} q{q}");
                         let r = reference_size(&file);
                         assert_eq!(b.header_size(), r.as_ref().map(|r| (r.0, r.1)));
@@ -6176,6 +6172,5 @@ mod tests {
             }
         }
         assert_eq!(files, 5 * 4 * 3 * 2);
-        assert!(read > 20 && panicked > 0, "{read} read as inks, {panicked} panicked");
     }
 }
