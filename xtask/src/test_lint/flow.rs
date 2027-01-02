@@ -29,6 +29,8 @@ pub(super) struct Callable {
     pub(super) name: String,
     /// The name of each parameter; a pattern is kept as it is written.
     pub(super) params: Vec<String>,
+    /// From the `(` or the `|` before the parameters to the `)` or the `|` after them. Empty for a value without any.
+    pub(super) list: Span,
     /// From the `fn` or the `let` to the end of the body.
     pub(super) span: Span,
     /// The body.
@@ -66,9 +68,11 @@ pub(super) fn callables(m: &[u8]) -> Vec<Callable> {
         if m.get(list) != Some(&b'(') {
             return None;
         }
+        let list = (list, matching(m, list)?);
         Some(Callable {
             name: String::from_utf8_lossy(name).into_owned(),
-            params: names(list + 1, matching(m, list)?),
+            params: names(list.0 + 1, list.1),
+            list,
             span: (at, close),
             body: (open, close),
             scope: None,
@@ -77,9 +81,16 @@ pub(super) fn callables(m: &[u8]) -> Vec<Callable> {
     let closures = words(m, b"let", 0, m.len()).into_iter().filter_map(|at| {
         let (name, (from, to)) = plain_let(m, at)?;
         let pipe = if m[from..].starts_with(b"move") { skip_ws(m, from + "move".len()) } else { from };
-        let list = closure_params_end(m, pipe, to).filter(|_| m.get(pipe) == Some(&b'|'))?;
+        let end = closure_params_end(m, pipe, to).filter(|_| m.get(pipe) == Some(&b'|'))?;
         let close = closure_body_end(m, pipe, to)?;
-        Some(Callable { name, params: names(pipe + 1, list), span: (at, close), body: (list, close), scope: Some((to, block_close(m, at))) })
+        Some(Callable {
+            name,
+            params: names(pipe + 1, end),
+            list: (pipe, end),
+            span: (at, close),
+            body: (end, close),
+            scope: Some((to, block_close(m, at))),
+        })
     });
     functions.chain(closures).collect()
 }
