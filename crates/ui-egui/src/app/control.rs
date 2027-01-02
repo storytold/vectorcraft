@@ -267,6 +267,7 @@ impl VectorcraftApp {
             // A confirm that the closed channel held gets no answer any more, and a hidden window runs no other pass that
             // drops it.
             self.poll_held();
+            self.paint_for_dialog_work(ctx);
             self.end_idle_undo_group(ctx, false);
             return;
         }
@@ -389,8 +390,18 @@ impl VectorcraftApp {
             // next frame takes the answer and the run's next slice.
             ctx.request_repaint();
         }
+        self.paint_for_dialog_work(ctx);
         self.answer_pointer_waits(ctx);
         self.end_idle_undo_group(ctx, handled > 0);
+    }
+
+    /// Asks a hidden window for a pass that pumps the dialogs while what a control request did in one waits for it
+    /// ([`Self::with_dialog_origin`]): until then that counts as work of the request ([`Self::automation_work_waits`]).
+    fn paint_for_dialog_work(&self, ctx: &egui::Context) {
+        if self.dialog_work.is_automated() && self.viewport_hidden(ctx) {
+            WindowHost::of(ctx).paint_while_hidden();
+            ctx.request_repaint();
+        }
     }
 
     /// Ends the undo group that a control client began with an owner ([`Session::undo_group_owner`]) once no control
