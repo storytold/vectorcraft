@@ -287,18 +287,34 @@ mod tests {
     }
 
     /// Beside a square, the first part is wide enough at one end only. The second leans, and each of its short
-    /// lines moves it to the side by less than its width.
+    /// lines moves it to the side by less than its width. The third consists of strips that are too narrow alone.
     #[test]
     fn narrow_parts_are_found_from_top_to_bottom() {
         let square = path("M0 10h20v20h-20z").subpaths;
         let side = |x: f64| (0..=40).map(move |k| Point::new(x + 0.003 * f64::from(k), 0.001 * f64::from(k)));
         let leaning: Vec<Point> = side(0.0).chain(side(0.05).rev()).collect();
-        for (what, part) in [("tapered", path("M0 0L1 .1L.12 0Z").subpaths), ("leaning", vec![SubPath::polyline(&leaning, true)])] {
+        let strip = |k: i32| {
+            let (left, right, top) = (0.0075 * f64::from(k), 0.0075 * f64::from(k + 1), 0.1 * f64::from(k));
+            SubPath::polyline(&[(left, top), (left, 1.0), (right, 1.0), (right, top)].map(Point::from), true)
+        };
+        for (what, part) in [
+            ("tapered", path("M0 0L1 .1L.12 0Z").subpaths),
+            ("leaning", vec![SubPath::polyline(&leaning, true)]),
+            ("strips side by side", (0..4).map(strip).collect()),
+        ] {
             for (against, part) in [(true, PathData::new(part.clone())), (false, turned(&PathData::new(part)))] {
                 let both = PathData::new(square.iter().chain(&part.subpaths).cloned().collect());
                 assert_eq!([swept(&both), swept(&turned(&both))], [Some(against); 2], "{what}, against the square: {against}");
             }
         }
+    }
+
+    /// A figure eight so far from zero that a millionth of its precision is less than its coordinates can tell
+    /// apart.
+    #[test]
+    fn a_small_figure_eight_far_away_winds_both_ways_from_top_to_bottom() {
+        let far = path("M0 0h.125L0 .125h.125z").transformed(Affine::translate((0.0, 3_000_000.0)));
+        assert_eq!([swept(&far), swept(&turned(&far))], [Some(true); 2]);
     }
 
     /// The square has a thousand short lines on each side, and the loop has four.

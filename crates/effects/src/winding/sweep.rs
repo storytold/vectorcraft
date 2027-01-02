@@ -23,6 +23,12 @@ pub(super) fn winds_both_ways(outlines: &[Outline], least: f64, left: &mut usize
         // All of the outlines lie in one point.
         return Some(false);
     }
+    let farthest = outlines.iter().flat_map(|o| [o.bounds.x0, o.bounds.y0, o.bounds.x1, o.bounds.y1]).fold(0.0, |far: f64, at| far.max(at.abs()));
+    // Coordinates far from zero are less exact.
+    let slack = (least * 1e-6).max(4.0 * f64::EPSILON * farthest);
+    if slack > least / 4.0 {
+        return None;
+    }
     let mut edges = edges(outlines, least / 4.0, *left / EDGE_WORK)?;
     let mut heights: Vec<f64> = edges.iter().flat_map(|e| [e.top.y, e.bottom.y]).collect();
     heights.sort_unstable_by(f64::total_cmp);
@@ -34,7 +40,7 @@ pub(super) fn winds_both_ways(outlines: &[Outline], least: f64, left: &mut usize
     }
     edges.sort_unstable_by(|a, b| a.top.y.total_cmp(&b.top.y));
     let mut rest = edges.into_iter().peekable();
-    let (mut active, mut found) = (vec![], Found::default());
+    let (mut active, mut found) = (vec![], Found { least, slack, ..Found::default() });
     for (top, bottom) in heights.iter().copied().zip(heights.iter().skip(1).copied()) {
         active.retain(|e: &Edge| e.bottom.y > top);
         while let Some(edge) = rest.next_if(|e| e.top.y <= top) {
@@ -44,8 +50,8 @@ pub(super) fn winds_both_ways(outlines: &[Outline], least: f64, left: &mut usize
         // Each pass takes some of the work that is left.
         loop {
             *left = left.checked_sub((active.len() + 1).saturating_mul(EDGE_WORK))?;
-            let next = sort_to_crossing(&mut active, at, bottom, least * 1e-6);
-            found.look(&active, at, next, least);
+            let next = sort_to_crossing(&mut active, at, bottom, slack);
+            found.look(&active, at, next);
             if found.with.seen && found.against.seen {
                 return Some(true);
             }
@@ -124,7 +130,7 @@ fn edges(outlines: &[Outline], tolerance: f64, most: usize) -> Option<Vec<Edge>>
 /// `slack` do not count as crossing. The result is at least `slack` below `at`, or it is `bottom`.
 fn sort_to_crossing(active: &mut [Edge], at: f64, bottom: f64, slack: f64) -> f64 {
     let below = at + slack;
-    let thin = below <= at || below + slack >= bottom;
+    let thin = below + slack >= bottom;
     let height = if thin { (at + bottom) / 2.0 } else { below };
     for edge in active.iter_mut() {
         edge.order = (edge.x_at(height), edge.x_at(bottom));
@@ -150,6 +156,10 @@ struct Found {
     against: Side,
     /// How far down the search has looked.
     end: f64,
+    /// The width and the height that a part has at least.
+    least: f64,
+    /// The distance up to which two edges lie on each other.
+    slack: f64,
 }
 
 /// The parts that wind one way.
@@ -175,36 +185,39 @@ struct Column {
 
 impl Found {
     /// Look at the band from `top` to `bottom`, in which the sorted edges `active` do not cross. The room between
-    /// two straight edges is widest at one end of the band, so the two ends of a band higher than `least` are enough.
-    fn look(&mut self, active: &[Edge], top: f64, bottom: f64, least: f64) {
-        if bottom - top > least {
-            self.look_at(active, top, top + least, least);
-            self.look_at(active, bottom - least, bottom, least);
+    /// two straight edges is widest at one end of the band, so the two ends of a band higher than the least height
+    /// are enough.
+    fn look(&mut self, active: &[Edge], top: f64, bottom: f64) {
+        if bottom - top > self.least {
+            self.look_at(active, top, top + self.least);
+            self.look_at(active, bottom - self.least, bottom);
         } else {
-            self.look_at(active, top, bottom, least);
+            self.look_at(active, top, bottom);
         }
     }
 
-    /// Look at the whole height from `top` to `bottom`, which is at most `least`.
-    fn look_at(&mut self, active: &[Edge], top: f64, bottom: f64, least: f64) {
+    /// Look at the whole height from `top` to `bottom`, which is at most the least height of a part. Edges that lie
+    /// on each other count as one, so a part goes on across an edge that two contours share.
+    fn look_at(&mut self, active: &[Edge], top: f64, bottom: f64) {
         let follows = top == self.end;
         self.with.next_band(follows);
         self.against.next_band(follows);
         self.end = bottom;
-        let (mut turns, mut from) = (0_i32, 0.0);
-        for edge in active {
-            let was = turns.signum();
-            turns += edge.turn;
-            if turns.signum() == was {
+        let (mut turns, mut was, mut from) = (0_i32, 0, 0.0);
+        let mut places = active.iter().map(|edge| (edge.turn, edge.x_at(top), edge.x_at(bottom))).peekable();
+        while let Some((turn, a, b)) = places.next() {
+            turns += turn;
+            let same = places.peek().is_some_and(|(_, next_a, next_b)| (next_a - a).abs() <= self.slack && (next_b - b).abs() <= self.slack);
+            if same || turns.signum() == was {
                 continue;
             }
-            let (a, b) = (edge.x_at(top), edge.x_at(bottom));
             if was > 0 {
-                self.with.take((from, a.min(b)), (top, bottom), least);
+                self.with.take((from, a.min(b)), (top, bottom), self.least);
             } else if was < 0 {
-                self.against.take((from, a.min(b)), (top, bottom), least);
+                self.against.take((from, a.min(b)), (top, bottom), self.least);
             }
             from = a.max(b);
+            was = turns.signum();
         }
     }
 }
