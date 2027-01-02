@@ -849,6 +849,69 @@ fn standard_variation_warning_uses_the_base_characters_style() {
     }
 }
 
+/// A letter keeps its usual form when its variation selector has another fill or follows a soft hyphen. Where
+/// other type in the font is drawn in the selected form, one warning says that viewers may show it there too. A
+/// selector in another font gives no warning, and neither does one that the file lacks: a font without a space
+/// has no glyph for a selector alone. Type on a path is written as typed, with the selector.
+#[test]
+fn a_selector_shaped_apart_from_its_character_warns_where_the_font_has_the_form() {
+    use skrifa::MetadataProvider;
+    use vectorcraft_doc::Composer;
+    use vectorcraft_text::test_fonts::{limited_font, source_sans_gid, with_variation_sequences};
+    const SPACED: &str = "Split Fill Variation Test";
+    const SPACELESS: &str = "Spaceless Split Variation Test";
+    const ON_PATH: &str = "no space, on a path";
+    let db = vectorcraft_text::FontDb::global();
+    for (family, postscript, characters) in
+        [(SPACED, "SplitFillVariationTest-Regular", "Hx "), (SPACELESS, "SpacelessSplitVariationTest-Regular", "Hx")]
+    {
+        let font = limited_font(family, postscript, characters).unwrap();
+        assert_eq!(db.add_font(with_variation_sequences(&font, &[('H', '\u{fe00}', source_sans_gid('n'))]).unwrap()), 1, "{family}");
+    }
+
+    let split_fill = |family: &str| {
+        let red = CharStyle { fill: Paint::solid(Color::rgb8(255, 0, 0)), ..style(family, "Regular") };
+        vec![("H", style(family, "Regular")), ("\u{fe00}", red)]
+    };
+    let other_font = vec![("H", style(SPACED, "Regular")), ("\u{fe00}", style("Source Sans 3", "Regular"))];
+    // Each with its font, whether other type in it has the pair, the selectors in the file and the warnings.
+    let cases = [
+        ("another fill, alone", SPACED, split_fill(SPACED), false, 1, 0),
+        ("another fill", SPACED, split_fill(SPACED), true, 2, 1),
+        ("a soft hyphen", SPACED, vec![("H\u{ad}\u{fe00}", style(SPACED, "Regular"))], true, 2, 1),
+        ("another font", SPACED, other_font, true, 2, 0),
+        ("no space", SPACELESS, split_fill(SPACELESS), true, 1, 0),
+        (ON_PATH, SPACELESS, split_fill(SPACELESS), true, 2, 1),
+    ];
+    for (case, family, runs, beside_paired, selectors, warnings) in cases {
+        let usual = db.face(family, "Regular").unwrap().glyph_for('H');
+        let mut apart = text(Point::new(20.0, 60.0), &runs);
+        let NodeKind::Text(t) = &mut apart.kind else { panic!("type") };
+        t.edit_paras(Some(0..1), |p| p.composer = Composer::EveryLine);
+        if case == ON_PATH {
+            let path = shapes::line(Point::new(20.0, 60.0), Point::new(200.0, 60.0));
+            t.kind = vectorcraft_doc::TextKind::OnPath { path, start: 0.0, end: None };
+        }
+        let laid = vectorcraft_text::laid_out(t);
+        assert_eq!(laid.glyphs.iter().find(|g| g.byte == 0).map(|g| g.gid), Some(usual), "{case}: the canvas");
+        let mut d = Document::new(300.0, 200.0);
+        add(&mut d, apart);
+        if beside_paired {
+            add(&mut d, text(Point::new(20.0, 120.0), &[("H\u{fe00}", style(family, "Regular"))]));
+        }
+
+        let o = export_full(&d, &ExportOptions { embed_fonts: true, ..Default::default() }, None);
+        assert_eq!(o.svg.matches('\u{fe00}').count(), selectors, "{case}: {}", o.svg);
+        let fonts = embedded(&o.svg);
+        let copies: Vec<_> = fonts.iter().filter(|f| f.0.contains(family)).collect();
+        assert_eq!(copies.len(), 1, "{case}: {:?}", o.warnings);
+        let copy = skrifa::FontRef::new(&copies[0].2).unwrap();
+        assert_eq!(copy.charmap().map_variant('H', '\u{fe00}').is_some(), beside_paired, "{case}");
+        let warned = o.warnings.iter().filter(|w| w.contains(family) && w.contains("variation selectors")).count();
+        assert_eq!(warned, warnings, "{case}: {:?}", o.warnings);
+    }
+}
+
 /// Two fonts of one family and style that a document carries for different type are each embedded
 /// under a family name of their own.
 #[test]
