@@ -16,6 +16,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 pub(super) use vectorcraft_ui_dialogs::swatch_options::{NO_WINDOW, field_label, hosted};
 
+use craft::behavior::{EditEvent, EditEvents};
 use craft::cms::convert::CmykConverter;
 use craft::color_ui::gradient::stops::AltDrop;
 use craft::color_ui::ui::gradient::{GradientEditor, GradientStops, StopRef, StopRows, StopRules};
@@ -46,6 +47,7 @@ use vectorcraft_engine::cmd::color_is_finite;
 use super::color_context::ColorContext;
 use super::host::{HeldOptions, open_held_with, preview_canvas};
 use crate::VectorcraftApp;
+use crate::fields::opacity_slider;
 use crate::paint_preview::gradient_mesh;
 use crate::panels::color::{WorkingRgb, color_of_values, gamut, model_values, picked_color, working_rgb};
 use crate::panels::gradient::{app_stops, editor_stops, ramp_sampler};
@@ -520,6 +522,17 @@ struct GradientDraftUi {
     point: usize,
     /// The local color popover's stop index and anchor. Discarded with this opening of the dialog.
     color: Option<(usize, egui::Rect)>,
+    /// What this pass's events of a point's Opacity field did: whether an edit began, and whether it goes on.
+    opacity_edit: Option<(bool, bool)>,
+    opacity_from: Option<OpacityDraft>,
+}
+
+struct OpacityDraft {
+    /// The draft and its field before the opacity edit.
+    before: GradientPaint,
+    field: Option<FieldValue>,
+    /// The field last seen or written by the edit. A replacement invalidates the snapshot.
+    latest: Option<FieldValue>,
 }
 
 fn edit_gradient(
@@ -531,6 +544,10 @@ fn edit_gradient(
     colors: &[GradientSwatchColor],
     state: &mut GradientDraftUi,
 ) -> egui::Response {
+    let field = fields.get("gradient");
+    if state.opacity_from.as_ref().is_some_and(|from| from.latest.as_ref() != field) {
+        state.opacity_from = None;
+    }
     let mut draft = gradient_draft(fields).ok().flatten().unwrap_or_else(|| opening.clone());
     let before = draft.clone();
     let mut origins =
@@ -543,6 +560,7 @@ fn edit_gradient(
             if draft == *opening { (0..draft.gradient.stops.len()).map(Some).collect() } else { vec![None; draft.gradient.stops.len()] }
         });
     let old_origins = origins.clone();
+    state.opacity_edit = None;
     // A custom field is laid out as a single horizontal row by the dialog host. Keep all
     // editor controls in one column so the ramp cannot push the swatch/tint fields off the dialog.
     let mut response = ui
@@ -555,15 +573,38 @@ fn edit_gradient(
             }
         })
         .inner;
-    if draft != before || origins != old_origins {
-        let value = if draft == *opening {
+    let mut value = None;
+    let mut restored = false;
+    if let Some((began, goes_on)) = state.opacity_edit {
+        if began {
+            state.opacity_from = Some(OpacityDraft { before: before.clone(), field: field.cloned(), latest: field.cloned() });
+        }
+        if let Some(from) = state.opacity_from.take() {
+            // Changing a point rebuilds the color stops, so points that are as they were take their own stops back.
+            restored = draft.freeform == from.before.freeform;
+            if restored && draft != before {
+                value = Some(from.field.clone().unwrap_or(FieldValue::Json(Value::Null)));
+            }
+            if goes_on {
+                state.opacity_from = Some(from);
+            }
+        }
+    }
+    if !restored && (draft != before || origins != old_origins) {
+        let json = if draft == *opening {
             Value::Null
         } else {
             let mut value = json!(draft);
             value["openingStops"] = json!(origins);
             value
         };
-        fields.set("gradient", FieldValue::Json(value));
+        value = Some(FieldValue::Json(json));
+    }
+    if let Some(value) = value {
+        if let Some(from) = &mut state.opacity_from {
+            from.latest = Some(value.clone());
+        }
+        fields.set("gradient", value);
         response.mark_changed();
     }
     response
@@ -593,9 +634,14 @@ fn edit_freeform_swatch(
             if let Some(value) = well.events.committed() {
                 point.color = picked_color(value);
             }
-            if let Some(value) = gradient_number(ui, tl!("Opacity"), f64::from(point.opacity) * 100.0, 0.0..=100.0, "%") {
+            let opacity = point_opacity(ui, f64::from(point.opacity) * 100.0);
+            if let Some(value) = opacity.landed().copied().flatten() {
                 point.opacity = (value / 100.0) as f32;
             }
+            state.opacity_edit = opacity.last().map(|last| {
+                let began = opacity.iter().any(|event| matches!(event, EditEvent::Begin { .. } | EditEvent::Set { .. }));
+                (began, matches!(last, EditEvent::Begin { .. } | EditEvent::Update { .. }))
+            });
             if let Some(value) =
                 gradient_number(ui, crate::panels::gradient::named(tl!("Spread:")), f64::from(point.spread) * 100.0, 0.0..=100.0, "%")
             {
@@ -768,9 +814,20 @@ fn tint_source(doc: &vectorcraft_doc::Document, stop: &GradientStop) -> Option<T
 
 /// Commits a labeled number in the local gradient draft, using the shared field's keyboard and mouse behavior.
 fn gradient_number(ui: &mut egui::Ui, label: &str, value: f64, range: std::ops::RangeInclusive<f64>, unit: &'static str) -> Option<f64> {
-    let field = Field::new(label.to_owned())
-        .show(ui, |ui, _| NumberField::new(label.to_owned(), Bind::given(Some(value))).range(range.clone()).unit(unit).show(ui));
-    field.inner?.edit.events.committed().copied().flatten()
+    draft_number(ui, label, |label| NumberField::new(label, Bind::given(Some(value))).range(range.clone()).unit(unit))?.committed().copied().flatten()
+}
+
+/// The edits of the opacity of a color point of the local gradient draft, in percent, in a field whose arrow opens a
+/// slider.
+fn point_opacity(ui: &mut egui::Ui, percent: f64) -> EditEvents<Option<f64>> {
+    let number = |label: String| opacity_slider(NumberField::new(label, Bind::given(Some(percent))).unit("%"));
+    draft_number(ui, tl!("Opacity"), number).unwrap_or_default()
+}
+
+/// Shows the number field that `number` makes from its label beside that label, and returns its edits.
+fn draft_number<'a>(ui: &mut egui::Ui, label: &str, number: impl Fn(String) -> NumberField<'a>) -> Option<EditEvents<Option<f64>>> {
+    let field = Field::new(label.to_owned()).show(ui, |ui, _| number(label.to_owned()).show(ui));
+    Some(field.inner?.edit.events)
 }
 
 /// Opens the held dialog over swatch `swatch`: OK is one `swatch.edit` undo step, Cancel rolls the preview back.
@@ -1614,6 +1671,86 @@ mod tests {
             assert_eq!(app.session.active().unwrap().doc.swatch("Ramp").unwrap().paint, original);
         }
     }
+    fn freeform_opacity_slider() -> (Fixture, VectorcraftApp, egui::Rect) {
+        use craft::ui::contract::Role;
+
+        let mut fixture = Fixture::new(|ui| crate::dialogs::host::window_dialogs(ui.ctx()).with(|host| host.run(ui)));
+        fixture.room(egui::vec2(1000.0, 900.0));
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        let ctx = fixture.ctx().clone();
+        app.ui_ctx = Some(ctx.clone());
+        app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+        app.run(
+            "swatch.new",
+            json!({"name": "Ramp", "gradient": {
+                "kind": "freeform", "stops": [{"offset": 0.2, "color": "#ff0000"}, {"offset": 1, "color": "#0000ff"}],
+                "freeform": {"points": [{"at": [10, 20], "color": "#ff0000"}, {"at": [80, 70], "color": "#0000ff"}]}
+            }}),
+        )
+        .unwrap();
+        open(&mut app, "Ramp").unwrap();
+        set(&app, &ctx, &[("preview", json!(false))]);
+        fixture.settle();
+        let field = fixture.by_label("Opacity").expect("the point's opacity is editable");
+        fixture.click(&field).key(egui::Key::ArrowDown, egui::Modifiers::ALT).settle();
+        let sliders = fixture.by_role(Role::SLIDER);
+        let track = sliders.iter().find(|slider| fixture.tree().name_of(slider.node) == Some("Opacity")).expect("the slider is open").rect;
+        (fixture, app, track)
+    }
+
+    /// The slider of a color point's Opacity changes the point in the dialog's draft and leaves the swatch as it is.
+    #[test]
+    fn the_opacity_slider_of_a_freeform_point_edits_the_draft() {
+        let (mut fixture, app, track) = freeform_opacity_slider();
+        let original = app.session.active().unwrap().doc.swatch("Ramp").unwrap().paint.clone();
+        let opacities = || {
+            let draft = with_dialog(&app, dialog_id(KIND), |dialog| gradient_draft(dialog.fields())).unwrap().unwrap()?;
+            Some(draft.freeform?.points.iter().map(|point| point.opacity).collect::<Vec<f32>>())
+        };
+        let by = egui::vec2(-track.width(), 0.0);
+        fixture.drag_hold_at(track.center(), by * 0.1873);
+        let percent = opacities().expect("the draft follows the drag")[0] * 100.0;
+        assert!(percent < 50.0 && (percent - percent.round()).abs() < 1e-3, "the slider moves by whole percents: {percent}%");
+        fixture.key(egui::Key::Escape, egui::Modifiers::NONE).release_at(track.center() + by * 0.1873).settle();
+        fixture.drag_hold_at(track.center(), by);
+        assert_eq!(opacities(), Some(vec![0.0, 1.0]), "the draft follows a drag past the start of the track, on the selected point alone");
+        fixture.key(egui::Key::Escape, egui::Modifiers::NONE);
+        assert_eq!(opacities(), None, "Escape during the drag puts the opening gradient back");
+        fixture.release_at(track.center() + by).settle();
+        fixture.drag_hold_at(track.center(), -by).release_at(track.center() - by).settle();
+        assert_eq!(opacities(), None, "a drag that ends at the old value leaves the opening gradient");
+        fixture.drag_hold_at(track.center(), by).release_at(track.center() + by).settle();
+        assert_eq!(opacities(), Some(vec![0.0, 1.0]), "the release keeps the value of the drag");
+        assert_eq!(app.session.active().unwrap().doc.swatch("Ramp").unwrap().paint, original);
+    }
+
+    #[test]
+    fn canceling_freeform_opacity_preserves_automation_placement() {
+        let (mut fixture, mut app, track) = freeform_opacity_slider();
+        let ctx = fixture.ctx().clone();
+        let id = dialog_id(KIND);
+        let read = |app: &VectorcraftApp| with_dialog(app, id, |dialog| gradient_draft(dialog.fields())).unwrap().unwrap();
+
+        let end = track.center() - egui::vec2(track.width(), 0.0);
+        fixture.drag_hold_at(track.center(), end - track.center());
+        let mut replacement = read(&app).expect("the opacity drag changes the draft");
+        assert_eq!(replacement.freeform.as_ref().unwrap().points[0].opacity, 0.0);
+        let bounds = craft_geom::Rect::new(10.0, 20.0, 90.0, 80.0);
+        replacement.geom = Some(vectorcraft_color::gradient::GradientGeom::fit(GradientKind::Freeform, bounds, 0.0));
+        set(&app, &ctx, &[("gradient", json!(replacement))]);
+        assert_eq!(read(&app), Some(replacement.clone()));
+
+        fixture.key(egui::Key::Escape, egui::Modifiers::NONE).release_at(end).settle();
+        let canceled = read(&app).expect("canceling opacity keeps the replacement draft");
+        assert_eq!(canceled.geom, replacement.geom);
+        assert_eq!(canceled.freeform.as_ref().unwrap().points[0].opacity, 1.0);
+        app.dialogs().unwrap().with(|host| host.confirm_by_id(&ctx, id));
+        crate::dialogs::host::pump(&mut app, &ctx);
+        let Paint::Gradient(saved) = &app.session.active().unwrap().doc.swatch("Ramp").unwrap().paint else { panic!("gradient swatch") };
+        assert_eq!(saved.geom, replacement.geom);
+        assert_eq!(saved.freeform, canceled.freeform);
+    }
+
     #[test]
     fn duplicating_a_freeform_point_changes_only_the_local_draft_until_ok() {
         let mut fixture = Fixture::new(|ui| crate::dialogs::host::window_dialogs(ui.ctx()).with(|host| host.run(ui)));

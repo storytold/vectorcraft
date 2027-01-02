@@ -37,7 +37,7 @@ use vectorcraft_render::effects::stroke::{trim_key, with_trim_inner_lobes};
 use super::{current_paints, current_transparency, live_run, selection_len};
 use crate::VectorcraftApp;
 use crate::edits::apply_number;
-use crate::fields::blend_entries;
+use crate::fields::{blend_entries, opacity_slider};
 
 /// The command ids of the menu's own rows.
 const THUMBNAILS: &str = "ui.transparency.thumbnails";
@@ -303,14 +303,8 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         opacity = Field::new(tl!("Opacity"))
             .sizing(Sizing::Content)
             .show(ui, |ui, _| {
-                NumberField::new(tl!("Opacity"), Bind::given(op.map(|o| f64::from(o) * 100.0)))
-                    .unit_kind(UnitKind::Percent)
-                    .range(0.0..=100.0)
-                    .popup_slider(0.0..=100.0)
-                    .enabled(editable)
-                    .edit_target(&target)
-                    .show(ui)
-                    .edit
+                let number = NumberField::new(tl!("Opacity"), Bind::given(op.map(|o| f64::from(o) * 100.0)));
+                opacity_slider(number.unit_kind(UnitKind::Percent).enabled(editable).edit_target(&target)).show(ui).edit
             })
             .inner;
     });

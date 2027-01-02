@@ -10,11 +10,11 @@ use std::{
     rc::Rc,
 };
 
-use craft::behavior::PartRef;
+use craft::behavior::{PartKey, PartRef};
 use craft::ui::contract::Role;
 use craft::ui::layout::measure_slot;
 use craft::ui::runtime::{frame::take_output, measure};
-use craft::ui::testing::pointer::part_rect_of_node;
+use craft::ui::testing::pointer::{moved, part_rect_of_node};
 use craft::ui::testing::{Fixture, Target};
 use egui::{Event, Key, Modifiers, PointerButton, Pos2, Rect, Ui, Vec2, pos2, vec2};
 use serde_json::json;
@@ -156,6 +156,42 @@ pub fn assert_shown_printable(panel: &mut Panel, stored: Color, previews: usize)
     assert_eq!(previews_of(panel, printable), previews, "previews of {stored:?} as its nearest CMYK color");
     assert_eq!(previews_of(panel, stored), 0, "previews of {stored:?} as stored");
     printable
+}
+
+/// Drags the thumb of the open Opacity slider named `name` between whole percents and then past the end of the track,
+/// and keeps the button down. `opacity` follows each move in whole percents and is 1 at the end.
+pub fn assert_opacity_slides(panel: &mut Panel, name: &str, opacity: impl Fn(&Panel) -> f32) {
+    let track = panel.rect_role(name, Role::SLIDER);
+    let at = |share: f32| pos2(track.left() + track.width() * share, track.center().y);
+    panel.drag_hold_between(track.center(), at(0.2));
+    let mut last = 0.0;
+    for share in [0.3127, 0.4561, 0.7219, 2.0] {
+        panel.frame_with(vec![moved(at(share))]);
+        // A popover's edits reach the document in the next frame.
+        panel.frame();
+        let percent = opacity(panel) * 100.0;
+        assert!(percent > last && (percent - percent.round()).abs() < 1e-3, "{name}: {percent}% after {last}%, at {share} of the track");
+        last = percent;
+    }
+    assert_eq!(last, 100.0, "{name}: past the end of the track");
+}
+
+/// Drags from the arrow of the Opacity field named `name`, whose slider is closed, past the end of its range and keeps
+/// the button down. `opacity` follows each move in whole percents, also where the pointer is half a point further, and
+/// is 1 at the end.
+pub fn assert_opacity_follows_its_arrow(panel: &mut Panel, name: &str, opacity: impl Fn(&Panel) -> f32) {
+    let arrow = panel.part_rect_role(name, Role::SPIN_BUTTON, PartKey::new("slider")).expect("the field shows its arrow").center();
+    let mut last = opacity(panel) * 100.0;
+    panel.drag_hold_between(arrow, arrow + vec2(4.0, 0.0));
+    for x in [7.5, 9.5, 14.913, 22.131, 9000.0] {
+        panel.frame_with(vec![moved(arrow + vec2(x, 0.0))]);
+        // An edit reaches the document after the frame that made it.
+        panel.frame();
+        let percent = opacity(panel) * 100.0;
+        assert!(percent > last && (percent - percent.round()).abs() < 1e-3, "{name}: {percent}% after {last}%, {x} points from the arrow");
+        last = percent;
+    }
+    assert_eq!(last, 100.0, "{name}: past the end of the range");
 }
 
 /// The room every panel is drawn in: narrow like a docked panel, tall enough for its last section.

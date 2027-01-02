@@ -22,6 +22,7 @@ use super::document_sections::memoized_with_layout;
 use super::selection_sections::{Live, SectionProps, gesture_layout, previewing};
 use crate::VectorcraftApp;
 use crate::edits::{EditPath, apply_edits};
+use crate::fields::opacity_slider;
 use crate::panels::{self, appearance, first_selected, stroke};
 
 /// The Appearance section for the first selected object: its Fill and Stroke, the stroke's width
@@ -87,7 +88,7 @@ fn panel_button<'a>(icon: &'static str, panel: &str, label: &'static str) -> Ico
     IconButton::command(IconId::new(icon), CommandRef::with_params("window.panel.activate", json!({ "panel": panel }))).label(label)
 }
 
-/// The Opacity field, and the icon that shows the Transparency panel.
+/// The Opacity field with its slider, and the icon that shows the Transparency panel.
 fn opacity_row(app: &mut VectorcraftApp, ui: &mut Ui, n: &Node) {
     Row::new().labels(LabelScheme::Inspector).show(ui, |ui, _| {
         let shown = Some(n.opacity as f64 * 100.0);
@@ -95,7 +96,8 @@ fn opacity_row(app: &mut VectorcraftApp, ui: &mut Ui, n: &Node) {
         let out = Field::new(tl!("Opacity"))
             .sizing(Sizing::Content)
             .show(ui, |ui, _| {
-                NumberField::new(tl!("Opacity"), Bind::given(shown)).range(0.0..=100.0).unit("%").fixed_decimals(0).edit_target(&target).show(ui)
+                let number = NumberField::new(tl!("Opacity"), Bind::given(shown)).unit("%").fixed_decimals(0).edit_target(&target);
+                opacity_slider(number).show(ui)
             })
             .inner;
         if let Some(out) = out {

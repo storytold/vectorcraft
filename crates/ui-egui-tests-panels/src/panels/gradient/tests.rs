@@ -997,6 +997,40 @@ fn a_stops_opacity_steps_at_every_arrow_press() {
     }
 }
 
+/// The Opacity of the selected stop, or of the selected freeform point, has a slider: the gradient follows its drag, and
+/// the whole drag is one undo step.
+#[test]
+fn a_drag_on_the_opacity_slider_of_a_stop_or_point_is_one_undo_step() {
+    use craft::ui::contract::Role;
+    for point in [false, true] {
+        let mut app = app(json!({"gradient": {"stops": [{"offset": 0, "color": "#ffffff", "opacity": 0.5}, {"offset": 1, "color": "#000000"}]}}));
+        if point {
+            app.run("paint.editGradient", json!({"kind": "freeform"})).unwrap();
+            app.run("paint.freeform.selectPoint", json!({"index": 0})).unwrap();
+            app.run("paint.freeform.setPoint", json!({"index": 0, "opacity": 0.5})).unwrap();
+        } else {
+            app.run("gradient.selectStop", json!({"index": 0})).unwrap();
+        }
+        let mut panel = crate::tests::panel_harness::Panel::new(app, show);
+        let state = |panel: &crate::tests::panel_harness::Panel| {
+            let app = panel.app();
+            let paint = fill(&app);
+            let opacity = if point { paint.freeform.unwrap().points[0].opacity } else { paint.gradient.stops[0].opacity };
+            (opacity, app.session.active().unwrap().history.undo.len())
+        };
+        let (start, depth) = state(&panel);
+        assert_eq!(start, 0.5, "point: {point}");
+        panel.click_role("Opacity", Role::SPIN_BUTTON);
+        panel.key(Key::ArrowDown, Modifiers::ALT);
+        crate::tests::panel_harness::assert_opacity_slides(&mut panel, "Opacity", |panel| state(panel).0);
+        assert_eq!(state(&panel), (1.0, depth), "point: {point}: the gradient follows the drag");
+        panel.release();
+        assert_eq!(state(&panel), (1.0, depth + 1), "point: {point}: the drag is one undo step");
+        panel.app().run("edit.undo", json!({})).unwrap();
+        assert_eq!(state(&panel), (0.5, depth), "point: {point}");
+    }
+}
+
 /// The selected freeform point follows a wheel run over its Opacity or Spread before the run ends, and the run is one
 /// undo step that leaves the other points alone.
 #[test]
@@ -1098,6 +1132,58 @@ fn an_unfinished_point_or_angle_value_does_not_reach_a_new_target() {
         let value = |p: (f32, f32)| if n == 0 { p.0 } else { p.1 };
         assert_eq!((value(now[0]), value(now[1])), (value(before[0]), 0.01), "{label}: the other point takes 1%, not 20+1");
     }
+}
+
+/// A value with two decimals typed in the Opacity or Spread of a freeform point, or in the Aspect Ratio, shows while the
+/// edit goes on, and Enter makes it one undo step.
+#[test]
+fn a_typed_value_with_two_decimals_does_not_end_the_edit() {
+    for label in ["Opacity", "Spread", "Aspect Ratio"] {
+        let aspect = label == "Aspect Ratio";
+        let mut app = app(if aspect { json!({"gradient": {"kind": "radial", "aspect": 50}}) } else { json!({"gradient": {}}) });
+        if !aspect {
+            app.run("paint.editGradient", json!({"kind": "freeform"})).unwrap();
+            app.run("paint.freeform.selectPoint", json!({"index": 0})).unwrap();
+            app.run("paint.freeform.setPoint", json!({"index": 0, "opacity": 0.5, "spread": 0.5})).unwrap();
+        }
+        let mut rig = Rig::new(app);
+        let value = |rig: &Rig| {
+            let paint = fill(&rig.app());
+            match label {
+                "Opacity" => f64::from(paint.freeform.unwrap().points[0].opacity),
+                "Spread" => f64::from(paint.freeform.unwrap().points[0].spread),
+                _ => paint.geom.unwrap().aspect,
+            }
+        };
+        let steps = |rig: &Rig| rig.app().session.active().unwrap().history.undo.len();
+        let depth = steps(&rig);
+        rig.type_unfinished(label, "33.33");
+        rig.fixture.idle(2);
+        assert!((value(&rig) - 0.3333).abs() < 1e-6, "{label} shows while it is typed");
+        assert!(rig.app().session.in_interaction(), "{label}: the edit goes on");
+        assert_eq!(steps(&rig), depth, "{label}: typing makes no undo step");
+        rig.fixture.key(Key::Enter, Modifiers::NONE).settle();
+        assert!((value(&rig) - 0.3333).abs() < 1e-6, "{label} stays");
+        assert_eq!(steps(&rig), depth + 1, "{label}: the edit is one undo step");
+    }
+}
+
+/// An Aspect Ratio typed with more decimals than the field shows stays an open edit, and Escape puts the old one back.
+#[test]
+fn a_typed_aspect_at_a_rounding_boundary_can_be_canceled() {
+    let mut rig = Rig::new(app(json!({"gradient": {"kind": "radial", "aspect": 50}})));
+    let aspect = |rig: &Rig| fill(&rig.app()).geom.unwrap().aspect;
+    let original = aspect(&rig);
+    let undo = rig.app().session.doc().unwrap().history.undo.len();
+
+    rig.type_unfinished("Aspect Ratio", "4.0005");
+    rig.fixture.idle(2);
+    assert!((aspect(&rig) - 0.040005).abs() < 1e-9, "the typed aspect previews");
+    assert!(rig.app().session.in_interaction(), "the preview stays open");
+
+    rig.fixture.key(Key::Escape, Modifiers::NONE).settle();
+    assert_eq!(aspect(&rig), original, "Escape restores the original aspect");
+    assert_eq!(rig.app().session.doc().unwrap().history.undo.len(), undo, "Escape records no undo step");
 }
 
 /// An unfinished Aspect Ratio or Repeats value belongs to the gradient it was typed for: after another object with the

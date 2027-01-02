@@ -18,6 +18,7 @@ use vectorcraft_doc::NodeKind;
 
 use crate::VectorcraftApp;
 use crate::edits::keep_events;
+use crate::fields::opacity_slider;
 use crate::menus::smart_guides::{self, Group};
 use crate::panels::stroke as stroke_panel;
 
@@ -686,21 +687,17 @@ fn fill_and_stroke(app: &mut VectorcraftApp, ui: &mut Ui) {
 }
 
 /// The Control bar's Opacity group: its link, which opens the Transparency panel in a popover anchored to it
-/// and scrubs the field, and the field, showing `opacity`. Only a selection takes the edit. The popover's body is a
-/// dock column wide, as the docked panel is.
+/// and scrubs the field, and the field, showing `opacity`, whose arrow opens a slider. Only a selection takes the edit.
+/// The popover's body is a dock column wide, as the docked panel is. The slider takes the focus, which closes the
+/// popover, and a press on the link is outside the slider, which closes it.
 fn opacity_field(app: &mut VectorcraftApp, ui: &mut Ui, opacity: f32, selected: bool) {
     let label = tl!("Opacity:");
     let (mut link, mut edit) = (false, None);
     let target = crate::panels::transparency_target(app);
     group(ui, rank::OPACITY, |ui| {
         let field = Field::new(label).side(SideLabel::new().link().scrub(true)).show(ui, |ui, _| {
-            let number = NumberField::new(label, Bind::given(Some(f64::from(opacity) * 100.0)))
-                .enabled(selected)
-                .range(0.0..=100.0)
-                .unit("%")
-                .scrub_by_label()
-                .edit_target(&target)
-                .show(ui);
+            let number = NumberField::new(label, Bind::given(Some(f64::from(opacity) * 100.0)));
+            let number = opacity_slider(number.enabled(selected).unit("%").scrub_by_label().edit_target(&target)).show(ui);
             link |= number.link;
             keep_events(&mut edit, number.edit);
         });

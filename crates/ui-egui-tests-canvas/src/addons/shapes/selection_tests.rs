@@ -454,12 +454,12 @@ fn whole_bar(shape: (&'static str, Value), width: f32) -> Panel {
 /// and Opacity, then the shape's main fields, and X and Width after them.
 #[test]
 fn a_narrow_bar_keeps_the_shapes_main_fields_over_opacity() {
-    let mut panel = whole_bar(star(100.0, 5), 3000.0);
+    let mut panel = whole_bar(star(100.0, 5), 3400.0);
     let field = |panel: &Panel, name: &str| panel.shows_role(name, Role::SPIN_BUTTON);
     assert!(panel.shows("Reset") && panel.shows("Selection Options") && panel.shows("Opacity:"), "a wide bar shows every member");
     assert!(field(&panel, "X position") && field(&panel, "Width"));
     let (mut main_alone, mut main_left) = (false, false);
-    for width in (300_u16..3000).rev().step_by(50) {
+    for width in (300_u16..3400).rev().step_by(50) {
         panel.room(vec2(f32::from(width), 300.0));
         panel.frame();
         panel.frame();

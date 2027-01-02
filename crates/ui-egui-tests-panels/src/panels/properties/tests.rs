@@ -6,7 +6,7 @@ use vectorcraft_engine::Session;
 use vectorcraft_ui_egui::testing::steps::AppSteps;
 
 use super::*;
-use crate::tests::panel_harness::Panel;
+use crate::tests::panel_harness::{Panel, assert_opacity_slides};
 use crate::tests::synthetic::key_frame;
 
 include!("../../../../ui-egui/src/tests/support/panels/properties/tests.rs");
@@ -875,6 +875,29 @@ fn unfinished_opacity_does_not_reach_the_next_selected_object() {
     panel.type_text("1");
     panel.key(Key::Enter, Modifiers::NONE);
     assert_eq!((opacity(&panel, &a), opacity(&panel, &b)), (0.5, 0.01), "the typing gives the new object 1%, not 20+1");
+}
+
+/// The Opacity field's slider shows its drag on the art, and the whole drag is one undo step.
+#[test]
+fn a_drag_on_the_opacity_slider_is_one_undo_step() {
+    use craft::ui::contract::Role;
+    let mut app = new_app();
+    let id = rect(&mut app, 20.0, 20.0, 40.0, 40.0);
+    app.run("transparency.set", json!({"ids": [id], "opacity": 50})).unwrap();
+    app.run("select.set", json!({"ids": [id]})).unwrap();
+    let opacity = |panel: &Panel| panel.app().session.active().unwrap().doc.node(vectorcraft_doc::NodeId(id.as_u64().unwrap())).unwrap().opacity;
+    let steps = |panel: &Panel| panel.app().session.active().unwrap().history.undo.len();
+    let mut panel = Panel::new(app, show);
+    panel.room(egui::vec2(400.0, 2400.0)).frame();
+    let depth = steps(&panel);
+    panel.click_role("Opacity", Role::SPIN_BUTTON);
+    panel.key(Key::ArrowDown, Modifiers::ALT);
+    assert_opacity_slides(&mut panel, "Opacity", opacity);
+    assert_eq!(opacity(&panel), 1.0, "the art follows the drag");
+    panel.release();
+    assert_eq!((opacity(&panel), steps(&panel)), (1.0, depth + 1), "the drag is one undo step");
+    panel.app().run("edit.undo", json!({})).unwrap();
+    assert_eq!((opacity(&panel), steps(&panel)), (0.5, depth));
 }
 
 /// File › Revert drops an unfinished Opacity expression, though the reverted document has the same object, with the

@@ -19,7 +19,7 @@
 
 use std::sync::Arc;
 
-use craft::behavior::IconId;
+use craft::behavior::{EditEvent, GestureId, IconId};
 use craft::color_ui::palette::SwatchKind;
 use craft::color_ui::ui::{
     ColorPanel, ColorPanelLayout, ColorPanelMode, ColorPanelOutput, ColorPanelShown, ColorPanelState, ColorPanelWords, DropperButton, PickedColor,
@@ -31,7 +31,7 @@ use craft::theme::{ModelValues, Srgba};
 use craft::ui::buttons::Button;
 use craft::ui::choice::Segmented;
 use craft::ui::contract::overlay::Anchor as OverlayAnchor;
-use craft::ui::contract::{Bind, Entry, LeastWidth, PopupKind, Scroll, Show as _, ShowContainer as _, Trigger};
+use craft::ui::contract::{Bind, EditResponse, Entry, LeastWidth, PopupKind, Scroll, Show as _, ShowContainer as _, Trigger};
 use craft::ui::dialog::{DialogId, DialogResult, DialogStack, FieldRefusal, StackDialog, dialog_id};
 use craft::ui::form::Field;
 use craft::ui::layout_components::{Row, Stack};
@@ -55,6 +55,8 @@ use vectorcraft_engine::GradientEditPaints;
 use vectorcraft_tools::params::color_json;
 
 use crate::VectorcraftApp;
+use crate::edits::apply_number;
+use crate::fields::opacity_slider;
 use crate::panels::color::indicator_color;
 use crate::panels::gradient::{edit_stop, edits_points, retire_ended_location_scrub, select_stop, shown_proxy_points, try_edit_point};
 use crate::panels::{HeldSize, Live, active_paint, c32, held_size};
@@ -382,6 +384,10 @@ struct Feed {
 #[derive(Default)]
 struct Filed {
     fields: PopoverFields,
+    /// The edits of the Opacity field's slider, in percent, in order.
+    opacity_slides: Vec<EditResponse<Option<f64>>>,
+    /// The running gesture of the Opacity field's slider or of its arrow, kept from pass to pass.
+    opacity_gesture: Option<GestureId>,
     swatch: Option<(String, Color)>,
     /// Whether the pending swatch pick applies paint.
     swatch_changes_paints: bool,
@@ -429,7 +435,8 @@ impl GradientStopPopover {
     }
 
     fn take_filed(&mut self) -> Filed {
-        std::mem::take(&mut self.filed)
+        let next = Filed { opacity_gesture: self.filed.opacity_gesture, ..Filed::default() };
+        std::mem::replace(&mut self.filed, next)
     }
 }
 
@@ -564,7 +571,7 @@ fn body(ui: &mut Ui, feed: &Feed, tab: &mut Tab, panel: &mut ColorPanelState, fi
             use crate::panels::gradient::named;
 
             // The names of the Gradient panel's fields.
-            filed.fields.opacity = percent_field(ui, named(tl!("Opacity:")).to_owned(), feed.opacity).or(filed.fields.opacity);
+            opacity_field(ui, named(tl!("Opacity:")).to_owned(), feed.opacity, filed);
             let (label, amount) =
                 if feed.point { (tl!("Spread:"), &mut filed.fields.spread) } else { (tl!("Location:"), &mut filed.fields.location) };
             *amount = percent_field(ui, named(label).to_owned(), feed.amount).or(*amount);
@@ -697,10 +704,33 @@ fn swatches(ui: &mut Ui, feed: &Feed, filed: &mut Filed) {
 /// A percent field named `label` over `value`; the number the user entered in this pass, or the number a canceled
 /// typing gives back.
 fn percent_field(ui: &mut Ui, label: String, value: f64) -> Option<f64> {
-    let field = Field::new(label.clone()).show(ui, |ui, _| {
-        NumberField::new(label.clone(), Bind::given(Some(value))).unit_kind(UnitKind::Percent).range(0.0..=100.0).step(1.0).show(ui)
-    });
+    let field = Field::new(label.clone()).show(ui, |ui, _| percent_number(label.clone(), value).show(ui));
     field.inner?.edit.events.landed().copied().flatten()
+}
+
+/// The number field of [`percent_field`].
+fn percent_number<'a>(label: String, value: f64) -> NumberField<'a> {
+    NumberField::new(label, Bind::given(Some(value))).unit_kind(UnitKind::Percent).range(0.0..=100.0).step(1.0)
+}
+
+/// The Opacity field: a [`percent_field`] whose arrow opens a slider. The edits of the slider and of a drag on its arrow
+/// are filed as they come, the cancel of such a drag included, so that `pump` previews the drag and makes it one undo
+/// step or takes it back.
+fn opacity_field(ui: &mut Ui, label: String, value: f64, filed: &mut Filed) {
+    let field = Field::new(label.clone()).show(ui, |ui, _| opacity_slider(percent_number(label.clone(), value)).show(ui));
+    let Some(number) = field.inner else { return };
+    let events = &number.edit.events;
+    // The pass that cancels a drag on the arrow does not report `arrow_dragged`.
+    let goes_on = filed.opacity_gesture.is_some() && events.iter().any(|event| event.id() == filed.opacity_gesture);
+    if number.slid || number.arrow_dragged || goes_on {
+        filed.opacity_gesture = match events.last() {
+            Some(EditEvent::Begin { id, .. } | EditEvent::Update { id, .. }) => Some(*id),
+            _ => None,
+        };
+        filed.opacity_slides.push(number.edit);
+    } else if let Some(opacity) = number.edit.events.landed().copied().flatten() {
+        filed.fields.opacity = Some(opacity);
+    }
 }
 
 /// The most height the Swatches view's tiles take before they scroll, in points: VectorCraft's own value.
@@ -952,6 +982,11 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
     if filed.fields != PopoverFields::default() {
         apply(app, &target, &filed.fields);
     }
+    for edit in &filed.opacity_slides {
+        apply_number(app, edit, |app, percent, phase| {
+            apply_live(app, &target, &PopoverFields { opacity: Some(percent), ..Default::default() }, phase);
+        });
+    }
     if filed.fields.location.is_some() && !owner.key.point {
         let Some(index) = app.session.shown_stop() else {
             dialogs.with(|host| host.cancel_by_id(ctx, id));
@@ -1018,9 +1053,12 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
         return;
     };
     // The popover can continue with the paints resulting from its own edits in this pass.
+    let step = app.session.active().map(|st| st.history.step());
     if owner.paints.shown != *target.paint() || owner.paints.edited != edited {
-        let step = app.session.active().map(|st| st.history.step());
         owner.adopt(Arc::new(TargetPaints { shown: target.paint().clone(), edited }), owned_key, step);
+    } else {
+        // The release of a drag makes a history step and can leave the paints as the last preview showed them.
+        owner.step = step;
     }
     dialogs.with(|host| {
         if let Some(popover) = host.get_mut_by_id::<GradientStopPopover>(id) {
@@ -1063,6 +1101,11 @@ fn common_moved_index(app: &VectorcraftApp, paint: &GradientPaint, index: usize,
 /// Apply the `color`, `opacity` and `location` or `spread` (percentages) set in `f` to the target as one edit. An error
 /// goes to the status line.
 fn apply(app: &mut VectorcraftApp, target: &Target, f: &PopoverFields) {
+    apply_live(app, target, f, Live::Released);
+}
+
+/// [`apply`], where `phase` tells a preview of a running drag from the edit that ends it.
+fn apply_live(app: &mut VectorcraftApp, target: &Target, f: &PopoverFields, phase: Live) {
     if f == &PopoverFields::default() {
         return;
     }
@@ -1082,7 +1125,7 @@ fn apply(app: &mut VectorcraftApp, target: &Target, f: &PopoverFields) {
                 patch["offset"] = json!(offset);
                 select = common_moved_index(app, paint, *i, offset);
             }
-            match edit_stop(app, *i, patch, false, select, Live::Released) {
+            match edit_stop(app, *i, patch, false, select, phase) {
                 Ok(()) if select.is_none() => select_stop(app, None),
                 Ok(()) => {}
                 Err(e) => app.status(e),
@@ -1098,7 +1141,7 @@ fn apply(app: &mut VectorcraftApp, target: &Target, f: &PopoverFields) {
                     p[k] = json!(v);
                 }
             }
-            if let Err(e) = try_edit_point(app, "Gradient", p, Live::Released) {
+            if let Err(e) = try_edit_point(app, "Gradient", p, phase) {
                 app.status(e);
             }
         }
@@ -1107,7 +1150,7 @@ fn apply(app: &mut VectorcraftApp, target: &Target, f: &PopoverFields) {
 
 #[cfg(test)]
 mod tests {
-    use craft::behavior::{EditEvent, GestureId, Mixed};
+    use craft::behavior::{Mixed, PartKey};
     use std::cell::RefCell;
     use std::rc::Rc;
     use vectorcraft_color::{GradientKind, GradientStop};
@@ -2178,6 +2221,95 @@ mod tests {
             confirm(&mut panel.app());
             assert_eq!(stops(&panel.app()), before, "OK after leaving {name} on text that is not a number leaves the stop as it was");
         }
+    }
+
+    /// The Opacity field's slider previews its drag on the stop or point, and the whole drag is one undo step. The
+    /// popover stays open during the drag and after Undo.
+    #[test]
+    fn a_drag_on_the_opacity_slider_is_one_undo_step() {
+        use craft::ui::contract::Role;
+
+        use crate::tests::panel_harness::{Panel, assert_opacity_slides};
+
+        for point in [false, true] {
+            let mut app = app();
+            if point {
+                app.run("paint.editGradient", json!({"kind": "freeform"})).unwrap();
+                app.run("paint.freeform.selectPoint", json!({"index": 1})).unwrap();
+                app.run("paint.freeform.setPoint", json!({"index": 1, "opacity": 0.5})).unwrap();
+            } else {
+                app.run("paint.editGradient", json!({"stop": {"index": 1, "opacity": 0.5}})).unwrap();
+            }
+            let mut panel = Panel::new(app, crate::tests::picks::dialogs);
+            panel.room(egui::vec2(1280.0, 1100.0));
+            open_popover(&mut panel.app());
+            panel.frame();
+            let state = |panel: &Panel| {
+                let app = panel.app();
+                assert!(is_open(&app), "point: {point}: the popover stays open");
+                (selected(&app).expect("the stop or point").opacity(), app.session.active().unwrap().history.undo.len())
+            };
+            let (start, depth) = state(&panel);
+            assert_eq!(start, 0.5, "point: {point}");
+            panel.click_role("Opacity", Role::SPIN_BUTTON);
+            panel.key(Key::ArrowDown, Modifiers::ALT);
+            assert_opacity_slides(&mut panel, "Opacity", |panel| state(panel).0);
+            assert_eq!(state(&panel), (1.0, depth), "point: {point}: the gradient follows the drag");
+            panel.release();
+            panel.frame();
+            assert_eq!(state(&panel), (1.0, depth + 1), "point: {point}: the drag is one undo step");
+
+            let track = panel.rect_role("Opacity", Role::SLIDER);
+            panel.drag_hold_between(track.center(), egui::pos2(track.left() - 40.0, track.center().y));
+            panel.release();
+            panel.frame();
+            assert_eq!(state(&panel), (0.0, depth + 2), "point: {point}: the second drag is its own undo step");
+            for (opacity, steps) in [(1.0, depth + 1), (0.5, depth)] {
+                panel.app().run("edit.undo", json!({})).unwrap();
+                panel.frame();
+                assert_eq!(state(&panel), (opacity, steps), "point: {point}: Undo takes back one drag");
+            }
+        }
+    }
+
+    /// Escape during a drag on the arrow of the Opacity field gives the stop of each selected object its own opacity back.
+    #[test]
+    fn escape_during_a_drag_on_the_opacity_arrow_restores_every_selected_object() {
+        use craft::ui::contract::Role;
+
+        use crate::tests::panel_harness::Panel;
+
+        let mut app = app();
+        let first = app.session.active().unwrap().selection.objects[0];
+        app.run("paint.editGradient", json!({"stop": {"index": 1, "opacity": 0.5}})).unwrap();
+        let mut second_stops = stops(&app);
+        second_stops[1].opacity = 0.25;
+        let second = app.run("shape.rectangle", json!({"x": 230, "y": 80, "width": 50, "height": 90})).unwrap()["id"].as_u64().unwrap();
+        app.run("paint.setFill", json!({"gradient": {"stops": vectorcraft_tools::params::stops_json(&second_stops)}})).unwrap();
+        app.run("select.set", json!({"ids": [first.0, second]})).unwrap();
+        app.run("gradient.selectStop", json!({"index": 1})).unwrap();
+        let mut panel = Panel::new(app, crate::tests::picks::dialogs);
+        panel.room(egui::vec2(1280.0, 1100.0));
+        open_popover(&mut panel.app());
+        panel.frame();
+        let state = |panel: &Panel| {
+            let app = panel.app();
+            let opacity = |id| match node_fill(&app, id) {
+                Paint::Gradient(paint) => paint.gradient.stops[1].opacity,
+                _ => panic!("expected a gradient"),
+            };
+            ([opacity(first), opacity(NodeId(second))], app.session.active().unwrap().history.undo.len())
+        };
+        let start = state(&panel);
+        assert_eq!(start.0, [0.5, 0.25]);
+        let arrow = panel.part_rect_role("Opacity", Role::SPIN_BUTTON, PartKey::new("slider")).expect("the field shows its arrow").center();
+        panel.drag_hold_between(arrow, arrow + egui::vec2(400.0, 0.0));
+        panel.frame();
+        assert_eq!(state(&panel), ([1.0, 1.0], start.1), "both stops follow the drag");
+        panel.key(Key::Escape, Modifiers::NONE);
+        panel.release();
+        panel.frame();
+        assert_eq!(state(&panel), start);
     }
 
     #[test]
