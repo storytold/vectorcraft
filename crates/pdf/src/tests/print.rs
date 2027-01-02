@@ -2609,13 +2609,14 @@ fn overprints_follow_the_colors_that_instances_give_symbol_art() {
 /// gives its symbol, as an instance on the page does.
 #[test]
 fn simulated_overprints_follow_the_colors_of_instances_in_brush_art() {
-    use vectorcraft_brush::{ArtBrush, Brush, BrushKind, Colorization};
+    use vectorcraft_brush::{Brush, BrushKind, Scatter};
     use vectorcraft_doc::{NodeId, SymbolOverride};
     let paint = |m: f32| Paint::solid(Color::cmyk(0.0, m, 0.0, 0.0));
     let simulate = settings(json!({"advanced": {"overprints": "simulate"}}));
     for (own, given, leaves_cyan) in [(0.0, 1.0, true), (1.0, 0.0, false)] {
-        let page = shapes::rectangle(Rect::new(0.0, 0.0, 200.0, 100.0));
-        let mut art = Node::path(NodeId(0), page, Appearance::basic(paint(own), Paint::None, 0.0));
+        // The copies of a Scatter brush, 20 pt apart, keep the instance. An Art brush bends its art and leaves it out.
+        let stamp = shapes::rectangle(Rect::new(-10.0, -10.0, 10.0, 10.0));
+        let mut art = Node::path(NodeId(0), stamp, Appearance::basic(paint(own), Paint::None, 0.0));
         art.appearance.fill_mut().unwrap().overprint = true;
         let mut tile = Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: "Mark".into(), xf: Default::default() });
         tile.extras_mut().symbol_overrides = vec![SymbolOverride { fill: Some(paint(given)), ..Default::default() }];
@@ -2624,11 +2625,12 @@ fn simulated_overprints_follow_the_colors_of_instances_in_brush_art() {
         line.appearance.stroke_mut().unwrap().brush = Some("Bar".into());
         let mut d = over_cyan(vec![line]);
         d.symbols.push(vectorcraft_doc::Symbol { dynamic: true, name: "Mark".into(), art: Arc::new(art) });
-        let kind = BrushKind::Art(ArtBrush { art: tile, colorization: Colorization::None, ..Default::default() });
+        let kind = BrushKind::Scatter(Scatter { art: tile, ..Default::default() });
         vectorcraft_brush::store(&mut d, &[Brush { name: "Bar".into(), kind }]);
         let printed = printed_document(&d, &simulate);
-        let red = render_region(&printed, Rect::new(0.0, 0.0, 200.0, 100.0), 1.0).over_white(20, 25)[0];
-        assert_eq!(red < 128, leaves_cyan, "magenta {own} given {given}: {red}");
+        // Magenta over the cyan is dark in red and green, white over it in neither, and the cyan alone only in red.
+        let [red, green, _] = render_region(&printed, Rect::new(0.0, 0.0, 200.0, 100.0), 1.0).over_white(50, 50);
+        assert_eq!([red < 128, green < 128], [leaves_cyan; 2], "magenta {own} given {given}: red {red}, green {green}");
     }
 }
 
