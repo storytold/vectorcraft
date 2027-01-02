@@ -744,8 +744,11 @@ mod tests {
         let wire = kids.iter().copied().find(|k| connector_of(&s, *k).is_some()).expect("the copy holds a connector");
         let c = connector_of(&s, wire).unwrap();
         assert!(c.start.is_some() && c.end.is_some() && c.keep_copied_route, "{c:?}");
-        // The boxes span 260 by 360 pt, and the copy has the size of the rectangle that it replaces.
-        let (sx, sy) = (400.6 / 260.0, 300.7 / 360.0);
+        // The boxes span 260 by 360 pt. Art with pixel-aligned paths is fitted to whole points, so the copy has the size
+        // of the rectangle that it replaces, 400.6 by 300.7 pt, rounded to them.
+        let size = s.doc().unwrap().doc.node(copy).unwrap().geometric_bounds().unwrap().size();
+        assert!((size.width - 401.0).abs() < 1e-6 && (size.height - 301.0).abs() < 1e-6, "{size:?}");
+        let (sx, sy) = (401.0 / 260.0, 301.0 / 360.0);
         for (now, was) in handles(&s, wire).into_iter().zip(before) {
             assert!((now - Vec2::new(was.x * sx, was.y * sy)).hypot() < 1e-6, "{now:?}, from {was:?}");
         }

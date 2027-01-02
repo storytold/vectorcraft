@@ -807,6 +807,11 @@ fn sfnt(letters: &Letters, family: &str, pairs: &str, flavor: Flavor) -> Result<
     let mut mapped = ids.clone();
     mapped.entry('\u{a0}').or_insert(1);
     let mut cmap = Cmap::from_mappings(mapped.iter().map(|(&c, &id)| (c, GlyphId::new(id.into())))).map_err(|e| format!("{e:?}"))?;
+    // `from_mappings` leaves the format 4 subtable out when the characters do not fit in it. The records that are added
+    // below go beside that subtable.
+    if !cmap.encoding_records.iter().any(|record| matches!(&*record.subtable, CmapSubtable::Format4(_))) {
+        return Err("Use fewer separate Unicode ranges for this font.".into());
+    }
     if supplementary_metadata && !ids.keys().any(|&ch| ch > '\u{ffff}') {
         let mut groups: Vec<SequentialMapGroup> = Vec::new();
         for (&ch, &id) in &mapped {
@@ -826,13 +831,6 @@ fn sfnt(letters: &Letters, family: &str, pairs: &str, flavor: Flavor) -> Result<
         cmap.encoding_records.push(EncodingRecord::new(PlatformId::Windows, 10, full));
     }
     add_variation_cmap(&mut cmap, &mapped, &named_ids, count, &letters.plan.variation_sequences)?;
-    for record in &cmap.encoding_records {
-        if let write_fonts::tables::cmap::CmapSubtable::Format4(table) = &*record.subtable
-            && 16 + 8 * table.end_code.len() + 2 * table.glyph_id_array.len() > usize::from(u16::MAX)
-        {
-            return Err("Use fewer separate Unicode ranges for this font.".into());
-        }
-    }
     let timestamp = web_time::SystemTime::now().duration_since(web_time::UNIX_EPOCH).map_err(|e| e.to_string())?.as_secs();
     let date = write_fonts::types::LongDateTime::new(timestamp as i64 + 2_082_844_800);
     let mut flags = Flags::empty();

@@ -408,10 +408,12 @@ fn a_follower_locked_during_a_handle_drag_stays_at_its_original_position() {
 fn a_handle_drag_goes_on_after_all_its_followers_are_locked() {
     let (mut s, ids) = quarters();
     click(&mut s, (300.0, 300.0), NONE);
-    let followers = &ids[2..4];
+    let followers = &ids[1..4];
     pointer(&mut s, PointerKind::Down, (360.0, 270.0), NONE);
     pointer(&mut s, PointerKind::Drag, (270.0, 240.0), NONE);
-    for &follower in followers {
+    // The shapes to the right and to the left share a curve with the edited path. The one below meets it at the anchor
+    // only, and none of its handles move.
+    for &follower in &followers[..2] {
         assert_ne!(anchor(&s, follower, 0), anchor(&quarters().0, follower, 0), "setup: the anchor follows");
     }
 
@@ -422,7 +424,11 @@ fn a_handle_drag_goes_on_after_all_its_followers_are_locked() {
     assert_eq!(anchor(&s, ids[0], 1).h_out, Point::new(340.0, 360.0));
     pointer(&mut s, PointerKind::Up, (340.0, 360.0), NONE);
     assert_eq!(anchor(&s, ids[0], 1).h_out, Point::new(340.0, 360.0));
-    assert_eq!(stayed(&s, &quarters().0, followers), vec![vec![0, 1, 2, 3]; 2]);
+    assert_eq!(stayed(&s, &quarters().0, followers), [vec![0, 1, 2, 3], vec![0, 1, 2, 3], vec![0, 1, 2]]);
+    let (_, params) = s.journal.iter().rfind(|(command, _)| command == "path.setHandle").unwrap();
+    for list in ["with", "follow"] {
+        assert!(params[list].as_array().is_none_or(Vec::is_empty), "no neighbor is left to follow: {params}");
+    }
 }
 
 #[test]
