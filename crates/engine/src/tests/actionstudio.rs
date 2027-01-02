@@ -472,6 +472,11 @@ fn non_boolean_switches_and_out_of_range_counts_are_rejected() {
     s.execute("paint.setFill", &json!({ "color": "#ff0000" })).unwrap();
     let rect = entry_id(&mut s, "shape.rectangle");
     let fill = entry_id(&mut s, "paint.setFill");
+    // An index past every count puts the item last.
+    for id in [fill, rect] {
+        s.execute("actionStudio.move", &json!({ "id": id, "index": u64::MAX })).unwrap();
+        assert_eq!(list(&mut s)["nodes"].as_array().unwrap().last().unwrap()["id"], id);
+    }
     let group = s.execute("actionStudio.group", &json!({ "id": fill, "target": rect })).unwrap()["group"].as_u64().unwrap();
 
     for bad in [json!("false"), json!(null), json!(1)] {

@@ -1150,14 +1150,33 @@ impl Writer<'_> {
         }
     }
 
-    /// The `@font-face` rules of the faces type uses ([`ExportOptions::embed_fonts`]): each face
-    /// subset to its characters, whole or left out ([`Self::embedded_font`]). Faces
-    /// sharing a description, as a face and those drawn for the characters it lacks do, cover their
-    /// own characters (`unicode-range`); where two of them share characters as well, a warning says
-    /// that browsers draw those in one of the faces.
-    pub(super) fn font_faces(&mut self) -> Vec<String> {
-        let uses = std::mem::take(&mut self.fonts);
+    /// The faces type uses ([`Self::fonts`], which is left empty) that have a glyph for some of their
+    /// characters. One whose characters all show nothing in any font, such as tabs, is left out. A
+    /// warning names each other one that is left out.
+    fn take_fonts_with_glyphs(&mut self) -> Vec<FontUse> {
+        let mut uses = std::mem::take(&mut self.fonts);
         self.font_places.clear();
+        uses.retain(|u| {
+            if u.chars.show_nothing() {
+                return false;
+            }
+            let lacking = u.face.lacks_all(&u.chars.all());
+            if lacking {
+                let why = format!("the font {} {} has none of the characters it is used for", u.face.family, u.face.style);
+                self.warn(&format!("{why}: viewers show its type in their own fonts"));
+            }
+            !lacking
+        });
+        uses
+    }
+
+    /// The `@font-face` rules of the faces type uses ([`ExportOptions::embed_fonts`]): each face
+    /// subset to its characters, whole or left out ([`Self::take_fonts_with_glyphs`],
+    /// [`Self::embedded_font`]). Faces sharing a description, as a face and those drawn for the
+    /// characters it lacks do, cover their own characters (`unicode-range`); where two of them share
+    /// characters as well, a warning says that browsers draw those in one of the faces.
+    pub(super) fn font_faces(&mut self) -> Vec<String> {
+        let uses = self.take_fonts_with_glyphs();
         let mut rules = Vec::new();
         fn described_alike(a: &FontUse, b: &FontUse) -> bool {
             (a.weight, a.italic, a.stretch) == (b.weight, b.italic, b.stretch) && css::same_family(&a.family, &b.family)
@@ -1179,7 +1198,7 @@ impl Writer<'_> {
             ));
         }
         for u in &uses {
-            let chars: Vec<char> = u.chars.written.union(&u.chars.composed).copied().collect();
+            let chars = u.chars.all();
             let Some(font) = self.embedded_font(u, &chars) else { continue };
             let alike: Vec<&FontUse> = uses.iter().filter(|o| described_alike(o, u)).collect();
             let range = if alike.len() > 1 {
@@ -2474,9 +2493,12 @@ fn embedded_fonts_draw_lines(
                 (g.run, face, bare)
             });
         }
-        let Some((_, face, _)) = last.as_ref().filter(|(.., bare)| *bare) else { return true };
+        // A viewer draws a character that the font has no glyph for in another font, also where the file
+        // holds the whole font.
+        let src = plain.get(g.byte..g.byte + g.len).unwrap_or("");
+        let Some((_, face, _)) = last.as_ref().filter(|(.., bare)| *bare) else { return g.gid != 0 || vectorcraft_text::shows_nothing(src) };
         let Some(st) = t.runs.get(g.run).map(|r| &r.style) else { return false };
-        let shown = shown_text(plain.get(g.byte..g.byte + g.len).unwrap_or(""), st);
+        let shown = shown_text(src, st);
         // A character shown as several (`ß` in All Caps) has a glyph for each of them, in order.
         let before = line.iter().take(i).rev().take_while(|o| o.byte == g.byte).count();
         let after = line.iter().skip(i + 1).take_while(|o| o.byte == g.byte).count();
@@ -2492,7 +2514,6 @@ fn embedded_fonts_draw_lines(
         // it. A mark moved up or down alone is drawn off its pen position ([`PositionedGlyph::pivot`]).
         let unkerned = (g.advance - g.width - spacing).abs() <= PLACE_TOLERANCE && g.width_start.abs() <= PLACE_TOLERANCE;
         let at_pen = (g.xf * g.pivot - g.xf.translation().to_point()).hypot() <= PLACE_TOLERANCE;
-        // A subset leaves out a character the font has no glyph for, and a viewer draws it in another font.
         unkerned && at_pen && g.gid != 0 && face.glyph_for(c) == g.gid
     };
     let written = |line: &vectorcraft_text::LineInfo| {

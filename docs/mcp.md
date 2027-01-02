@@ -3545,7 +3545,7 @@ lists every option with its default. If `decimals` would round a positive dimens
 a warning). Clipping paths, patterns and type on a path are written as in SVG 1.1, each with a warning, since SVG
 Tiny 1.2 does not define them. `embedFonts: true` embeds the fonts type uses as `@font-face` rules subset to the characters used; a
 font whose licence (OS/2 `fsType`) forbids subsetting is embedded whole, one that forbids embedding is left out
-with a warning. A font that sets the vowel, tone or joining marks of a script written from left to right (Thai, Khmer, Tibetan, Javanese, the
+with a warning, and so is one that has none of the characters it is used for. There is no warning when those characters show nothing, such as tabs, or when the font is used only for inline graphics. A font that sets the vowel, tone or joining marks of a script written from left to right (Thai, Khmer, Tibetan, Javanese, the
 Indic scripts and others), Mongolian or Phags-pa letters, an accent or another combining mark on a letter it has no composed form for (`x` and
 U+0301, but not `e` and U+0301 in a font with `é`), or an old Korean syllable in jamo is embedded whole too, since a subset has no layout features to place the marks and join the letters. Indic,
 Mongolian and Phags-pa type in a Standard composer, which doesn't use those features, takes a subset, or gets a warning when its font is embedded with those features for another reason. A font used from a document's own Fonts folder that can only be embedded whole is also left out with a
@@ -36612,7 +36612,7 @@ The Action Studio panel records eligible journaled commands run on the active do
 - `actionStudio.clearPauseTypes {}` → `{cleared: true}`: untick every entry's pause-recording field, so no command type is paused. Unticking applies the history limit, which can remove those entries.
 - `actionStudio.delete {id}` → `{deleted}`: delete an entry or group (refuses items protected by `full` lock).
 - `actionStudio.clear {}` → `{cleared: true}`: clear the list, keeping items protected by `full` lock.
-- `actionStudio.move {id, parent?, index}` → `{moved}`: reorder an entry or group (into a group with `parent`, or top level when omitted).
+- `actionStudio.move {id, parent?, index}` → `{moved}`: reorder an entry or group (into a group with `parent`, or top level when omitted). `index` counts the level's other items, from 0, and one past the last puts the item at the end. At the top level, a group that the move removes by taking its only entry still counts.
 - `actionStudio.group {id, target}` → `{group}`: drop entry `id` onto `target` to create or join a group.
 - `actionStudio.setCollapsed {id, collapsed?}` → `{id, collapsed}`: collapse or expand a group.
 - `actionStudio.play {id}`: replay the entry or group as one batch (one undo step, never recorded back into Action Studio; refused inside `command.batch`).

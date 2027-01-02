@@ -24,7 +24,9 @@ pub const MAX_RASTER_PIXELS: u64 = if cfg!(target_pointer_width = "64") { 3 << 2
 const BASE_RASTER_PIXELS: u64 = 1 << 28;
 
 /// Estimated peak bytes per pixel of an export: the picture, the renderer's buffers and the encoder's
-/// copies. Exports of 300 to 450 megapixels peaked at 13 to 19.
+/// copies. Exports of 300 to 450 megapixels peaked at 13 to 19. The pictures of groups drawn offscreen,
+/// such as those with an opacity mask, are not counted: each one as large as the page adds up to 4 bytes
+/// per pixel until the context that holds it is rendered ([`crate::Renderer::render_queued`]).
 pub(crate) const EXPORT_PEAK_BYTES: u64 = 20;
 
 /// [`EXPORT_PEAK_BYTES`] of a PSD, which also holds its planes, inks and layers: exports of 300

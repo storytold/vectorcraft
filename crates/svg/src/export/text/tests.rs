@@ -211,6 +211,47 @@ fn letters_set_apart_by_optical_kerning_keep_their_own_advances() {
     }
 }
 
+/// Each character of a list marker that two fonts draw goes to the first glyph of its font, in either order
+/// of the glyphs: also a character drawn with another glyph than its usual one, or with the usual glyph of
+/// another character of the marker, and one that no font has.
+#[test]
+fn the_characters_of_a_marker_go_to_the_fonts_that_draw_them() {
+    use vectorcraft_doc::text::NumberStyle;
+    const FAMILY: &str = "Marker Share Test";
+    let db = FontDb::global();
+    let font = vectorcraft_text::test_fonts::limited_font(FAMILY, "MarkerShareTest-Regular", "1x").unwrap();
+    assert_eq!(db.add_font(font), 1);
+    let mut t = TextObject::point(Point::new(20.0, 20.0), "x", CharStyle { font_family: FAMILY.into(), ..style() });
+    t.para.list = Some(ParaList::numbered(NumberStyle::Arabic));
+    let lay = vectorcraft_text::layout(db, &t);
+    let marker = lay.markers[0].clone();
+    assert_eq!((marker.glyphs.clone(), marker.tab, marker.text.as_str()), (0..3, 2, "1."));
+    assert_ne!(lay.glyphs[0].font_id, lay.glyphs[1].font_id, "CONTROL: another font draws the period");
+    let (one, x) = (lay.glyphs[0].gid, db.face_by_id(lay.glyphs[0].font_id).unwrap().glyph_for('x'));
+    for (gid, shown, number) in [(one, "1.", "1"), (x, "1.", "1"), (0, "\u{10fffd}.", "\u{10fffd}")] {
+        for swapped in [false, true] {
+            let mut lay = lay.clone();
+            lay.glyphs[0].gid = gid;
+            let mut expected = [number, "."];
+            if swapped {
+                lay.glyphs.swap(0, 1);
+                expected.reverse();
+            }
+            let expected = [(0, expected[0].to_string()), (1, expected[1].to_string())];
+            let shares = embedded_fonts::marker_shares(db, &lay, &marker, shown);
+            assert_eq!(shares, expected, "glyph {gid} for {shown:?}, swapped: {swapped}");
+        }
+    }
+    let mut same_glyph = lay.clone();
+    same_glyph.glyphs[0].gid = x;
+    let shares = embedded_fonts::marker_shares(db, &same_glyph, &marker, "x1.");
+    assert_eq!(shares, [(0, "x1".to_string()), (1, ".".to_string())]);
+    // A font that draws the whole marker has all of it at its first glyph.
+    let mut alone = lay.clone();
+    alone.glyphs[1].font_id = alone.glyphs[0].font_id;
+    assert_eq!(embedded_fonts::marker_shares(db, &alone, &marker, "1."), [(0, "1.".to_string())]);
+}
+
 /// The 32nd paragraph of a lettered list is numbered "ff.", whose letters join: with spacing that is the
 /// layout's own, also when only the marker has it, the type is written as outlines. Without that
 /// spacing, with fewer `<tspan>` elements, and in a list that ends at "ee.", it is live text.
@@ -956,7 +997,7 @@ fn embedded_fonts_draw_only_unkerned_left_to_right_glyphs() {
 
 /// A font that the file holds whole for the marks of one run draws every run that names it with its layout
 /// features, a kerned pair beside right-to-left type included. It doesn't where the file may not hold it
-/// whole.
+/// whole, nor a character that the font has no glyph for. A tab needs no glyph.
 #[test]
 fn a_font_embedded_whole_draws_every_run_that_names_it() {
     use vectorcraft_text::test_fonts::{RIGHT_TO_LEFT_OPTICAL_FAMILY, THAI_MARK_FAMILY, right_to_left_optical_font, thai_mark_font};
@@ -975,6 +1016,15 @@ fn a_font_embedded_whole_draws_every_run_that_names_it() {
         assert!(pair.advance < pair.width - 0.1 && lay.glyphs.iter().any(|g| g.rtl), "the font kerns the pair");
         let fonts = FontsWithLayout::of(&t, &lay, |_| refused, |_| false);
         assert_eq!(embedded_fonts_draw_bidi(&t, &lay, &fonts), alike, "{first}, {refused}");
+    }
+    for (second, alike) in [("AV ", false), ("\tV ", true)] {
+        let mut t = TextObject::point(Point::new(20.0, 20.0), "\u{E01}\u{E49}", thai.clone());
+        t.runs.push(TextRun::new(second, CharStyle { size: thai.size * 2.0, ..thai.clone() }));
+        t.runs.push(TextRun::new("\u{5D0}\u{5D1}", hebrew.clone()));
+        let mut lay = vectorcraft_text::layout(db, &t);
+        lay.glyphs.iter_mut().find(|g| g.run == 1).unwrap().gid = 0;
+        let fonts = FontsWithLayout::of(&t, &lay, |_| false, |_| false);
+        assert_eq!(embedded_fonts_draw_bidi(&t, &lay, &fonts), alike, "{second:?} without a glyph for its first character");
     }
 }
 

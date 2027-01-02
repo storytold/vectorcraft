@@ -365,8 +365,9 @@ pub struct ExportOptions {
     /// its licence allows (whole where it forbids subsetting or the type has the marks of a script
     /// written from left to right, such as Thai or an Indic script, the joined letters of Mongolian or
     /// Phags-pa, an accent on a letter the font has no composed form for, or an old Korean syllable in
-    /// jamo, which a subset can't set, left out where it forbids embedding). Not with outlined text or the
-    /// Tiny profile. Type in a font only the document carries is written as outlines, with a warning,
+    /// jamo, which a subset can't set, left out where it forbids embedding). A font that has none of the
+    /// characters it is used for is left out, with a warning unless they show nothing, as tabs do. Not
+    /// with outlined text or the Tiny profile. Type in a font only the document carries is written as outlines, with a warning,
     /// unless the font is embedded here with every glyph the type uses. Bidirectional type that needs
     /// the kerning, ligatures or joined, mirrored or placed glyphs a subset leaves out, or that uses a
     /// font left out of the file, is written as outlines, with a warning, too.
