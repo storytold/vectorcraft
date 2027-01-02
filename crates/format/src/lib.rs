@@ -493,7 +493,7 @@ const V1_ANCHOR: u64 = 512;
 fn v1_form(d: &Document) -> Result<serde_json::Value, FormatError> {
     let (objects, anchors) = d.native_read_size();
     let needed =
-        (objects as u64).saturating_mul(V1_OBJECT).saturating_add((anchors as u64).saturating_mul(V1_ANCHOR)).saturating_add(type_and_mesh_json(d));
+        (objects as u64).saturating_mul(V1_OBJECT).saturating_add((anchors as u64).saturating_mul(V1_ANCHOR)).saturating_add(type_and_mesh_bytes(d));
     if needed > free_memory().unwrap_or(ADDRESS_SPACE) {
         return Err(FormatError::TooMuchArt);
     }
@@ -502,14 +502,26 @@ fn v1_form(d: &Document) -> Result<serde_json::Value, FormatError> {
     Ok(v)
 }
 
-/// The bytes of JSON of the type and the gradient meshes in the art of `d`, the art of an opacity mask counted for
-/// each object that has the mask. The values of that JSON take more memory than its bytes.
-fn type_and_mesh_json(d: &Document) -> u64 {
-    fn json(value: &impl serde::Serialize) -> u64 {
-        let written = std::cell::Cell::new(0);
-        // A value that can't be written stops the save when the version 1 form is made.
-        let _ = serde_json::to_writer(Counted { w: std::io::sink(), written: &written }, value);
-        written.get()
+/// Bytes of memory that `value` holds beside itself, without what its maps and lists keep free.
+fn held_bytes(value: &serde_json::Value) -> u64 {
+    use serde_json::Value;
+    match value {
+        Value::String(text) => text.len() as u64,
+        Value::Array(list) => list.iter().map(|v| size_of::<Value>() as u64 + held_bytes(v)).sum(),
+        Value::Object(map) if !map.is_empty() => {
+            let entries = (map.len() * size_of::<(String, Value)>()) as u64;
+            entries.max(V1_OBJECT) + map.iter().map(|(key, v)| key.len() as u64 + held_bytes(v)).sum::<u64>()
+        }
+        _ => 0,
+    }
+}
+
+/// Bytes of memory for the type and the gradient meshes in the version 1 form of `d`, the art of an opacity mask
+/// counted for each object that has the mask. Each object's own values are made once, one object at a time.
+fn type_and_mesh_bytes(d: &Document) -> u64 {
+    // A value that can't be made stops the save when the version 1 form of the document is made.
+    fn of(value: impl Serialize) -> u64 {
+        serde_json::to_value(value).map_or(0, |v| held_bytes(&v))
     }
     let mut bytes = 0u64;
     let symbols = d.symbols.iter().map(|s| &s.art);
@@ -517,8 +529,8 @@ fn type_and_mesh_json(d: &Document) -> u64 {
     let roots = d.layers.iter().chain(symbols).chain(designs).chain(d.patterns.iter().flat_map(|p| &p.art));
     vectorcraft_doc::swatches::walk_with_mask_uses(roots.map(|root| &**root), &mut |n, uses| {
         let held = match &n.kind {
-            NodeKind::Text(text) => json(&**text),
-            NodeKind::Mesh(mesh) => json(mesh),
+            NodeKind::Text(text) => of(&**text),
+            NodeKind::Mesh(mesh) => of(mesh),
             _ => return,
         };
         bytes = bytes.saturating_add(held.saturating_mul(uses as u64));
@@ -2961,11 +2973,13 @@ mod tests {
         let text = TextObject::point(Point::ZERO, &"n".repeat(1000), CharStyle::default());
         let points = (0..4).map(|i| MeshPoint::new(Point::new(f64::from(i % 2), f64::from(i / 2)), Color::BLACK, 1.0, [Vec2::ZERO; 4])).collect();
         let mesh = GradientMesh { rows: 1, cols: 1, points };
-        let [text_json, mesh_json] = [serde_json::to_vec(&text), serde_json::to_vec(&mesh)].map(|json| json.unwrap().len() as u64);
-        assert!(text_json > 1000);
+        assert_eq!(held_bytes(&serde_json::json!("\\\n\"")), 3, "a character that JSON escapes is one byte in memory");
+        let [text_bytes, mesh_bytes] = [serde_json::to_value(&text), serde_json::to_value(&mesh)].map(|v| held_bytes(&v.unwrap()));
+        assert!(text_bytes > 1000, "the text counts");
+        assert!(mesh_bytes > 4 * V1_OBJECT, "each point of the mesh counts as a map");
         let [text, mesh] = [NodeKind::Text(Box::new(text)), NodeKind::Mesh(mesh)].map(|kind| Node::new(NodeId(900), kind));
         // The bytes that each object needs beside those for an object.
-        for (object, own) in [(square, 4 * V1_ANCHOR), (text, text_json), (mesh, mesh_json)] {
+        for (object, own) in [(square, 4 * V1_ANCHOR), (text, text_bytes), (mesh, mesh_bytes)] {
             let mut doc = Document::new(100.0, 100.0);
             let art = nested(&mut doc, object, 3);
             doc.insert(doc.default_layer(), 0, art).unwrap();
