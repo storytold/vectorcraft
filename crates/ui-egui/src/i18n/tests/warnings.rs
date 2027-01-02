@@ -18,6 +18,8 @@ const LIST_MARKERS: &[&str] = &[
     "notes = ",
     "notes: Vec<String> = ",
     "notes: Vec<_> = ",
+    // The styles with a pattern, of which `ListedStyles` makes one warning.
+    "losses.patterned.push(",
 ];
 
 /// What stands before warnings in a field or command reply, or before the type of a local that holds them.
@@ -49,14 +51,16 @@ const STATUS_MARKERS: &[&str] = &[".status(", ".status_first(", ".status = ", "l
 /// files go to the log or the terminal.
 const SHOWN_ERRORS: &[&str] = &["clipboard", "host_services", "printing", "windows_clipboard"];
 
-/// Calls whose arguments are no warnings: tests of a text, separators, errors, checks, the log, and the interface strings
-/// that [`tl_literals`] lists.
+/// Calls whose arguments are no warnings: tests of a text, separators, errors, checks, the log, the contents of a file that
+/// is written, and the interface strings that [`tl_literals`] lists.
 const UNSHOWN_ARGUMENTS: &[&str] = &[
     "log::debug!(",
     "log::error!(",
     "log::info!(",
     "log::warn!(",
     "eprintln!(",
+    "write!(",
+    "writeln!(",
     "tl!(",
     "tl_later!(",
     "tr(",
@@ -113,6 +117,7 @@ fn warnings_of(sources: &[(usize, String)]) -> BTreeSet<String> {
             scan.read_error(file, made, &mut found);
         }
     }
+    let literals: Vec<_> = sources.iter().map(|(_, text)| literal_spans(text)).collect();
     for (f, at) in scan.fns.iter().filter_map(|f| Some((f, f.warning?))) {
         let krate = sources[f.file].0;
         // A name that many functions share does not tell which one is called.
@@ -120,7 +125,7 @@ fn warnings_of(sources: &[(usize, String)]) -> BTreeSet<String> {
             continue;
         }
         for (file, (_, text)) in sources.iter().enumerate().filter(|(_, (of, _))| *of == krate) {
-            for warning in arguments_at(text, f, at) {
+            for (_, warning) in arguments_at(text, f, at).into_iter().filter(|&(call, _)| !within(&literals[file], call)) {
                 scan.read(file, warning, true, &mut found);
             }
         }
@@ -165,16 +170,22 @@ fn statuses_of(sources: &[(usize, String)]) -> BTreeSet<String> {
     found.messages
 }
 
-/// `code`, which holds no comments, without the bodies of the test functions outside its test module.
-fn without_test_fns(code: &str) -> String {
-    let mut out = String::with_capacity(code.len());
-    let mut rest = code;
-    while let Some((before, after)) = rest.split_once("#[test]") {
-        out.push_str(before);
-        let Some(open) = after.find('{') else { break };
-        rest = &after[open + block_len(&after[open..])..];
+/// `code`, which holds no comments, without the test functions outside its test module. A `#[test]` in a literal is text.
+pub(super) fn without_test_fns(code: &str) -> String {
+    if !code.contains("#[test]") {
+        return code.to_string();
     }
-    out + rest
+    let spans = literal_spans(code);
+    let mut out = String::with_capacity(code.len());
+    let mut kept = 0;
+    for (at, _) in code.match_indices("#[test]").filter(|&(at, _)| !within(&spans, at)) {
+        let Some((open, _)) = code[at..].match_indices('{').map(|(n, c)| (at + n, c)).find(|&(open, _)| !within(&spans, open)) else { break };
+        if at >= kept {
+            out.push_str(&code[kept..at]);
+            kept = open + block_len(&code[open..]);
+        }
+    }
+    out + &code[kept..]
 }
 
 /// The statement or the arguments after each of `markers` in `text`, outside its literals. A marker that starts with a
@@ -231,8 +242,18 @@ fn within(spans: &[(usize, usize)], at: usize) -> bool {
     k > 0 && at < spans[k - 1].1
 }
 
-/// The values of constants by name, each with the number of the file that declares it.
-type Consts<'a> = BTreeMap<&'a str, Vec<(usize, &'a str)>>;
+/// The values of constants by name.
+type Consts<'a> = BTreeMap<&'a str, Vec<Const<'a>>>;
+
+/// A constant that holds strings.
+#[derive(Clone, Copy)]
+struct Const<'a> {
+    /// The number of the file that declares it.
+    file: usize,
+    /// The type or trait that it belongs to, if any.
+    owner: Option<&'a str>,
+    value: &'a str,
+}
 
 /// The sources with what they declare.
 struct Scan<'a> {
@@ -259,8 +280,8 @@ impl<'a> Scan<'a> {
         }
         let mut consts = Consts::new();
         for (file, (_, text)) in sources.iter().enumerate() {
-            for (name, value) in const_values(text) {
-                consts.entry(name).or_default().push((file, value));
+            for (name, owner, value) in const_values(text) {
+                consts.entry(name).or_default().push(Const { file, owner, value });
             }
         }
         Self { sources, fns, named, consts }
@@ -283,13 +304,17 @@ impl<'a> Scan<'a> {
         }
         for &(start, end) in &spans {
             if let Some(text) = leading_text(&expr[start..end]) {
-                found.messages.extend(shown_text(expr, start, end, &self.with_constants(file, text), &unshown));
+                let mut text = self.with_constants(file, text);
+                if !is_sentence(&text) && expr[..start].trim_end().ends_with("format!(") {
+                    text = self.with_written_constants(file, &text, &expr[end..]);
+                }
+                found.messages.extend(shown_text(expr, start, end, &text, &unshown));
             }
         }
         for (at, name) in words(expr).filter(|&(at, _)| !holds(&unread, at)) {
             if name.len() > 2 && !name.contains(|c: char| c.is_ascii_lowercase()) {
-                for (file, value) in self.values_of(file, name) {
-                    self.read(file, value, false, found);
+                for named in self.values_of(file, type_before(&expr[..at]), name) {
+                    self.read(named.file, named.value, false, found);
                 }
             } else if follow && !holds(&written, at) && name.starts_with(|c: char| c.is_ascii_lowercase() || c == '_') {
                 self.follow(file, expr, at, name, found);
@@ -304,7 +329,7 @@ impl<'a> Scan<'a> {
         let mut rest = text.as_str();
         while let Some((before, after)) = rest.split_once('{') {
             let named = after.split_once('}').filter(|(name, _)| name.len() > 2 && name.chars().all(|c| c.is_ascii_uppercase() || c == '_'));
-            let value = named.and_then(|(name, _)| self.values_of(file, name).first().and_then(|(_, value)| leading_text(value.trim_start())));
+            let value = named.and_then(|(name, _)| self.constant_text(file, name));
             out += before;
             match (named, value) {
                 (Some((_, after)), Some(value)) => {
@@ -318,6 +343,42 @@ impl<'a> Scan<'a> {
             }
         }
         out + rest
+    }
+
+    /// `text`, the template of a `format!` in file `file`, with the text of each constant among the values in `after`, the code
+    /// after the template, in place of its `{}`.
+    fn with_written_constants(&self, file: usize, text: &str, after: &str) -> String {
+        let mut values = arguments(after).into_iter().skip(1);
+        let mut out = String::new();
+        let mut rest = text;
+        while let Some((before, after)) = rest.split_once('{') {
+            out += before;
+            let Some((name, tail)) = after.split_once('}').filter(|_| !after.starts_with('{')) else {
+                // A literal brace, or one that nothing closes.
+                let brace = if after.starts_with('{') { "{{" } else { "{" };
+                out += brace;
+                rest = &after[brace.len() - 1..];
+                continue;
+            };
+            let value = if name.is_empty() || name.starts_with(':') { values.next() } else { None };
+            match value.filter(|_| name.is_empty()).and_then(|value| self.constant_text(file, value)) {
+                Some(constant) => out += &as_literal_key(&constant),
+                None => out += &format!("{{{name}}}"),
+            }
+            rest = tail;
+        }
+        out + rest
+    }
+
+    /// The text of the constant that `path` names in file `file`; `None` for any other expression.
+    fn constant_text(&self, file: usize, path: &str) -> Option<String> {
+        let path = path.trim_start_matches('&');
+        let before = path.trim_end_matches(is_ident);
+        let name = &path[before.len()..];
+        if name.len() < 3 || name.contains(|c: char| c.is_ascii_lowercase()) || before.contains(|c| !is_ident(c) && c != ':') {
+            return None;
+        }
+        leading_text(self.values_of(file, type_before(before), name).first()?.value.trim_start())
     }
 
     /// Reads what the word `name` at `at` of `expr` stands for: the function or the local closure it calls, or the values
@@ -365,13 +426,17 @@ impl<'a> Scan<'a> {
         }
     }
 
-    /// The values of the constant `name` that file `file` can mean: its own, else those of its crate, else every one.
-    fn values_of(&self, file: usize, name: &str) -> Vec<(usize, &'a str)> {
-        let all = self.consts.get(name).map_or(&[][..], Vec::as_slice);
-        let pick = |keep: &dyn Fn(usize) -> bool| all.iter().copied().filter(|&(f, _)| keep(f)).collect::<Vec<_>>();
+    /// The constants `name` that file `file` can mean: its own, else those of its crate, else every one. After a type
+    /// (`Kind::ALL`, see [`type_before`]) only those of the type count, and after `Self` those of any type; without one only
+    /// those of no type.
+    fn values_of(&self, file: usize, of: Option<&str>, name: &str) -> Vec<Const<'a>> {
+        let named = self.consts.get(name).map_or(&[][..], Vec::as_slice);
+        let meant = |c: &&Const| if of == Some("Self") { c.owner.is_some() } else { c.owner == of };
+        let all: Vec<Const> = named.iter().filter(meant).copied().collect();
+        let pick = |keep: &dyn Fn(usize) -> bool| all.iter().copied().filter(|c| keep(c.file)).collect::<Vec<_>>();
         let own = pick(&|f| f == file);
         let in_crate = if own.is_empty() { pick(&|f| self.sources[f].0 == self.sources[file].0) } else { own };
-        if in_crate.is_empty() { all.to_vec() } else { in_crate }
+        if in_crate.is_empty() { all } else { in_crate }
     }
 
     /// The values of `name` at `at` in file `file`: its nearest binding in the function and any assignments since it.
@@ -420,11 +485,59 @@ fn assignment_value(text: &str, at: usize, len: usize) -> Option<&str> {
     (!value.starts_with(['=', '>'])).then(|| first_argument(value))
 }
 
-/// The names of the constants and statics of `text` that hold strings, alone or in tables, with their values. A table of a
-/// type of its own, such as the options of an export format, holds other texts than warnings, and so does one string named
-/// `…_NOTES`, which describes a cutter.
-fn const_values(text: &str) -> Vec<(&str, &str)> {
+/// The type that the path `before`, which ends in `::`, ends with (`Kind::`, `Self::`); `None` when it ends with a module,
+/// a crate or anything else.
+fn type_before(before: &str) -> Option<&str> {
+    let path = before.strip_suffix("::")?;
+    let name = &path[path.trim_end_matches(is_ident).len()..];
+    name.starts_with(|c: char| c.is_ascii_uppercase()).then_some(name)
+}
+
+/// The blocks of the `impl`s and the `trait`s in `text`: where each one opens and ends, and the type or the trait.
+fn type_blocks(text: &str) -> Vec<(usize, usize, &str)> {
+    let starts = text.match_indices("impl").chain(text.match_indices("trait "));
+    let item = |at: usize| {
+        let line = &text[text[..at].rfind('\n').map_or(0, |n| n + 1)..at];
+        !line.ends_with(is_ident) && line.split_whitespace().all(|word| word == "unsafe" || word.starts_with("pub"))
+    };
+    let blocks = starts.filter(|&(at, _)| item(at)).filter_map(|(at, keyword)| {
+        let after = &text[at + keyword.len()..];
+        if after.starts_with(is_ident) && keyword == "impl" {
+            return None;
+        }
+        let open = at + keyword.len() + after.find('{')?;
+        let header = after_generics(&text[at + keyword.len()..open]);
+        let of = header.rsplit_once(" for ").map_or(header, |(_, of)| of).trim_start();
+        let path = of[..of.find(|c| !is_ident(c) && c != ':').unwrap_or(of.len())].trim_end_matches(':');
+        Some((open, open + block_len(&text[open..]), path.rsplit("::").next().unwrap_or("")))
+    });
+    blocks.collect()
+}
+
+/// The type or the trait in one of `blocks` whose own item, and no local of a function in it, is at `at` of `text`.
+fn owner_at<'a>(text: &str, blocks: &[(usize, usize, &'a str)], at: usize) -> Option<&'a str> {
+    let owns = |&&(open, end, _): &&(usize, usize, &str)| {
+        (open..end).contains(&at) && {
+            let before = &text[open + 1..at];
+            let spans = literal_spans(before);
+            let braces = |brace: char| before.match_indices(brace).filter(|&(at, _)| !within(&spans, at)).count();
+            braces('{') == braces('}')
+        }
+    };
+    blocks.iter().find(owns).map(|&(.., of)| of)
+}
+
+/// The constants and statics of `text` that hold strings, alone or in tables: the name, the type or trait they belong to,
+/// and the value. A table of a type of its own, such as the options of an export format, holds other texts than warnings,
+/// and so does one string named `…_NOTES`, which describes a cutter.
+fn const_values(text: &str) -> Vec<(&str, Option<&str>, &str)> {
     let declared = text.match_indices("const ").chain(text.match_indices("static "));
+    let blocks = std::cell::OnceCell::new();
+    // A constant of a type is indented in its block.
+    let owner = |at: usize| {
+        let indented = text[..at].rfind('\n').is_some_and(|n| text[n + 1..].starts_with(' '));
+        indented.then(|| owner_at(text, blocks.get_or_init(|| type_blocks(text)), at)).flatten()
+    };
     declared
         .filter(|&(at, _)| !text[..at].ends_with(is_ident))
         .filter_map(|(at, keyword)| {
@@ -432,7 +545,7 @@ fn const_values(text: &str) -> Vec<(&str, &str)> {
             let (name, rest) = rest.split_at(rest.find(|c| !is_ident(c))?);
             let (of, value) = statement(rest.strip_prefix(':')?).split_once('=')?;
             let describes = name.ends_with("_NOTES") && of.trim() == "&str";
-            (holds_ascii_word(of, "str") && !describes).then_some((name, value))
+            (holds_ascii_word(of, "str") && !describes).then(|| (name, owner(at), value))
         })
         .collect()
 }
@@ -655,6 +768,7 @@ fn choice_note(kind: &str) -> Option<&'static str> {
         "1 layer was left out",
         "groups nested too deep were left out",
         "groups nested too deep were left out ({n})",
+        "groups nested too deep were left out: {n}",
         "lens fills were left out",
         "list numbers were not read",
         "only the first page was read",
@@ -732,6 +846,79 @@ fn parsed(n: usize) -> Result<String, String> { Ok("this text is no error".into(
     assert_eq!(read.difference(&uncertain).collect::<Vec<_>>(), ["foreign art was left out", "foreign art was left out ({e})"]);
 }
 
+/// A call written in a literal is an example, and `write!` and `writeln!` write a file's contents: neither is a warning.
+#[test]
+fn the_warning_scan_skips_examples_and_written_files() {
+    let source = r##"
+const EXAMPLE: &str = r#"record("this is only example text")"#;
+fn record(warning: &str) { LIST.add(warning) }
+fn rename() { record("the swatch was renamed"); }
+fn media_note(out: &mut String) -> String {
+    let _ = writeln!(out, "/setpagedevice where pop setpagedevice if");
+    let _ = write!(out, "{} exch sub settransfer", 1);
+    "the paper size is not set".into()
+}
+"##;
+    let read = warnings_of(&[(0, source.to_string())]);
+    assert_eq!(read.iter().map(String::as_str).collect::<Vec<_>>(), ["the paper size is not set", "the swatch was renamed"]);
+}
+
+/// A constant after a type is the type's own, after `Self` one of a type, and any other one belongs to no type. One that
+/// the scan does not find has no text.
+#[test]
+fn the_warning_scan_keeps_the_constants_of_types_apart() {
+    let reader = r#"
+impl<'a> Reader for LeftOut<'a> {
+    const ALL: [LeftOut; 2] = [LeftOut::Art, LeftOut::Type];
+    const WARNING: &'static str = "foreign art was left out";
+    const AGAIN: &'static str = "foreign type was left out";
+    fn read(&self, out: &mut Drawing) {
+        const LOCAL: &str = "the reader read it twice";
+        out.warnings.push(LOCAL.into());
+        out.warnings.push(Self::AGAIN.into());
+    }
+}
+fn read(out: &mut Drawing) {
+    out.warnings.extend(LeftOut::ALL.iter().map(|l| l.text()));
+    out.warnings.push(LeftOut::WARNING.into());
+    out.warnings.push(limits::TOO_DEEP.into());
+    out.warnings.push(format!("{}: {n}", LeftOut::WARNING));
+}
+"#;
+    let panels = r#"
+pub(crate) const ALL: [&str; 1] = ["a table of a module"];
+const WARNING: &str = "the panel closed by itself";
+pub const TOO_DEEP: &str = "groups nested too deep were left out";
+pub trait Names {
+    const AGAIN: &'static str = "a name of the trait";
+}
+impl View {
+    pub const ALL: [&'static str; 1] = ["show a large list"];
+    pub const TOO_DEEP: &'static str = "a view in a view";
+}
+"#;
+    let expected = [
+        "foreign art was left out",
+        "foreign art was left out: {n}",
+        "foreign type was left out",
+        "groups nested too deep were left out",
+        "the reader read it twice",
+    ];
+    let read = warnings_of(&[(0, reader.to_string()), (1, panels.to_string())]);
+    assert_eq!(read.iter().map(String::as_str).collect::<Vec<_>>(), expected);
+}
+
+/// A quoted `#[test]` starts no test function, and a test function ends at its own brace.
+#[test]
+fn test_functions_are_left_out_of_the_scanned_code() {
+    let code = "fn go() { let s = \"#[test]\"; app.status(\"the first\"); }\nfn next() { app.status(r#\"#[test] fn a() {\"#); }\n";
+    assert_eq!(without_test_fns(code), code);
+    let test = "#[test]\nfn a_test() { assert_eq!(made(\"}\"), \"#[test]\"); }";
+    assert_eq!(without_test_fns(&format!("{code}{test}\n{code}{test}")), format!("{code}\n{code}"));
+    let file = format!("{code}// #[test] in a comment\n#[should_panic]\n{test}\n#[cfg(test)]\nmod tests {{ {test} }}\nfn last() {{}}\n");
+    assert_eq!(production_code(&file), format!("{code}\n#[should_panic]\n\n\nfn last() {{}}\n"));
+}
+
 /// The scan of the apps reads the statuses they set, by value, by a local, or by the function that makes them, and the
 /// message given to the interface for a file that didn't open. It skips the log, test functions and other calls.
 #[test]
@@ -787,6 +974,8 @@ fn untranslated_report_checks_the_apps() {
         "The printer {name} is not installed",
         "can't show {path}: {e}",
         "the spooler accepted no bytes",
+        "direct PDF: cannot connect to {host}:{port}: {e}",
+        "direct PDF: {host}:{port} has no addresses",
         "Missing Windows clipboard owner",
         "The graphics were lost and have been restarted",
         "A browser with WebGPU or WebGL2 is required.",
@@ -823,6 +1012,7 @@ fn untranslated_report_checks_import_and_export_warnings() {
         ("eps-read", "it has {_1}, which VectorCraft doesn't read from it yet"),
         ("eps-read", "non-native art (a placed PDF's content) that VectorCraft can't read is left out ({e})"),
         ("eps-read", "small kana take the spacing of hiragana"),
+        ("eps-read", "Could not restore the pattern appearance of a graphic style `{name}`. {detail}"),
         (
             "eps-read",
             "some type used as a mask in linked areas, wraparound text or a compound path, or outside the groups of a symbol or a pattern, doesn't clip",
