@@ -117,6 +117,8 @@ pub(super) fn used_fonts(t: &TextObject, lay: &TextLayout) -> Vec<UsedFont> {
         .collect();
     let mut used: Vec<UsedFont> = vec![];
     let mut places: HashMap<(u32, usize), Option<usize>> = HashMap::new();
+    // The byte of the first character that the file has from each cluster, read for the first selector.
+    let mut cluster_starts: Option<std::collections::HashSet<usize>> = None;
     for (i, g) in lay.glyphs.iter().enumerate().filter(|(_, g)| g.image.is_none() && g.colour.is_none()) {
         let (Some(st), Some(&run)) = (t.runs.get(g.run).map(|r| &r.style), first.get(g.run)) else { continue };
         let place = *places.entry((g.font_id, run)).or_insert_with(|| {
@@ -143,24 +145,30 @@ pub(super) fn used_fonts(t: &TextObject, lay: &TextLayout) -> Vec<UsedFont> {
             let set = if usual_form { &mut chars.plain_sequences } else { &mut chars.sequences };
             set.insert((c, selector));
         }
-        // A selector outside the glyph's cluster picks no form of its character. Type in another font is
-        // shaped apart in viewers too.
-        if let Some(base) = shown.chars().rev().find_map(xml_text_char)
-            && let Some((at, next)) = written_after(&plain, lay, g)
+        // A selector outside the glyph's cluster picks no form of its character. The file has the selector
+        // where the layout has a glyph for it. Type in another font is shaped apart in viewers too.
+        if let Some(line) = lay.lines.get(g.line).filter(|_| g.len > 0)
+            && let Some((at, selector)) = first_written(&plain, g.byte + g.len..line.end).filter(|&(_, c)| vectorcraft_text::is_mark(c))
+            && let Some(base) = shown.chars().rev().find_map(xml_text_char)
             && first.get(run_ends.partition_point(|&end| end <= at)) == Some(&run)
+            && cluster_starts
+                .get_or_insert_with(|| {
+                    let clusters = lay.glyphs.iter().filter(|g| g.len > 0);
+                    clusters.filter_map(|g| Some(first_written(&plain, g.byte..g.byte + g.len)?.0)).collect()
+                })
+                .contains(&at)
         {
-            chars.plain_sequences.extend(variation_sequences(&String::from_iter([base, next])));
+            chars.plain_sequences.extend(variation_sequences(&String::from_iter([base, selector])));
         }
     }
     used
 }
 
-/// The character written after the cluster of glyph `g` on its line, and its byte in `plain`, the text
-/// that `lay` lays out. Soft hyphens are not written. `None` for a glyph that the layout adds to the text.
-fn written_after(plain: &str, lay: &TextLayout, g: &PositionedGlyph) -> Option<(usize, char)> {
-    let end = g.byte + g.len;
-    let rest = plain.get(end..lay.lines.get(g.line)?.end).filter(|_| g.len > 0)?;
-    without_soft_hyphens(rest).find_map(|(offset, c)| Some((end + offset, xml_text_char(c)?)))
+/// The first character of `bytes` of `plain` that the file has, and its byte in `plain`. Soft hyphens are
+/// not written.
+fn first_written(plain: &str, bytes: std::ops::Range<usize>) -> Option<(usize, char)> {
+    let start = bytes.start;
+    without_soft_hyphens(plain.get(bytes)?).find_map(|(offset, c)| Some((start + offset, xml_text_char(c)?)))
 }
 
 /// The ids of the fonts whose layout features some type of `doc` needs. That can be more than the file holds

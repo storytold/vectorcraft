@@ -830,32 +830,38 @@ fn standard_variation_warning_uses_the_base_characters_style() {
 
 /// A letter keeps its usual form when its variation selector has another fill or follows a soft hyphen. Where
 /// other type in the font is drawn in the selected form, one warning says that viewers may show it there too. A
-/// selector in another font gives no warning. The font has no space, so the layout may have no glyph for the
-/// selector.
+/// selector in another font gives no warning, and neither does one that the file lacks: a font without a space
+/// has no glyph for a selector alone.
 #[test]
 fn a_selector_shaped_apart_from_its_character_warns_where_the_font_has_the_form() {
     use skrifa::MetadataProvider;
     use vectorcraft_doc::Composer;
     use vectorcraft_text::test_fonts::{limited_font, source_sans_gid, with_variation_sequences};
-    const FAMILY: &str = "Split Fill Variation Test";
-    let font = limited_font(FAMILY, "SplitFillVariationTest-Regular", "Hx").unwrap();
-    let font = with_variation_sequences(&font, &[('H', '\u{fe00}', source_sans_gid('n'))]).unwrap();
+    const SPACED: &str = "Split Fill Variation Test";
+    const SPACELESS: &str = "Spaceless Split Variation Test";
     let db = vectorcraft_text::FontDb::global();
-    assert_eq!(db.add_font(font), 1);
-    let usual = db.face(FAMILY, "Regular").unwrap().glyph_for('H');
+    for (family, postscript, characters) in
+        [(SPACED, "SplitFillVariationTest-Regular", "Hx "), (SPACELESS, "SpacelessSplitVariationTest-Regular", "Hx")]
+    {
+        let font = limited_font(family, postscript, characters).unwrap();
+        assert_eq!(db.add_font(with_variation_sequences(&font, &[('H', '\u{fe00}', source_sans_gid('n'))]).unwrap()), 1, "{family}");
+    }
 
-    let st = style(FAMILY, "Regular");
-    let red = CharStyle { fill: Paint::solid(Color::rgb8(255, 0, 0)), ..st.clone() };
-    let other_font = style("Source Sans 3", "Regular");
-    let paired = || text(Point::new(20.0, 120.0), &[("H\u{fe00}", st.clone())]);
-    let split_fill = [("H", st.clone()), ("\u{fe00}", red)];
+    let split_fill = |family: &str| {
+        let red = CharStyle { fill: Paint::solid(Color::rgb8(255, 0, 0)), ..style(family, "Regular") };
+        vec![("H", style(family, "Regular")), ("\u{fe00}", red)]
+    };
+    let other_font = vec![("H", style(SPACED, "Regular")), ("\u{fe00}", style("Source Sans 3", "Regular"))];
+    // Each with its font, whether other type in it has the pair, the selectors in the file and the warnings.
     let cases = [
-        ("another fill, alone", split_fill.to_vec(), false, 0),
-        ("another fill", split_fill.to_vec(), true, 1),
-        ("a soft hyphen", vec![("H\u{ad}\u{fe00}", st.clone())], true, 1),
-        ("another font", vec![("H", st.clone()), ("\u{fe00}", other_font)], true, 0),
+        ("another fill, alone", SPACED, split_fill(SPACED), false, 1, 0),
+        ("another fill", SPACED, split_fill(SPACED), true, 2, 1),
+        ("a soft hyphen", SPACED, vec![("H\u{ad}\u{fe00}", style(SPACED, "Regular"))], true, 2, 1),
+        ("another font", SPACED, other_font, true, 2, 0),
+        ("no space", SPACELESS, split_fill(SPACELESS), true, 1, 0),
     ];
-    for (case, runs, beside_paired, warnings) in cases {
+    for (case, family, runs, beside_paired, selectors, warnings) in cases {
+        let usual = db.face(family, "Regular").unwrap().glyph_for('H');
         let mut apart = text(Point::new(20.0, 60.0), &runs);
         let NodeKind::Text(t) = &mut apart.kind else { panic!("type") };
         t.edit_paras(Some(0..1), |p| p.composer = Composer::EveryLine);
@@ -864,16 +870,17 @@ fn a_selector_shaped_apart_from_its_character_warns_where_the_font_has_the_form(
         let mut d = Document::new(300.0, 200.0);
         add(&mut d, apart);
         if beside_paired {
-            add(&mut d, paired());
+            add(&mut d, text(Point::new(20.0, 120.0), &[("H\u{fe00}", style(family, "Regular"))]));
         }
 
         let o = export_full(&d, &ExportOptions { embed_fonts: true, ..Default::default() }, None);
+        assert_eq!(o.svg.matches('\u{fe00}').count(), selectors, "{case}: {}", o.svg);
         let fonts = embedded(&o.svg);
-        let copies: Vec<_> = fonts.iter().filter(|f| f.0.contains(FAMILY)).collect();
+        let copies: Vec<_> = fonts.iter().filter(|f| f.0.contains(family)).collect();
         assert_eq!(copies.len(), 1, "{case}: {:?}", o.warnings);
         let copy = skrifa::FontRef::new(&copies[0].2).unwrap();
         assert_eq!(copy.charmap().map_variant('H', '\u{fe00}').is_some(), beside_paired, "{case}");
-        let warned = o.warnings.iter().filter(|w| w.contains(FAMILY) && w.contains("variation selectors")).count();
+        let warned = o.warnings.iter().filter(|w| w.contains(family) && w.contains("variation selectors")).count();
         assert_eq!(warned, warnings, "{case}: {:?}", o.warnings);
     }
 }
