@@ -2273,6 +2273,9 @@ fn proxy_color(s: &Session, given_opacity: bool, below: bool, targets_layer_row:
         let characters = !ranges.is_empty();
         let sources: Vec<_> = if characters {
             ranges.iter().filter_map(|(id, ..)| st.doc.node(*id)).filter(|n| shown(n.id)).map(|n| (n, None)).collect()
+        } else if s.proxy_source(stroke).is_none() {
+            // The proxy shows the paint for new art, as beside a selected object without paint. No object draws it.
+            vec![]
         } else {
             shown_sources(s, st, active, stroke, shown)
         };

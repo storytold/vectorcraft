@@ -294,8 +294,8 @@ fn contrast_measures_the_object_selected_with_a_graph_designs_art() {
     }
 }
 
-/// An empty group selected with the art of a graph design leaves the proxies at the paints for new art, in any order. They
-/// are not mixed, although the paints of that art differ, and `color.contrast` measures the color they show.
+/// An empty group selected with the art of a graph design or ahead of a painted object leaves the proxies at the paints for new
+/// art. They are not mixed, although the paints of that art differ, and `color.contrast` measures the color they show.
 #[test]
 fn an_empty_group_beside_a_graph_designs_art_leaves_the_proxies_at_the_paints_for_new_art() {
     let (mut s, art) = design_art_of_two_looks();
@@ -303,8 +303,7 @@ fn an_empty_group_beside_a_graph_designs_art_leaves_the_proxies_at_the_paints_fo
     let group = empty_group(&mut s);
     s.fill_active = true;
     let want = contrast_with_white(&mut s, Some("#ff0000"));
-    for (selected, only_art) in [(vec![art, group], true), (vec![group, art], true), (vec![art, group, rect], false), (vec![group, art, rect], false)]
-    {
+    for selected in [vec![art, group], vec![group, art], vec![art, group, rect], vec![group, art, rect], vec![group, rect]] {
         s.execute("select.none", &json!({})).unwrap();
         s.execute("paint.setFill", &json!({"color": "#ff0000"})).unwrap();
         s.execute("select.set", &json!({"ids": selected})).unwrap();
@@ -314,10 +313,8 @@ fn an_empty_group_beside_a_graph_designs_art_leaves_the_proxies_at_the_paints_fo
         assert_eq!(hex(&s.proxy_paints().0).as_deref(), Some("#ff0000"), "{what}");
         assert_eq!(s.proxy_mixed(), (false, false), "{what}");
         assert!(!s.active().unwrap().proxy_weight_mixed(), "{what}");
-        if only_art {
-            let shown = contrast_with_white(&mut s, None);
-            assert!((shown - want).abs() < 1e-6, "{what}: {shown}");
-        }
+        let shown = contrast_with_white(&mut s, None);
+        assert!((shown - want).abs() < 1e-6, "{what}: {shown}");
     }
 }
 

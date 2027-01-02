@@ -888,6 +888,7 @@ const STEP_REFERENCES: &[&str] = &[
     "palette",
     "parent",
     "path",
+    "recolorFreeform",
     "revision",
     "row",
     "segment",

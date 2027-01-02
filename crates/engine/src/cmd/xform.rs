@@ -36,7 +36,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Sample Color",
             [],
             None,
-            "{color (#rrggbbaa and #rgba are refused), stroke?: bool (default: whichever proxy is active), ids?, meshPoints?: [{id, index | points: [index…]}…] (for a fill, as paint.setFill; a list that names points is refused with `stop`), defaultsOnly?: bool, stop?: index, countIn?: index (needs `stop`; as in paint.editGradient), clearStroke?: bool} sample a color into the chosen fill or stroke for new art and the targeted objects. `ids: []` and `defaultsOnly: true` change only the paint default. `defaultsOnly: true` cannot be combined with `ids`. Without `ids`, a sample also changes only the default while the Live Paint Bucket is active, or for a fill while Shape Builder is active. `clearStroke: true` requires `stroke: false`, `ids: []` and no `stop`, and clears the default stroke after sampling an image into the fill. With `stop`, recolor that stop of the source gradient and the stop that goes with it in each other targeted gradient (`stop` of paint.editGradient with `matching`; from a freeform source, whose points `stop` counts, with `recolorFreeform`, and the stop at the same index in each); solid paints stay, and freeform art takes the color only from a freeform source. With `countIn`, the source is the gradient that it names. Else the source with `ids: []` or `defaultsOnly: true` is the default paint. With objects in `ids`, the source is the topmost fill or stroke of the first object that paint.editGradient edits for those ids (a compound path for its member), whatever tool is active. A nonempty list must resolve to at least one paintable object. Without `ids` or `defaultsOnly: true`, the source is the paint behind the proxy. In a CMYK document an RGB color is stored as CMYK through the color settings, as paint.setFill stores it",
+            "{color (#rrggbbaa and #rgba are refused), stroke?: bool (default: whichever proxy is active), ids?, meshPoints?: [{id, index | points: [index…]}…] (for a fill, as paint.setFill; a list that names points is refused with `stop`), defaultsOnly?: bool, stop?: index, countIn?: index (needs `stop`; as in paint.editGradient), recolorFreeform?: bool (needs `stop`; true is refused with `countIn`), clearStroke?: bool} sample a color into the chosen fill or stroke for new art and the targeted objects. `ids: []` and `defaultsOnly: true` change only the paint default. `defaultsOnly: true` cannot be combined with `ids`. Without `ids`, a sample also changes only the default while the Live Paint Bucket is active, or for a fill while Shape Builder is active. `clearStroke: true` requires `stroke: false`, `ids: []` and no `stop`, and clears the default stroke after sampling an image into the fill. With `stop`, recolor that stop of the source gradient and the stop that goes with it in each other targeted gradient (`stop` of paint.editGradient with `matching`; from a freeform source, whose points `stop` counts, with `recolorFreeform`, and the stop at the same index in each); solid paints stay, and freeform art takes the color only from a freeform source. With `countIn`, the source is the gradient that it names. `recolorFreeform: true` recolors the stop at the same index in each targeted gradient, freeform art included, and is an error when none has that stop; with false, freeform art stays and `stop` counts as in paint.editGradient with `matching`. Else the source with `ids: []` or `defaultsOnly: true` is the default paint. With objects in `ids`, the source is the topmost fill or stroke of the first object that paint.editGradient edits for those ids (a compound path for its member), whatever tool is active. A nonempty list must resolve to at least one paintable object. Without `ids` or `defaultsOnly: true`, the source is the paint behind the proxy. In a CMYK document an RGB color is stored as CMYK through the color settings, as paint.setFill stores it",
             has_doc,
             sample_color
         ),
@@ -814,14 +814,23 @@ fn sample_color(s: &mut Session, p: &Value) -> Result<Value> {
     if only && ids.is_some_and(|v| !v.is_null()) {
         return Err(bad(C, "`defaultsOnly` cannot be combined with `ids`"));
     }
-    let count_in = super::index_opt(p, "countIn", C)?;
-    if count_in.is_some() && p.get("stop").is_none_or(Value::is_null) {
-        return Err(bad(C, "`countIn` needs a `stop`"));
+    for key in ["countIn", "recolorFreeform"] {
+        if super::given(p, key).is_some() && p.get("stop").is_none_or(Value::is_null) {
+            return Err(bad(C, format!("`{key}` needs a `stop`")));
+        }
     }
-    let defaults = only || empty_ids;
+    // Both default-only forms use the paint command's path that preserves the default
+    // against selection inheritance.
+    let mut q = super::paint::with_defaults_only(json!({}), only || empty_ids);
+    if let Some(ids) = ids.filter(|_| !empty_ids) {
+        q["ids"] = ids.clone();
+    }
     let c = p.get("color").ok_or_else(|| bad(C, "missing color"))?;
-    let (id, mut q) = match p.get("stop") {
-        None | Some(Value::Null) => (if stroke { "paint.setStroke" } else { "paint.setFill" }, json!({ "color": c })),
+    let id = match p.get("stop") {
+        None | Some(Value::Null) => {
+            q["color"] = c.clone();
+            if stroke { "paint.setStroke" } else { "paint.setFill" }
+        }
         Some(v) => {
             let i = v.as_u64().map(index).ok_or_else(|| bad(C, "`stop` must be a stop index"))?;
             // Mesh points have a color each and no stops.
@@ -829,30 +838,15 @@ fn sample_color(s: &mut Session, p: &Value) -> Result<Value> {
                 return Err(bad(C, "`meshPoints` cannot be combined with `stop`"));
             }
             let color = super::paint::new_color(s, p, color_value(c).ok_or_else(|| bad(C, format!("bad color {c}")))?);
-            let edit = match count_in {
-                Some(place) => {
-                    let mut edit = matched_sample_edit(stroke, i, color);
-                    edit["countIn"] = json!(place);
-                    edit
-                }
-                None => sampled_stop_edit(s, p, stroke, defaults, i, color)?,
-            };
-            ("paint.editGradient", edit)
+            q["stroke"] = json!(stroke);
+            add_sampled_stop(s, p, &mut q, i, &color)?;
+            "paint.editGradient"
         }
     };
-    // Both default-only forms use the paint command's path that preserves the default
-    // against selection inheritance.
-    if let Some(ids) = ids.filter(|_| !empty_ids) {
-        q["ids"] = ids.clone();
-    }
     // The paint command notes the points it colors in this command's journal entry, and takes them back from it. The list
     // beside a `stop` is empty, and the edit of a stop takes none.
     if let Some(points) = super::given(p, "meshPoints").filter(|_| id != "paint.editGradient") {
         q["meshPoints"] = points.clone();
-    }
-    let q = super::paint::with_defaults_only(q, defaults);
-    if count_in.is_some() {
-        check_counted_stop(s, &q)?;
     }
     let spec = find_command(id).ok_or_else(|| EngineError::UnknownCommand(id.into()))?;
     let result = super::run_checked(s, spec, &q)?;
@@ -862,24 +856,90 @@ fn sample_color(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(result)
 }
 
-/// Refuses a sample when the gradient that `countIn` gives has no such stop. `edit` is its stop edit.
-fn check_counted_stop(s: &Session, edit: &Value) -> Result<()> {
+/// Adds to `edit`, a `paint.editGradient` with its targets, the `stop` that gives the sampled `color` to stop `i`. `p` are the
+/// params of the sample.
+///
+/// The points of freeform art take the color when `recolorFreeform` says so, else when the source of the sample is a
+/// freeform gradient. A step keeps `recolorFreeform` when the edited gradients are of both sorts, since a replay does not
+/// read the paint that the proxy shows. Without it, the source in a replay is the first gradient that the edit changes.
+fn add_sampled_stop(s: &mut Session, p: &Value, edit: &mut Value, i: usize, color: &vectorcraft_color::Color) -> Result<()> {
     const C: &str = "paint.sampleColor";
-    let i = edit["stop"]["index"].as_u64().map_or(usize::MAX, index);
-    match super::gradient::counted_stop_count(s, edit)? {
+    let count_in = super::index_opt(p, "countIn", C)?;
+    let recolor_freeform = super::given(p, "recolorFreeform").map(|_| super::switch_or(p, "recolorFreeform", false, C)).transpose()?;
+    if count_in.is_some() && recolor_freeform == Some(true) {
+        return Err(bad(C, "`countIn` cannot be combined with `recolorFreeform: true`"));
+    }
+    let reads_proxy = edit.get("defaultsOnly").is_none() && p.get("ids").and_then(Value::as_array).is_none();
+    let known = match recolor_freeform.or(count_in.map(|_| false)) {
+        None if reads_proxy && s.replaying() => edited_gradients_freeform(s, edit)?.first().copied(),
+        known => known,
+    };
+    let freeform = match known {
+        Some(freeform) => freeform,
+        None => {
+            let freeform = source_is_freeform(s, p, edit, i)?;
+            if reads_proxy && edited_gradients_freeform(s, edit)?.contains(&!freeform) {
+                s.note_journal("recolorFreeform", json!(freeform));
+            }
+            freeform
+        }
+    };
+    let color = vectorcraft_tools::params::color_json(color);
+    // The stops of a freeform gradient stand for its points, and no pairs are kept for them: `i` counts in each gradient.
+    edit["stop"] = if freeform {
+        json!({ "index": i, "color": color, "recolorFreeform": true })
+    } else {
+        json!({ "index": i, "color": color, "matching": true, "skipFreeform": true })
+    };
+    if let Some(place) = count_in {
+        edit["countIn"] = json!(place);
+    }
+    if known.is_some() { check_edited_stop(s, edit, freeform, i) } else { Ok(()) }
+}
+
+/// Whether each gradient that `edit`, a `paint.editGradient`, changes is a freeform one, in edit order.
+fn edited_gradients_freeform(s: &Session, edit: &Value) -> Result<Vec<bool>> {
+    let is_freeform = |paint: &Paint| match paint {
+        Paint::Gradient(g) => Some(g.gradient.kind == GradientKind::Freeform),
+        _ => None,
+    };
+    Ok(super::gradient::edited_paints(s, edit)?.into_iter().filter_map(is_freeform).collect())
+}
+
+/// Refuses `edit`, which samples into stop `i`, when no gradient has that stop: none of those that it changes when `i` counts
+/// in `each` of them, else the one that `i` counts in.
+fn check_edited_stop(s: &Session, edit: &Value, each: bool, i: usize) -> Result<()> {
+    const C: &str = "paint.sampleColor";
+    let most = if each {
+        super::gradient::edited_paints(s, edit)?.into_iter().filter_map(sampled_stop_count).max()
+    } else {
+        super::gradient::counted_stop_count(s, edit)?
+    };
+    match most {
         Some(n) if i < n => Ok(()),
         Some(n) => Err(bad(C, format!("no stop {i} (the gradient has {n})"))),
         None => Err(bad(C, "no gradient with stops to sample into")),
     }
 }
 
-/// The edit that samples `color` into stop `i` of the paint behind the sample with the params `p`: the default paint
-/// (`defaults`), that of the first object in `ids`, or the one that the proxy shows.
-fn sampled_stop_edit(s: &Session, p: &Value, stroke: bool, defaults: bool, i: usize, color: vectorcraft_color::Color) -> Result<Value> {
+/// How many stops of the gradient `paint` a sample can recolor.
+fn sampled_stop_count(paint: &Paint) -> Option<usize> {
+    let Paint::Gradient(g) = paint else { return None };
+    let stops = g.gradient.stops.len();
+    // Two stops stand for the point of a freeform gradient that has only one.
+    let points = g.freeform.as_ref().map_or(0, |f| f.points.len());
+    Some(if g.gradient.kind == GradientKind::Freeform && points > 0 { stops.min(points) } else { stops })
+}
+
+/// Whether the source of the sample with the params `p` is a freeform gradient: the default paint (when `edit` has
+/// `defaultsOnly`), the paint of the first object in `ids`, or the one that the proxy shows. It is an error when the
+/// source has no stop `i`.
+fn source_is_freeform(s: &Session, p: &Value, edit: &Value, i: usize) -> Result<bool> {
     const C: &str = "paint.sampleColor";
+    let stroke = edit["stroke"] == true;
     let (paint, source) = match given_stop_paint(s, p, stroke)? {
         Some(paint) => (paint, "the paint of the first object targeted by `ids`"),
-        None if defaults => {
+        None if edit.get("defaultsOnly").is_some() => {
             let paint = if stroke { &s.paint.stroke } else { &s.paint.fill };
             (paint.clone(), "the default paint")
         }
@@ -888,30 +948,13 @@ fn sampled_stop_edit(s: &Session, p: &Value, stroke: bool, defaults: bool, i: us
             (if stroke { stroke_paint } else { fill }, "the paint behind the proxy")
         }
     };
-    let Paint::Gradient(g) = paint else {
+    let Some(n) = sampled_stop_count(&paint) else {
         return Err(bad(C, format!("{source} is not a gradient")));
     };
-    let freeform = g.gradient.kind == GradientKind::Freeform;
-    let stops = g.gradient.stops.len();
-    // Two stops stand for the point of a freeform gradient that has only one.
-    let points = g.freeform.as_ref().map_or(0, |f| f.points.len());
-    let n = if freeform && points > 0 { stops.min(points) } else { stops };
     if i >= n {
         return Err(bad(C, format!("no stop {i} (the gradient has {n})")));
     }
-    Ok(if freeform {
-        // The stops of a freeform gradient stand for its points, and no pairs are kept for them: `i` counts in each gradient.
-        let stop = json!({ "index": i, "color": vectorcraft_tools::params::color_json(&color), "recolorFreeform": true });
-        json!({ "stop": stop, "stroke": stroke })
-    } else {
-        matched_sample_edit(stroke, i, color)
-    })
-}
-
-/// The edit that gives `color` to stop `i` of one gradient and to the stop that goes with it in each other gradient.
-fn matched_sample_edit(stroke: bool, i: usize, color: vectorcraft_color::Color) -> Value {
-    let stop = json!({ "index": i, "color": vectorcraft_tools::params::color_json(&color), "matching": true, "skipFreeform": true });
-    json!({ "stop": stop, "stroke": stroke })
+    Ok(matches!(&paint, Paint::Gradient(g) if g.gradient.kind == GradientKind::Freeform))
 }
 
 /// The topmost paint of the chosen kind on the first object that `paint.editGradient` targets

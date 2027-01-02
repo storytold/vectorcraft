@@ -1710,6 +1710,68 @@ fn a_gradient_picker_checks_every_selected_run_after_a_preview_merge() {
     assert!(target.paint_row_problem(&app).is_some(), "the second run lost its stop");
 }
 
+/// The picker's stop has another index in the second run. A color that makes the two runs equal merges them, and OK applies it
+/// in one undo step. A second run that took the stops of the first one in another way stops the picker.
+#[test]
+fn a_gradient_picker_merges_runs_whose_stops_have_different_indices() {
+    let (mut app, ctx) = app();
+    let id = app.run("text.create", json!({"x": 20, "y": 100, "text": "AABB"})).unwrap()["id"].as_u64().unwrap();
+    app.select_tool("type");
+    let select = |app: &mut VectorcraftApp, start, end| {
+        app.session.set_tool_option("textSelection", &json!({"id": id, "start": start, "end": end}));
+    };
+    let stops = |stops: [(&str, f64); 4]| json!(stops.map(|(color, offset)| json!({"color": color, "offset": offset})));
+    let edit = |app: &mut VectorcraftApp, params: Value| app.run("paint.editGradient", params).unwrap();
+    select(&mut app, 0, 4);
+    let first = stops([("#ffffff", 0.0), ("#ff0000", 0.25), ("#00ff00", 0.75), ("#000000", 1.0)]);
+    edit(&mut app, json!({"kind": "linear", "stroke": false, "stops": first}));
+    select(&mut app, 2, 4);
+    let second = stops([("#ffffff", 0.0), ("#0000ff", 0.25), ("#00ff00", 0.375), ("#000000", 1.0)]);
+    edit(&mut app, json!({"stroke": false, "stops": second}));
+    select(&mut app, 0, 4);
+    // The second stops go together. The one of the second run passes its neighbor.
+    edit(&mut app, json!({"stroke": false, "stop": {"index": 1, "offset": 0.5, "matching": true}}));
+    select(&mut app, 2, 4);
+    for (index, offset) in [(2, 0.75), (1, 0.5)] {
+        edit(&mut app, json!({"stroke": false, "stop": {"index": index, "offset": offset}}));
+    }
+    select(&mut app, 0, 4);
+    let paints = |app: &VectorcraftApp| app.session.proxy_character_paints(false).into_iter().map(|(_, _, paint)| paint.clone()).collect::<Vec<_>>();
+    let before = paints(&app);
+    let colors = |paint: &Paint| picker_ramp(paint.clone()).iter().map(|stop| stop.color.to_hex()).collect::<Vec<_>>();
+    let want = [["#ffffff", "#ff0000", "#00ff00", "#000000"], ["#ffffff", "#00ff00", "#0000ff", "#000000"]];
+    assert_eq!(before.iter().map(colors).collect::<Vec<_>>(), want);
+    let open = |app: &mut VectorcraftApp| {
+        app.run("gradient.selectStop", json!({"index": 1})).unwrap();
+        app.run("ui.colorPicker", json!({"stroke": false})).unwrap();
+        frame(app, &ctx);
+        let target = app.color_dialogs.pickers.last().unwrap().target.clone();
+        let Target::GradientStop { stops, .. } = &target else { panic!("expected a stop, got {target:?}") };
+        let flagged: Vec<_> = stops.values().map(|stops| stops.iter().position(|stop| stop.recolors)).collect();
+        assert_eq!(flagged, [Some(1), Some(2)], "the picker's stop in each run");
+        target
+    };
+
+    let target = open(&mut app);
+    let steps = undo_len(&app);
+    set_hex(&mut app, &ctx, "#00ff00");
+    assert_eq!(paints(&app).len(), 1, "the preview merged the runs");
+    assert_eq!(target.paint_row_problem(&app), None);
+    ok(&mut app, &ctx);
+    assert_eq!(paints(&app).iter().map(colors).collect::<Vec<_>>(), [["#ffffff", "#00ff00", "#00ff00", "#000000"]]);
+    assert_eq!(undo_len(&app), steps + 1);
+    app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(paints(&app), before);
+
+    let target = open(&mut app);
+    select(&mut app, 2, 4);
+    let moved = stops([("#ffffff", 0.0), ("#ff0000", 0.5), ("#00ff00", 0.75), ("#000000", 1.0)]);
+    edit(&mut app, json!({"stroke": false, "stops": moved}));
+    select(&mut app, 0, 4);
+    assert_eq!(paints(&app).len(), 1, "both runs have the stops of the first one");
+    assert!(target.paint_row_problem(&app).is_some(), "the second run has other stops");
+}
+
 #[test]
 fn a_freeform_point_is_told_from_another_at_its_index() {
     let at = |xs: &[f64]| xs.iter().map(|x| Point::new(*x, 0.0)).collect::<Vec<_>>();

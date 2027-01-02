@@ -2748,7 +2748,10 @@ A `paint.editGradient` step recorded with several editable type paths selected a
 its frame row. It replays on the selected text frames, including when they are selected as objects. A legacy
 step recorded with one frame keeps its single-frame replay requirement.
 A recorded `stop` edit with `matching` that changes several gradients keeps the one in which its indices count, as
-`countIn`. A replay without `countIn` counts in the first gradient that the edit changes.
+`countIn`. A replay without `countIn` counts in the first gradient that the edit changes. A recorded
+`paint.sampleColor` with a `stop` also keeps whether it recolored freeform art, as `recolorFreeform`, when the proxy
+showed one of several gradients and some of them, but not all, were freeform gradients. A replay without `countIn`,
+`recolorFreeform`, `ids` and `defaultsOnly` takes the first gradient that the edit changes as the source of the sample.
 The gradient placement and freeform edits leave out art of graph designs on replay as they do live. A step given
 `typePath: objectId` keeps that id, and still needs that type path selected.
 With `aligned: true` and an explicit `item`, fill, stroke, gradient,
@@ -5281,8 +5284,9 @@ label shows when the graph keeps none for that kind. When the selected character
 of one `stop` or one point changes the one with that index in each of them and keeps the others. Characters without
 that stop stay as they are. If the edited fill or stroke of any selected character is a freeform gradient, a
 `stop` edit is an error and changes no gradient. `"skipFreeform": true` inside `stop` leaves the freeform gradients
-as they are and edits the others, and `"recolorFreeform": true` inside `stop` edits them too. Characters without that
-point make the point edit an error, and nothing changes.
+as they are and edits the others, and `"recolorFreeform": true` inside `stop` edits them too. By default, a point edit
+is an error and changes nothing when any selected character lacks that point. With `"skipMissing": true`,
+`paint.freeform.setPoint` leaves those characters as they are, and it is an error only when none of them has the point.
 When a whole text object's characters supply the paint, `paint.editGradient`, `paint.setGradientGeom` and the point and
 line commands use the runs containing text, or the insertion style for empty text. The Gradient panel compares
 those same runs when deciding whether to show the existing gradient or offer a replacement. The color of a point colored along
@@ -16831,6 +16835,10 @@ With `countIn`, `stop` counts in the gradient that `countIn` names, as in
 `paint.editGradient`, and a stop that this gradient does not have is an error. A sample into objects without a gradient
 whose stops can be edited is an error too. The art of a graph design in a series is such an object. A recorded sample
 that changes several gradients keeps `countIn`.
+`recolorFreeform`, given beside `stop`, says whether freeform art takes the color, whatever the source is. With true,
+the sample recolors the stop with the index `stop` in each targeted gradient, freeform art included. It is an error when
+no targeted gradient has that stop, and with `countIn`. With false, freeform art stays as it is, and `stop` counts as in
+a `stop` edit of `paint.editGradient` with `matching`.
 Clicking an image samples its pixels. For a CMYK image (a four-component JPEG or a supported CMYK TIFF), it
 samples the ink amounts. In a CMYK TIFF of 16-bit samples, or of 32-bit or 64-bit unsigned integers, each ink value
 rounds to 8 bits for sampling. Sampling does not change the stored image. An RGB image's sRGB pixel is converted into

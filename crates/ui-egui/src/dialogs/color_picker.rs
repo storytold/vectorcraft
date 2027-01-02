@@ -187,7 +187,7 @@ impl Target {
         let on_characters = characters.is_some();
         let replaced = match self {
             Self::GradientStop { index, stops, .. } => {
-                runs_replaced(stops, &stops_at(app, stroke, owner, !type_paths.is_empty(), on_characters, defaults_only, *index), stop_replaced)
+                stop_runs_replaced(stops, &stops_at(app, stroke, owner, !type_paths.is_empty(), on_characters, defaults_only, *index))
             }
             Self::FreeformPoint { index, points, added, .. } => {
                 let tag = added.as_ref().map(|(tag, _)| *tag);
@@ -1961,10 +1961,34 @@ fn stops_at(
 
 /// Match both sets of starts so a run can split or merge during a preview.
 fn runs_replaced<T>(then: &RunSnapshots<T>, now: &RunSnapshots<T>, replaced: impl Fn(&[T], &[T]) -> bool) -> bool {
-    fn at<T>(runs: &RunSnapshots<T>, (id, byte): (NodeId, usize)) -> &[T] {
-        runs.range((id, 0)..=(id, byte)).next_back().map(|(_, values)| values.as_slice()).unwrap_or_default()
-    }
-    then.iter().any(|(&start, before)| replaced(before, at(now, start))) || now.iter().any(|(&start, after)| replaced(at(then, start), after))
+    then.iter().any(|(&start, before)| replaced(before, run_at(now, start))) || now.iter().any(|(&start, after)| replaced(run_at(then, start), after))
+}
+
+/// The values of the run of an object that the byte of `start` is in.
+fn run_at<T>(runs: &RunSnapshots<T>, (id, byte): (NodeId, usize)) -> &[T] {
+    runs.range((id, 0)..=(id, byte)).next_back().map(|(_, values)| values.as_slice()).unwrap_or_default()
+}
+
+/// Whether [`stop_replaced`] finds another stop in a run of `now`, except in a run that [`merged_by_color`].
+fn stop_runs_replaced(then: &RunSnapshots<StopLook>, now: &RunSnapshots<StopLook>) -> bool {
+    let kept = then.iter().filter(|(start, before)| now.contains_key(start) || !merged_by_color(before, run_at(now, **start)));
+    runs_replaced(&kept.map(|(start, before)| (*start, before.clone())).collect(), now, stop_replaced)
+}
+
+/// Whether a run with the stops `then` looks like `now`, the run that it is now part of, once its flagged stop takes the color
+/// of the flagged stop of `now`. The two flagged stops can have different indices.
+fn merged_by_color(then: &[StopLook], now: &[StopLook]) -> bool {
+    let picked = now.iter().find(|stop| stop.recolors).map(|stop| &stop.paint);
+    then.len() == now.len()
+        && then.iter().zip(now).all(|(old, new)| {
+            let mut paint = old.paint.clone();
+            if let Some(picked) = picked.filter(|_| old.recolors) {
+                paint = picked.clone();
+                // The edit of the color keeps the opacity of each stop.
+                paint.1 = old.paint.1;
+            }
+            old.offset == new.offset && paint == new.paint
+        })
 }
 
 /// Detect another index or offset of the stop that the picker recolors, a change in the number of stops at that offset, or
