@@ -36,6 +36,9 @@ pub(in crate::cmd) struct LostImages {
     pub blends_lost: BlendLosses,
     /// The images of effects that mix a stain by the amounts of each ink ([`super::INKS_MIXED`]).
     pub inks_mixed: BlendLosses,
+    /// The images of effects that lack a spot plate of the print job for the Registration in them
+    /// ([`super::PLATE_LACKED`]).
+    pub plates_lacked: BlendLosses,
     /// The live objects, and the groups in place of some, whose members have raster effects that the export
     /// had no room for ([`FlattenReport::members_left`]).
     pub members_left: MembersLeft,
@@ -68,6 +71,7 @@ impl LostImages {
             staged_images: std::mem::take(&mut report.staged_images),
             blends_lost: report.blends_lost.clone(),
             inks_mixed: report.inks_mixed.clone(),
+            plates_lacked: report.plates_lacked.clone(),
             members_left: std::mem::take(&mut report.members_left),
             unturned: report.take_unturned(),
             reductions: report.reductions.clone(),

@@ -1380,9 +1380,20 @@ impl GradientGeom {
 
     /// This placement as a gradient of `kind` uses it. A negative aspect mirrors a conic's sweep.
     /// For the other kinds, which a file can hold with one, it gives the same extent as its size.
+    /// A radial's aspect that a transform took out of [`Self::SQUASH_RANGE`] is the nearest end of it,
+    /// with the focal point at its place in the extent ellipse.
     pub fn drawn_as(mut self, kind: GradientKind) -> Self {
         if kind != GradientKind::Conic {
             self.aspect = self.aspect.abs();
+        }
+        if kind == GradientKind::Radial && !self.aspect.is_nan() && !Self::SQUASH_RANGE.contains(&self.aspect) {
+            let before = self;
+            self.aspect = Self::clamp_drawn_aspect(kind, self.aspect);
+            if before.unit_frame().is_some() {
+                self.keep_focal_from(&before);
+            } else {
+                self.set_focal(before.focal);
+            }
         }
         self
     }
