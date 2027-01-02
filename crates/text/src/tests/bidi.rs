@@ -277,6 +277,26 @@ fn arrows_follow_a_path_the_way_it_runs() {
     assert_eq!((arrow_steps(&l, 0, false, 4), arrow_steps(&l, 4, true, 4)), (vec![2, 1, 3, 4], vec![3, 1, 2, 0]));
 }
 
+/// Two carets that stand at one place are in the order in which the arrows visit them: that of the bytes in
+/// left-to-right type, and the reverse one in right-to-left type.
+#[test]
+fn carets_at_one_place_are_in_the_order_of_the_arrows() {
+    // A cluster without an advance, whose two stops share one x.
+    let (ltr, rtl) = ([(0, 2, 10.0), (2, 1, 0.0), (3, 1, 10.0)], [(3, 1, 10.0), (2, 1, 0.0), (0, 2, 10.0)]);
+    let (ltr, rtl) = (lines_of_clusters(&[&ltr], false), lines_of_clusters(&[&rtl], true));
+    // Right-to-left type on a path whose Spacing draws a wide letter back over the front of a narrow one: both
+    // stops count as 25 along the path.
+    let mut on_path = lines_of_clusters(&[&[(2, 1, 40.0), (0, 2, 10.0)]], true);
+    on_path.on_path = true;
+    for (g, at) in on_path.glyphs.iter_mut().zip([-15.0, 6.25]) {
+        g.path_at = Some(at);
+    }
+    for (l, left, right) in [(&ltr, 2, 3), (&rtl, 3, 2), (&on_path, 2, 0)] {
+        assert_eq!((caret_horizontal(l, left, true), caret_horizontal(l, right, false)), (right, left), "{left} and {right}: the arrows");
+        assert!(caret_right_of(l, right, left) && !caret_right_of(l, left, right), "{left} and {right}");
+    }
+}
+
 #[test]
 fn arrows_keep_to_their_line_where_a_wrapped_line_starts_at_the_same_x() {
     // A soft wrap at byte 2: the end of the first line is the start of the second, at the same x

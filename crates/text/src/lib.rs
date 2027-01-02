@@ -1394,13 +1394,25 @@ fn place_on_path(glyphs: &[PositionedGlyph], byte: usize) -> f64 {
     if drawn.is_some() && inside && (byte == g.byte || !g.rtl) { at.max(front_on_path(glyphs.get(..to).unwrap_or_default())) } else { at }
 }
 
-/// Whether the caret for byte `a` stands to the right of the one for byte `b`. On a path, whether it
-/// stands further along the path, the way [`caret_horizontal`] goes right.
+/// How far along its line the caret for byte `byte` stands, and its place among the stops there (larger is
+/// further right): left-to-right glyphs have their stops in byte order, and right-to-left ones in the reverse
+/// order. The place is taken from the glyph of `glyphs`, the line's, that [`caret_position`] puts the caret on.
+fn caret_stop(layout: &TextLayout, glyphs: &[PositionedGlyph], byte: usize) -> (f64, f64) {
+    let covering = glyphs.iter().find(|g| g.byte <= byte && g.byte + g.len > byte);
+    let rtl = covering.or_else(|| glyphs.iter().max_by_key(|g| g.byte + g.len)).is_some_and(|g| g.rtl);
+    let along = if layout.on_path { place_on_path(glyphs, byte) } else { layout.logical_point(caret_position(layout, byte).0).x };
+    (along, if rtl { -(byte as f64) } else { byte as f64 })
+}
+
+/// Whether the caret for byte `a` stands to the right of the one for byte `b`, in the order in which
+/// [`caret_horizontal`] goes right through them. On a path, that is further along the path.
 pub fn caret_right_of(layout: &TextLayout, a: usize, b: usize) -> bool {
-    if layout.on_path {
-        return place_on_path(&layout.glyphs, a) - place_on_path(&layout.glyphs, b) > 1e-6;
-    }
-    caret_position(layout, a).0.x > caret_position(layout, b).0.x
+    let stop = |byte| {
+        let line = layout.lines.get(layout.line_of(byte));
+        caret_stop(layout, line.and_then(|l| layout.glyphs.get(l.glyph_start..l.glyph_end)).unwrap_or_default(), byte)
+    };
+    let ((xa, place_a), (xb, place_b)) = (stop(a), stop(b));
+    if (xa - xb).abs() <= 1e-6 { place_a > place_b } else { xa > xb }
 }
 
 /// Move horizontally through visual caret stops; source offsets stay in logical order. On a path,
@@ -1429,15 +1441,7 @@ fn caret_horizontal_filtered(layout: &TextLayout, byte: usize, right: bool, vali
     let li = layout.line_of(byte);
     let Some(line) = layout.lines.get(li) else { return byte };
     let glyphs = layout.glyphs.get(line.glyph_start..line.glyph_end).unwrap_or_default();
-    // Returns a stop's x and its place among the stops at that x (larger is further right),
-    // taken from the glyph that `caret_position` puts it on.
-    let stop = |b: usize| {
-        let rtl =
-            glyphs.iter().find(|g| g.byte <= b && g.byte + g.len > b).or_else(|| glyphs.iter().max_by_key(|g| g.byte + g.len)).is_some_and(|g| g.rtl);
-        let along = if layout.on_path { place_on_path(glyphs, b) } else { layout.logical_point(caret_position(layout, b).0).x };
-        (along, if rtl { -(b as f64) } else { b as f64 })
-    };
-    let (x, order) = stop(byte);
+    let (x, order) = caret_stop(layout, glyphs, byte);
     let mut stops: Vec<_> = glyphs.iter().flat_map(|g| g.width_stops().map(|(b, _)| b)).collect();
     stops.sort_unstable();
     stops.dedup();
@@ -1446,7 +1450,7 @@ fn caret_horizontal_filtered(layout: &TextLayout, byte: usize, right: bool, vali
         .filter(|&b| valid(b))
         .filter_map(|b| {
             // Both the distance and the place among stops at one x are counted in the step's direction.
-            let (bx, bo) = stop(b);
+            let (bx, bo) = caret_stop(layout, glyphs, b);
             let (d, o) = if right { (bx - x, bo - order) } else { (x - bx, order - bo) };
             // The end of a soft-wrapped line is measured on the next line: it never wins a tie.
             let o = if layout.line_of(b) == li { o } else { f64::INFINITY };
