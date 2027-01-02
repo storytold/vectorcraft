@@ -2045,6 +2045,11 @@ fn an_inkless_gradient_drawn_as_an_image_keeps_the_inks_below_in_a_blending_obje
     };
     let masks = |own: &Paint| text(&written(own, true)).matches("/S/Alpha").count();
     assert_eq!(masks(&undrawn), masks(&kind(GradientKind::Linear)), "a stop that is not drawn needs no mask for its opacity");
+    // Opaque up to the middle and clear after it.
+    let stops = [(0.0, 1.0), (0.5, 1.0), (0.5, 0.0), (1.0, 0.0)];
+    let stops = stops.map(|(at, opacity)| GradientStop { opacity, ..GradientStop::new(at, NONE) });
+    let half = paint(Gradient { stops: stops.to_vec(), ..ramp(NONE, NONE) });
+    assert!(masks(&half) > masks(&kind(GradientKind::Linear)), "the clear half needs a mask");
     for (case, own) in [
         ("linear", kind(GradientKind::Linear)),
         ("radial", kind(GradientKind::Radial)),

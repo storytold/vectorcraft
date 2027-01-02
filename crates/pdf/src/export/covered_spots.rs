@@ -175,8 +175,10 @@ impl SpotInks {
             return self.symbol(ex, name, level);
         }
         let Some(symbol) = ex.symbols.symbol(name).filter(|_| !self.document(ex.doc).is_empty()) else { return InkSet::default() };
-        self.visited = self.visited.saturating_add(symbol.art.count());
-        // Past the limit the art is not copied.
+        // Past the limit the art is neither counted nor copied.
+        if self.visited <= MAX_VISITED {
+            self.visited = self.visited.saturating_add(symbol.art.count());
+        }
         if self.visited > MAX_VISITED {
             return self.every(ex.doc);
         }

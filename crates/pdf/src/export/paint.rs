@@ -614,10 +614,10 @@ fn fitted_stops(stops: Vec<(f32, Color, f32)>, kind: GradientKind) -> Vec<(f32, 
     Gradient::new(GradientKind::Linear, stops).fitted(most).stops.iter().map(|s| (s.offset, s.color, s.opacity)).collect()
 }
 
-/// Whether a stop of `g` that colors something that draws ([`vectorcraft_color::Gradient::drawn_stops`]) is
-/// see-through.
-fn drawn_stops_fade(g: &vectorcraft_color::Gradient) -> bool {
-    g.stops.iter().zip(g.drawn_stops()).any(|(s, draws)| draws && s.opacity < 1.0)
+/// Whether a part of `g` is see-through: one of the stops that it reaches
+/// ([`vectorcraft_color::Gradient::reached_stops`]) is below 100% opacity. The stops of a part at 0% count too.
+fn reached_stops_fade(g: &vectorcraft_color::Gradient) -> bool {
+    g.stops.iter().zip(g.reached_stops()).any(|(s, reached)| reached && s.opacity < 1.0)
 }
 
 /// The average of the display colors of `g`'s stops, as an RGB color in the working RGB space.
@@ -945,7 +945,7 @@ impl Exporter<'_> {
                 let drawn = g.gradient.drawn_stops();
                 let inkless = stops.iter().zip(&drawn).all(|(s, &draws)| !draws || self.inkless_stop(s));
                 let inks = stops.iter().zip(&drawn).any(|(s, &draws)| draws && cmyk(&s.color));
-                (inkless && !stops.is_empty(), inks, drawn_stops_fade(&g.gradient))
+                (inkless && !stops.is_empty(), inks, reached_stops_fade(&g.gradient))
             }
         };
         // An RGB document writes a gradient that draws no CMYK color in RGB. The output conversion can give a CMYK
@@ -958,7 +958,7 @@ impl Exporter<'_> {
     /// of each stop. It sets every process plate, with a warning where the inks below should blend with
     /// themselves ([`Self::inkless_blends`]), as they do through a soft mask ([`Self::without_ink`]).
     fn fading_cover(&mut self, g: &vectorcraft_color::Gradient) -> Option<Vec<(f32, krilla::color::Color, f32)>> {
-        if !drawn_stops_fade(g) {
+        if !reached_stops_fade(g) {
             return None;
         }
         let color = self.inkless_cover()?;
