@@ -74,6 +74,7 @@ vectorcraft-eps = { workspace = true }
 vectorcraft-format = { workspace = true }
 # The Cut dialog's Send (src/dialogs/cut.rs): the send and its progress; the desktop adds the ports below.
 vectorcraft-cut = { workspace = true }
+vectorcraft-label-print = { workspace = true }
 # The dialogs that reach the app through a trait (`src/dialogs/shared.rs` implements it).
 vectorcraft-ui-dialogs = { workspace = true }
 egui ={ workspace = true, features = ["bytemuck", "default_fonts", "monochrome_emoji_fonts"] }
@@ -113,6 +114,8 @@ craft = { workspace = true, features = ["dialogs", "update", "automation-agents"
 chrono = { workspace = true, features = ["clock"] }
 # The USB, serial, network and file ports the Cut dialog's Send sends a job through.
 vectorcraft-cut = { workspace = true, features = ["device"] }
+# The network and serial ports the Print Label dialog sends a label through.
+vectorcraft-label-print = { workspace = true, features = ["device"] }
 vectorcraft-quicklook = { workspace = true }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]

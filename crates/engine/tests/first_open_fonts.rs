@@ -348,6 +348,8 @@ fn commands_that_edit_or_write_type_wait_for_the_installed_fonts() {
         "document.serialize",
         "clipboard.importSvg",
         "cut.preview",
+        "labelPrint.preview",
+        "labelPrint.dryRun",
         "file.newProfiles.applyDefaults",
         "text.documentFonts",
         "text.missingFonts",
@@ -363,7 +365,7 @@ fn commands_that_edit_or_write_type_wait_for_the_installed_fonts() {
         assert!(!waits_for_fonts(id), "{id}");
     }
     // The window's own commands that write or copy out what depends on the fonts.
-    for id in ["docInfo.save", "ui.cssProperties.copySelected"] {
+    for id in ["docInfo.save", "ui.cssProperties.copySelected", "ui.labelPrintDialog", "ui.labelPrintDryRun"] {
         assert!(vectorcraft_engine::writes_artwork(id), "{id}");
     }
 }

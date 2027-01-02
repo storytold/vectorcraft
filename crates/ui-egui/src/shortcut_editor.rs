@@ -813,6 +813,7 @@ const GROUPS: &[(&str, &str)] = &[
     ("ui.hyphenation", "Window › Paragraph"),
     ("ui.javascriptFilesDialog", "Window › SVG Interactivity"),
     ("ui.justification", "Window › Paragraph"),
+    ("ui.labelPrintDryRun", "File › Print Label"),
     ("ui.layerOptions", "Window › Layers"),
     ("ui.layersPanelOptions", "Window › Layers"),
     ("ui.loadAllStyles", "Window › Character Styles"),
