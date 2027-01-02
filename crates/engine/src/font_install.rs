@@ -578,13 +578,23 @@ fn install_command(session: &mut Session, p: &Value) -> crate::Result<Value> {
         take_up_fonts(session, &mut report)?;
     }
     if fonts.copies_are_behind(&build.family) {
-        let scan = report["warning"].as_str().map(|warning| format!("\n{warning}")).unwrap_or_default();
-        report["warning"] = json!(format!("{COPIES_BEHIND}{scan}"));
-        if let Some(details) = report.get_mut("warningDetails").and_then(Value::as_array_mut) {
-            details.insert(0, json!(COPIES_BEHIND));
-        }
+        warn_copies_behind(&mut report);
     }
     installed.map(|_| report).map_err(|error| bad(INSTALL, error))
+}
+
+/// Puts [`COPIES_BEHIND`] before the warnings of `report`. With more than one warning, `warningDetails` lists each
+/// of them.
+fn warn_copies_behind(report: &mut Value) {
+    let Some(scan) = report["warning"].as_str().map(str::to_owned) else {
+        report["warning"] = json!(COPIES_BEHIND);
+        return;
+    };
+    report["warning"] = json!(format!("{COPIES_BEHIND}\n{scan}"));
+    match report.get_mut("warningDetails").and_then(Value::as_array_mut) {
+        Some(details) if !details.is_empty() => details.insert(0, json!(COPIES_BEHIND)),
+        _ => report["warningDetails"] = json!([COPIES_BEHIND, scan]),
+    }
 }
 
 fn remove_command(session: &mut Session, p: &Value) -> crate::Result<Value> {
@@ -639,6 +649,25 @@ mod tests {
 
     use super::*;
     use crate::font_export::Features;
+
+    /// The details list every warning as soon as there are two.
+    #[test]
+    fn the_details_list_the_copies_warning_with_the_others() {
+        let joined = |scan: &str| format!("{COPIES_BEHIND}\n{scan}");
+        for (mut report, expected) in [
+            (json!({}), json!({"warning": COPIES_BEHIND})),
+            (json!({"warning": "One"}), json!({"warning": joined("One"), "warningDetails": [COPIES_BEHIND, "One"]})),
+            (json!({"warning": "One", "warningDetails": []}), json!({"warning": joined("One"), "warningDetails": [COPIES_BEHIND, "One"]})),
+            (
+                json!({"warning": "One; Two", "warningDetails": ["One", "Two"]}),
+                json!({"warning": joined("One; Two"), "warningDetails": [COPIES_BEHIND, "One", "Two"]}),
+            ),
+        ] {
+            let before = report.clone();
+            warn_copies_behind(&mut report);
+            assert_eq!(report, expected, "{before}");
+        }
+    }
 
     /// Type can be set in the named instances of an installed variable font, so they are styles it gives too.
     #[test]
