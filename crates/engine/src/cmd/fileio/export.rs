@@ -604,17 +604,21 @@ fn resizes_members(n: &Node) -> bool {
     live || vectorcraft_render::effects::has_geometry(&n.appearance.effects)
 }
 
+/// The art of the opacity masks that a walk has visited, by address, each with [`Around::resized`] of that visit.
+pub(super) type SeenMasks = HashSet<(*const Node, bool)>;
+
 /// Visit objects that can draw, including blend members and the roots of enabled masks. `root` is whether `n` is the
 /// root of a mask or a symbol, and `around` is what the objects around `n` can change. The art of a mask that objects
-/// share is visited once: `masks` holds those visited, by address, for one walk over trees that all stay in memory.
-fn walk_drawn(n: &Node, (root, around): (bool, Around), masks: &mut HashSet<*const Node>, visit: &mut impl FnMut(&Node, Around)) {
+/// share is visited once where it can be resized and once where it can't. `masks` holds those visited, for one walk over
+/// trees that all stay in memory.
+pub(super) fn walk_drawn(n: &Node, (root, around): (bool, Around), masks: &mut SeenMasks, visit: &mut impl FnMut(&Node, Around)) {
     if n.is_ruler_guide() || (!root && !around.blend && n.opacity <= 0.0) {
         return;
     }
     let blend = vectorcraft_doc::live::shows_hidden_members(n, around.blend);
     visit(n, Around { blend: around.blend || blend, resized: around.resized || blend });
     if let Some(mask) = n.extras().mask.as_ref().filter(|m| !m.disabled)
-        && masks.insert(Arc::as_ptr(&mask.art))
+        && masks.insert((Arc::as_ptr(&mask.art), around.resized))
     {
         walk_drawn(&mask.art, (true, Around { blend: false, ..around }), masks, visit);
     }
@@ -3622,6 +3626,33 @@ fn walks_over_drawn_art_look_at_a_shared_mask_once() {
         at = first;
     }
     assert!(matches!(&at.kind, NodeKind::SymbolInstance { symbol, .. } if symbol != "Leaf"), "{:?}", at.kind);
+}
+
+/// A mask that two objects share is looked at twice when only one of them is in a group with an effect that reshapes its
+/// members, and no more often than that when the masks are in each other.
+#[test]
+fn a_walk_over_drawn_art_looks_at_a_shared_mask_again_where_it_is_resized() {
+    use vectorcraft_doc::OpacityMask;
+
+    let levels = 24;
+    let mut doc = Document::new(100.0, 100.0);
+    let mut art = Node::group(doc.alloc_id(), vec![]);
+    let leaf = art.id;
+    for _ in 0..levels {
+        let mask = OpacityMask::new(art, true);
+        let mut masked = || Arc::new(Node::group(doc.alloc_id(), vec![]).with_mask(Some(Box::new(mask.clone()))));
+        let (apart, member) = (masked(), masked());
+        let mut reshaping = Node::group(doc.alloc_id(), vec![member]);
+        reshaping.appearance.effects = vec![vectorcraft_render::effects::new_effect("distort.transform", &json!({"scaleH": 110})).unwrap()];
+        art = Node::group(doc.alloc_id(), vec![apart, Arc::new(reshaping)]);
+    }
+
+    let mut visited = vec![];
+    walk_drawn(&art, (false, Around::default()), &mut SeenMasks::new(), &mut |n, around| visited.push((n.id, around.resized)));
+    let at_leaf: Vec<bool> = visited.iter().filter(|(id, _)| *id == leaf).map(|(_, resized)| *resized).collect();
+    assert_eq!(at_leaf, [false, true]);
+    // The four objects of the top level once, those of each other level and the leaf twice.
+    assert_eq!(visited.len(), 4 + 2 * (4 * (levels - 1) + 1));
 }
 
 /// `doc` with the background colors of `artboards` drawn behind its art

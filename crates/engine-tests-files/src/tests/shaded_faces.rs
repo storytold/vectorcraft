@@ -587,12 +587,18 @@ fn too_large_in_brush(kind: fn(Node) -> vectorcraft_brush::BrushKind, side: f64,
     told(&s.execute("document.export", &json!({"format": "svg"})).unwrap(), TOO_LARGE)
 }
 
-/// Takes the square `id` out of `d` for the art of the brush "Raised", with a 3D effect whose image has 2400 ppi.
-fn store_raised(d: &mut Document, id: NodeId, kind: fn(Node) -> vectorcraft_brush::BrushKind) {
+/// Takes the square `id` out of `d` and gives it a 3D effect whose image has 2400 ppi.
+fn raised(d: &mut Document, id: NodeId) -> Node {
     let mut art = Arc::unwrap_or_clone(d.remove(id).unwrap());
     art.appearance = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0).into();
     art.appearance.effects = image();
     art.appearance.effects[0].params["render"]["resolution"] = json!(2400);
+    art
+}
+
+/// Takes the square `id` out of `d` for the art of the brush "Raised" ([`raised`]).
+fn store_raised(d: &mut Document, id: NodeId, kind: fn(Node) -> vectorcraft_brush::BrushKind) {
+    let art = raised(d, id);
     vectorcraft_brush::store(d, &[vectorcraft_brush::Brush { name: "Raised".into(), kind: kind(art) }]);
 }
 
@@ -626,6 +632,90 @@ fn an_export_checks_the_size_at_which_strokes_draw_the_art_of_a_brush() {
         for (side, widths, want) in sizes {
             assert_eq!(too_large_in_brush(kind, side, widths), want, "{case} brush of {side} pt, strokes of {widths:?} pt");
         }
+    }
+}
+
+/// The copy of brush art that needs the largest image decides, also when another copy covers more of the page. The 3D
+/// effect turns each copy by 45°. At 2400 ppi, an image of 142 by 142 pt for a copy of 200 by 0.5 pt is too large, and one
+/// of 42 by 42 pt for a copy of 30 by 30 pt is not. A copy of 240 by 0.6 pt along a path at 45° stands upright then, and
+/// needs 0.6 by 240 pt. The art can be in a symbol.
+#[test]
+fn an_export_checks_the_copy_of_brush_art_that_needs_the_largest_image() {
+    use vectorcraft_brush::{ArtBrush, Brush, BrushKind, Scatter};
+
+    let along: fn(Node) -> BrushKind = |art| BrushKind::Art(ArtBrush { art, ..Default::default() });
+    let scatter: fn(Node) -> BrushKind =
+        |art| BrushKind::Scatter(Scatter { art, spacing: (20.0, 20.0), rotation_relative_to_path: true, ..Default::default() });
+    // The art, its width and height, and how far the line of each stroke goes across and down and the weight of the stroke.
+    let stretched = ((20.0, 20.0), [(200.0, 0.0, 0.025), (30.0, 0.0, 1.5)]);
+    let turned = ((200.0, 0.5), [(60.0, 0.0, 1.0), (45.0, 45.0, 1.2)]);
+    for (case, kind, in_symbol, ((w, h), [thin, other])) in
+        [("art", along, false, stretched), ("scatter", scatter, false, turned), ("scattered symbol", scatter, true, turned)]
+    {
+        for (strokes, want) in [(vec![thin], 1), (vec![other], 0), (vec![thin, other], 1), (vec![other, thin], 1)] {
+            let (mut s, _) = squares();
+            let id = super::rect(&mut s, 0.0, 0.0, w, h);
+            let lines: Vec<(NodeId, f64)> = strokes
+                .iter()
+                .enumerate()
+                .map(|(i, (across, down, width))| {
+                    let y = 20.0 + 20.0 * i as f64;
+                    let line = s.execute("shape.line", &json!({"x1": 0, "y1": y, "x2": across, "y2": y + down})).unwrap();
+                    (NodeId(line["id"].as_u64().unwrap()), *width)
+                })
+                .collect();
+            s.edit("Set Up", |d, _| {
+                let mut art = raised(d, id);
+                for (angle, degrees) in [("rotationX", 0), ("rotationY", 0), ("rotationZ", 45)] {
+                    art.appearance.effects[0].params[angle] = json!(degrees);
+                }
+                if in_symbol {
+                    d.symbols.push(Symbol { name: "Bar".into(), art: Arc::new(art), dynamic: false });
+                    art = Node::new(id, NodeKind::SymbolInstance { symbol: "Bar".into(), xf: Affine::IDENTITY });
+                }
+                vectorcraft_brush::store(d, &[Brush { name: "Raised".into(), kind: kind(art) }]);
+                for (line, width) in &lines {
+                    d.node_mut(*line).unwrap().appearance = raised_stroke(*width).into();
+                }
+                Ok(())
+            })
+            .unwrap();
+            let reply = s.execute("document.export", &json!({"format": "svg"})).unwrap();
+            assert_eq!(told(&reply, TOO_LARGE), want, "{case} brush, strokes of {strokes:?}");
+        }
+    }
+}
+
+/// Objects can share an opacity mask. The art of a brush in it counts at the size that the brush stores when one of these
+/// objects is in a group with an effect that reshapes its members, whatever comes first.
+#[test]
+fn an_export_checks_the_size_of_brush_art_in_a_mask_for_each_object_that_shares_it() {
+    for (reshaped, want) in [([false, false], 0), ([false, true], 1), ([true, false], 1)] {
+        let (mut s, _) = squares();
+        let masked = [20.0, 50.0].map(|x| super::rect(&mut s, x, 20.0, 20.0, 20.0));
+        let id = super::rect(&mut s, 0.0, 0.0, 500.0, 500.0);
+        let line = s.execute("shape.line", &json!({"x1": 20, "y1": 30, "x2": 80, "y2": 30})).unwrap();
+        let line = NodeId(line["id"].as_u64().unwrap());
+        s.edit("Set Up", |d, _| {
+            store_raised(d, id, |art| vectorcraft_brush::BrushKind::Art(vectorcraft_brush::ArtBrush { art, ..Default::default() }));
+            let mut art = Arc::unwrap_or_clone(d.remove(line).unwrap());
+            art.appearance = raised_stroke(0.04).into();
+            let mask = OpacityMask::new(art, false);
+            for (id, reshaped) in masked.into_iter().zip(reshaped) {
+                let mut n = Arc::unwrap_or_clone(d.remove(id).unwrap()).with_mask(Some(Box::new(mask.clone())));
+                if reshaped {
+                    n = Node::group(d.alloc_id(), vec![Arc::new(n)]);
+                    n.appearance.effects = vec![effects::new_effect("distort.transform", &json!({"scaleH": 110})).unwrap()];
+                }
+                let layer = &d.layers[0];
+                let (layer, top) = (layer.id, layer.children().unwrap().len());
+                d.insert(Some(layer), top, n).unwrap();
+            }
+            Ok(())
+        })
+        .unwrap();
+        let reply = s.execute("document.export", &json!({"format": "svg"})).unwrap();
+        assert_eq!(told(&reply, TOO_LARGE), want, "objects in a group with an effect: {reshaped:?}");
     }
 }
 

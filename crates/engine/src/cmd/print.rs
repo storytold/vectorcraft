@@ -401,7 +401,8 @@ impl PreviewArtCache {
 
     /// Whether one of the `images` that print is known not to decode. The ones nothing has tried to
     /// decode are kept for [`Self::start_image_check`], so that a preview made on the UI thread
-    /// decodes none. So are the textures that its [`Self::face_warnings`] leave untried.
+    /// decodes none. So are the textures that its [`Self::face_warnings`] leave untried, also one that was found
+    /// not to decode since those were made, which they leave out ([`Self::found_undecodable`]).
     fn note_images(&mut self, images: impl Iterator<Item = ImageBlob>) -> bool {
         self.forget_images();
         let (mut untried, mut undecodable) = (vec![], false);
@@ -419,7 +420,7 @@ impl PreviewArtCache {
         }
         let faces = self.prepared.as_ref().and_then(|art| art.face_warnings.as_ref());
         let textures = faces.into_iter().flat_map(|made| &made.textures);
-        untried.extend(textures.filter(|texture| texture.known_decodable().is_none()).cloned());
+        untried.extend(textures.filter(|texture| texture.known_decodable() != Some(true)).cloned());
         self.untried = Arc::new(untried);
         undecodable
     }
@@ -1617,6 +1618,48 @@ fn preview_retries_an_unknown_image_after_a_delay() {
     drop(cache.start_image_check(0.0).unwrap());
     assert!(cache.start_image_check(IMAGE_CHECK_RETRY / 2.0).is_none());
     assert!(cache.start_image_check(IMAGE_CHECK_RETRY + 1.0).is_some());
+}
+
+/// A texture that a check finds not to decode after a preview made its warnings and before it listed its images is among
+/// those images, so that the dialog makes another preview. That one has the warning and lists the texture no more.
+#[cfg(test)]
+#[test]
+fn a_preview_lists_a_texture_that_is_found_unreadable_while_it_is_made() {
+    use vectorcraft_render::effects::rendered::shows_shaded_faces;
+    use vectorcraft_render::effects::{EXTRUDE, new_effect};
+
+    let mut file = std::io::Cursor::new(vec![]);
+    image::RgbaImage::from_pixel(8, 8, image::Rgba([200, 30, 40, 255])).write_to(&mut file, image::ImageFormat::Png).unwrap();
+    let mut file = file.into_inner();
+    file.truncate(file.len() - 20);
+    let texture = ImageBlob::png(file);
+
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
+    s.edit("Set Up", |d, _| {
+        let square = craft_geom::shapes::rectangle(Rect::new(20.0, 20.0, 40.0, 40.0));
+        let mut n = Node::path(d.alloc_id(), square, vectorcraft_doc::Appearance::default_art());
+        let mut effect = new_effect(EXTRUDE, &json!({"depth": 5, "render": {"mode": "rendered", "quality": "low"}})).unwrap();
+        effect.params["material"] = json!({"maps": {"normal": {"key": "Texture", "linear": true}}});
+        n.appearance.effects = vec![effect];
+        let layer = d.layers[0].id;
+        d.insert(Some(layer), 0, n).unwrap();
+        d.images.insert("Texture".into(), texture.clone());
+        Ok(())
+    })
+    .unwrap();
+
+    let mut cache = PreviewArtCache::default();
+    let tells = |cache: &mut PreviewArtCache| {
+        let (preview, _) = preview_with_art(&s, &json!({}), cache).unwrap();
+        preview["warnings"].as_array().unwrap().iter().filter_map(Value::as_str).any(shows_shaded_faces)
+    };
+    assert!(!tells(&mut cache) && !cache.found_undecodable(), "nothing has decoded the texture");
+    assert!(!texture_readable(&texture));
+    cache.note_images(std::iter::empty());
+    assert!(cache.found_undecodable(), "the warnings do not tell of the texture");
+    assert!(tells(&mut cache), "the next preview tells of it");
+    assert!(!cache.found_undecodable() && !cache.needs_image_check(), "no other preview is needed");
 }
 
 /// A fallback during preparation reaches the reply even if writing reports none, and is only listed once.

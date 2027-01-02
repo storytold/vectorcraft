@@ -13738,15 +13738,15 @@ Each reason is also one warning of an export or a `file.print` job that holds su
 tiles, brushes and opacity masks included, and of `print.preview`, `document.exportForWeb.preview`,
 `document.exportForWeb.saveColorTable` and `webExport.optimizeToFileSize`. An object in a symbol counts with the paints,
 the opacity and the size that an instance gives it, and a symbol, a pattern or a brush that no object shows gives no
-reason. The art of a brush counts at the largest size at which the strokes draw it, along the path that the effects of
-the object and of the stroke give it. For strokes on type, on groups and layers, in blends, envelopes and Repeaters, and
-in groups and layers with effects that reshape their members, and past a limit on the number of copies, it counts at the
-size that the brush stores. An effect of a symbol instance does not change the size of the brush art in its symbol that
-counts. An object gives no reason where the object around it does not draw its faces: in a compound path or a compound
-shape, in a group, a layer or a symbol instance with a 3D effect of its own, and in a group or a layer whose Pathfinder
-effect gives the members other shapes. Under such a Pathfinder effect, the 3D effects on the fills and strokes of the
-members still count. A guide, an object without a fill or a stroke and a group that holds an image have no faces, so they
-give no warning of a texture either.
+reason. The art of a brush counts as the strokes draw it, along the path that the effects of the object and of the
+stroke give it. Of several copies, the one that needs the largest image counts. For strokes on type, on groups and
+layers, in blends, envelopes and Repeaters, and in groups and layers with effects that reshape their members, and past a
+limit on the number of copies, it counts at the size that the brush stores. An effect of a symbol instance does not
+change the size of the brush art in its symbol that counts. An object gives no reason where the object around it does not
+draw its faces: in a compound path or a compound shape, in a group, a layer or a symbol instance with a 3D effect of its
+own, and in a group or a layer whose Pathfinder effect gives the members other shapes. Under such a Pathfinder effect,
+the 3D effects on the fills and strokes of the members still count. A guide, an object without a fill or a stroke and a
+group that holds an image have no faces, so they give no warning of a texture either.
 
 The editing copy of a `.ai` or `.eps` file holds the faces of hidden objects, of objects on template layers and of
 objects off the artboards too. The effects of the groups and layers around a hidden object do not apply to it, so they

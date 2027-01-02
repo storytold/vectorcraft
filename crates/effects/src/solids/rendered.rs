@@ -11,7 +11,7 @@ use craft_geom::{Affine, Rect};
 use craft_raster3d::{Limits, Scene, Vertex, srgb_to_linear, try_encode, try_render_cpu, try_shadow_maps};
 use vectorcraft_doc::color::{Color, Paint};
 use vectorcraft_doc::{
-    Appearance, AppearanceItem, Document, Effect, ImageBlob, ImageObject, Node, NodeId, NodeKind, RasterColorModel, SurfaceMaterial,
+    Appearance, AppearanceItem, Document, Effect, ImageBlob, ImageObject, Node, NodeId, NodeKind, RasterColorModel, SurfaceMaterial, SymbolBoxes,
 };
 use vectorcraft_three_d::{Light, MeshProjection};
 
@@ -19,6 +19,7 @@ use super::SolidMesh;
 use super::material_textures::{self, Textures};
 pub use super::material_textures::{leaving_textures_unread, texture_known_readable, texture_readable};
 use super::wireframe::RenderSettings;
+use crate::util::num;
 
 /// The message a rendered image that can't be made is reported with; the effect then draws its
 /// shaded faces.
@@ -147,9 +148,51 @@ pub fn renders(n: &Node) -> bool {
 /// [`renders`] for `n` in the stored art of a symbol, where a symbol instance can give a paint to a fill or stroke that
 /// has none.
 pub fn can_render(n: &Node) -> bool {
+    possible_renders(n, super::builds_revolve(n)).next().is_some()
+}
+
+/// The 3D effects that `n` or its fills and strokes can draw in rendered mode, those of fills and strokes without a paint
+/// included ([`can_render`]).
+fn possible_renders(n: &Node, revolves: bool) -> impl Iterator<Item = &Effect> {
+    fn built(effects: &[Effect], revolves: bool) -> Option<&Effect> {
+        built_effect(effects, revolves).map(|at| &effects[at])
+    }
+    let own = built(&n.appearance.effects, revolves);
+    let items = if own.is_none() { n.appearance.items.as_slice() } else { &[] };
+    let rows = items.iter().filter(|i| i.visible()).filter_map(move |i| built(i.effects(), revolves));
+    own.into_iter().chain(rows).filter(|fx| crate::renders_image(fx))
+}
+
+/// About how many pixels the largest image needs that the 3D effects of `n` itself draw in rendered mode where `to` places
+/// it, for comparing copies of an object at different sizes and angles. `symbols` measures the instances in it. The view
+/// turns the outline and the depth of the object, and no solid is built: perspective, bevels and shadows do not count. It
+/// can be more than an image can have, and is 0 when none of these effects can draw in that mode ([`can_render`]).
+pub fn estimated_pixels(doc: &Document, symbols: &SymbolBoxes, n: &Node, to: Affine) -> f64 {
     let revolves = super::builds_revolve(n);
-    let built = |effects: &[Effect]| built_effect(effects, revolves).map(|at| crate::renders_image(&effects[at]));
-    built(&n.appearance.effects).unwrap_or_else(|| n.appearance.items.iter().any(|i| i.visible() && built(i.effects()).unwrap_or(false)))
+    let size = |frame: Affine| n.bounds_in_frame(symbols, frame, true).map_or((0.0, 0.0), |b| (b.width(), b.height()));
+    let pixels = |fx: &Effect| {
+        let Some(settings) = crate::render_settings(&fx.id, &fx.params) else { return 0.0 };
+        let p = crate::merged_params(&fx.id, &fx.params);
+        let (width, height) = if revolves {
+            // The turn about an upright axis at the side of the outline draws each of its points as a circle.
+            let options = crate::revolve::options_of(&fx.id, &p);
+            let ([x, y, z], (across, down)) = (options.view_axes(), size(to));
+            let diameter = 2.0 * (across + options.offset.max(0.0));
+            (diameter * x.x.hypot(z.x) + down * y.x.abs(), diameter * x.y.hypot(z.y) + down * y.y.abs())
+        } else {
+            let [x, y, z] = super::view_options(&p).axes();
+            let (width, height) = size(Affine::new([x.x, x.y, y.x, y.y, 0.0, 0.0]) * to);
+            let mut depth = num(&p, "depth", 0.0).abs();
+            if fx.id == super::INFLATE {
+                let (options, (across, down)) = (super::inflate_options(&p), size(to));
+                depth += options.volume / 100.0 * across.min(down) * if options.both_sides { 2.0 } else { 1.0 };
+            }
+            (width + depth * z.x.abs(), height + depth * z.y.abs())
+        };
+        let (cols, rows) = pixel_size(width, height, settings, doc.raster_ppi());
+        cols * rows
+    };
+    possible_renders(n, revolves).map(pixels).fold(0.0, f64::max)
 }
 
 /// Does `n` need recoloring before its selected 3D effects build Rendered images?
@@ -609,6 +652,17 @@ struct Measured {
     low: bool,
 }
 
+/// How many points the side of a pixel takes in an image with `settings` in a document of `doc_ppi`.
+fn pixel_side(settings: RenderSettings, doc_ppi: f64) -> f64 {
+    72.0 / settings.resolution.unwrap_or(doc_ppi).clamp(1.0, 2400.0)
+}
+
+/// The columns and rows of pixels of such an image of `width` by `height` points.
+fn pixel_size(width: f64, height: f64, settings: RenderSettings, doc_ppi: f64) -> (f64, f64) {
+    let cell = pixel_side(settings, doc_ppi);
+    ((width / cell).ceil().max(1.0), (height / cell).ceil().max(1.0))
+}
+
 /// Measure the image of `meshes` and the shadow plane `lighting` places, and choose its samples,
 /// without building a scene or producing pixels.
 fn measure(
@@ -625,8 +679,8 @@ fn measure(
         return Err(too_large());
     }
     let (bounds, z) = extent(meshes, receiver(lighting), projection).ok_or_else(too_large)?;
-    let cell = 72.0 / settings.resolution.unwrap_or(doc_ppi).clamp(1.0, 2400.0);
-    let (cols, rows) = ((bounds.width() / cell).ceil().max(1.0), (bounds.height() / cell).ceil().max(1.0));
+    let cell = pixel_side(settings, doc_ppi);
+    let (cols, rows) = pixel_size(bounds.width(), bounds.height(), settings, doc_ppi);
     let pixels = cols * rows;
     if pixels.is_nan() || pixels > limits.max_pixels as f64 {
         return Err(too_large());

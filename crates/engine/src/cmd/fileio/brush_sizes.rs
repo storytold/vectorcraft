@@ -1,6 +1,6 @@
 //! The art of brushes that the strokes of a document draw with, and the size at which they draw it. A 3D effect in
-//! Rendered mode draws its shaded faces when its image is too large, which depends on the size of the object, so the
-//! check for that ([`super::export`]) looks at the largest copy of each tile that the strokes draw.
+//! Rendered mode draws its shaded faces when its image is too large, which depends on the size and the angle of the
+//! object, so the check for that ([`super::export`]) looks at the copy of each tile that needs the largest image.
 
 use std::cell::{OnceCell, RefCell};
 use std::collections::hash_map::Entry;
@@ -8,15 +8,15 @@ use std::collections::{HashMap, HashSet};
 use std::ops::ControlFlow;
 use std::sync::Arc;
 
-use craft_geom::BezPath;
+use craft_geom::{Affine, BezPath};
 use vectorcraft_brush::{Brush, BrushLookup};
-use vectorcraft_doc::{AppearanceItem, Document, Effect, Node, NodeKind, StrokeLayer};
-use vectorcraft_render::effects::rendered::can_render;
+use vectorcraft_doc::{AppearanceItem, Document, Effect, Node, NodeKind, StrokeLayer, SymbolBoxes};
+use vectorcraft_render::effects::rendered::{can_render, estimated_pixels};
 use vectorcraft_render::effects::{Carry, GeomContext, apply_geometry_bez_carrying, has_geometry};
 
 use super::super::clipboard::resources::ArtUsers;
 use super::super::object::can_draw_brush_art;
-use super::export::{Around, HiddenArtwork, piece_art, shown_node};
+use super::export::{Around, HiddenArtwork, SeenMasks, piece_art, shown_node, walk_drawn};
 
 /// A tile of a brush: the address of the brush and the number of the tile ([`Brush::numbered_art`]).
 type Tile = (*const Brush, usize);
@@ -47,10 +47,14 @@ impl<'a> RenderedBrushes<'a> {
         if let Some((_, found)) = self.found.borrow().get(&Arc::as_ptr(brush)) {
             return *found;
         }
-        let through_others = |art: &Node| self.users.get_or_init(|| ArtUsers::of(self.doc, holds_rendered)).includes(art);
-        let found = brush.art().into_iter().any(|art| holds_rendered(art) || through_others(art));
+        let found = brush.art().into_iter().any(|art| holds_rendered(art) || self.shown_by_others(art));
         self.found.borrow_mut().insert(Arc::as_ptr(brush), (brush.clone(), found));
         found
+    }
+
+    /// Whether `art` shows such an effect through a symbol or pattern.
+    fn shown_by_others(&self, art: &Node) -> bool {
+        self.users.get_or_init(|| ArtUsers::of(self.doc, holds_rendered)).includes(art)
     }
 
     /// Whether `n` has a stroke with such a brush.
@@ -102,16 +106,20 @@ fn tile_of(piece: &Node) -> Option<usize> {
     marked.break_value()
 }
 
-/// The largest copy that strokes draw of each tile of the brushes with a 3D effect in Rendered mode.
+/// The largest copy that strokes draw of each tile of the brushes with a 3D effect in Rendered mode: the one for which
+/// such an effect needs the image with the most pixels.
 pub(super) struct BrushSizes<'a> {
     rendered: RenderedBrushes<'a>,
+    symbols: SymbolBoxes<'a>,
     marked: HashMap<*const Brush, Marked>,
     /// The place of each tile in `largest`.
     places: HashMap<Tile, usize>,
-    /// The area of the largest copy of each tile, and the copy.
-    largest: Vec<(f64, Node)>,
+    /// The largest copy of each tile, without the hidden objects in it, and the pixels of its largest image.
+    largest: Vec<(f64, Arc<Node>)>,
     /// How many objects and anchors the copies made from now on may have.
     left: usize,
+    /// How many objects and anchors of symbols may be looked at from now on for the copies that show them.
+    left_in_symbols: usize,
 }
 
 impl<'a> BrushSizes<'a> {
@@ -121,8 +129,37 @@ impl<'a> BrushSizes<'a> {
     const MOST_IN_STROKE: usize = 20_000;
 
     pub(super) fn of(doc: &'a Document) -> Self {
-        let rendered = RenderedBrushes::of(doc);
-        Self { rendered, marked: HashMap::new(), places: HashMap::new(), largest: vec![], left: Self::MOST }
+        Self {
+            rendered: RenderedBrushes::of(doc),
+            symbols: doc.symbol_boxes(),
+            marked: HashMap::new(),
+            places: HashMap::new(),
+            largest: vec![],
+            left: Self::MOST,
+            left_in_symbols: Self::MOST,
+        }
+    }
+
+    /// About how many pixels the largest image needs that a 3D effect in Rendered mode draws in `art` where `to` places it
+    /// ([`estimated_pixels`]), also in the symbols that it shows. `depth` is how many symbols `art` is in. `left` counts down
+    /// the objects and anchors of the symbols looked at, and no other symbol counts once it is 0.
+    fn pixels(&self, art: &Node, to: Affine, depth: usize, left: &mut usize) -> f64 {
+        let (doc, mut most) = (self.rendered.doc, 0.0_f64);
+        walk_drawn(art, (depth > 0, Around::default()), &mut SeenMasks::new(), &mut |n, _| {
+            most = most.max(estimated_pixels(doc, &self.symbols, n, to));
+            if let NodeKind::SymbolInstance { symbol, xf } = &n.kind
+                && depth < vectorcraft_doc::MAX_DEPTH
+                && *left > 0
+                && self.rendered.shown_by_others(n)
+                && let Some(symbol) = self.symbols.symbol(symbol)
+            {
+                *left = left.saturating_sub(vectorcraft_brush::piece_size(&symbol.art));
+                if *left > 0 {
+                    most = most.max(self.pixels(&symbol.art, to * *xf, depth + 1, left));
+                }
+            }
+        });
+        most
     }
 
     /// Looks at the copies that `stroke` draws of the art of `brush` along `path`. Returns the tiles that it found a copy
@@ -153,25 +190,27 @@ impl<'a> BrushSizes<'a> {
         let doc = self.rendered.doc;
         let pieces = vectorcraft_brush::without_counting_cuts(|| vectorcraft_brush::stroke_pieces_within(doc, copy, &path, stroke, &mut room));
         self.left -= given - room;
+        let mut left = self.left_in_symbols;
         for piece in pieces {
             let Some(tile) = tile_of(&piece) else { continue };
             found.insert(tile);
-            // A flat object has an area too, so that the longer one counts.
-            let area = piece.geometric_bounds().map_or(0.0, |r| r.width().max(1.0) * r.height().max(1.0));
+            let Some(piece) = shown_node(&Arc::new(piece), HiddenArtwork::Omitted) else { continue };
+            let pixels = self.pixels(&piece, Affine::IDENTITY, 0, &mut left);
             match self.places.entry((key, tile)) {
                 Entry::Vacant(place) => {
                     place.insert(self.largest.len());
-                    self.largest.push((area, piece));
+                    self.largest.push((pixels, piece));
                 }
                 Entry::Occupied(place) => {
                     if let Some(largest) = self.largest.get_mut(*place.get())
-                        && area > largest.0
+                        && pixels > largest.0
                     {
-                        *largest = (area, piece);
+                        *largest = (pixels, piece);
                     }
                 }
             }
         }
+        self.left_in_symbols = left;
         found
     }
 }
@@ -233,8 +272,7 @@ impl<'a> BrushTiles<'a> {
     /// as it is stored when a stroke draws it at a size that is not found.
     pub(super) fn into_art(self) -> Vec<Arc<Node>> {
         let mut art = self.art;
-        let largest = self.sizes.into_iter().flat_map(|sizes| sizes.largest);
-        art.extend(largest.filter_map(|(_, piece)| shown_node(&Arc::new(piece), HiddenArtwork::Omitted)));
+        art.extend(self.sizes.into_iter().flat_map(|sizes| sizes.largest).map(|(_, piece)| piece));
         art
     }
 }
