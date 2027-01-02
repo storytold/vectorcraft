@@ -167,10 +167,11 @@ fn length_is_asserted(m: &[u8], (from, to): (usize, usize), count: i128, is_leng
     })
 }
 
-/// Whether each build with the code at `pos` has the declaration at `at`: no `cfg` covers only the declaration.
-fn is_there(file: &File, at: usize, pos: usize) -> bool {
+/// Whether each build with the code at `pos` also has the code at `at`: every `cfg` of the code at `at` has the predicate
+/// of one that covers the code at `pos`. Two statements with a `#[cfg(unix)]` each are in the same builds.
+pub(super) fn is_there(file: &File, at: usize, pos: usize) -> bool {
     let here = cfgs_at(&file.cfgs, pos);
-    cfgs_at(&file.cfgs, at).iter().all(|gate| here.contains(gate))
+    cfgs_at(&file.cfgs, at).iter().all(|(gate, ..)| here.iter().any(|(own, ..)| own == gate))
 }
 
 /// Whether no build has both the declaration at `at` and the code at `pos`, because one of them has a `cfg` of `x`

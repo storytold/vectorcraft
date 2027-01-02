@@ -4438,21 +4438,25 @@ fn live_paint_bucket_commands_replay_from_the_journal_with_another_tool() {
     assert_eq!(s.paint.fill, Paint::solid(Color::from_hex("#ff0000").unwrap()), "a batch's defaults-only step is put back");
     // `defaultsOnly` is a bool, and names no objects or brush.
     let (g, ..) = setup(&mut s, true);
-    for (cmd, params) in [
-        ("paint.none", json!({"defaultsOnly": true, "ids": [g.0]})),
-        ("paint.none", json!({"defaultsOnly": true, "id": g.0})),
-        ("paint.none", json!({"defaultsOnly": true, "item": null})),
-        ("paint.sampleColor", json!({"color": "#00ffff", "defaultsOnly": true, "id": g.0})),
-        ("paint.sampleColor", json!({"color": "#00ffff", "defaultsOnly": true, "item": null})),
-        ("paint.setFill", json!({"color": "#00ffff", "defaultsOnly": "yes"})),
-        ("paint.setFill", json!({"color": "#00ffff", "defaultsOnly": true, "ids": [g.0]})),
-        ("stroke.set", json!({"weight": 3, "defaultsOnly": true, "item": 0})),
-        ("paint.sampleColor", json!({"color": "#00ffff", "defaultsOnly": true, "ids": [g.0]})),
-        ("paint.none", json!({"defaultsOnly": 1})),
-        ("stroke.setAdvanced", json!({"brush": null, "defaultsOnly": true})),
-        ("stroke.setAdvanced", json!({"brush": "3 pt. Round", "defaultsOnly": true})),
+    let not_a_bool = "`defaultsOnly` must be true or false";
+    let with_objects = "`defaultsOnly` cannot be combined with `ids`, `id` or `item`";
+    let with_brush = "`defaultsOnly` cannot be combined with `brush`";
+    for (cmd, params, message) in [
+        ("paint.none", json!({"defaultsOnly": true, "ids": [g.0]}), "unknown parameter `ids`"),
+        ("paint.none", json!({"defaultsOnly": true, "id": g.0}), "unknown parameter `id`"),
+        ("paint.none", json!({"defaultsOnly": true, "item": null}), "unknown parameter `item`"),
+        ("paint.sampleColor", json!({"color": "#00ffff", "defaultsOnly": true, "id": g.0}), "unknown parameter `id`"),
+        ("paint.sampleColor", json!({"color": "#00ffff", "defaultsOnly": true, "item": null}), "unknown parameter `item`"),
+        ("paint.setFill", json!({"color": "#00ffff", "defaultsOnly": "yes"}), not_a_bool),
+        ("paint.setFill", json!({"color": "#00ffff", "defaultsOnly": true, "ids": [g.0]}), with_objects),
+        ("stroke.set", json!({"weight": 3, "defaultsOnly": true, "item": 0}), with_objects),
+        ("paint.sampleColor", json!({"color": "#00ffff", "defaultsOnly": true, "ids": [g.0]}), "`defaultsOnly` cannot be combined with `ids`"),
+        ("paint.none", json!({"defaultsOnly": 1}), not_a_bool),
+        ("stroke.setAdvanced", json!({"brush": null, "defaultsOnly": true}), with_brush),
+        ("stroke.setAdvanced", json!({"brush": "3 pt. Round", "defaultsOnly": true}), with_brush),
     ] {
-        assert!(s.execute(cmd, &params).is_err(), "{cmd} {params}");
+        let err = s.execute(cmd, &params).unwrap_err().to_string();
+        assert!(err.contains(message), "{cmd} {params}: {err}");
     }
 }
 
@@ -4667,23 +4671,27 @@ fn live_paint_bucket_and_the_selection_keep_their_own_selected_stop() {
     assert_eq!(s.selected_stop(), None, "the bucket's stop is not the selection's");
 }
 
-/// While the Live Paint Bucket is active, a paint or stroke command with a bad `target` or
-/// `aligned` is refused, as it is with the Selection tool, and the bucket's fill, stroke and weight
-/// stay.
+/// While the Live Paint Bucket is active, a paint or stroke command refuses a bad value of each parameter that says
+/// what it paints, as it does with the Selection tool, and the bucket's fill, stroke and weight stay.
 #[test]
-fn live_paint_bucket_refuses_a_bad_target_or_aligned() {
+fn live_paint_bucket_refuses_a_bad_value() {
+    let bad_target = "`target` must be \"object\" or \"contents\"";
+    let bad_aligned = "`aligned` must be true or false";
+    let bad_defaults = "`defaultsOnly` must be true or false";
+    let bad_new_art = "`orNewArt` must be true or false";
     let refused = [
-        ("paint.setFill", json!({"color": "#00ffff", "target": "bogus"})),
-        ("paint.invert", json!({"ids": null, "aligned": "bad"})),
-        ("paint.complement", json!({"aligned": "bad"})),
-        ("stroke.set", json!({"weight": 6, "target": "bogus"})),
-        ("stroke.set", json!({"weight": 6, "aligned": "bad"})),
-        ("stroke.weightUp", json!({"target": "bogus"})),
-        ("stroke.weightUp", json!({"aligned": "bad"})),
-        ("stroke.weightDown", json!({"target": "bogus"})),
-        ("stroke.weightDown", json!({"aligned": "bad"})),
-        ("paint.swap", json!({"aligned": "bad"})),
-        ("paint.default", json!({"target": "bogus"})),
+        ("paint.setFill", json!({"color": "#00ffff", "target": "bogus"}), bad_target),
+        ("paint.invert", json!({"aligned": "bad"}), bad_aligned),
+        ("paint.invert", json!({"ids": null}), "ids must be an array"),
+        ("paint.complement", json!({"aligned": "bad"}), bad_aligned),
+        ("stroke.set", json!({"weight": 6, "target": "bogus"}), bad_target),
+        ("stroke.set", json!({"weight": 6, "aligned": "bad"}), bad_aligned),
+        ("stroke.weightUp", json!({"defaultsOnly": "bad"}), bad_defaults),
+        ("stroke.weightUp", json!({"orNewArt": "bad"}), bad_new_art),
+        ("stroke.weightDown", json!({"defaultsOnly": "bad"}), bad_defaults),
+        ("stroke.weightDown", json!({"orNewArt": "bad"}), bad_new_art),
+        ("paint.swap", json!({"defaultsOnly": "bad"}), bad_defaults),
+        ("paint.default", json!({"defaultsOnly": "bad"}), bad_defaults),
     ];
     for tool in ["selection", "livePaintBucket"] {
         let mut s = session();
@@ -4691,8 +4699,9 @@ fn live_paint_bucket_refuses_a_bad_target_or_aligned() {
         s.execute("select.set", &json!({"ids": [g.0]})).unwrap();
         s.select_tool(tool, ViewInfo::default()).unwrap();
         let before = (s.paint.fill.clone(), s.paint.stroke.clone(), s.paint.stroke_width);
-        for (cmd, p) in &refused {
-            assert!(s.execute(cmd, p).is_err(), "{tool}: {cmd} {p}");
+        for (cmd, p, message) in &refused {
+            let err = s.execute(cmd, p).unwrap_err().to_string();
+            assert!(err.contains(message), "{tool}: {cmd} {p}: {err}");
             assert_eq!((s.paint.fill.clone(), s.paint.stroke.clone(), s.paint.stroke_width), before, "{tool}: {cmd} {p}");
         }
     }

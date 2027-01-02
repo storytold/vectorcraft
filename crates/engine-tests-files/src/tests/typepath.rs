@@ -1788,7 +1788,8 @@ fn type_path_review_weight_counts_missing_and_clamped_strokes() {
     let undo = undo_len(&s);
     assert_eq!(s.execute("stroke.weightUp", &json!({})).unwrap()["objects"], 1);
     assert_eq!(undo_len(&s), undo);
-    assert!(s.execute("stroke.weightUp", &json!({"item": 7})).is_err());
+    let err = s.execute("stroke.weightUp", &json!({"item": 7})).unwrap_err().to_string();
+    assert!(err.contains("unknown parameter `item`"), "{err}");
     assert_eq!(undo_len(&s), undo);
 }
 

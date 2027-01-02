@@ -366,7 +366,8 @@ fn spaces_read_from_wide_gaps_keep_the_glyphs_after_them_in_place() {
     // A barcode's digits in three groups, set apart by more than a space.
     let (x1, x2) = (29.0, 69.0);
     let bytes = source_sans(&[(20.0, 50.0, 10.0, "3"), (x1, 50.0, 10.0, "533121"), (x2, 50.0, 10.0, "010629")]);
-    let t = texts(&import(&bytes).unwrap());
+    let d = import(&bytes).unwrap();
+    let t = texts(&d);
     assert_eq!(t.len(), 1);
     assert_eq!(t[0].plain_text(), "3 533121 010629");
     let laid = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t[0]);
@@ -380,7 +381,8 @@ fn words_set_ems_apart_keep_their_place() {
     // Gaps of about 1.75 and 2.6 em (#2384): each space's own tracking is more than an em.
     let (x1, x2) = (48.0, 84.0);
     let bytes = source_sans(&[(20.0, 50.0, 10.0, "ab"), (x1, 50.0, 10.0, "cd"), (x2, 50.0, 10.0, "ef")]);
-    let t = texts(&import(&bytes).unwrap());
+    let d = import(&bytes).unwrap();
+    let t = texts(&d);
     assert_eq!(t.len(), 1);
     assert_eq!(t[0].plain_text(), "ab cd ef");
     let laid = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t[0]);
@@ -400,7 +402,8 @@ fn words_set_ems_apart_beside_the_spaces_the_file_draws_keep_their_place() {
         &[(20.0, 50.0, 10.0, "ab"), (36.0, 50.0, 10.0, " "), (x1, 50.0, 10.0, "cd"), (70.0, 50.0, 10.0, " "), (x2, 50.0, 10.0, "ef")],
     ];
     for (k, lines) in drawings.iter().enumerate() {
-        let t = texts(&import(&source_sans(lines)).unwrap());
+        let d = import(&source_sans(lines)).unwrap();
+        let t = texts(&d);
         assert_eq!(t.len(), 1, "drawing {k}");
         assert_eq!(t[0].plain_text(), "ab cd ef", "drawing {k}");
         let laid = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t[0]);
@@ -416,7 +419,8 @@ fn words_set_ems_apart_beside_a_drawn_no_break_or_thin_space_keep_their_place() 
     let (x1, x2) = (48.0, 84.0);
     let lines: &[(f32, f32, f32, &str)] =
         &[(20.0, 50.0, 10.0, "ab"), (36.0, 50.0, 10.0, "\u{a0}"), (x1, 50.0, 10.0, "cd"), (70.0, 50.0, 10.0, "\u{2009}"), (x2, 50.0, 10.0, "ef")];
-    let t = texts(&import(&source_sans(lines)).unwrap());
+    let d = import(&source_sans(lines)).unwrap();
+    let t = texts(&d);
     assert_eq!(t.len(), 1);
     assert_eq!(t[0].plain_text(), "ab\u{a0}cd\u{2009}ef");
     let laid = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t[0]);
@@ -487,7 +491,8 @@ fn justified_lines_come_back_as_area_type_only_with_their_word_gaps_alike() {
     assert_eq!(t[0].plain_text(), "aa bb cc aa bb cc aa");
     assert_eq!(t[0].para.justify, Justify::JustifyLeft);
     // Gaps 1 and 8.74 pt wider than a space were set by hand: the lines keep their words in place.
-    let t = texts(&import(&source_sans(&lines(33.08))).unwrap());
+    let d = import(&source_sans(&lines(33.08))).unwrap();
+    let t = texts(&d);
     assert_eq!(t.len(), 3, "{:?}", t.iter().map(TextObject::plain_text).collect::<Vec<_>>());
     let laid = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t[0]);
     let bb = (t[0].xf * laid.glyphs.iter().find(|g| g.byte == 3).unwrap().origin).x;
@@ -505,7 +510,8 @@ fn wrapped_lines_a_frame_does_not_break_alike_stay_lines() {
 fn centered_and_right_aligned_lines_wrapped_in_a_frame_come_back_as_area_type() {
     for justify in [Justify::Center, Justify::Right, Justify::JustifyCenter, Justify::JustifyRight] {
         let d = area_doc(PROSE, justify, 120.0, 4.0);
-        let t = texts(&round_trip(&d));
+        let back = round_trip(&d);
+        let t = texts(&back);
         assert_eq!(t.len(), 1, "{justify:?}: one object: {:?}", plain(&t));
         assert_eq!(t[0].plain_text(), PROSE);
         assert_eq!(t[0].para.justify, justify);
@@ -547,7 +553,8 @@ fn lines_sharing_an_edge_and_leading_come_back_as_one_point_type_object() {
     for (share, justify) in [(0.0, Justify::Left), (0.5, Justify::Center), (1.0, Justify::Right)] {
         for (rotated, step) in [(false, 12.0), (false, 15.0), (true, 12.0)] {
             let lines = aligned(share, &[(50.0, "Hooks"), (50.0 + step, "Swivels"), (50.0 + step * 2.0, "Leads")]);
-            let t = texts(&import(&crate::tests_live_text::text_pdf(&lines, rotated)).unwrap());
+            let d = import(&crate::tests_live_text::text_pdf(&lines, rotated)).unwrap();
+            let t = texts(&d);
             assert_eq!(t.len(), 1, "{justify:?}, {step} apart, rotated {rotated}: one object, not a line each: {:?}", plain(&t));
             assert_eq!(t[0].plain_text(), "Hooks\nSwivels\nLeads");
             assert!(matches!(t[0].kind, TextKind::Point), "{:?}", t[0].kind);
@@ -584,8 +591,8 @@ fn each_joined_line_keeps_its_own_spacing() {
         lines.push((x, 62.0, 10.0, c));
         x += set_width(c, 10.0) as f32 + 1.0;
     }
-    let bytes = source_sans(&lines);
-    let t = texts(&import(&bytes).unwrap());
+    let d = import(&source_sans(&lines)).unwrap();
+    let t = texts(&d);
     assert_eq!(plain(&t), ["Hooks\nopen"]);
     let laid = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t[0]);
     let glyphs: Vec<_> = laid.glyphs.iter().filter(|g| g.byte > 5).collect();

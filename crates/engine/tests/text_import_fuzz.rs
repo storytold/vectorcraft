@@ -9,6 +9,7 @@
 use proptest::prelude::*;
 use serde_json::json;
 use vectorcraft_testkit::catch_quiet;
+use vectorcraft_testkit::fixtures::no_panic;
 
 proptest! {
     #![proptest_config(ProptestConfig { cases: 64, failure_persistence: None, ..ProptestConfig::default() })]
@@ -238,15 +239,6 @@ proptest! {
         });
         prop_assert!(r.is_ok(), "panicked: {:?}", r.err());
     }
-}
-
-/// `r`, after failing the case if the command panicked. The engine's guard reports a panic as
-/// `EngineError::Internal`.
-fn no_panic(r: Result<serde_json::Value, vectorcraft_engine::EngineError>) -> Result<serde_json::Value, vectorcraft_engine::EngineError> {
-    if let Err(vectorcraft_engine::EngineError::Internal { cmd, msg }) = &r {
-        panic!("{cmd} panicked: {msg}");
-    }
-    r
 }
 
 /// A compound file of `version` holding the WordDocument stream `wd`, the table stream `table` and,

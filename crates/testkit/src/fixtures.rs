@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use serde_json::{Value, json};
 use vectorcraft_doc::{Node, NodeId, NodeKind};
-use vectorcraft_engine::Session;
+use vectorcraft_engine::{EngineError, Session};
 pub use vectorcraft_testkit_core::fixtures::*;
 
 /// Execute a command and panic with context on error.
@@ -14,6 +14,30 @@ pub fn exec(s: &mut Session, id: &str, params: Value) -> Value {
         Ok(v) => v,
         Err(e) => panic!("`{id}` {params} failed: {e}"),
     }
+}
+
+/// `r`, the answer of [`Session::execute`], after failing the test when the command panicked or never
+/// ran: no command has the id, or the command does not take one of the keys it got. The engine reports a
+/// panic as [`EngineError::Internal`], and it refuses the other two before the command reads a value, so a
+/// test that drops those errors checks nothing. It refuses an `action.batch` with such a step before the
+/// first step runs, so that fails the test too. Every other error comes back.
+#[track_caller]
+pub fn no_panic(r: Result<Value, EngineError>) -> Result<Value, EngineError> {
+    match &r {
+        Err(EngineError::Internal { cmd, msg }) => panic!("{cmd} panicked: {msg}"),
+        Err(e @ (EngineError::UnknownCommand(_) | EngineError::UnknownCommandNear(..))) => panic!("{e}"),
+        Err(e @ EngineError::BadParams { msg, .. }) if msg.starts_with("unknown parameter `") || refuses_a_step(msg) => panic!("{e}"),
+        _ => {}
+    }
+    r
+}
+
+/// Whether `msg` refuses an `action.batch` because no command has the id of one of its steps, or that command does
+/// not take one of the step's keys. The text ends with the error of the step: ``action step 2 (`object.move`) failed: …``.
+fn refuses_a_step(msg: &str) -> bool {
+    let error = msg.strip_prefix("action step ").and_then(|step| step.split_once(" failed: ")).map_or("", |(_, error)| error);
+    let reason = error.strip_prefix("invalid parameters for `").and_then(|error| error.split_once("`: ")).map_or("", |(_, reason)| reason);
+    error.starts_with("unknown command `") || reason.starts_with("unknown parameter `")
 }
 
 /// The `id` field of a creation command's result.
@@ -197,4 +221,51 @@ pub fn rich_session() -> Session {
     let _ = (a, b, c, l);
     exec(&mut s, "select.none", json!({}));
     s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::catch_quiet;
+
+    /// A call that the engine refuses before the command reads a value fails: an id that no command has,
+    /// far from every id and next to one, and a key that the command does not take, in its parameters and
+    /// inside one of them. The id or the key can be that of a step of an `action.batch`.
+    #[test]
+    fn no_panic_fails_on_a_call_that_runs_no_command() {
+        let mut s = session();
+        for (id, params, named) in [
+            ("no.such.command", json!({}), "`no.such.command`"),
+            ("select.al", json!({}), "`select.al`"),
+            ("pdf.preset.import", json!({"data": "{}", "name": "fuzz"}), "`name`"),
+            ("document.psdInfo", json!({"name": "a.psd", "dataBase64": "", "hiddenLayers": true}), "`hiddenLayers`"),
+            ("document.exportForScreens", json!({"range": "1", "formats": [{"format": "png", "junk": 1}]}), "`formats[0].junk`"),
+            ("action.batch", json!({"commands": [{"command": "select.none"}, {"command": "select.al"}]}), "action step 2 (`select.al`) failed"),
+            ("action.batch", json!({"commands": [{"command": "select.all", "params": {"fuzz": true}}]}), "`fuzz`"),
+        ] {
+            let failed = catch_quiet(|| no_panic(s.execute(id, &params))).unwrap_err();
+            assert!(failed.contains(named), "{id} {params}: {failed}");
+        }
+    }
+
+    /// A panic of a command fails with the command and what it said.
+    #[test]
+    fn no_panic_fails_on_a_panic() {
+        let crashed = EngineError::Internal { cmd: "file.place".into(), msg: "index out of bounds".into() };
+        assert_eq!(catch_quiet(|| no_panic(Err(crashed))).unwrap_err(), "file.place panicked: index out of bounds");
+    }
+
+    /// The answer of a command that ran comes back: its result, and its error, also one about a key inside
+    /// the file that it read, or that a step of an `action.batch` read.
+    #[test]
+    fn no_panic_gives_back_what_a_command_answers() {
+        assert_eq!(no_panic(Ok(json!({"id": 3}))).unwrap(), json!({"id": 3}));
+        let bad = |cmd: &str, msg: &str| EngineError::BadParams { cmd: cmd.into(), msg: msg.into() };
+        let in_file = bad("print.presets.import", "`Tiles`: unknown parameter `junk`");
+        let in_step = bad("action.batch", &format!("action step 1 (`print.presets.import`) failed: {in_file}"));
+        for e in [EngineError::NoDocument, EngineError::Other("unknown parameter `junk`".into()), in_file, in_step] {
+            let told = e.to_string();
+            assert_eq!(no_panic(Err(e)).unwrap_err().to_string(), told);
+        }
+    }
 }

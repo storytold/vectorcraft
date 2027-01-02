@@ -2980,10 +2980,8 @@ fn vectorcraft_engine_placeholder() -> String {
 #[test]
 fn type_on_path_starts_where_clicked() {
     let mut s = session();
-    let r = s
-        .execute("shape.line", &json!({"x1": 100, "y1": 300, "x2": 500, "y2": 300}))
-        .or_else(|_| s.execute("path.create", &json!({"points": [[100, 300], [500, 300]], "closed": false})));
-    let pid = r.unwrap()["id"].as_u64().unwrap();
+    let line = s.execute("shape.line", &json!({"x1": 100, "y1": 300, "x2": 500, "y2": 300})).unwrap();
+    let pid = line["id"].as_u64().unwrap();
     let r = s.execute("text.createInPath", &json!({"path": pid, "mode": "onPath", "text": "On the line", "at": [200, 310]})).unwrap();
     let t = obj(&s, NodeId(r["id"].as_u64().unwrap()));
     let TextKind::OnPath { start, .. } = t.kind else { panic!() };

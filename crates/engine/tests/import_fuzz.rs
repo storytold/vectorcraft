@@ -27,7 +27,7 @@ use serde_json::{Value, json};
 use vectorcraft_doc::Document;
 use vectorcraft_engine::cmd::clipboard;
 use vectorcraft_testkit::catch_quiet;
-use vectorcraft_testkit::fixtures::rich_session;
+use vectorcraft_testkit::fixtures::{exec, no_panic, rich_session};
 
 /// 64 cases each, unless `PROPTEST_CASES` asks for more.
 fn config() -> ProptestConfig {
@@ -2015,34 +2015,25 @@ fn saved(cmd: &str, params: Value) -> String {
     rich_session().execute(cmd, &params).unwrap()["data"].as_str().unwrap().to_string()
 }
 
-/// `r`, after failing the case if the command panicked. The engine's guard reports a panic as
-/// `EngineError::Internal`.
-fn no_panic(r: Result<Value, vectorcraft_engine::EngineError>) -> Result<Value, vectorcraft_engine::EngineError> {
-    if let Err(vectorcraft_engine::EngineError::Internal { cmd, msg }) = &r {
-        panic!("{cmd} panicked: {msg}");
-    }
-    r
-}
-
-/// Library file `data` loaded with `load`; what it holds is then used on the rich document
-/// (`then`, given the load's result), which renders and exports.
-fn survive_library(what: &str, load: &str, data: &str, then: impl FnOnce(&mut vectorcraft_engine::Session, &Value)) -> Result<(), TestCaseError> {
+/// A library file loaded with `load` and `params`, which hold the file's text; what it holds is then used
+/// on the rich document (`then`, given the load's result), which renders and exports.
+fn survive_library(what: &str, load: &str, params: &Value, then: impl FnOnce(&mut vectorcraft_engine::Session, &Value)) -> Result<(), TestCaseError> {
     survive(what, || {
         let mut s = rich_session();
-        let r = no_panic(s.execute(load, &json!({"data": data, "name": "fuzz"}))).ok()?;
+        let r = no_panic(s.execute(load, params)).ok()?;
         then(&mut s, &r);
         Some((*s.doc().ok()?.doc).clone())
     })
 }
 
 fn swatches(what: &str, data: &str) -> Result<(), TestCaseError> {
-    survive_library(what, "swatch.library.load", data, |s, r| {
+    survive_library(what, "swatch.library.load", &json!({"data": data, "name": "fuzz"}), |s, r| {
         let _ = no_panic(s.execute("swatch.library.add", &json!({"library": r["library"], "apply": "fill"})));
     })
 }
 
 fn styles(what: &str, data: &str) -> Result<(), TestCaseError> {
-    survive_library(what, "graphicStyle.loadLibrary", data, |s, r| {
+    survive_library(what, "graphicStyle.loadLibrary", &json!({"data": data, "name": "fuzz"}), |s, r| {
         let _ = no_panic(s.execute("select.all", &json!({})));
         let _ = no_panic(s.execute("graphicStyle.addFromLibrary", &json!({"library": r["library"], "apply": true})));
     })
@@ -2090,7 +2081,7 @@ fn text_styles(what: &str, data: &str) -> Result<(), TestCaseError> {
 /// group moved and deleted, the library exported (#926), and all its items copied and moved to
 /// other libraries.
 fn libraries(what: &str, data: &str) -> Result<(), TestCaseError> {
-    survive_library(what, "library.import", data, |s, r| {
+    survive_library(what, "library.import", &json!({"data": data, "name": "fuzz"}), |s, r| {
         let lib = r["id"].clone();
         let Ok(got) = no_panic(s.execute("library.get", &json!({"library": lib}))) else { return };
         let _ = no_panic(s.execute("select.all", &json!({})));
@@ -2206,7 +2197,7 @@ fn saved_library() -> String {
 }
 
 fn flattener_presets(what: &str, data: &str) -> Result<(), TestCaseError> {
-    survive_library(what, "flattener.presets.import", data, |s, r| {
+    survive_library(what, "flattener.presets.import", &json!({"data": data}), |s, r| {
         let _ = no_panic(s.execute("select.all", &json!({})));
         if let Some(name) = r["imported"].get(0) {
             let _ = no_panic(s.execute("flattener.preview", &json!({"preset": name, "highlight": "allAffected"})));
@@ -2216,7 +2207,7 @@ fn flattener_presets(what: &str, data: &str) -> Result<(), TestCaseError> {
 }
 
 fn export_presets(what: &str, data: &str) -> Result<(), TestCaseError> {
-    survive_library(what, "document.exportPresets.import", data, |s, r| {
+    survive_library(what, "document.exportPresets.import", &json!({"data": data}), |s, r| {
         if let Some(name) = r["imported"].get(0) {
             let _ = no_panic(s.execute("assets.settings.set", &json!({"exportPreset": name})));
             let _ = no_panic(s.execute("document.exportPresets.export", &json!({"names": [name]})));
@@ -2811,12 +2802,11 @@ proptest! {
         bytes.truncate((cut % (len + 1)).max(8));
         let r = catch_quiet(|| {
             let mut s = vectorcraft_engine::Session::new();
-            let p = json!({"name": name, "dataBase64": vectorcraft_format::base64_encode(&bytes), "hiddenLayers": true});
-            let _ = no_panic(s.execute("document.open", &p));
-            let _ = no_panic(s.execute("document.psdInfo", &p));
+            let data = vectorcraft_format::base64_encode(&bytes);
+            let _ = no_panic(s.execute("document.open", &json!({"name": name, "dataBase64": data, "hiddenLayers": true})));
+            let _ = no_panic(s.execute("document.psdInfo", &json!({"name": name, "dataBase64": data})));
             let _ = no_panic(s.execute("file.new", &json!({})));
-            let p = json!({"name": name, "dataBase64": vectorcraft_format::base64_encode(&bytes), "layers": true, "hiddenLayers": true});
-            let _ = no_panic(s.execute("file.place", &p));
+            let _ = no_panic(s.execute("file.place", &json!({"name": name, "dataBase64": data, "layers": true, "hiddenLayers": true})));
         });
         prop_assert!(r.is_ok(), "{name}: panicked: {:?}", r.err());
     }
@@ -3558,7 +3548,7 @@ proptest! {
 
 /// Import PDF presets from `data`, then export with each one imported (and save the .ai).
 fn pdf_presets(what: &str, data: &str) -> Result<(), TestCaseError> {
-    survive_library(what, "pdf.preset.import", data, |s, r| {
+    survive_library(what, "pdf.preset.import", &json!({"data": data}), |s, r| {
         for name in r["imported"].as_array().into_iter().flatten() {
             let _ = no_panic(s.execute("document.exportPdf", &json!({"preset": name})));
             let _ = no_panic(s.execute("document.save", &json!({"format": "ai", "preset": name})));
@@ -5044,10 +5034,21 @@ proptest! {
 
 // ---------- print presets files ----------
 
+/// The `data` of a print presets file with two saved presets and the built-in one.
+fn saved_print_presets() -> String {
+    let mut s = rich_session();
+    let tiles = json!({"scaling": "tileFull", "scale": {"width": 300, "height": 300}, "marks": {"trim": true}});
+    exec(&mut s, "print.presets.save", json!({"name": "Tiles", "settings": tiles}));
+    let seps = json!({"output": {"mode": "separations", "inks": [{"name": "Cyan", "print": false}]}});
+    exec(&mut s, "print.presets.save", json!({"name": "Seps", "settings": seps}));
+    let file = exec(&mut s, "print.presets.export", json!({"names": ["Tiles", "Seps", "[Default]"]}));
+    file["data"].as_str().unwrap().to_string()
+}
+
 /// Import print presets from `data`, then lay out (and print, when short) the rich document with
 /// each one imported, by its settings and by its name.
 fn print_presets(what: &str, data: &str) -> Result<(), TestCaseError> {
-    survive_library(what, "print.presets.import", data, |s, r| {
+    survive_library(what, "print.presets.import", &json!({"data": data}), |s, r| {
         let list = no_panic(s.execute("print.presets.list", &json!({}))).unwrap_or_default();
         for name in r["imported"].as_array().into_iter().flatten() {
             let Some(p) = list["presets"].as_array().into_iter().flatten().find(|p| &p["name"] == name) else { continue };
@@ -5072,11 +5073,7 @@ proptest! {
 
     #[test]
     fn mutated_print_presets_never_panic(cut in 0usize..20_000, edits in prop::collection::vec(arb_edit(), 0..10)) {
-        let mut s = rich_session();
-        s.execute("print.presets.save", &json!({"name": "Tiles", "settings": {"scaling": "tileFull", "scale": {"width": 300, "height": 300}, "marks": {"trim": true}}})).unwrap();
-        s.execute("print.presets.save", &json!({"name": "Seps", "settings": {"output": {"mode": "separations", "inks": [{"name": "Cyan", "print": false}]}}})).unwrap();
-        let text = s.execute("print.presets.export", &json!({"names": ["Tiles", "Seps", "[Default]"]})).unwrap()["data"].as_str().unwrap().to_string();
-        print_presets("mutated print presets", &mutate_text(&text, cut, &edits))?;
+        print_presets("mutated print presets", &mutate_text(&saved_print_presets(), cut, &edits))?;
     }
 }
 
@@ -5127,9 +5124,19 @@ proptest! {
 
 // ---------- perspective grid presets files ----------
 
+/// The `data` of a perspective grid presets file with two saved presets and a built-in one.
+fn saved_perspective_presets() -> String {
+    let mut s = rich_session();
+    let tall = json!({"name": "Tall", "kind": 3, "units": "inches", "scale": [1, 4], "angle": 25, "thirdVp": [1, 30]});
+    exec(&mut s, "perspective.presets.save", tall);
+    exec(&mut s, "perspective.presets.save", json!({"name": "Flat", "preset": "[1P-Low View]", "gridline": 4, "groundColor": "#00ff00"}));
+    let file = exec(&mut s, "perspective.presets.export", json!({"names": ["Tall", "Flat", "[2P-High View]"]}));
+    file["data"].as_str().unwrap().to_string()
+}
+
 /// Import perspective grid presets from `data`, then apply each one and draw on its grid.
 fn perspective_presets(what: &str, data: &str) -> Result<(), TestCaseError> {
-    survive_library(what, "perspective.presets.import", data, |s, r| {
+    survive_library(what, "perspective.presets.import", &json!({"data": data}), |s, r| {
         for name in r["imported"].as_array().into_iter().flatten() {
             let _ = no_panic(s.execute("perspective.grid.preset", &json!({"name": name})));
             let _ = no_panic(s.execute("perspective.grid.define", &json!({"name": name, "gridline": 3})));
@@ -5150,11 +5157,26 @@ proptest! {
 
     #[test]
     fn mutated_perspective_presets_never_panic(cut in 0usize..20_000, edits in prop::collection::vec(arb_edit(), 0..10)) {
-        let mut s = rich_session();
-        s.execute("perspective.presets.save", &json!({"name": "Tall", "kind": 3, "units": "inches", "scale": [1, 4], "angle": 25, "thirdVp": [1, 30]})).unwrap();
-        s.execute("perspective.presets.save", &json!({"name": "Flat", "preset": "[1P-Low View]", "gridline": 4, "groundColor": "#00ff00"})).unwrap();
-        let text = s.execute("perspective.presets.export", &json!({"names": ["Tall", "Flat", "[2P-High View]"]})).unwrap()["data"].as_str().unwrap().to_string();
-        perspective_presets("mutated perspective presets", &mutate_text(&text, cut, &edits))?;
+        perspective_presets("mutated perspective presets", &mutate_text(&saved_perspective_presets(), cut, &edits))?;
+    }
+}
+
+// ---------- undamaged presets files ----------
+
+/// Each kind of presets file that the tests above damage imports every preset that it holds when it is
+/// whole.
+#[test]
+fn whole_presets_files_import_every_preset() {
+    let files = [
+        ("flattener.presets.import", saved("flattener.presets.export", json!({"names": ["high", "medium", "low"]})), 3),
+        ("document.exportPresets.import", saved("document.exportPresets.export", json!({"names": ["Logo Package", "Print-Ready PDF"]})), 2),
+        ("pdf.preset.import", saved("pdf.preset.export", json!({"names": ["VectorCraft Default", "Smallest File Size", "PDF/X-4:2010"]})), 3),
+        ("print.presets.import", saved_print_presets(), 3),
+        ("perspective.presets.import", saved_perspective_presets(), 3),
+    ];
+    for (import, data, count) in files {
+        let read = exec(&mut rich_session(), import, json!({"data": data}));
+        assert_eq!(read["imported"].as_array().map(Vec::len), Some(count), "{import}: {read}");
     }
 }
 
@@ -9757,11 +9779,11 @@ fn art_by_name_survives(what: &str, doc: Document) {
     for (cmd, p) in [
         ("select.all", json!({})),
         ("document.inspect", json!({})),
-        ("brush.expand", json!({})),
+        ("object.expandBrush", json!({})),
         ("edit.undo", json!({})),
         ("object.expand", json!({})),
         ("edit.undo", json!({})),
-        ("object.outlineStroke", json!({})),
+        ("object.path.outlineStroke", json!({})),
         ("edit.undo", json!({})),
         ("graph.design", json!({"paste": "deep"})),
         ("graph.create", json!({"type": "line", "x": 10, "y": 10, "width": 80, "height": 60})),
