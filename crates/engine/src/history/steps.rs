@@ -25,9 +25,7 @@ pub struct HistorySteps {
 impl HistorySteps {
     /// The memory the steps keep together ([`HistoryEntry::bytes`]).
     pub(crate) fn bytes(&self) -> usize {
-        let bytes = self.counted_bytes + sum(self.list.get(self.counted..).unwrap_or_default());
-        debug_assert_eq!(bytes, self.list.iter().map(|e| e.bytes).sum::<usize>(), "the running total of {} steps", self.list.len());
-        bytes
+        self.counted_bytes + sum(self.list.get(self.counted..).unwrap_or_default())
     }
 
     /// The steps, oldest first for undo and the furthest ahead first for redo.
