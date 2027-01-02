@@ -177,24 +177,27 @@ fn position_count(ranges: &[IndexRange]) -> i64 {
     total
 }
 
-/// Keeps up to eight separate boxes for painted art far from the tile.
+const MAX_FAR_BOXES: usize = 32;
+
+/// Keeps up to 32 boxes for painted art far from the tile. At that limit, it merges each box
+/// that no kept box contains into the one whose area grows the least.
 fn extend_far_boxes(boxes: &mut Vec<Rect>, mut far: Vec<Rect>) {
     // A containing box sorts ahead of the boxes it contains, so later boxes cannot replace it.
     let key = |b: &Rect| [b.x0, -b.x1, b.y0, -b.y1];
     far.sort_unstable_by(|a, b| key(a).partial_cmp(&key(b)).unwrap_or(std::cmp::Ordering::Equal));
     let start = boxes.len();
-    let mut far = far.into_iter();
-    while let Some(b) = far.next() {
+    for b in far {
         if boxes[start..].iter().any(|held| held.contains_rect(b)) {
             continue;
         }
-        if boxes.len() - start == 8 {
-            // Every remaining box belongs to the same enclosing box, even if it is contained.
-            let all = boxes.drain(start..).chain(far).fold(b, |all, b| all.union(b));
-            boxes.push(all);
-            return;
+        if boxes.len() - start < MAX_FAR_BOXES {
+            boxes.push(b);
+        } else {
+            let growth = |held: Rect| held.union(b).area() - held.area();
+            if let Some(held) = boxes[start..].iter_mut().min_by(|a, b| growth(**a).total_cmp(&growth(**b))) {
+                *held = held.union(b);
+            }
         }
-        boxes.push(b);
     }
 }
 
@@ -8284,6 +8287,33 @@ mod tests {
         let b = Rect::new(-12000.0, -12000.0, -11990.0, -11990.0);
         assert_eq!(def.offsets_reaching(region, &[a.union(b)]), [Vec2::ZERO]);
         assert_eq!(def.offsets_reaching(region, &[a, b]), [Vec2::new(12000.0, 12000.0), Vec2::ZERO, Vec2::new(-12000.0, -12000.0)]);
+    }
+
+    /// Each of nine distant places adds its repeats, with one box in each place and with five, which
+    /// are more boxes than are kept apart.
+    #[test]
+    fn distant_groups_of_painted_boxes_add_their_own_repeats() {
+        let def = PatternDef::new("p", vec![sq(0.0, 0.0, 20.0)]);
+        let region = Rect::new(1.0, 1.0, 9.0, 9.0);
+        for boxes_per_group in [1, 5] {
+            let mut painted = Vec::new();
+            let mut expected = vec![Vec2::ZERO];
+            for k in 1..=9 {
+                let y = 2400.0 * f64::from(k);
+                for i in 0..boxes_per_group {
+                    let x = y + 20.0 * f64::from(i);
+                    painted.push(Rect::new(x, y, x + 10.0, y + 10.0));
+                    expected.push(Vec2::new(-x, -y));
+                }
+            }
+            let offsets = def.offsets_reaching(region, &painted);
+            if boxes_per_group == 1 {
+                assert_eq!(offsets.len(), expected.len());
+            }
+            for offset in expected {
+                assert!(offsets.contains(&offset), "Missing {offset:?} with {boxes_per_group} boxes per group");
+            }
+        }
     }
 
     /// The positions that the ranges of three boxes share count once in the budget. A painted box

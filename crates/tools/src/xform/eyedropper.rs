@@ -1331,7 +1331,8 @@ fn tiles_color_at(s: &mut Sampler, levels: &mut [Option<Document>], def: &vector
     let scaling = vectorcraft_doc::Scaling { patterns: true, ..Default::default() };
     let own = def.art_bounds();
     // The canvas lists its tiles by the boxes of all that the art paints, raster effects included.
-    // The same boxes here give the same tiles. Outline mode leaves the effects out.
+    // The boxes here include those effects too, with less room for a blur. Outline mode leaves the
+    // effects out.
     let outside = |b: &Rect| !def.tile.contains_rect(*b) && own.is_none_or(|own| !own.contains_rect(*b));
     let painted: Vec<Rect> = if s.opts.outline {
         bounds.iter().flatten().copied().filter(Rect::is_finite).reduce(|a, b| a.union(b)).filter(outside).into_iter().collect()
@@ -1346,14 +1347,19 @@ fn tiles_color_at(s: &mut Sampler, levels: &mut [Option<Document>], def: &vector
             .filter(outside)
             .collect()
     };
-    // Charge one unit per hundred candidate positions. Painted bounds outside the tile and the
-    // art's own box can add repeats, so they also require a whole-period check.
-    let listed = own.into_iter().chain(painted.iter().copied()).fold(def.tile, |all, b| all.union(b));
+    // Count the candidate positions for the box enclosing the tile and its art, and for each
+    // painted box separately. Cap the total at 250,000 positions and charge one unit per hundred.
+    // Painted boxes also require a whole-period check.
+    let listed = own.map_or(def.tile, |b| def.tile.union(b));
     let (w, h) = (def.width(), def.height());
     let (sx, sy) = def.tile_type.steps(w, h);
     let positions = |(width, height): (f64, f64)| {
-        let n = ((width + listed.width() + 2.0 * w) / sx + 3.0) * ((height + listed.height() + 2.0 * h) / sy + 3.0);
-        if n.is_finite() && n > 0.0 { n.min(250_000.0) as usize / 100 } else { 0 }
+        let count = |b: Rect| {
+            let n = ((width + b.width() + 2.0 * w) / sx + 3.0) * ((height + b.height() + 2.0 * h) / sy + 3.0);
+            if n.is_finite() && n > 0.0 { n } else { 0.0 }
+        };
+        let total = count(listed) + painted.iter().copied().map(count).sum::<f64>();
+        total.min(250_000.0) as usize / 100
     };
     s.spend(positions((near.width(), near.height())))?;
     if !painted.is_empty() {
