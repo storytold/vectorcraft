@@ -2994,15 +2994,17 @@ mod tests {
             out.textures_delta.clear();
             if let Some(update) = out.platform_output.accesskit_update {
                 for (_, node) in update.nodes {
-                    if node.role() == egui::Role::TextInput && node.label() == Some("Label") {
-                        if let Some(b) = node.bounds() {
-                            label_pos = pos2((b.x0 + b.x1) as f32 * 0.5, (b.y0 + b.y1) as f32 * 0.5);
-                        }
+                    if node.role() == egui::Role::TextInput
+                        && node.label() == Some("Label")
+                        && let Some(b) = node.bounds()
+                    {
+                        label_pos = pos2((b.x0 + b.x1) as f32 * 0.5, (b.y0 + b.y1) as f32 * 0.5);
                     }
-                    if node.role() == egui::Role::Button && node.label() == Some("Move Right") {
-                        if let Some(b) = node.bounds() {
-                            move_right_pos = pos2((b.x0 + b.x1) as f32 * 0.5, (b.y0 + b.y1) as f32 * 0.5);
-                        }
+                    if node.role() == egui::Role::Button
+                        && node.label() == Some("Move Right")
+                        && let Some(b) = node.bounds()
+                    {
+                        move_right_pos = pos2((b.x0 + b.x1) as f32 * 0.5, (b.y0 + b.y1) as f32 * 0.5);
                     }
                 }
             }
