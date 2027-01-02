@@ -2079,14 +2079,24 @@ impl Node {
 
     /// Whether the members of this group or layer give its fills and strokes a shape to paint. The visible ones
     /// do, at any depth of the groups in it, and for one that clips its clipping path, shown or hidden. Effects, and the
-    /// fills and strokes of groups in it, give no shape of their own. Images, symbol instances and guides give none, but
-    /// an instance in a compound shape does.
+    /// fills and strokes of groups in it, give no shape of their own. Paths and compound paths without points, type of
+    /// spaces alone that draws no underline, strikethrough, ruby or list marker, images, symbol instances and guides give
+    /// none, but an instance in a compound shape does, and so does an image in a clipping path.
     pub fn has_member_shapes(&self) -> bool {
+        /// Whether `n` gives a shape to the region that it clips to.
+        fn clips_to_shape(n: &Node) -> bool {
+            match &n.kind {
+                NodeKind::Path { path, guide, .. } => !guide && !path.is_empty(),
+                NodeKind::Compound { children, .. } => children.iter().filter_map(|c| c.path_data()).any(|path| !path.is_empty()),
+                NodeKind::Text(text) => crate::blend::has_letter_shapes(text),
+                NodeKind::Group { .. } | NodeKind::Layer { .. } => n.clip_members().any(|c| clips_to_shape(c)),
+                NodeKind::Envelope { content, .. } => content.iter().any(|c| c.visible && clips_to_shape(c)),
+                _ => n.has_clip_shapes(),
+            }
+        }
         fn gives(n: &Node, in_compound: bool) -> bool {
             match &n.kind {
-                NodeKind::Path { path, guide, .. } => !guide && !path.subpaths.is_empty(),
-                NodeKind::Compound { children, .. } => !children.is_empty(),
-                NodeKind::Text(text) => text.runs.iter().any(|run| !run.text.is_empty()),
+                NodeKind::Path { .. } | NodeKind::Compound { .. } | NodeKind::Text(_) => clips_to_shape(n),
                 NodeKind::Image(_) => false,
                 NodeKind::SymbolInstance { .. } => in_compound,
                 NodeKind::Group { .. } | NodeKind::Layer { .. } => members(n, in_compound),
@@ -2096,7 +2106,7 @@ impl Node {
         }
         fn members(n: &Node, in_compound: bool) -> bool {
             if n.clips() {
-                return n.clipping_path().is_some_and(|clip| clip.has_clip_shapes());
+                return n.clipping_path().is_some_and(|clip| clips_to_shape(clip));
             }
             let in_compound = in_compound || n.is_compound_shape();
             n.clip_members().any(|c| gives(c, in_compound))

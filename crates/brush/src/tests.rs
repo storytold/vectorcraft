@@ -5148,13 +5148,59 @@ fn a_group_s_own_white_knocks_out_for_the_whole_brush() {
         Node::new(NodeId(8), NodeKind::Envelope { content, kind: Box::new(kind), fidelity: 50.0, editing: false, options, frame })
     };
     let bare = || square(Paint::None);
+    let empty = || Node::path(NodeId(9), Default::default(), Appearance::default());
+    let compound = |children: Vec<Node>| {
+        let children = children.into_iter().map(Arc::new).collect();
+        Node::new(NodeId(10), NodeKind::Compound { children, rule: craft_geom::FillRule::NonZero })
+    };
+    let decorated = |underline: bool, strikethrough: bool| {
+        let style = CharStyle { underline, strikethrough, ..Default::default() };
+        Node::new(NodeId(11), NodeKind::Text(Box::new(TextObject::point(Point::ZERO, "  ", style))))
+    };
+    // Area type of spaces in a painted frame: the frame has its own paint, which the group's fill does not take.
+    let framed_spaces = || {
+        let mut t = TextObject::point(Point::ZERO, "  ", CharStyle::default());
+        t.kind = vectorcraft_doc::TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)) };
+        t.type_path_paint = Some(Box::new(Appearance::basic(black.clone(), Paint::None, 0.0)));
+        Node::new(NodeId(12), NodeKind::Text(Box::new(t)))
+    };
+    // A clip group's white fill paints the region of its clipping path.
+    let masks = [
+        ("a path", bare(), true),
+        ("a path without points", empty(), false),
+        ("a compound path without points", compound(vec![empty()]), false),
+        ("a compound path", compound(vec![empty(), bare()]), true),
+        ("spaces", text("  "), false),
+        ("underlined spaces", decorated(true, false), true),
+        ("type", text("A"), true),
+        ("a group of spaces", group(vec![text("  ")]), false),
+        ("bent spaces", bent(text("  ")), false),
+        ("an image", image(), true),
+    ];
+    for (what, mut mask, knocks_out) in masks {
+        mask.set_clipping_path(true);
+        let mut clipped = Node::new(NodeId(3), NodeKind::Group { children: vec![Arc::new(mask)], clip: true });
+        clipped.appearance.items = vec![fill(&white)];
+        assert_eq!(brush_has_knockout(&clipped, &discards), knocks_out, "clipped by {what}");
+        assert_eq!(art_knocks_out(&clipped, &discards), knocks_out, "clipped by {what}, preview");
+    }
     let members = [
+        ("a compound path without paths", compound(vec![]), false),
+        ("a compound path of paths without points", compound(vec![empty(), empty()]), false),
+        ("a compound path with one drawn path", compound(vec![empty(), bare()]), true),
+        ("type of spaces", text("  "), false),
+        ("type of spaces and line breaks", text(" \n\u{a0}\u{3000}"), false),
+        ("type with a letter after a space", text(" A"), true),
+        ("underlined spaces", decorated(true, false), true),
+        ("struck through spaces", decorated(false, true), true),
+        ("spaces in a painted frame", framed_spaces(), false),
+        ("bent spaces", bent(text("  ")), false),
         ("an empty group", group(vec![]), false),
         ("an empty group with a fill", painted(group(vec![])), false),
         ("an empty group with an effect", affected(group(vec![])), false),
         ("a group of an empty group", group(vec![group(vec![])]), false),
         ("a group of a path", group(vec![bare()]), true),
-        ("a path without points", Node::path(NodeId(9), Default::default(), Appearance::default()), false),
+        ("a path without points", empty(), false),
         ("type", text("A"), true),
         ("type without characters", text(""), false),
         ("an image", image(), false),
