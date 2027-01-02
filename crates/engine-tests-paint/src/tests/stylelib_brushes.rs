@@ -249,31 +249,45 @@ fn a_library_style_prefers_a_matching_brush_with_the_same_random_variation() {
 }
 
 /// A style or a pattern tile of the document whose brush has another random variation than the library's is another one
-/// while the document has a brush with the same variation. Without such a brush, and with brushes whose values are fixed,
-/// it is used again.
+/// while the document has a brush with the same variation. The brush or the strokes' own brush settings can be random.
+/// Without such a brush, and with strokes whose values are fixed, it is used again.
 #[test]
 fn a_library_style_is_not_an_own_style_with_another_random_variation() {
-    for (varies, quill_seed, is_new) in [(true, "Nib", true), (true, "Other", false), (false, "Nib", false)] {
-        let new_nib = if varies { random_nib } else { nib };
+    let styles = |s: &mut Session, vary_strokes: bool| {
+        brushed_style(s, "Inked", "Nib");
+        tiled_style(s, "Hatched", "Hatch", "Nib");
+        let d = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        let tiles = d.patterns.iter_mut().flat_map(|p| &mut p.art).flat_map(|n| &mut Arc::make_mut(n).appearance.items);
+        for item in d.graphic_styles.iter_mut().flat_map(|g| &mut g.appearance.items).chain(tiles) {
+            if let AppearanceItem::Stroke(stroke) = item
+                && vary_strokes
+                && stroke.brush.is_some()
+            {
+                stroke.brush_options.insert("variation".into(), json!([0.0, 0.0, 14.0]));
+            }
+        }
+    };
+    for (random, quill_seed, is_new) in
+        [("brush", "Nib", true), ("strokes", "Nib", true), ("brush", "Other", false), ("strokes", "Other", false), ("nothing", "Nib", false)]
+    {
+        let new_nib = if random == "brush" { random_nib } else { nib };
         let mut source = session();
         new_nib(&mut source, "Nib", 28.0);
-        brushed_style(&mut source, "Inked", "Nib");
-        tiled_style(&mut source, "Hatched", "Hatch", "Nib");
+        styles(&mut source, random == "strokes");
         let data = saved(&mut source, &["Inked", "Hatched"]);
         let (existing, added) = if is_new { (json!([]), json!(["Inked 2", "Hatched 2"])) } else { (json!(["Inked", "Hatched"]), json!([])) };
 
         let mut target = session();
         new_nib(&mut target, "Nib", 28.0);
         new_nib(&mut target, "Quill", 28.0);
-        brushed_style(&mut target, "Inked", "Nib");
-        tiled_style(&mut target, "Hatched", "Hatch", "Nib");
+        styles(&mut target, random == "strokes");
         let d = Arc::make_mut(&mut target.doc_mut().unwrap().doc);
         vectorcraft_brush::set_seed_name(d, "Nib", "Pen");
         vectorcraft_brush::set_seed_name(d, "Quill", quill_seed);
         let brushes = vectorcraft_brush::library(doc(&target));
         let library = loaded(&mut target, &data);
         let r = run(&mut target, "graphicStyle.addFromLibrary", json!({"library": library}));
-        assert_eq!((&r["existing"], &r["added"]), (&existing, &added), "random: {varies}, Quill varies from {quill_seed}");
+        assert_eq!((&r["existing"], &r["added"]), (&existing, &added), "random: {random}, Quill varies from {quill_seed}");
         assert_eq!(style_brush(&target, "Inked").as_deref(), Some("Nib"));
         assert_eq!(tile_brush(&target, "Hatched"), ("Hatch".to_string(), Some("Nib".to_string())));
         assert_eq!(vectorcraft_brush::library(doc(&target)), brushes);

@@ -8,9 +8,9 @@ use std::sync::Arc;
 use serde_json::Value;
 use vectorcraft_brush::{self as brush, Brush, BrushKind};
 use vectorcraft_color::Paint;
-use vectorcraft_doc::style_libs::{art_brushes, unlink_art_with_inks};
+use vectorcraft_doc::style_libs::{art_brush_strokes, art_brushes, unlink_art_with_inks};
 use vectorcraft_doc::swatches::{graph_paints, node_paints, walk_with_masks};
-use vectorcraft_doc::{Appearance, AppearanceItem, ChangedMasks, Document, GraphicStyle, Node, NodeKind, StyleLibrary};
+use vectorcraft_doc::{Appearance, AppearanceItem, ChangedMasks, Document, GraphicStyle, Node, NodeKind, StrokeLayer, StyleLibrary};
 
 use super::clipping_paths_on_top;
 use crate::cmd::brushsym::referenced_brush_names;
@@ -179,21 +179,21 @@ impl Brushes {
         self.plain[i].as_ref().is_some_and(|b| b.kind == def.kind)
     }
 
-    /// Compare document brush `kept` with library brush `name` by definition when both exist,
+    /// Compare document brush `kept` with brush `name` of the library's `stroke` by definition when both exist,
     /// or by name when either is missing. A document brush that can't be read matches no brush
-    /// that the library has. One whose strokes vary differently matches only when no brush of the
+    /// that the library has. One that draws the stroke with another random variation matches only when no brush of the
     /// document varies as the library's does ([`Self::varies_best`]).
-    fn matches_name(&self, kept: &str, name: &str) -> bool {
+    fn matches_name(&self, kept: &str, name: &str, stroke: &StrokeLayer) -> bool {
         let Some(def) = self.theirs.iter().find(|b| b.name == name) else { return kept == name };
         let ours = self.ours.iter().position(|b| b.name == kept);
-        ours.map_or(kept == name && !self.stored.contains(kept), |i| self.is_at(i, def) && self.varies_best(i, def))
+        ours.map_or(kept == name && !self.stored.contains(kept), |i| self.is_at(i, def) && self.varies_best(i, def, stroke))
     }
 
     /// Whether the random variation of document brush `i`, which matches library brush `def`, starts from the
-    /// same name as that of `def`, or that of no other matching brush does.
-    fn varies_best(&self, i: usize, def: &Brush) -> bool {
+    /// same name as that of `def`, or that of no other matching brush does. Always so when `stroke` has none.
+    fn varies_best(&self, i: usize, def: &Brush, stroke: &StrokeLayer) -> bool {
         let seed = self.seed_of(&def.name);
-        !def.varies_by_name() || self.seeds[i] == seed || !(0..self.ours.len()).any(|j| self.seeds[j] == seed && self.is_at(j, def))
+        self.seeds[i] == seed || !def.varies_on(stroke) || !(0..self.ours.len()).any(|j| self.seeds[j] == seed && self.is_at(j, def))
     }
 
     /// Name the brushes of library style `candidate` as the document's style `have` names the same
@@ -202,17 +202,17 @@ impl Brushes {
     pub(super) fn match_names(&self, candidate: &mut GraphicStyle, have: &GraphicStyle) -> bool {
         candidate.appearance.items.iter_mut().zip(&have.appearance.items).all(|(item, have)| {
             let AppearanceItem::Stroke(stroke) = item else { return true };
-            let Some(name) = &mut stroke.brush else { return true };
+            let Some(name) = stroke.brush.as_deref() else { return true };
             let kept = match have {
                 AppearanceItem::Stroke(s) => s.brush.as_deref(),
                 AppearanceItem::Fill(_) => None,
             };
             if let Some(kept) = kept {
-                if !self.matches_name(kept, name) {
+                if !self.matches_name(kept, name, stroke) {
                     return false;
                 }
-                if *name != kept {
-                    *name = kept.to_string();
+                if name != kept {
+                    stroke.brush = Some(kept.to_string());
                 }
             }
             true
@@ -223,8 +223,12 @@ impl Brushes {
     /// each clip keeps its clipping path.
     pub(super) fn match_tile_names(&self, have: &[Arc<Node>], wanted: &[Arc<Node>]) -> bool {
         let (have, wanted) = (clipping_paths_on_top(have), clipping_paths_on_top(wanted));
-        let (have, wanted) = (tile_brushes(&have), tile_brushes(&wanted));
-        have.len() == wanted.len() && have.into_iter().zip(wanted).all(|(kept, name)| self.matches_name(kept, name))
+        let have = tile_brushes(&have);
+        let mut strokes = vec![];
+        for n in wanted.iter() {
+            art_brush_strokes(n, false, &mut |stroke, name| strokes.push((stroke, name)));
+        }
+        have.len() == strokes.len() && have.into_iter().zip(strokes).all(|(kept, (stroke, name))| self.matches_name(kept, name, stroke))
     }
 
     /// Would [`Self::restore_tile`] add a brush for the document's pattern tile `art`?

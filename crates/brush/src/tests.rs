@@ -45,10 +45,10 @@ fn all_points(n: &Node, out: &mut Vec<Point>) {
     });
 }
 
-/// A brush varies by its name when a value is drawn at random for its strokes. Values that are fixed, that follow the
-/// pen or that have no range to vary in do not count.
+/// A stroke varies at random when its brush or its own brush settings have a random value. Values that are fixed, that
+/// follow the pen or that have no range to vary in do not count.
 #[test]
-fn only_brushes_with_random_values_vary_by_name() {
+fn only_strokes_with_random_brush_values_vary() {
     let random = Some([Variation::Random; 3]);
     let nib = |variation, modes| BrushKind::Calligraphic(Calligraphic { variation, modes, ..Default::default() });
     let scatter = |edit: fn(&mut Scatter)| {
@@ -71,8 +71,18 @@ fn only_brushes_with_random_values_vary_by_name() {
         ("a bristle brush", BrushKind::Bristle(Bristle::default()), true),
         ("an art brush", BrushKind::Art(ArtBrush::default()), false),
     ] {
-        assert_eq!(Brush { name: "Nib".into(), kind }.varies_by_name(), varies, "{what}");
+        assert_eq!(Brush { name: "Nib".into(), kind }.varies_on(&stroke(1.0)), varies, "{what}");
     }
+
+    let own = |key: &str, value| {
+        let mut stroke = stroke(1.0);
+        stroke.brush_options.insert(key.into(), value);
+        stroke
+    };
+    let brush = |kind| Brush { name: "Nib".into(), kind };
+    assert!(brush(nib([0.0; 3], None)).varies_on(&own("variation", json!([0.0, 0.0, 2.0]))));
+    assert!(!brush(nib([0.0, 0.0, 2.0], None)).varies_on(&own("variation", json!([0.0, 0.0, 0.0]))));
+    assert!(brush(scatter(|_| {})).varies_on(&own("brightness_jitter", json!(20.0))));
 }
 
 #[test]

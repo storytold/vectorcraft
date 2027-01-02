@@ -828,10 +828,19 @@ impl Colorization {
 }
 
 impl Brush {
-    /// Whether the strokes of this brush have a random variation, whose seed is derived from its name. A bristle brush
-    /// always has one. A calligraphic or scatter brush has one when a Random value or a color jitter can vary.
+    /// Whether drawing this kind of brush uses a seed derived from its name.
     pub fn varies_by_name(&self) -> bool {
         match &self.kind {
+            BrushKind::Calligraphic(_) | BrushKind::Scatter(_) | BrushKind::Bristle(_) => true,
+            BrushKind::Art(_) | BrushKind::Pattern(_) => false,
+        }
+    }
+
+    /// Whether `stroke`, drawn with this brush and its own brush settings, has a random variation. A stroke with a
+    /// bristle brush always has one. One with a calligraphic or scatter brush has one when a Random value or a color
+    /// jitter can vary.
+    pub fn varies_on(&self, stroke: &StrokeLayer) -> bool {
+        match &with_stroke_settings(self, stroke).kind {
             BrushKind::Calligraphic(c) => c.modes().into_iter().zip(c.variation).any(|(mode, by)| mode == Variation::Random && by != 0.0),
             BrushKind::Scatter(s) => {
                 s.modes().into_iter().zip(s.values()).any(|(mode, (a, b))| mode == Variation::Random && a != b)

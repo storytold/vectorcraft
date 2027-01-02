@@ -142,6 +142,11 @@ impl GraphicStyle {
 /// Only the Shaper looks that edges can show count ([`crate::shaper::ShaperSpec::edge_looks`]),
 /// unless `undrawn` adds the others: a face draws no stroke.
 pub fn art_brushes<'a>(n: &'a Node, undrawn: bool, f: &mut dyn FnMut(&'a str)) {
+    art_brush_strokes(n, undrawn, &mut |_, name| f(name));
+}
+
+/// Call `f` with each stroke that [`art_brushes`] counts and the name of its brush.
+pub fn art_brush_strokes<'a>(n: &'a Node, undrawn: bool, f: &mut dyn FnMut(&'a StrokeLayer, &'a str)) {
     walk_with_masks(n, &mut |m| {
         let type_path = match &m.kind {
             NodeKind::Text(t) => t.type_path_paint.as_deref(),
@@ -153,7 +158,7 @@ pub fn art_brushes<'a>(n: &'a Node, undrawn: bool, f: &mut dyn FnMut(&'a str)) {
                 && s.brush_placement.is_none()
                 && let Some(b) = s.brush.as_deref()
             {
-                f(b);
+                f(s, b);
             }
         }
     });
