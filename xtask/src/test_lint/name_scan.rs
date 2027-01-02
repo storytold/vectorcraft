@@ -20,9 +20,12 @@
 //! A search in a function that the loop calls is not found. The `repeat-scan-in-loop` rule
 //! ([`super::repeat_scan`]) finds a `contains` on a list of names.
 
-use super::flow::{Span, arguments, receiver};
-use super::loops::{constant, goes_on, loops, shipped};
-use super::{File, Hit, Rule, calls_at, contains, enclosing_open, find_all, is_ident, matching, name_byte, norm, norm_words, statement_end, words};
+use super::flow::{Span, arguments, block_expression, plain_let, receiver};
+use super::loops::{constant, goes_on, is_word, loops, shipped};
+use super::{
+    File, Hit, Rule, calls_at, contains, enclosing_open, find_all, is_ident, matching, name_byte, norm, norm_words, skip_ws, statement_end,
+    statement_start, words,
+};
 
 pub(super) const SEARCHES: &[&str] = &["any", "all", "find", "find_map", "position", "rposition"];
 
@@ -95,7 +98,9 @@ pub(super) fn scans(file: &File, module_cfgs: &[String], rule: Rule, how: &str, 
 /// The list that the search at `at` goes through: `sheet.rows` in `sheet.rows.iter().rev().any(…)`.
 /// `None` when a constant `take` bounds the search after only the steps listed above.
 pub(super) fn searched(m: &[u8], at: usize) -> Option<String> {
-    let chain = text(m, receiver(m, at));
+    let (from, to) = receiver(m, at);
+    // With a space between two words, so that the keywords in a closure can be read.
+    let chain = norm_words(&m[from..to]);
     let (head, rest) = chain.split_once('(')?;
     let (list, iter) = head.rsplit_once('.')?;
     let mut steps = rest.strip_prefix(')')?;
@@ -126,21 +131,12 @@ pub(super) fn searched(m: &[u8], at: usize) -> Option<String> {
 
 /// Whether the value `m[at..end]`, in a closure of the chain `m`, tells how often something is done: it is in the end of
 /// a range (`0..list.len()`), or in the argument of `take` or `repeat_n`. A `take` of the chain itself only leaves out
-/// entries, and the `min` of the value and a constant is a fixed number.
+/// entries, and the `min` of the value and a constant is a fixed number. A block gives on the value of its last expression,
+/// and a local of the block the one of its `let`.
 fn counts_turns(m: &[u8], (mut at, mut end): Span) -> bool {
-    let is_fixed = |code: &[u8]| std::str::from_utf8(code).is_ok_and(constant);
-    while let Some(open) = enclosing_open(m, at).filter(|&open| m[open] == b'(') {
-        let limit = end + ".min".len();
-        if m[end..].starts_with(b".min(") && matching(m, limit).is_some_and(|close| is_fixed(&m[limit + 1..close])) {
+    while let Some(open) = enclosing_open(m, at).filter(|&open| matches!(m[open], b'(' | b'{')) {
+        if has_fixed_limit(m, open, end) {
             return false;
-        }
-        if let Some(other) = m[..open].strip_suffix(b".min") {
-            // `8` of `0..8`, and not the `0` of `window.0`.
-            let from = other.len() - other.iter().rev().take_while(|&&c| name_byte(c) || matches!(c, b':' | b'.')).count();
-            let name = (from..other.len()).rfind(|&i| other[i..].starts_with(b"..")).map_or(from, |range| range + "..".len());
-            if is_fixed(&other[name..]) {
-                return false;
-            }
         }
         let own = |&i: &usize| enclosing_open(m, i) == Some(open);
         let ends = |i: &usize| matches!(m[*i], b',' | b';' | b'|') || m[..=*i].ends_with(b"=>");
@@ -154,9 +150,51 @@ fn counts_turns(m: &[u8], (mut at, mut end): Span) -> bool {
         if m[from] == b'|' {
             return false;
         }
-        (at, end) = (open, matching(m, open).map_or(m.len(), |close| close + 1));
+        let Some(close) = matching(m, open) else { return false };
+        (at, end) = if m[open] == b'(' {
+            (open, close + 1)
+        } else if let Some(value) = value_of_block(m, (open, close), end) {
+            value
+        } else {
+            return local_counts_turns(m, (open, close), (at, end));
+        };
     }
     false
+}
+
+/// Whether the value that ends at `end`, in the brackets from `open`, goes into a `min` with a constant:
+/// `list.len().min(8)` or `8.min(list.len())`.
+fn has_fixed_limit(m: &[u8], open: usize, end: usize) -> bool {
+    let is_fixed = |code: &[u8]| std::str::from_utf8(code).is_ok_and(constant);
+    let limit = end + ".min".len();
+    if m[end..].starts_with(b".min(") && matching(m, limit).is_some_and(|close| is_fixed(&m[limit + 1..close])) {
+        return true;
+    }
+    m[..open].strip_suffix(b".min").is_some_and(|other| {
+        // `8` of `0..8`, and not the `0` of `window.0`.
+        let from = other.len() - other.iter().rev().take_while(|&&c| name_byte(c) || matches!(c, b':' | b'.')).count();
+        let name = (from..other.len()).rfind(|&i| other[i..].starts_with(b"..")).map_or(from, |range| range + "..".len());
+        is_fixed(&other[name..])
+    })
+}
+
+/// The whole expression with the block `open..close`, when the code that ends at `end` is in the last expression of the
+/// block: the `if` with all its branches, or the block alone. `None` for the body of a loop, which gives no value.
+fn value_of_block(m: &[u8], (open, close): Span, end: usize) -> Option<Span> {
+    let value = block_expression(m, open).filter(|_| statement_end(m, end) > close)?;
+    let is_loop = [&b"for"[..], b"loop", b"while"].iter().any(|word| is_word(m, value.0, word));
+    (!is_loop).then_some(value)
+}
+
+/// Whether the value `m[at..end]` is the one that a `let` of the block `open..close` gives a local, and [`counts_turns`]
+/// holds for a use of that local.
+fn local_counts_turns(m: &[u8], (open, close): Span, (at, end): Span) -> bool {
+    let start = skip_ws(m, statement_start(m, open, at));
+    let local = is_word(m, start, b"let").then(|| plain_let(m, start)).flatten();
+    local.is_some_and(|(name, _)| {
+        let uses = words(m, name.as_bytes(), statement_end(m, end), close);
+        uses.into_iter().any(|at| counts_turns(m, (at, at + name.len())))
+    })
 }
 
 /// Whether the code in `span` compares the length of `list` with a limit: `list.len() < 64`,
@@ -220,6 +258,10 @@ mod tests {
             "for i in items {\n    if !out.iter().take(1).flat_map(|_| (0..n.min(out.len() - 1)).rev()).any(|j| out[j].name == i.name) {\n        out.push(i);\n    }\n}",
             "for i in items {\n    if !out.iter().take(1).flat_map(|_| 0..é8.min(out.len())).any(|j| out[j].name == i.name) {\n        out.push(i);\n    }\n}",
             "for i in items {\n    if !out.iter().take(1).flat_map(|_| kept.iter().take(out.len())).any(|o| o.name == i.name) {\n        out.push(i);\n    }\n}",
+            // The closure has a block.
+            "for i in items {\n    if !out.iter().take(1).flat_map(|_| { 0..out.len() }).any(|j| out[j].name == i.name) {\n        out.push(i);\n    }\n}",
+            "for i in items {\n    if !out.iter().take(1).flat_map(|_| 0..{ note(1); out.len() }).any(|j| out[j].name == i.name) {\n        out.push(i);\n    }\n}",
+            "for i in items {\n    if !out.iter().take(1).flat_map(|_| { let n = if all { out.len() } else { 1 }; 0..n }).any(|j| out[j].name == i.name) {\n        out.push(i);\n    }\n}",
             // A name compared without its case, and a loop that empties another list.
             "let mut paper: Vec<(i64, Def)> = vec![];\nfor i in items.iter().filter(|i| i.shown) {\n    let Some(name) = i.label() else { continue };\n    if !paper.iter().any(|(_, l)| l.name.eq_ignore_ascii_case(name)) {\n        paper.push((i.at, Def { name: name.to_string() }));\n    }\n}",
             "for (name, size) in std::mem::take(&mut self.waiting) {\n    if !sheet.rows.iter().any(|r| r.name == name) {\n        sheet.rows.push(Row { name, size });\n    }\n}",
@@ -254,6 +296,11 @@ mod tests {
             "for i in items {\n    if !out.iter().take(8).take(out.len()).zip(0..out.len()).any(|(o, _)| o.name == i.name) {\n        out.push(i);\n    }\n}",
             "for i in items {\n    if !out.iter().take(8).filter(|o| (0..9).contains(&o.at) && o.at < out.len()).any(|o| o.name == i.name) {\n        out.push(i);\n    }\n}",
             "for i in items {\n    if !out.iter().take(8).filter(|_| !out.is_empty()).any(|o| o.name == i.name) {\n        out.push(i);\n    }\n}",
+            // The length in a block tells nothing about the turns.
+            "for i in items {\n    if !out.iter().take(8).filter(|o| { o.at < out.len() }).any(|o| o.name == i.name) {\n        out.push(i);\n    }\n}",
+            "for i in items {\n    if !out.iter().take(8).filter(|o| { let n = out.len(); o.at < n }).any(|o| o.name == i.name) {\n        out.push(i);\n    }\n}",
+            "for i in items {\n    if !out.iter().take(8).filter(|o| { for k in 0..9 { note(k, out.len()) } o.shown }).any(|o| o.name == i.name) {\n        out.push(i);\n    }\n}",
+            "for i in items {\n    if !out.iter().take(1).flat_map(|_| { let n = out.len().min(8); 0..n }).any(|j| out[j].name == i.name) {\n        out.push(i);\n    }\n}",
             "for i in items {\n    if !out.iter().take(8).flat_map(|o| layout.iter()).any(|o| o.name == i.name) {\n        out.push(i);\n    }\n}",
             // The list has a limit.
             "for i in items {\n    if out.len() < MAX_ITEMS && !out.iter().any(|o| o.name == i.name) {\n        out.push(i);\n    }\n}",

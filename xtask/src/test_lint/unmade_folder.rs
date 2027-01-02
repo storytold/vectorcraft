@@ -20,8 +20,11 @@
 
 use std::cell::OnceCell;
 
-use super::flow::{Callable, Source, Span, always_runs, arguments, binding, callables, lent, path_start, plain_let, receiver, unborrowed, writes};
+use super::flow::{
+    Callable, Source, Span, always_runs, arguments, binding, callables, changed_by_loop, lent, path_start, plain_let, receiver, unborrowed, writes,
+};
 use super::loops::constant;
+use super::missing_param::{import_at, import_leaves};
 use super::{
     File, Hit, Rule, TestFn, block_close, calls_at, contains, is_assignment, is_ident, literals_in, norm, skip_ws, statement_end, unescape, words,
 };
@@ -131,7 +134,7 @@ fn fresh_folders(file: &File, all: &OnceCell<Vec<Callable>>, t: &TestFn) -> Vec<
 
 /// What tells the tag `m[from..to]` from one with another value: the text of a literal, also one that a local holds, the
 /// name of a constant, or a local with the last place that gives it a value or can change it. Another expression stands for
-/// itself as it is written. `None` for a name that nothing in the test binds.
+/// itself as it is written, and a name that nothing in the test binds for what an import names with it.
 fn tag_of(file: &File, all: &OnceCell<Vec<Callable>>, (from, to): Span) -> Option<String> {
     let m = &file.exec;
     let of_text = |(from, to): Span| literal(file, from, to).map(|text| format!("{text:?}"));
@@ -145,7 +148,10 @@ fn tag_of(file: &File, all: &OnceCell<Vec<Callable>>, (from, to): Span) -> Optio
         return Some(String::from_utf8_lossy(file.src[start..end].trim_ascii()).into_owned());
     }
     let all = all.get_or_init(|| callables(m));
-    let (bound, source) = binding(m, all, &name, start)?;
+    let Some((bound, source)) = binding(m, all, &name, start) else {
+        let leaves: Vec<(usize, String)> = import_leaves(m).collect();
+        return Some(import_at(m, &leaves, &name, start).map_or_else(|| name.into_owned(), |(_, path)| path));
+    };
     // `retag(&mut tag)` can give it a text that the code here does not show.
     let lent = lent(m, all, &name, (bound, start)).last();
     let write = writes(m, all, &name, (bound, start)).last().filter(|&(at, _)| lent.is_none_or(|lent| lent < at));
@@ -158,6 +164,10 @@ fn tag_of(file: &File, all: &OnceCell<Vec<Callable>>, (from, to): Span) -> Optio
         (None, Some(Source::Let(value))) if lent.is_none() => (bound, Some(value)),
         _ => (lent.unwrap_or(bound), None),
     };
+    // From its second turn on, a loop can have the value of a write after this call.
+    if let Some(turn) = changed_by_loop(m, all, &name, (bound, at), start) {
+        return Some(format!("{name}@{at}@{turn}"));
+    }
     value.and_then(of_text).or_else(|| Some(format!("{name}@{at}")))
 }
 
@@ -374,6 +384,17 @@ mod tests {
             ("let mut tag = \"a\";", "\"b\"", "let _ = { tag = \"b\"; true } && other();", "tag", 0),
             ("let mut tag = \"a\";", "\"b\"", "let _ = (other() && known, { tag = \"b\"; true });", "tag", 0),
             ("let mut tag = \"a\";", "\"b\"", "let _ = other() && known; { tag = \"b\"; }", "tag", 0),
+            // A block before the operand is one too, and a statement with a block is none.
+            ("let mut tag = \"a\";", "\"b\"", "let _ = other() && { true } == { tag = \"b\"; true };", "tag", 1),
+            ("let mut tag = \"a\";", "\"b\"", "let _ = other() && if known { true } else { false } == { tag = \"b\"; true };", "tag", 1),
+            ("let mut tag = \"a\";", "\"b\"", "let _ = { other() && known } == { tag = \"b\"; true };", "tag", 0),
+            ("let mut tag = \"a\";", "\"b\"", "if other() && known { note(); } { tag = \"b\"; }", "tag", 0),
+            // A name from outside the test stands for one value.
+            ("use tags::TAG as tag;", "tag", "", "tag", 0),
+            ("use tags::TAG as tag;", "tag", "", "tags::TAG", 0),
+            ("", "tag", "", "tag", 0),
+            ("use tags::{ONE as one, TWO as two};", "one", "", "two", 1),
+            ("use tags::TAG as tag;", "tag", "let tag = name();", "tag", 1),
             // A loop over a written list that can have no item, and one that has some.
             ("let mut tag = \"a\";", "\"b\"", "for _ in [1].iter().take(0) { tag = \"b\"; }", "tag", 1),
             ("let mut tag = \"a\";", "\"b\"", "for _ in &[1, 2][..0] { tag = \"b\"; }", "tag", 1),
@@ -406,6 +427,33 @@ mod tests {
         let looped = "for tag in TAGS {\nlet dir = temp_dir(tag);\nstd::fs::create_dir(dir.join(\"doc\")).unwrap();\nlet dir = temp_dir(tag);\n\
                       std::fs::write(dir.join(\"doc/a.txt\"), b\"a\").unwrap();\n}";
         assert_eq!(in_test(looped), 0);
+    }
+
+    /// A loop changes the tag after the call, so that the next turn has another folder.
+    #[test]
+    fn a_tag_that_a_loop_changes_is_another_one_in_the_next_turn() {
+        for (before, first, head, after, count) in [
+            ("let mut tag = \"a\";", "\"a\"", "for _ in 0..2 {", "tag = \"b\";", 1),
+            ("let mut tag = name(); tag = \"a\";", "\"a\"", "for _ in 0..2 {", "tag = \"b\";", 1),
+            ("let mut tag = \"a\";", "\"a\"", "while other() {", "if known { tag = \"b\"; }", 1),
+            ("let mut tag = \"a\";", "\"a\"", "loop {", "retag(&mut tag);", 1),
+            ("let mut tag = name();", "tag", "for _ in 0..2 {", "tag = other();", 1),
+            // The tag is the same in each turn, or there is no other turn.
+            ("let mut tag = \"a\";", "\"a\"", "for _ in 0..2 {", "", 0),
+            ("let mut tag = name();", "\"a\"", "for _ in 0..2 { tag = \"a\";", "tag = \"b\";", 0),
+            ("let mut tag = \"a\";", "\"a\"", "for _ in 0..2 {", "{ let mut tag = \"x\"; tag = \"b\"; }", 0),
+            ("let mut tag = \"a\";", "\"a\"", "loop {", "tag = \"b\"; break;", 0),
+            ("let mut tag = \"a\";", "\"a\"", "if other() {", "tag = \"b\";", 0),
+        ] {
+            let body = format!(
+                "{before}\nlet dir = temp_dir({first});\nstd::fs::create_dir(dir.join(\"doc\")).unwrap();\n{head}\nlet dir = temp_dir(tag);\n\
+                 std::fs::write(dir.join(\"doc/a.txt\"), b\"a\").unwrap();\n{after}\n}}"
+            );
+            assert_eq!(in_test(&body), count, "{body}");
+        }
+        let one_turn = "let mut tag = \"a\";\nfor _ in 0..2 {\nlet dir = temp_dir(tag);\nstd::fs::create_dir(dir.join(\"doc\")).unwrap();\n\
+                        let dir = temp_dir(tag);\nstd::fs::write(dir.join(\"doc/a.txt\"), b\"a\").unwrap();\ntag = \"b\";\n}";
+        assert_eq!(in_test(one_turn), 0, "both calls of a turn have one tag");
     }
 
     #[test]

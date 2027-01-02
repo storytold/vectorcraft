@@ -25,7 +25,7 @@
 use std::collections::BTreeSet;
 
 use super::flow::{Callable, IN_ORDER, Span, arguments, callables, can_run, conditions, receiver, unborrowed};
-use super::loops::{jump_target, shipped};
+use super::loops::{is_word, jump_target, shipped};
 use super::{
     File, Hit, Rule, arm_end, block_arm_end, calls_at, closure_params_end, enclosing_open, int_literal, is_ident, let_pattern_end, match_arm_arrow,
     matching, skip_turbofish, skip_ws, split_args, statement_end, statement_start, words,
@@ -287,7 +287,8 @@ fn if_let_returns_err(file: &File, m: &[u8], (start, end): Span, param: &Param, 
 }
 
 /// Whether a condition around the check of `param` at `at`, and not around the code at `used`, can leave the check out.
-/// One that only asks whether the param was given (`if p.get("axis").is_some()`) does not.
+/// One that only asks whether the param was given (`if p.get("axis").is_some()`) does not. Neither does the loop that
+/// gives the check its key (`for key in ["axis", "size"]`): [`each_checked`] knows which keys it leaves out.
 fn is_left_out(file: &File, m: &[u8], at: usize, param: &Param, used: usize) -> bool {
     let read = format!("{}.get({})", param.object, file.src_norm(param.key));
     let asks_given = |head: Span| {
@@ -296,7 +297,13 @@ fn is_left_out(file: &File, m: &[u8], at: usize, param: &Param, used: usize) -> 
         let pattern = condition.strip_suffix(read.as_str()).and_then(|head| head.strip_prefix("letSome(")?.strip_suffix(")="));
         condition.strip_suffix(".is_some()") == Some(read.as_str()) || pattern.is_some_and(|name| name.bytes().all(is_ident))
     };
-    conditions(m, at, used).any(|head| !asks_given(head))
+    let key = file.src_norm(param.key);
+    let key = key.trim_start_matches(['&', '*']);
+    let gives_key = |(from, open): Span| {
+        let pattern_end = words(m, b"in", from, open).first().copied().filter(|_| is_word(m, from, b"for"));
+        pattern_end.is_some_and(|end| !words(m, key.as_bytes(), from, end).is_empty())
+    };
+    conditions(m, at, used).any(|head| !gives_key(head) && !asks_given(head))
 }
 
 /// Whether a `break` or a `continue` in `m[from..to]` skips the error at its end and lets the code at `used` run. The
@@ -738,7 +745,9 @@ mod tests {
             "    let _ = strict && { if let None = str_param(p, \"axis\") { return Err(bad(C, \"axis\")); } true };\n    let axis = str_param(p, \"axis\").unwrap_or(\"vertical\");",
             "    if strict { note(); } else { if let None = str_param(p, \"axis\") { return Err(bad(C, \"axis\")); } }\n    let axis = str_param(p, \"axis\").unwrap_or(\"vertical\");",
             "    match mode { Mode::Strict => { if let None = str_param(p, \"axis\") { return Err(bad(C, \"axis\")); } } _ => {} }\n    let axis = str_param(p, \"axis\").unwrap_or(\"vertical\");",
+            "    let _ = strict && { true } == { if let None = str_param(p, \"axis\") { return Err(bad(C, \"axis\")); } true };\n    let axis = str_param(p, \"axis\").unwrap_or(\"vertical\");",
             "    for row in rows { if let None = str_param(p, \"axis\") { return Err(bad(C, \"axis\")); } }\n    let axis = str_param(p, \"axis\").unwrap_or(\"vertical\");",
+            "    for _ in [0].iter().take(0) { if let None = str_param(p, \"axis\") { return Err(bad(C, \"axis\")); } }\n    let axis = str_param(p, \"axis\").unwrap_or(\"vertical\");",
             "    if p.get(\"mode\").is_some() { if let None = str_param(p, \"axis\") { return Err(bad(C, \"axis\")); } }\n    let axis = str_param(p, \"axis\").unwrap_or(\"vertical\");",
             "    if p.get(\"axis\").is_none() { if let None = str_param(p, \"axis\") { return Err(bad(C, \"axis\")); } }\n    let axis = str_param(p, \"axis\").unwrap_or(\"vertical\");",
             "    let Some(_) = hint else { if let None = str_param(p, \"axis\") { return Err(bad(C, \"axis\")); } return Ok(x) };\n    let axis = str_param(p, \"axis\").unwrap_or(\"vertical\");",
@@ -822,6 +831,8 @@ mod tests {
             // A check in a block that always runs, or that runs when the param was given or with the read.
             "    { if let None = str_param(p, \"axis\") { return Err(bad(C, \"axis\")); } }\n    let axis = str_param(p, \"axis\").unwrap_or(\"vertical\");",
             "    for key in [\"axis\", \"mode\"] { if let None = str_param(p, key) { return Err(bad(C, key)); } }\n    let axis = str_param(p, \"axis\").unwrap_or(\"vertical\");",
+            "    for key in [\"axis\", \"mode\"].iter().skip(0) { if let None = str_param(p, key) { return Err(bad(C, key)); } }\n    let axis = str_param(p, \"axis\").unwrap_or(\"vertical\");",
+            "    for _ in [0] { if let None = str_param(p, \"axis\") { return Err(bad(C, \"axis\")); } }\n    let axis = str_param(p, \"axis\").unwrap_or(\"vertical\");",
             "    if p.get(\"axis\").is_some() { if let None = str_param(p, \"axis\") { return Err(bad(C, \"axis\")); } }\n    let axis = str_param(p, \"axis\").unwrap_or(\"vertical\");",
             "    if let Some(_) = p.get(\"axis\") { if let None = str_param(p, \"axis\") { return Err(bad(C, \"axis\")); } }\n    let axis = str_param(p, \"axis\").unwrap_or(\"vertical\");",
             "    if strict {\n        if let None = str_param(p, \"axis\") { return Err(bad(C, \"axis\")); }\n        let axis = str_param(p, \"axis\").unwrap_or(\"vertical\");\n    }",

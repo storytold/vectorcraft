@@ -12,8 +12,8 @@
 //! `if !cfg!(windows) { return … }`.
 
 use super::command_params::literal;
-use super::flow::{Callable, Source, Span, arguments, bare, callables, path_before, receiver, source, unborrowed};
-use super::loops::{checked_open, shipped};
+use super::flow::{Callable, Source, Span, arguments, bare, callables, receiver, source, unborrowed};
+use super::loops::{checked_open, jump_target, shipped};
 use super::name_scopes::binders;
 use super::types::{after_attributes, plain_name};
 use super::{
@@ -129,21 +129,45 @@ fn field_at(m: &[u8], name: Span, from: usize) -> Option<Span> {
     match m.get(next)? {
         b':' => (m.get(next + 1) != Some(&b':')).then(|| (next + 1, arm_end(m, next + 1))),
         // `Link { text }`, and not the block of `if own { text }`.
-        b',' | b'}' => (head.get(start).is_some_and(u8::is_ascii_uppercase) && !binders(m).let_declares(&m[at..end], at)).then_some(name),
+        b',' | b'}' => {
+            let is_struct = String::from_utf8_lossy(&head[start..]).starts_with(char::is_uppercase);
+            (is_struct && !binders(m).let_declares(&m[at..end], at)).then_some(name)
+        }
         _ => None,
     }
 }
 
 /// Whether the struct with its name at `start` and its `{` at `open` can be the value of the code from `from`. It is not
-/// when it is in a statement with a `;` or in the head of an `if` or a `match`, or the value of a field
-/// (`Link { label: Label { … } }`).
+/// when it is in a statement with a `;` or in the head of an `if` or a `match`, or in the value of a field
+/// (`Link { label: Label { … } }`). A `break` gives its value to the loop or the block that it leaves.
 fn is_result(m: &[u8], (start, open): Span, from: usize) -> bool {
-    let inside = |at: &usize| enclosing_open(m, *at).is_some_and(|around| around >= from);
-    let in_statement = |at: usize| m.get(arm_end(m, at)) == Some(&b';');
-    let in_field = m[..path_before(m, start).0].trim_ascii_end().ends_with(b":");
     let in_head_of = |word: &[u8]| words(m, word, from, start).into_iter().any(|at| start < head_end(m, at + word.len(), open + 1));
-    let in_head = in_head_of(b"if") || in_head_of(b"match");
-    !in_field && !in_head && !std::iter::successors(Some(open), |&at| enclosing_open(m, at)).take_while(inside).any(in_statement)
+    if in_head_of(b"if") || in_head_of(b"match") {
+        return false;
+    }
+    let mut at = open;
+    while let Some(around) = enclosing_open(m, at).filter(|&around| around >= from) {
+        let is_jump = |jump: &usize| enclosing_open(m, *jump) == Some(around) && at < arm_end(m, *jump);
+        at = if let Some(jump) = words(m, b"break", around + 1, at).into_iter().rfind(is_jump) {
+            let Some((target, _)) = jump_target(m, jump).filter(|&(target, _)| target >= from) else { return false };
+            target
+        } else if m.get(arm_end(m, at)) == Some(&b';') || is_in_field(m, around, at) {
+            return false;
+        } else {
+            around
+        };
+    }
+    true
+}
+
+/// Whether the code at `at`, in the brackets that open at `around`, is in what a struct gives one of its fields:
+/// `Link { label: Label { … } }`.
+fn is_in_field(m: &[u8], around: usize, at: usize) -> bool {
+    let Some((from, to)) = split_args(m, around + 1, at).pop().filter(|_| m[around] == b'{') else { return false };
+    let (start, end) = plain_name(m, after_attributes(m, from, to));
+    let colon = skip_ws(m, end);
+    // Not the `::` of a path.
+    start < end && colon < to && m[colon] == b':' && m.get(colon + 1) != Some(&b':')
 }
 
 /// The value that `part` of `value` has: what it reads of the local that it starts with ([`part_of`]), when a block in
@@ -330,6 +354,12 @@ mod tests {
             r#"    let link = if own { let text = dir.to_string_lossy(); Link { #[cfg(unix)] text, id: 1 } } else { none() }; link.text.replace('\\', "/")"#,
             r#"    let link = { let raw = dir.to_string_lossy(); let one = match kind { 1 => Link { text: raw }, _ => none() }; (one.text, 0) }; link.0.replace('\\', "/")"#,
             r#"    let link = { let text = dir.to_string_lossy(); match kind { 1 if own => Link { text }, _ => none() } }; link.text.replace('\\', "/")"#,
+            r#"    let link = { let text = dir.to_string_lossy(); if own { Étiquette { text } } else { none() } }; link.text.replace('\\', "/")"#,
+            // A `break` gives the struct to the local.
+            r#"    let link = loop { break Link { text: dir.to_string_lossy() }; }; link.text.replace('\\', "/")"#,
+            r#"    let link = loop { let text = dir.to_string_lossy(); if own { break Link { text }; } }; link.text.replace('\\', "/")"#,
+            r#"    let link = loop { break if own { Link { text: dir.to_string_lossy() } } else { none() }; }; link.text.replace('\\', "/")"#,
+            r#"    let link = 'done: { if own { break 'done Link { text: dir.to_string_lossy() }; } none() }; link.text.replace('\\', "/")"#,
             // The local has a raw name.
             r##"    let r#type = dir.to_string_lossy(); r#type.replace('\\', "/")"##,
             r##"    let link = { let r#type = dir.to_string_lossy(); Link { r#type } }; link.r#type.replace('\\', "/")"##,
@@ -384,6 +414,10 @@ mod tests {
             r#"    let link = if own { Link { label: kit::Label { text: dir.to_string_lossy() }, text: name() } } else { none() }; link.text.replace('\\', "/")"#,
             r#"    let link = { let text = dir.to_string_lossy(); if check(Label { text }) { Link { text: name() } } else { none() } }; link.text.replace('\\', "/")"#,
             r#"    let link = { let text = dir.to_string_lossy(); match kind_of(Label { text }) { 1 => Link { text: name() }, _ => none() } }; link.text.replace('\\', "/")"#,
+            r#"    let link = if own { Link { label: wrap(Label { text: dir.to_string_lossy() }), text: name() } } else { none() }; link.text.replace('\\', "/")"#,
+            // A `break` gives the struct to another loop.
+            r#"    let link = if own { loop { break Link { text: dir.to_string_lossy() }; }; Link { text: name() } } else { none() }; link.text.replace('\\', "/")"#,
+            r#"    let link = if own { Link { label: loop { break Label { text: dir.to_string_lossy() }; }, text: name() } } else { none() }; link.text.replace('\\', "/")"#,
             // A local with a raw name gets another value.
             r##"    let mut r#type = dir.to_string_lossy(); r#type = name(); r#type.replace('\\', "/")"##,
             r##"    let mut r#type = dir.to_string_lossy(); (r#type, id) = name(); r#type.replace('\\', "/")"##,

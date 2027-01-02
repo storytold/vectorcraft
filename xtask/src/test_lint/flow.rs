@@ -3,14 +3,14 @@
 
 use std::collections::BTreeSet;
 
-use super::loops::{is_word, jump_target};
+use super::loops::{Loop, goes_on, is_word, jump_target, loops};
 use super::shared_process::{Scope, enclosing_brace, type_head};
 use super::thread_spawn::ends_with_word;
 use super::{
     File, angle_end, annotation_start, arm_binding, before_name, block_close, block_like_close, calls_at, closure_binding, closure_body_end,
     closure_body_start, closure_param_patterns, closure_params_end, enclosing_open, ends_with_keyword, for_binding, int_literal, is_assignment,
-    is_ident, item_at, let_binding, let_pattern_end, matching, name_at, name_byte, norm, pattern_names, skip_turbofish, skip_ws, split_args,
-    statement_end, statement_start, turbofish_head, words,
+    is_ident, item_at, let_binding, let_pattern_end, matching, name_at, name_byte, norm, pattern_names, raw_start, skip_turbofish, skip_ws,
+    split_args, statement_end, statement_start, turbofish_head, words,
 };
 
 pub(super) type Span = (usize, usize);
@@ -338,20 +338,21 @@ pub(super) fn path_start(m: &[u8], at: usize) -> usize {
 }
 
 /// Where the path that ends with the name at `at` starts, and the names before that one, each with its `::` and without
-/// its generic arguments: `a::Kind::` for the `Sized` of `a::Kind::<u8>::Sized`.
+/// its generic arguments and the `r#` of a raw one: `a::Kind::` for the `Sized` of `a::Kind::<u8>::Sized`.
 pub(super) fn path_before(m: &[u8], at: usize) -> (usize, String) {
-    let (mut start, mut names) = (at, vec![]);
+    let (mut start, mut names) = (raw_start(m, at), vec![]);
     while let Some(head) = m[..start].trim_ascii_end().strip_suffix(b"::") {
         let named = turbofish_head(head.trim_ascii_end());
         let from = named.iter().rposition(|&c| !name_byte(c)).map_or(0, |i| i + 1);
         let name = String::from_utf8_lossy(&named[from..]).into_owned();
-        // `return ::a::name` and `<T as Kit>::name`.
-        if name.is_empty() || KEYWORDS.contains(&name.as_str()) {
+        let raw = raw_start(m, from);
+        // `return ::a::name` and `<T as Kit>::name`, and not `r#return::name`.
+        if name.is_empty() || raw == from && KEYWORDS.contains(&name.as_str()) {
             start = head.len();
             names.push(String::new());
             break;
         }
-        start = from;
+        start = raw;
         names.push(name);
     }
     (start, names.iter().rev().map(|name| format!("{name}::")).collect())
@@ -779,6 +780,19 @@ pub(super) fn lent<'a>(m: &'a [u8], all: &'a [Callable], name: &'a str, (from, p
     })
 }
 
+/// The `{` of the innermost loop around `pos` that can change the local `name` for its next turn: it assigns or lends the
+/// local after `pos`. The local is bound at `from` and has the value that the code at `at` gives it. A loop that runs that
+/// code again in each turn is left out.
+pub(super) fn changed_by_loop(m: &[u8], all: &[Callable], name: &str, (from, at): Span, pos: usize) -> Option<usize> {
+    let found = loops(m);
+    let changes_it = |turn: &&Loop| {
+        let goes_on_after = |place: usize| place > pos && goes_on(m, statement_end(m, place), turn, &found);
+        let body = (from, turn.close);
+        writes(m, all, name, body).any(|(place, _)| goes_on_after(place)) || lent(m, all, name, body).any(goes_on_after)
+    };
+    found.iter().filter(|turn| turn.repeats(pos) && !turn.repeats(at)).filter(changes_it).map(|turn| turn.open).max()
+}
+
 /// The `{` of each block around `at` that does not hold `pos`, the inner one first.
 fn blocks_without(m: &[u8], at: usize, pos: usize) -> impl Iterator<Item = usize> + '_ {
     let holds = move |open: usize| open < pos && matching(m, open).is_none_or(|close| pos < close);
@@ -788,12 +802,12 @@ fn blocks_without(m: &[u8], at: usize, pos: usize) -> impl Iterator<Item = usize
 /// The conditions, the `match`es and the loops around `at` that do not hold `pos`, so that the code at `at` can be left
 /// out on the way to `pos`. Each goes from its keyword to the `{` of the block, and the one of an `else` from its `if`. A
 /// block in an operand after `&&` or `||` counts too. A `for` over a list that is written there (`for key in ["size"]`)
-/// runs its block, and [`can_have_no_turn`] tells when it can have no item.
+/// runs its block, unless the list [`can_have_no_turn`].
 pub(super) fn conditions(m: &[u8], at: usize, pos: usize) -> impl Iterator<Item = Span> + '_ {
     blocks_without(m, at, pos).filter_map(move |open| {
         let from = block_expression(m, open).map_or(open, |(from, _)| from);
         let can_skip = [&b"if"[..], b"match", b"while"].iter().any(|word| is_word(m, from, word))
-            || is_word(m, from, b"for") && written_items(m, (from, open)).is_none()
+            || is_word(m, from, b"for") && can_have_no_turn(m, (from, open))
             // `let Some(a) = b else { … }`
             || ends_with_word(m[..open].trim_ascii_end(), "else")
             || is_short_circuited(m, from);
@@ -808,14 +822,10 @@ fn written_items(m: &[u8], (from, open): Span) -> Option<usize> {
     (m.get(list) == Some(&b'[')).then_some(list)
 }
 
-/// Whether the block at `open` is the one of a `for` over a list that is written there and that can give no item: `[]`,
+/// Whether the `for` at `from` with its `{` at `open` can go through no item: a list that is not written there, `[]`,
 /// `[0; COUNT]`, a part of a list, or a list whose iterator can leave out items, as `take(0)` does.
-fn can_have_no_turn(m: &[u8], open: usize) -> bool {
-    let from = block_expression(m, open).map_or(open, |(from, _)| from);
-    if !is_word(m, from, b"for") {
-        return false;
-    }
-    let Some(list) = written_items(m, (from, open)) else { return false };
+fn can_have_no_turn(m: &[u8], (from, open): Span) -> bool {
+    let Some(list) = written_items(m, (from, open)) else { return true };
     let Some(close) = matching(m, list) else { return true };
     let count = (list + 1..close).rfind(|&at| m[at] == b';' && enclosing_open(m, at) == Some(list)).map(|at| &m[at + 1..close]);
     let above_zero = |count: &[u8]| std::str::from_utf8(count.trim_ascii()).ok().and_then(int_literal).is_some_and(|count| count > 0);
@@ -842,7 +852,12 @@ fn is_short_circuited(m: &[u8], from: usize) -> bool {
                 Some(open) => at = open,
                 None => return false,
             },
-            b';' | b'{' | b'}' => return false,
+            // Over a block that is an operand, as the first one of `known && { a } == { b }`, and not over a statement.
+            b'}' => match enclosing_open(m, at).map(|open| braced_start(m, open)).filter(|&start| !starts_statement(&m[..start])) {
+                Some(start) => at = start,
+                None => return false,
+            },
+            b';' | b'{' => return false,
             b'&' | b'|' if m[..at].last() == Some(&m[at]) => {
                 at -= 1;
                 if ends_operand(&m[..at]) {
@@ -853,6 +868,12 @@ fn is_short_circuited(m: &[u8], from: usize) -> bool {
         }
     }
     false
+}
+
+/// Whether the code after `head` starts a statement or the body of a `match` arm.
+fn starts_statement(head: &[u8]) -> bool {
+    let head = head.trim_ascii_end();
+    head.ends_with(b"=>") || head.last().is_none_or(|c| matches!(c, b';' | b'{' | b'}'))
 }
 
 /// Whether `head` ends with an operand, and not with an operator, an open bracket or a keyword such as `move`.
@@ -870,7 +891,6 @@ pub(super) fn always_runs(m: &[u8], all: &[Callable], at: usize, pos: usize) -> 
     let jumps = |open: usize| [&b"break"[..], b"continue"].iter().any(|word| words(m, word, open, at).into_iter().any(skips));
     closure_around(m, all, at).is_none_or(|(span, _)| span.0 <= pos && pos <= span.1)
         && conditions(m, at, pos).next().is_none()
-        && !blocks_without(m, at, pos).any(|open| can_have_no_turn(m, open))
         && !blocks_without(m, at, pos).last().is_some_and(jumps)
 }
 
@@ -1392,6 +1412,10 @@ mod tests {
             ("return ::a::NAME", 7, "::a::"),
             ("<T as Kit>::NAME", 10, "::"),
             ("match Kind::NAME", 6, "Kind::"),
+            ("f(a::r#mod::NAME", 2, "a::mod::"),
+            ("f(r#match::NAME", 2, "match::"),
+            ("-> a::r#NAME", 3, "a::"),
+            ("-> r#NAME", 3, ""),
         ] {
             assert_eq!(path_before(src.as_bytes(), src.find("NAME").unwrap()), (start, names.to_owned()), "{src}");
         }

@@ -3947,9 +3947,13 @@ fn calls(m: &[u8], from: usize, to: usize) -> Vec<(String, bool)> {
 
 /// The code before the name at `at`, without the whitespace at its end and the `r#` of a raw name.
 fn before_name(m: &[u8], at: usize) -> &[u8] {
-    let head = &m[..at];
-    let raw = head.strip_suffix(b"r#").filter(|before| !before.last().copied().is_some_and(name_byte));
-    raw.unwrap_or(head).trim_ascii_end()
+    m[..raw_start(m, at)].trim_ascii_end()
+}
+
+/// Where the name at `at` starts with the `r#` of a raw one.
+fn raw_start(m: &[u8], at: usize) -> usize {
+    let raw = m[..at].strip_suffix(b"r#").filter(|before| !before.last().copied().is_some_and(name_byte));
+    raw.map_or(at, <[u8]>::len)
 }
 
 /// Where the name after `at` starts, past the whitespace and the `r#` of a raw name.

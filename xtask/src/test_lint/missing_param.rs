@@ -133,9 +133,21 @@ fn scoped_imports(m: &[u8]) -> Vec<(Range<usize>, String)> {
     import_leaves(m).filter_map(|(at, path)| Some((import_scope(m, at)?, path))).collect()
 }
 
+/// The import that gives the code at `at` its `name`: where it is, and the path of what it names, without an `as`. `leaves`
+/// are the [`import_leaves`]. The one in the nearest block counts, and one outside the module of `at` does not.
+pub(super) fn import_at(m: &[u8], leaves: &[(usize, String)], name: &str, at: usize) -> Option<(usize, String)> {
+    let named = leaves.iter().filter(|(_, path)| !name.is_empty() && gives_name(path, name));
+    let in_sight = named.filter_map(|(place, path)| {
+        let scope = import_scope(m, *place).filter(|scope| scope.contains(&at) && module_start(m, *place) == module_start(m, at))?;
+        Some((scope.start, *place, path))
+    });
+    let (_, place, path) = in_sight.max_by_key(|&(start, place, _)| (start, place))?;
+    Some((place, path.split(" as ").next().unwrap_or_default().to_owned()))
+}
+
 /// The offset and path of each leaf in the file's imports, with raw names without their `r#`: `a::b` or
 /// `a::b as name`.
-fn import_leaves(m: &[u8]) -> impl Iterator<Item = (usize, String)> + '_ {
+pub(super) fn import_leaves(m: &[u8]) -> impl Iterator<Item = (usize, String)> + '_ {
     let tree = move |at: usize| {
         let (mut from, end) = (at + "use".len(), statement_end(m, at));
         let mut tree = String::new();
