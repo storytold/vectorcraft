@@ -2210,8 +2210,10 @@ fn threaded_type_in_an_envelope_that_stays_keeps_its_place_and_its_text() {
         let reply = run(&mut s, "object.expand", json!({"fill": false, "stroke": false}));
         assert_eq!(reply["leftLive"], json!([envelope]), "{what}: {reply}");
         let doc = &s.doc().unwrap().doc;
-        assert!(doc.node(NodeId(letters)).is_none_or(|n| !matches!(n.kind, NodeKind::Text(_))), "{what}: the other type is outlined");
+        let is_outlined = |id: u64| doc.node(NodeId(id)).is_none_or(|n| !matches!(n.kind, NodeKind::Text(_)));
+        assert!(is_outlined(letters), "{what}: the other type is outlined");
         if outlined {
+            assert!(is_outlined(frames[2]), "{what}: the last frame is outlined");
             assert_eq!(doc.text_threads, [[frames[0], frames[1]].map(NodeId)], "{what}");
             let Some(NodeKind::Text(last)) = before.node(NodeId(frames[2])).map(|n| &n.kind) else { panic!("{what}: not type") };
             let shown = vectorcraft_text::thread::shown_bytes(vectorcraft_text::FontDb::global(), last);
