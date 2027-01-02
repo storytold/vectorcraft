@@ -2609,9 +2609,8 @@ fn overprints_follow_the_colors_that_instances_give_symbol_art() {
 /// "Mark", a page-sized overprinting rectangle filled with `own`, or, with `held`, of a symbol whose art is that
 /// instance. The instance gives the rectangle the fill `given`, as a stain with `stains`.
 fn stamped_over_cyan(own: Paint, given: Option<Paint>, (held, stains): (bool, bool)) -> Document {
-    use vectorcraft_brush::{Brush, BrushKind, Colorization, Scatter};
-    use vectorcraft_doc::{NodeId, Symbol, SymbolOverride};
-    let page = |fill| Node::path(NodeId(0), shapes::rectangle(Rect::new(0.0, 0.0, 200.0, 100.0)), Appearance::basic(fill, Paint::None, 0.0));
+    use vectorcraft_doc::{NodeId, SymbolOverride};
+    let page = |fill| band(0.0, 200.0, fill);
     let instance = |symbol: &str| Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: symbol.into(), xf: Default::default() });
     let mut art = page(own);
     art.appearance.fill_mut().unwrap().overprint = true;
@@ -2623,11 +2622,24 @@ fn stamped_over_cyan(own: Paint, given: Option<Paint>, (held, stains): (bool, bo
     let shown = if held { instance("Holder") } else { recolored.clone() };
     // The unpainted rectangle gives the copy its size.
     let tile = Node::group(NodeId(0), vec![Arc::new(page(Paint::None)), Arc::new(shown)]);
+    tile_over_cyan(tile, vec![("Mark", art), ("Holder", Node::group(NodeId(0), vec![Arc::new(recolored)]))])
+}
+
+/// A rectangle of `fill` from `from` to `to`, as high as the page of [`over_cyan`].
+fn band(from: f64, to: f64, fill: Paint) -> Node {
+    Node::path(vectorcraft_doc::NodeId(0), shapes::rectangle(Rect::new(from, 0.0, to, 100.0)), Appearance::basic(fill, Paint::None, 0.0))
+}
+
+/// A page of cyan below a stroke whose Scatter brush places one copy of `tile`, art as large as the page, over
+/// it, with the dynamic symbols `symbols`.
+fn tile_over_cyan(tile: Node, symbols: Vec<(&str, Node)>) -> Document {
+    use vectorcraft_brush::{Brush, BrushKind, Colorization, Scatter};
+    use vectorcraft_doc::{NodeId, Symbol};
     let line = shapes::line(craft_geom::Point::new(0.0, 50.0), craft_geom::Point::new(200.0, 50.0));
     let mut line = Node::path(NodeId(0), line, Appearance::basic(Paint::None, Paint::solid(Color::cmyk(0.0, 0.0, 1.0, 0.0)), 1.0));
     line.appearance.stroke_mut().unwrap().brush = Some("Stamp".into());
     let mut d = over_cyan(vec![line]);
-    for (name, art) in [("Mark", art), ("Holder", Node::group(NodeId(0), vec![Arc::new(recolored)]))] {
+    for (name, art) in symbols {
         d.symbols.push(Symbol { dynamic: true, name: name.into(), art: Arc::new(art) });
     }
     let scatter =
@@ -2678,6 +2690,80 @@ fn separations_follow_the_colors_of_instances_in_brush_art() {
             let red = render_region(&postscript.plates[0], Rect::new(0.0, 0.0, 200.0, 100.0), 1.0).over_white(20, 25)[0];
             assert_eq!(red < 128, leaves_cyan, "{what}: PostScript Cyan plate");
         }
+    }
+}
+
+/// How dark the plate of `ink` is at each of `xs`, 25 pt down, from 0 to 255, on a PDF or a PostScript plate.
+fn plate_darkness(d: &Document, ink: &str, postscript: bool, xs: [u32; 2]) -> [u8; 2] {
+    let opts = PrintOptions { settings: settings(json!({"output": {"mode": "separations"}})), postscript, ..Default::default() };
+    let plan = plan(d, &opts).unwrap();
+    let sheet = plan.sheets.iter().find(|s| s.ink.as_ref().is_some_and(|i| i.name == ink)).unwrap();
+    let page = render_region(&plan.plates[sheet.plate.unwrap()], Rect::new(0.0, 0.0, 200.0, 100.0), 1.0);
+    xs.map(|x| 255 - page.over_white(x, 25)[0])
+}
+
+/// An overprinting member of a knockout group in a symbol hides the member below it on every plate, in the color
+/// that an instance gives it, and the plate shows what is below the group there. An instance in the art of a
+/// brush prints as the same instance on the page does.
+#[test]
+fn recolored_members_of_knockout_groups_hide_those_below_them_in_brush_art() {
+    use vectorcraft_doc::{Knockout, NodeId, SymbolOverride};
+    let paint = |m: f32, y: f32, k: f32| Paint::solid(Color::cmyk(0.0, m, y, k));
+    let (white, magenta, black) = (paint(0.0, 0.0, 0.0), paint(1.0, 0.0, 0.0), paint(0.0, 0.0, 1.0));
+    // The ink of the cyan page, and of magenta, over the yellow member.
+    for (own, given, [cyan, magenta_ink]) in [
+        (&white, Some(&magenta), [true, true]),
+        (&magenta, Some(&black), [true, false]),
+        (&magenta, Some(&white), [false, false]),
+        (&magenta, None, [true, true]),
+    ] {
+        let mut above = band(0.0, 100.0, own.clone());
+        above.appearance.fill_mut().unwrap().overprint = true;
+        let mut group = Node::group(NodeId(0), vec![Arc::new(band(0.0, 200.0, paint(0.0, 1.0, 0.0))), Arc::new(above)]);
+        group.knockout = Knockout::On;
+        let mut inst = Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: "Mark".into(), xf: Default::default() });
+        inst.extras_mut().symbol_overrides = vec![SymbolOverride { path: vec![1], fill: given.cloned(), ..Default::default() }];
+        let mut page = over_cyan(vec![inst.clone()]);
+        page.symbols.push(vectorcraft_doc::Symbol { dynamic: true, name: "Mark".into(), art: Arc::new(group.clone()) });
+        // The unpainted rectangle gives the copy its size.
+        let tile = Node::group(NodeId(0), vec![Arc::new(band(0.0, 200.0, Paint::None)), Arc::new(inst)]);
+        let brushed = tile_over_cyan(tile, vec![("Mark", group)]);
+        for (place, d) in [("page", &page), ("brush", &brushed)] {
+            for postscript in [false, true] {
+                // Over the yellow member, then beside the member above it.
+                let inks = ["Cyan", "Magenta", "Yellow"].map(|ink| plate_darkness(d, ink, postscript, [20, 150]).map(|dark| dark > 127));
+                let expected = [[cyan, false], [magenta_ink, false], [false, true]];
+                assert_eq!(inks, expected, "{own:?} given {given:?} on the {place}, PostScript {postscript}");
+            }
+        }
+    }
+}
+
+/// An instance in a tile that is a knockout group is one element of it: the translucent squares of its symbol
+/// show through each other, whether or not they overprint.
+#[test]
+fn a_recolored_instance_in_a_knockout_tile_of_a_brush_stays_one_element() {
+    use vectorcraft_doc::{Knockout, NodeId};
+    let paint = |m: f32| Paint::solid(Color::cmyk(0.0, m, 0.0, 0.0));
+    for postscript in [false, true] {
+        let [plain, overprinting] = [false, true].map(|overprint| {
+            let half = |from: f64, to: f64| {
+                let mut n = band(from, to, paint(0.0));
+                n.opacity = 0.5;
+                n.appearance.fill_mut().unwrap().overprint = overprint;
+                Arc::new(n)
+            };
+            let mark = Node::group(NodeId(0), vec![half(0.0, 120.0), half(80.0, 200.0)]);
+            let mut inst = Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: "Mark".into(), xf: Default::default() });
+            inst.appearance.set_fill(paint(1.0));
+            let mut tile = Node::group(NodeId(0), vec![Arc::new(band(0.0, 200.0, Paint::None)), Arc::new(inst)]);
+            tile.knockout = Knockout::On;
+            // At one square, then at both.
+            plate_darkness(&tile_over_cyan(tile, vec![("Mark", mark)]), "Magenta", postscript, [20, 100])
+        });
+        assert!(plain[0] > 64 && plain[1] > plain[0] + 32, "both squares show, PostScript {postscript}: {plain:?}");
+        let near = plain.iter().zip(overprinting).all(|(a, b)| a.abs_diff(b) <= 2);
+        assert!(near, "PostScript {postscript}: {overprinting:?} with overprints, {plain:?} without");
     }
 }
 

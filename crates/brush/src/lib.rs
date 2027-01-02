@@ -2924,6 +2924,10 @@ fn materialize_brush_symbols(
             n.appearance.effects = vectorcraft_doc::symbol_overrides::art_effects(n);
             // The art has the instance's stain already.
             n.appearance.items.clear();
+            // One element of an enclosing knockout group, as the instance is.
+            if n.knockout == vectorcraft_doc::Knockout::Neutral {
+                n.knockout = vectorcraft_doc::Knockout::Off;
+            }
             n.kind = NodeKind::Group { children: vec![Arc::new(art)], clip: false };
         } else {
             n.visible = false;

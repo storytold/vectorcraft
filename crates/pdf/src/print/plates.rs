@@ -25,8 +25,9 @@ use vectorcraft_doc::repeater_template::template_name_in;
 use vectorcraft_doc::separated::{InkPlate, PlatesStopped, Separated};
 use vectorcraft_doc::swatches::{ShownArt, node_paints};
 use vectorcraft_doc::{
-    Appearance, AppearanceItem, ColorMode, CopiedArtIds, Document, ImageBlob, Knockout, MAX_INLINE_DEPTH, MeshCorner, Node, NodeKind, PatternDef,
-    PlacedDocument, SYMBOL_EXPORT_TYPE, SYMBOL_NINE_SLICE, SYMBOL_PIXEL_ALIGNED, SYMBOL_REGISTRATION, SYMBOL_SIZES, StrokeLayer, Symbol, cancel,
+    Appearance, AppearanceItem, ColorMode, CopiedArtIds, Document, ImageBlob, Knockout, MAX_INLINE_DEPTH, MeshCorner, Node, NodeId, NodeKind,
+    PatternDef, PlacedDocument, SYMBOL_EXPORT_TYPE, SYMBOL_NINE_SLICE, SYMBOL_PIXEL_ALIGNED, SYMBOL_REGISTRATION, SYMBOL_SIZES, StrokeLayer, Symbol,
+    cancel,
 };
 
 pub(super) use vectorcraft_doc::swatches::override_paints;
@@ -599,6 +600,9 @@ struct KnockoutShapes<'s, 'a> {
     seen: RefCell<HashMap<DefinitionUse, usize>>,
     /// How many definition walks stopped at a prior visit or the depth limit.
     stopped: Cell<usize>,
+    /// The IDs of the groups of an element and its shape where the element loses only paint of its own,
+    /// and none of the art it draws by name.
+    own: RefCell<BTreeSet<NodeId>>,
 }
 
 /// The kinds of definitions in [`KnockoutShapes`].
@@ -618,8 +622,56 @@ impl KnockoutShapes<'_, '_> {
         n.knockout == Knockout::On || n.children().is_some_and(|c| c.iter().any(|c| Self::holds_knockout(c)))
     }
 
-    /// Adds the shapes to the art of `d`, whose placed files have the art `placed`. Returns whether it
-    /// added any.
+    /// Adds the shapes to `piece`, a piece of brush art in its source colors. Only the paints in the piece
+    /// itself count: the symbols it draws by name have their shapes from [`Self::add`].
+    fn add_to_piece((separator, plate): (&Separator, &str), piece: &mut Node, discard_white: &DiscardWhite) {
+        if !Self::holds_knockout(piece) {
+            return;
+        }
+        let shapes = KnockoutShapes {
+            separator,
+            plate,
+            discard_white,
+            defer_stroke: &|_: &StrokeLayer| false,
+            symbols: HashMap::new(),
+            patterns: HashMap::new(),
+            placed: HashMap::new(),
+            known: RefCell::default(),
+            seen: RefCell::default(),
+            stopped: Cell::default(),
+            own: RefCell::default(),
+        };
+        let empty = Node::group(piece.id, vec![]);
+        let mut art = [Arc::new(std::mem::replace(piece, empty))];
+        // The pieces of a brush get their IDs once they are drawn.
+        shapes.add_in(&mut art, (false, false), None, &mut |_| true);
+        let [art] = art;
+        *piece = Arc::unwrap_or_clone(art);
+    }
+
+    /// Takes the shapes of the groups `own` ([`Self::own`]) out of `n`, art of a symbol. An instance that a
+    /// brush draws then finds the objects it changes at their places, and [`Self::add_to_piece`] adds the
+    /// shapes by the colors it gives them.
+    fn take_out_own(n: &mut Arc<Node>, own: &BTreeSet<NodeId>) {
+        if own.is_empty() {
+            return;
+        }
+        if own.contains(&n.id)
+            && let Some([shape, element]) = n.children().map(Vec::as_slice)
+            && only_knocks_out(shape)
+        {
+            let element = element.clone();
+            *n = element;
+        }
+        if n.children().is_some() {
+            for c in Arc::make_mut(n).children_mut().into_iter().flatten() {
+                Self::take_out_own(c, own);
+            }
+        }
+    }
+
+    /// Adds the shapes to the art of `d`, whose placed files have the art `placed`. Returns the groups
+    /// [`Self::own`], or `None` when it added no shape.
     fn add(
         (separator, plate): (&Separator, &str),
         d: &mut Document,
@@ -627,12 +679,12 @@ impl KnockoutShapes<'_, '_> {
         masks: &mut MaskArt,
         discard_white: &DiscardWhite,
         defer_stroke: &dyn Fn(&StrokeLayer) -> bool,
-    ) -> bool {
+    ) -> Option<BTreeSet<NodeId>> {
         let on_page = d.layers_in_knockout_page();
         let page = d.layers.iter().any(|l| on_page(l.id));
         let definitions = || d.symbols.iter().map(|s| &s.art).chain(d.patterns.iter().flat_map(|p| &p.art)).chain(placed.iter().map(|(_, art)| art));
         if !page && !d.layers.iter().chain(definitions()).any(|n| Self::holds_knockout(n)) {
-            return false;
+            return None;
         }
         let shapes = KnockoutShapes {
             separator,
@@ -646,21 +698,30 @@ impl KnockoutShapes<'_, '_> {
             known: RefCell::default(),
             seen: RefCell::default(),
             stopped: Cell::default(),
+            own: RefCell::default(),
         };
-        let mut added = shapes.add_in(&mut d.layers, (page, false), None, masks);
+        let mut number = |made: &mut [Arc<Node>]| masks.number_copy(made);
+        let mut added = shapes.add_in(&mut d.layers, (page, false), None, &mut number);
         // The art of a definition is one element where it is drawn.
         let art = d.symbols.iter_mut().map(|s| &mut s.art).chain(d.patterns.iter_mut().flat_map(|p| p.art.iter_mut()));
         for n in art.chain(placed.iter_mut().map(|(_, art)| art)) {
             if Self::holds_knockout(n) {
-                added |= shapes.add_in(std::slice::from_mut(n), (false, false), None, masks);
+                added |= shapes.add_in(std::slice::from_mut(n), (false, false), None, &mut number);
             }
         }
-        added
+        added.then(|| shapes.own.into_inner())
     }
 
     /// [`Self::add`] for the members `nodes` of an object, with the place `clip` of its clipping path.
     /// `knockout`: they knock each other out. `isolated`: their paint without ink keeps its place.
-    fn add_in(&self, nodes: &mut [Arc<Node>], (knockout, isolated): (bool, bool), clip: Option<usize>, masks: &mut MaskArt) -> bool {
+    /// `number` gives the objects added on a PostScript plate their IDs, and returns whether it could.
+    fn add_in(
+        &self,
+        nodes: &mut [Arc<Node>],
+        (knockout, isolated): (bool, bool),
+        clip: Option<usize>,
+        number: &mut dyn FnMut(&mut [Arc<Node>]) -> bool,
+    ) -> bool {
         let mut added = false;
         for (i, slot) in nodes.iter_mut().enumerate() {
             if !knockout && !Self::holds_knockout(slot) {
@@ -671,7 +732,7 @@ impl KnockoutShapes<'_, '_> {
             if !vectorcraft_effects::combines_members(&whole)
                 && let Some(members) = Arc::make_mut(slot).children_mut()
             {
-                added |= self.add_in(members, (whole.knocks_out(knockout), inside), whole.clipping_path_index(), masks);
+                added |= self.add_in(members, (whole.knocks_out(knockout), inside), whole.clipping_path_index(), number);
             }
             if knockout
                 && clip != Some(i)
@@ -683,8 +744,12 @@ impl KnockoutShapes<'_, '_> {
                 // The flattening of PostScript plates looks objects up by ID. On a PDF plate the shape keeps
                 // the IDs of the object, for random effects. Without IDs left, a PostScript plate knocks out
                 // only where the object has ink.
-                if !self.separator.postscript || masks.number_copy(&mut made) {
+                if !self.separator.postscript || number(&mut made) {
                     let [shape, around] = made;
+                    self.start_walk();
+                    if !self.draws_art_that_does(&whole, 0, 0, false) {
+                        self.own.borrow_mut().insert(around.id);
+                    }
                     let element = std::mem::replace(slot, around.clone());
                     *slot = Arc::new(Node { id: around.id, ..over_knockout_shape(element, shape) });
                     added = true;
@@ -692,6 +757,12 @@ impl KnockoutShapes<'_, '_> {
             }
         }
         added
+    }
+
+    /// Forgets the definitions visited for the element before.
+    fn start_walk(&self) {
+        self.seen.borrow_mut().clear();
+        self.stopped.set(0);
     }
 
     /// `n` without the paint it loses on the plate. Paint without ink keeps its place when
@@ -703,8 +774,7 @@ impl KnockoutShapes<'_, '_> {
             return None;
         }
         if depth == 0 {
-            self.seen.borrow_mut().clear();
-            self.stopped.set(0);
+            self.start_walk();
         }
         let mut plate = n.clone();
         plate.visible = true;
@@ -1118,6 +1188,7 @@ impl<'a> Separator<'a> {
                 move |piece| {
                     super::tiles::use_copies(piece, &tiles.patterns);
                     let separator = Separator::with_colors(&swatches, colors.clone(), true);
+                    KnockoutShapes::add_to_piece((&separator, plate.as_str()), piece, &policy);
                     separator.clear_inkless_overprints(&plate, piece, &policy, &|_| false, false, false);
                     separator.node(&plate, piece);
                     vectorcraft_effects::hide_adjustments(piece);
@@ -1138,6 +1209,7 @@ impl<'a> Separator<'a> {
             )
             .with_overprints(move |piece| {
                 let separator = Separator::with_colors(&own_swatches, own_colors.clone(), false);
+                KnockoutShapes::add_to_piece((&separator, ink.as_str()), piece, &policy);
                 separator.clear_inkless_overprints(&ink, piece, &policy, &|_| false, false, false);
                 let mut art = Arc::new(piece.clone());
                 darken_overprints_except(&mut art, &policy, &own_swatches.images, &|_| false);
@@ -1587,7 +1659,7 @@ impl<'a> Separator<'a> {
         let placed_count = placed.len();
         let shapes = KnockoutShapes::add((self, plate), &mut d, &mut placed, &mut masks, &discard_white, &defer_stroke);
         // PostScript plates have no transparency groups.
-        if !self.postscript || shapes {
+        if !self.postscript || shapes.is_some() {
             IsolatedCopies::add(&mut d, &mut placed, &mut masks, &discard_white, (spot_ink, self.postscript));
         }
         // The definitions after those of the source are the copies that isolating objects draw.
@@ -1611,6 +1683,9 @@ impl<'a> Separator<'a> {
             if keep_stamp_symbols && let Some(name) = symbol {
                 brush_symbols.entry(name.to_owned()).or_insert_with(|| {
                     let mut art = n.clone();
+                    if let Some(own) = &shapes {
+                        KnockoutShapes::take_out_own(&mut art, own);
+                    }
                     keep_colorized_pixels(&mut art, &d.images, &mut colorized, &mut masks.taken);
                     art
                 });
