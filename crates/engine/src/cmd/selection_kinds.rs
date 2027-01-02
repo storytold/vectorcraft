@@ -276,6 +276,7 @@ impl Known {
     }
 }
 
+// Not carried: a cache, which costs only time where it is empty.
 thread_local! {
     static KNOWN: RefCell<Option<Known>> = const { RefCell::new(None) };
 }

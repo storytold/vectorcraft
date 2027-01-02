@@ -265,6 +265,7 @@ fn has_text_to_insert_in(s: &Session) -> std::result::Result<(), String> {
 /// [`KeptTextKinds`] holds it.
 type KeptTextIds = Option<(std::sync::Weak<Document>, Vec<NodeId>, Vec<NodeId>)>;
 
+// Not carried: a cache, which costs only time where it is empty.
 thread_local! {
     static TEXT_IDS: std::cell::RefCell<KeptTextIds> = const { std::cell::RefCell::new(None) };
 }

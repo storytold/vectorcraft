@@ -618,12 +618,15 @@ fn expand_leaves_all_of_a_group_whose_link_is_not_loaded() {
 
 /// Printing and a PDF export say that a linked image lacks its adjustment only when it is written: not when the
 /// image, or a group that holds it, is hidden, and not when it lies outside the artboards that are written, also in
-/// an adjusted group that reaches them.
+/// an adjusted group or a clipping group that reaches them.
 #[test]
 fn only_images_that_are_written_count_as_lacking_their_adjustment() {
     let missing = vectorcraft_render::effects::ADJUSTMENTS_LEFT_OUT;
-    // The adjustment is on the image, or on the group of it and a rectangle there or on the other artboard.
-    for beside in [None, Some(1100), Some(100)] {
+    // The image alone, or in a group with a rectangle there or on the other artboard, which a clipping path over both
+    // artboards can clip. The adjustment is on the image (`own`) or on the group.
+    let cases = [(None, false, true), (Some(1100), false, false), (Some(100), false, false), (Some(100), true, false), (Some(100), true, true)];
+    for (beside, clipped, own) in cases {
+        let hue = json!({"effect": "adjust.hueSaturation", "params": {"hue": 120}});
         let dir = Folder::new("adjust-written");
         let (pic, saved) = (dir.file("photo.png"), dir.file("poster.vectorcraft"));
         write(&pic, &png(640, 320, [255, 0, 0]));
@@ -632,12 +635,21 @@ fn only_images_that_are_written_count_as_lacking_their_adjustment() {
         Arc::make_mut(&mut s.doc_mut().unwrap().doc).artboards[1].rect = craft_geom::Rect::new(1000.0, 0.0, 1300.0, 200.0);
         let mut ids = vec![s.execute("file.place", &json!({"path": pic, "at": [1150, 100]})).unwrap()["ids"][0].as_u64().unwrap()];
         s.execute("object.scale", &json!({"sx": 25, "sy": 25})).unwrap();
+        if own {
+            s.execute("effect.apply", &hue).unwrap();
+        }
         if let Some(x) = beside {
             ids.push(s.execute("shape.rectangle", &json!({"x": x, "y": 50, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap());
+            if clipped {
+                let over_both = json!({"x": 0, "y": 0, "width": 1300, "height": 200});
+                ids.push(s.execute("shape.rectangle", &over_both).unwrap()["id"].as_u64().unwrap());
+            }
             s.execute("select.set", &json!({"ids": ids})).unwrap();
-            s.execute("object.group", &json!({})).unwrap();
+            s.execute(if clipped { "object.clippingMask.make" } else { "object.group" }, &json!({})).unwrap();
         }
-        s.execute("effect.apply", &json!({"effect": "adjust.hueSaturation", "params": {"hue": 120}})).unwrap();
+        if !own {
+            s.execute("effect.apply", &hue).unwrap();
+        }
         s.execute("document.save", &json!({"path": saved})).unwrap();
         std::fs::remove_file(&pic).unwrap();
         s.execute("document.open", &json!({"path": saved})).unwrap();
@@ -654,7 +666,8 @@ fn only_images_that_are_written_count_as_lacking_their_adjustment() {
                 ] {
                     let r = s.execute(command, &params).unwrap();
                     let warned = r["warnings"].as_array().is_some_and(|all| all.iter().any(|w| w == missing));
-                    assert_eq!(warned, visible && board == 2, "{command} {params}, visible {visible}, beside {beside:?}: {}", r["warnings"]);
+                    let case = format!("{command} {params}, visible {visible}, beside {beside:?}, clipped {clipped}, own {own}");
+                    assert_eq!(warned, visible && board == 2, "{case}: {}", r["warnings"]);
                 }
             }
         }
@@ -678,6 +691,99 @@ fn a_hidden_image_doesnt_count_for_a_shown_one_of_its_file() {
         let r = s.execute("document.serialize", &json!({"format": "svg"})).unwrap();
         assert_eq!(r.to_string().contains(missing), visible, "{}", r["warnings"]);
     }
+}
+
+/// A hidden image doesn't count as lacking the adjustment of its group because a colorized image of the same file
+/// shows there: that one takes the adjustment in its paint. Without the colorize paint the shown one counts.
+#[test]
+fn a_hidden_image_doesnt_count_for_a_colorized_one_of_its_file() {
+    let missing = vectorcraft_render::effects::ADJUSTMENTS_LEFT_OUT;
+    let (mut s, id) = opened_without_its_file("adjust-colorized-twin", (640, 320), [80; 3], 25.0);
+    s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    let twin = NodeId(s.execute("edit.duplicate", &json!({})).unwrap()["ids"][0].as_u64().unwrap());
+    s.execute("select.set", &json!({"ids": [id.0, twin.0]})).unwrap();
+    s.execute("object.group", &json!({})).unwrap();
+    s.execute("effect.apply", &json!({"effect": "adjust.brightnessContrast", "params": {"brightness": 60}})).unwrap();
+    let blue = vectorcraft_color::Paint::solid(vectorcraft_color::Color::rgb(0.0, 0.0, 1.0));
+    for (colorized, warns) in [(true, false), (false, true)] {
+        let d = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        d.node_mut(twin).unwrap().visible = false;
+        d.node_mut(id).unwrap().extras_mut().colorize = colorized.then(|| Box::new(blue.clone()));
+        let r = s.execute("document.serialize", &json!({"format": "svg"})).unwrap();
+        assert_eq!(r.to_string().contains(missing), warns, "colorized {colorized}: {}", r["warnings"]);
+    }
+}
+
+/// The fill of a group expands beside a symbol instance that stays one, whose symbol keeps the adjusted image that
+/// isn't loaded. With an effect on the group, which makes other art of the instance, the group waits for the file.
+#[test]
+fn the_fill_of_a_group_expands_beside_an_instance_that_stays() {
+    for (name, effect) in [
+        ("adjust-beside-plain", None),
+        ("adjust-beside-shadow", Some(json!({"effect": "stylize.dropShadow", "params": {}}))),
+        ("adjust-beside-moved", Some(json!({"effect": "distort.transform", "params": {"moveH": 30, "copies": 2}}))),
+    ] {
+        let (mut s, id) = opened_without_its_file(name, (640, 320), [255, 0, 0], 25.0);
+        s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+        s.execute("effect.apply", &json!({"effect": "adjust.hueSaturation", "params": {"hue": 120}})).unwrap();
+        let instance = s.execute("symbol.new", &json!({"ids": [id.0], "name": "Photo"})).unwrap()["id"].as_u64().unwrap();
+        let path = s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 40, "height": 40})).unwrap()["id"].as_u64().unwrap();
+        s.execute("select.set", &json!({"ids": [instance, path]})).unwrap();
+        s.execute("object.group", &json!({})).unwrap();
+        let group = s.doc().unwrap().selection.objects[0];
+        if let Some(effect) = &effect {
+            s.execute("effect.apply", effect).unwrap();
+        }
+        s.edit("t", |d, _| {
+            let red = vectorcraft_color::Paint::solid(vectorcraft_color::Color::rgb(1.0, 0.0, 0.0));
+            let filled = vectorcraft_doc::Appearance::basic(red, vectorcraft_color::Paint::None, 0.0);
+            d.node_mut(group).unwrap().appearance.items.extend(filled.items);
+            Ok(())
+        })
+        .unwrap();
+        let before = s.doc().unwrap().doc.clone();
+        let r = s.execute("effect.expandAppearance", &json!({"ids": [group.0]}));
+        let after = &s.doc().unwrap().doc;
+        if effect.is_some() {
+            assert!(r.as_ref().is_err_and(|e| e.to_string().contains(&format!("{name}.png"))), "{name}: {r:?}");
+            assert_eq!(after.node(group), before.node(group), "{name}");
+            continue;
+        }
+        r.unwrap();
+        assert_eq!(after.node(NodeId(instance)), before.node(NodeId(instance)), "the instance stays");
+        assert_eq!(after.symbol("Photo").unwrap().art, before.symbol("Photo").unwrap().art);
+        assert!(after.node(group).is_none_or(|n| n.appearance.items.is_empty()), "the fill expands");
+    }
+}
+
+/// A file saved while a pattern is edited holds all the pixels of a linked image that only the original tile shows:
+/// opening the file reads no links of that tile. Canceling the edit then brings the image back whole.
+#[test]
+fn an_image_that_only_the_original_of_an_edited_pattern_shows_is_saved_whole() {
+    let dir = Folder::new("pattern-original");
+    let (pic, saved) = (dir.file("photo.png"), dir.file("tile.vectorcraft"));
+    write(&pic, &png(640, 320, [30, 60, 220]));
+    let mut s = session();
+    let id = place(&mut s, &pic);
+    s.execute("object.pattern.make", &json!({"ids": [id.0], "name": "Tile", "edit": false})).unwrap();
+    s.execute("object.pattern.edit", &json!({"name": "Tile"})).unwrap();
+    s.edit("t", |d, _| {
+        let square = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0));
+        let square = vectorcraft_doc::Node::path(d.alloc_id(), square, vectorcraft_doc::Appearance::default_art());
+        d.pattern_mut("Tile").unwrap().art = vec![Arc::new(square)];
+        for layer in &mut d.layers {
+            Arc::make_mut(layer).children_mut().unwrap().clear();
+        }
+        Ok(())
+    })
+    .unwrap();
+    s.execute("document.save", &json!({"path": saved})).unwrap();
+    s.execute("document.open", &json!({"path": saved})).unwrap();
+    s.execute("object.pattern.cancel", &json!({})).unwrap();
+    let d = &s.doc().unwrap().doc;
+    let mut shown = vec![];
+    d.visit_images(|_, im| shown.push((d.images[&im.key].is_proxy(), pixels(&d.images[&im.key]).dimensions())));
+    assert_eq!(shown, [(false, (640, 320))]);
 }
 
 /// Expand Appearance also leaves a group that a raster effect would draw with the opacity mask of a member, when an

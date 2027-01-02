@@ -4896,7 +4896,7 @@ fn left_for_links<'a>(d: &'a Document, root: &'a Node, keep: &HashSet<NodeId>, c
             _ => !n.appearance.effects.is_empty() || !n.appearance.items.is_empty(),
         };
         if written {
-            left.extend(unloaded_adjusted_link(d, n, clean).map(|name| (n.id, name)));
+            left.extend(unloaded_adjusted_link(d, n, keep, clean).map(|name| (n.id, name)));
         } else {
             todo.extend(n.children().into_iter().flatten().rev().map(|c| &**c));
         }
@@ -4908,16 +4908,20 @@ fn left_for_links<'a>(d: &'a Document, root: &'a Node, keep: &HashSet<NodeId>, c
 /// An adjustment on a fill or stroke row recolors only that row, and a colorized image takes one in its paint:
 /// neither touches pixels, and no more does an adjustment whose values leave every color as it is. A raster effect
 /// draws the opacity masks of the members into its image: they are looked at too, without the adjustments around
-/// them. Each symbol is looked at once for each way of being in adjustments and raster effects.
-fn unloaded_adjusted_link<'a>(d: &'a Document, n: &'a Node, clean: &mut HashSet<(&'a str, bool, bool)>) -> Option<String> {
+/// them. Each symbol is looked at once for each way of being in adjustments and raster effects. The art of an
+/// instance counts when the expansion writes it out: when the instance itself expands and `keep` doesn't list it,
+/// and when an effect of an object around it makes other art of it. Any other instance in `n` stays an instance.
+fn unloaded_adjusted_link<'a>(d: &'a Document, n: &'a Node, keep: &HashSet<NodeId>, clean: &mut HashSet<(&'a str, bool, bool)>) -> Option<String> {
     let mut seen = HashSet::new();
-    let mut todo = vec![(n, false, false)];
-    while let Some((n, adjusted, drawn)) = todo.pop() {
+    // Each object with whether an adjustment, a raster effect and any effect at all is around it.
+    let mut todo = vec![(n, false, false, false)];
+    while let Some((n, adjusted, drawn, inside)) = todo.pop() {
         if drawn && let Some(mask) = n.extras().mask.as_ref().filter(|m| !m.disabled) {
-            todo.push((&mask.art, false, true));
+            todo.push((&mask.art, false, true, true));
         }
         let drawn = drawn || !rasterfx::raster_fx(n).is_empty();
         let adjusted = adjusted || effects::color_map(&n.appearance.effects).is_some_and(|map| !map.changes_nothing());
+        let affected = inside || drawn || !n.appearance.effects.is_empty();
         match &n.kind {
             NodeKind::Image(_) if n.extras().colorize.is_some() => {}
             NodeKind::Image(im) => {
@@ -4929,14 +4933,16 @@ fn unloaded_adjusted_link<'a>(d: &'a Document, n: &'a Node, clean: &mut HashSet<
             }
             NodeKind::SymbolInstance { symbol, .. } => {
                 let shown = (symbol.as_str(), adjusted, drawn);
-                if !clean.contains(&shown)
+                if (inside || (expandable(n) && !keep.contains(&n.id)))
+                    && !clean.contains(&shown)
                     && seen.insert(shown)
                     && let Some(symbol) = d.symbol(symbol)
                 {
-                    todo.push((&symbol.art, adjusted, drawn));
+                    // The instances in art that is written out are written out too.
+                    todo.push((&symbol.art, adjusted, drawn, true));
                 }
             }
-            _ => todo.extend(n.children().into_iter().flatten().rev().map(|c| (&**c, adjusted, drawn))),
+            _ => todo.extend(n.children().into_iter().flatten().rev().map(|c| (&**c, adjusted, drawn, affected))),
         }
     }
     clean.extend(seen);

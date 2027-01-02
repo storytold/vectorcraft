@@ -649,7 +649,8 @@ impl Renderer {
 
     /// At the start of a frame, drop the names of recolored images when there are more than 1024, and
     /// more than twice as many as the first frame after the last drop used. The art made with them goes
-    /// too, so what is still drawn is made again with its names.
+    /// too, also the art made to measure objects for this frame, so what is still drawn is made again
+    /// with its names.
     pub(crate) fn trim_adjusted_names(&mut self) {
         const MOST: usize = 1024;
         let names = self.adjusts.len();
@@ -657,6 +658,9 @@ impl Renderer {
         if names > limit.max(MOST) {
             self.adjusts.clear();
             self.fx_arts.clear();
+            // `measured_bytes` counts the measured geometry of paths too, which holds no images and stays.
+            let freed: usize = self.measured.drain().map(|(_, m)| crate::lru::node_bytes(&m.1)).sum();
+            self.measured_bytes = self.measured_bytes.saturating_sub(freed);
             self.adjusts_limit = None;
         }
     }

@@ -428,23 +428,27 @@ impl Document {
         }
     }
 
-    /// The keys of image blobs only linked images (or placed documents, always linked) show: what a save writes as their preview.
+    /// The keys of image blobs only linked images (or placed documents, always linked) show: what a save writes as
+    /// their preview. An image whose only links are in the original of the pattern being edited is not among them:
+    /// opening a file reads the links of the stored art ([`Self::visit_stored`]), which that original is not in, so
+    /// a save keeps the image whole.
     pub fn linked_only_images(&self) -> BTreeSet<String> {
         if self.images.values().all(|b| b.proxy.is_none()) {
             return BTreeSet::new();
         }
-        // Per key: (shown linked, shown embedded).
+        // Per key: (shown linked in the stored art, shown embedded anywhere).
         let mut uses: BTreeMap<&str, (bool, bool)> = BTreeMap::new();
+        self.visit_stored(|n, _| match &n.kind {
+            NodeKind::Image(im) if im.link.is_some() => uses.entry(im.key.as_str()).or_default().0 = true,
+            // A placed document saves its file's preview the same way.
+            NodeKind::PlacedDocument(p) => uses.entry(p.key.as_str()).or_default().0 = true,
+            _ => {}
+        });
         self.visit_images(|_, im| {
-            let u = uses.entry(im.key.as_str()).or_default();
-            if im.link.is_some() {
-                u.0 = true;
-            } else {
-                u.1 = true;
+            if im.link.is_none() {
+                uses.entry(im.key.as_str()).or_default().1 = true;
             }
         });
-        // A placed document saves its file's preview the same way.
-        self.visit_placed(|_, p| uses.entry(p.key.as_str()).or_default().0 = true);
         uses.into_iter().filter(|(_, (linked, embedded))| *linked && !embedded).map(|(k, _)| k.to_string()).collect()
     }
 }
@@ -733,22 +737,25 @@ mod tests {
         assert!(Arc::ptr_eq(&same.layers[0], &d.layers[0]));
     }
 
-    /// A save keeps the original of a pattern that is being edited. An image that only the original embeds is not
-    /// a linked one, whose file a save leaves out, and the links in the original are rewritten with the others.
+    /// A save keeps the original of a pattern that is being edited. A save leaves out the file of an image that other
+    /// art links and the original links too, but not that of an image that the original embeds or that only the
+    /// original links. The links in the original are rewritten with the others.
     #[test]
     fn images_and_links_in_the_original_of_an_edited_pattern_count() {
         let mut tile = Document::new(10.0, 10.0);
         image(&mut tile, "photo", None);
         image(&mut tile, "grain", Some(LinkInfo::new("/art/grain.png")));
+        image(&mut tile, "paper", Some(LinkInfo::new("/art/paper.png")));
         let original = Some(crate::PatternDef::new("Tile", tile.layers[0].children().unwrap().to_vec()));
         let mut d = Document::new(10.0, 10.0);
         image(&mut d, "photo", Some(LinkInfo::new("/art/photo.png")));
+        image(&mut d, "paper", Some(LinkInfo::new("/art/paper.png")));
         d.pattern_edit = Some(crate::PatternEdit { pattern: "Tile".into(), layer: d.layers[0].id, original });
-        for key in ["photo", "grain"] {
+        for key in ["photo", "grain", "paper"] {
             let blob = ImageBlob { proxy: Some(Arc::new(vec![0])), ..ImageBlob::new("image/png", vec![1, 2]) };
             d.images.insert(key.into(), blob);
         }
-        assert_eq!(d.linked_only_images(), ["grain".to_owned()].into());
+        assert_eq!(d.linked_only_images(), ["paper".to_owned()].into());
 
         let paths = |d: &Document| {
             let mut paths = vec![];
@@ -760,7 +767,7 @@ mod tests {
         all.update_links(moved);
         picked.update_links_where(|l| l.path.starts_with("/art/"), moved);
         for (d, folder) in [(&d, "/art"), (&all, "/new"), (&picked, "/new")] {
-            assert_eq!(paths(d), [format!("{folder}/photo.png"), format!("{folder}/grain.png")]);
+            assert_eq!(paths(d), ["paper", "photo", "paper", "grain"].map(|name| format!("{folder}/{name}.png")));
         }
     }
 

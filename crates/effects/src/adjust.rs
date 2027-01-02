@@ -484,10 +484,9 @@ impl ColorVisitor for Live<'_, '_> {
     /// or whose masked pixels the document does not hold is drawn from its own pixels, and recolored from those.
     /// One that keeps its colors keeps its key, its link and its mask.
     fn masked_image(&mut self, n: &mut Node) -> Option<bool> {
-        let NodeKind::Image(im) = &n.kind else { return None };
-        let masked = Document::color_mask_of(n).map(|m| &m.key).filter(|masked| **masked != im.key && (self.has_image)(masked));
-        let Some(key) = (self.images)(masked.unwrap_or(&im.key), self.map, n.extras().embedded_profile) else { return Some(false) };
-        let unlink = masked.is_some() || self.embed;
+        let source = recolored_key(n, self.has_image)?;
+        let unlink = self.embed || matches!(&n.kind, NodeKind::Image(im) if im.key != source);
+        let Some(key) = (self.images)(source, self.map, n.extras().embedded_profile) else { return Some(false) };
         if let NodeKind::Image(im) = &mut n.kind {
             im.key = key;
             if unlink {
@@ -568,7 +567,7 @@ fn adjust_keeping_places(
         let mm = m.get_or_insert_with(|| n.clone());
         take_off(&mut mm.appearance.effects, hide);
         if crate::bake::baking_for_export() {
-            WRITTEN.set(Some(if left_out { HashSet::new() } else { written_images(mm, in_blend) }));
+            WRITTEN.set(Some(if left_out { HashSet::new() } else { written_images(mm, in_blend, has_image) }));
         }
         crate::marks::keeping_marks(mm, |mm| {
             recolor_around_instances(mm, &adjustments, &mut Live { map: &map, swatches, images, has_image, embed });
@@ -1015,6 +1014,7 @@ thread_local! {
     static ADJUSTMENTS_LOST: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// The images that count as written while an object is adjusted for an export ([`written_images`]). `None`
     /// otherwise: each counts.
+    // Not carried: one adjustment sets it and reads it, on one thread.
     static WRITTEN: std::cell::RefCell<Option<HashSet<String>>> = const { std::cell::RefCell::new(None) };
     static SPOT_PLATES_LOST: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
@@ -1030,22 +1030,36 @@ pub fn restore_adjusted_image_counts((left_out, recolored): (u64, u64)) {
     SPOT_PLATES_LOST.set(recolored);
 }
 
-/// The keys of the images in `n`, and of their masked pixels, without the images that the running export
-/// leaves out ([`crate::bake::leaves_out_member`]). `n` itself counts. `in_blend` is as in [`Keep`].
-fn written_images(n: &Node, in_blend: bool) -> HashSet<String> {
-    fn add(n: &Node, in_blend: bool, out: &mut HashSet<String>) {
-        if let NodeKind::Image(im) = &n.kind {
-            out.insert(im.key.clone());
-            out.extend(Document::color_mask_of(n).map(|m| m.key.clone()));
+/// The key of the pixels that recoloring image `n` changes ([`recolor_node`]): the masked pixels when `n` has a
+/// color mask made from its own pixels, which `has_image` finds, and its own pixels otherwise. `None` for an image
+/// that keeps its pixels, as a colorized one and one that holds its own do, and for any other object.
+fn recolored_key<'a>(n: &'a Node, has_image: &dyn Fn(&str) -> bool) -> Option<&'a str> {
+    let NodeKind::Image(im) = &n.kind else { return None };
+    if n.extras().colorize.is_some() || im.pixels.is_some() {
+        return None;
+    }
+    let masked = Document::color_mask_of(n).filter(|m| m.made_for(im) && m.key != im.key && has_image(&m.key));
+    Some(masked.map_or(im.key.as_str(), |m| m.key.as_str()))
+}
+
+/// The keys of the pixels that an adjustment of `n` recolors ([`recolored_key`]), without those that only images
+/// show which the running export leaves out ([`crate::bake::leaves_out_member`]). `n` itself counts. The keys of a
+/// blend that holds symbol instances get the adjustment as an effect of their own ([`recolor_around_instances`]),
+/// so their images don't count here. `in_blend` is as in [`Keep`], `has_image` as for [`adjust`].
+fn written_images(n: &Node, in_blend: bool, has_image: &dyn Fn(&str) -> bool) -> HashSet<String> {
+    fn add(n: &Node, in_blend: bool, has_image: &dyn Fn(&str) -> bool, out: &mut HashSet<String>) {
+        out.extend(recolored_key(n, has_image).map(str::to_owned));
+        if matches!(n.kind, NodeKind::Blend { .. }) && holds_instance(n) {
+            return;
         }
         // The steps of a blend can show its hidden members.
         let in_blend = vectorcraft_doc::live::shows_hidden_members(n, in_blend);
         for c in n.children().into_iter().flatten().filter(|c| in_blend || !crate::bake::leaves_out_member(c)) {
-            add(c, in_blend, out);
+            add(c, in_blend, has_image, out);
         }
     }
     let mut out = HashSet::new();
-    add(n, in_blend, &mut out);
+    add(n, in_blend, has_image, &mut out);
     out
 }
 
@@ -1652,6 +1666,65 @@ mod tests {
         assert_eq!(keys.len(), 3);
         for key in &keys {
             assert!(key != "pic" && d.images.contains_key(key), "{key}");
+        }
+    }
+
+    /// An adjustment counts the pixels that it recolors: the masked ones of an image with a color mask when the
+    /// document holds them, and none of a colorized image, of one with pixels of its own, or of the images in a blend
+    /// that holds a symbol instance, which gets the adjustment itself.
+    #[test]
+    fn only_the_pixels_that_an_adjustment_recolors_count_as_written() {
+        use vectorcraft_doc::ImageObject;
+        use vectorcraft_doc::color_mask::ColorMask;
+
+        let image = |key: &str| {
+            let image = ImageObject {
+                key: key.into(),
+                width: 4,
+                height: 4,
+                xf: kurbo::Affine::IDENTITY,
+                link: None,
+                placement: Default::default(),
+                pixels: None,
+            };
+            Node::new(NodeId(2), NodeKind::Image(Box::new(image)))
+        };
+        let masked = |key: &str| {
+            let mask = ColorMask {
+                key: key.into(),
+                from: "pic".into(),
+                background: Default::default(),
+                colors: vec![],
+                contiguous: true,
+                measure: Default::default(),
+                tolerance: 10.0,
+                softness: 10.0,
+            };
+            let mut n = image("pic");
+            n.extras_mut().color_mask = Some(Box::new(mask));
+            n
+        };
+        let mut colorized = image("pic");
+        colorized.extras_mut().colorize = Some(Box::new(Paint::solid(Color::BLACK)));
+        let mut own = image("pic");
+        if let NodeKind::Image(im) = &mut own.kind {
+            im.pixels = Some(Arc::new(ImageBlob::new("image/png", vec![])));
+        }
+        let blend =
+            |second: Node| Node::new(NodeId(4), NodeKind::Blend { children: vec![Arc::new(image("pic")), Arc::new(second)], spec: Box::default() });
+        let instance = Node::new(NodeId(3), NodeKind::SymbolInstance { symbol: "Star".into(), xf: kurbo::Affine::IDENTITY });
+        let held = |key: &str| key != "gone";
+        for (case, n, keys) in [
+            ("a blend of images", blend(image("other")), vec!["pic", "other"]),
+            ("a blend with an instance", blend(instance), vec![]),
+            ("plain", image("pic"), vec!["pic"]),
+            ("masked", masked("masked"), vec!["masked"]),
+            ("masked pixels that are gone", masked("gone"), vec!["pic"]),
+            ("colorized", colorized, vec![]),
+            ("own pixels", own, vec![]),
+        ] {
+            let group = Node::group(NodeId(1), vec![Arc::new(n)]);
+            assert_eq!(written_images(&group, false, &held), keys.into_iter().map(str::to_owned).collect(), "{case}");
         }
     }
 

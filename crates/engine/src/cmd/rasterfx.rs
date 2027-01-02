@@ -4429,6 +4429,20 @@ mod tests {
         assert_eq!(strokes_cut(), 4);
     }
 
+    /// The color adjustments that images lack and the spot channels that adjustments took are counted on the
+    /// thread that started the export, and the work starts with the counts that thread had.
+    #[test]
+    fn an_export_on_a_deep_stack_counts_what_adjusted_images_lose_on_the_thread_that_started_it() {
+        use vectorcraft_render::effects::{adjusted_image_counts, restore_adjusted_image_counts};
+
+        restore_adjusted_image_counts((3, 5));
+        super::on_deep_stack_if(true, || {
+            assert_eq!(adjusted_image_counts(), (3, 5), "the work starts with the counts of the thread that asked for it");
+            restore_adjusted_image_counts((4, 7));
+        });
+        assert_eq!(adjusted_image_counts(), (4, 7));
+    }
+
     /// A document nested `levels` groups deep in its first layer, built without the checks of an edit.
     fn nested_document(levels: usize) -> vectorcraft_doc::Document {
         use std::sync::Arc;
