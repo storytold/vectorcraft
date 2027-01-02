@@ -1,7 +1,7 @@
 use craft_geom::shapes::EllipseMode;
 use craft_geom::{Anchor, AnchorKind, SubPath, Vec2};
 
-use super::{Affine, CornerKind, Deserialize, PathData, Point, Rect, Serialize, cut_corners, shapes};
+use super::{Affine, CornerKind, Deserialize, PathData, Point, Rect, Serialize, cut_corners, flattens, keeps_gradient_fit, shapes};
 
 /// Live shape parameters (Illustrator's "Live Shapes"). The node's path is regenerated from these
 /// while the shape stays live; editing anchors directly converts it to a plain path.
@@ -681,6 +681,9 @@ pub struct Scaling {
     /// a point (no area left), as a Transform effect leaves them, instead of being fixed to their
     /// fit and flattened to one color with the object.
     pub keep_fit_when_flat: bool,
+    /// Gradients fitted to the object stay fitted under every transform, and fit the shape it ends
+    /// with. Set for snaps to the pixel grid, which change the size of the object only slightly.
+    pub keep_fit: bool,
     /// The Repeaters a stretch resizes by changing their number of copies.
     pub repeater_extent: RepeaterExtent,
     /// What a stretch that resizes ([`crate::pattern::is_resizing_stretch`]) leaves with each Repeater it could
@@ -715,6 +718,13 @@ impl Scaling {
         Self { repeater_extent: RepeaterExtent::Whole, repeater_choice: None, ..self }
     }
 
+    /// Whether a transform by `a` fixes the gradients fitted to what it transforms to their fit: when
+    /// fitting them again would not follow `a` ([`keeps_gradient_fit`]), unless [`Self::keep_fit`] or
+    /// [`Self::keep_fit_when_flat`] keeps them fitted.
+    pub fn pins_gradients(&self, a: Affine) -> bool {
+        !self.keep_fit && !keeps_gradient_fit(a) && !(self.keep_fit_when_flat && flattens(a))
+    }
+
     /// Whether `other` scales the same as this, whatever the pattern frame and the stroke scale of
     /// each. Effects are compared by the address of the function that scales them.
     pub(super) fn same_choices(&self, other: &Self) -> bool {
@@ -729,6 +739,7 @@ impl Scaling {
                 patterns,
                 pattern_frame: _,
                 keep_fit_when_flat,
+                keep_fit,
                 repeater_extent,
                 repeater_choice,
                 stroke_scale: _,
@@ -737,7 +748,7 @@ impl Scaling {
                 keep_brush_spaces,
             } = *s;
             let sizes = [strokes, keep_type_strokes, symbol_art_strokes, keep_corners, stretch_corners];
-            let places = [patterns, keep_fit_when_flat, keep_box_angle, start_corner_axes, keep_brush_spaces];
+            let places = [patterns, keep_fit_when_flat, keep_fit, keep_box_angle, start_corner_axes, keep_brush_spaces];
             (effects, (sizes, places, repeater_extent, repeater_choice))
         };
         let ((effects, rest), (other_effects, other_rest)) = (parts(self), parts(other));

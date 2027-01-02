@@ -2,6 +2,7 @@
 
 use serde_json::{Value, json};
 use vectorcraft_color::Paint;
+use vectorcraft_doc::Node;
 
 use super::clip::{id_of, render, select, session};
 use super::symbolgradients::{assert_alike, run};
@@ -165,6 +166,85 @@ fn replace_with_top_object_keeps_the_gradient_where_the_effects_draw_it() {
     assert_alike(&render(&fitted), &render(&placed), "the copy");
 }
 
+/// A selected black rectangle without a stroke, 60 points wide and 12 points high.
+fn bar(s: &mut Session) -> NodeId {
+    let id = rectangle(s, [20.0, 80.0, 60.0, 12.0], "linear");
+    run(s, "paint.setFill", json!({"ids": [id.0], "color": "#000000"}));
+    id
+}
+
+/// The object at the bottom of the first layer.
+fn bottom(s: &Session) -> NodeId {
+    s.doc().unwrap().doc.layers[0].children().unwrap()[0].id
+}
+
+/// Swap Objects and Match stretch an object to the size of another one, and Nest turns an object that only fits so.
+#[test]
+fn arranging_objects_keeps_gradients_where_the_effects_draw_them() {
+    for (cmd, params) in [
+        ("addon.arrange.swap", json!({"size": true})),
+        ("addon.arrange.match", json!({"size": "both"})),
+        ("addon.cutting.nest", json!({"width": 35, "height": 90, "margin": 0, "spacing": 0, "rotate": true, "usePreviewBounds": false})),
+    ] {
+        let [mut fitted, mut placed] = twins(|s| {
+            let art = grown_linear(s);
+            let above = bar(s);
+            select(s, &[art[0].0, above]);
+            art
+        });
+        let before = render(&fitted);
+        for s in [&mut fitted, &mut placed] {
+            if cmd == "addon.cutting.nest" {
+                let art = bottom(s);
+                select(s, &[art]);
+                assert_eq!(run(s, cmd, params.clone())["rotated"], json!([art.0]), "the art is turned");
+            } else {
+                run(s, cmd, params.clone());
+            }
+        }
+        assert_ne!(render(&fitted).pixels, before.pixels, "{cmd} changes the art");
+        assert_alike(&render(&fitted), &render(&placed), cmd);
+    }
+}
+
+/// A new rotation of a parametric shape turns its gradient from the place where it shows.
+#[test]
+fn turning_a_parametric_shape_keeps_the_gradient_where_the_effects_draw_it() {
+    let [mut fitted, mut placed] = twins(|s| {
+        let shape = json!({"kind": "rectangle", "center": [40, 45], "width": 40, "height": 30});
+        let id = id_of(&run(s, "addon.pathtools.shape.create", shape));
+        run(s, "paint.setStroke", json!({"ids": [id.0], "none": true}));
+        run(s, "paint.setFill", json!({"ids": [id.0], "gradient": gradient("linear")}));
+        select(s, &[id]);
+        apply(s, "path.offsetPath", json!({"offset": 12}));
+        vec![(id, [8.0, 45.0], [72.0, 45.0])]
+    });
+    let before = render(&fitted);
+    for s in [&mut fitted, &mut placed] {
+        let id = bottom(s);
+        run(s, "addon.pathtools.shape.set", json!({"id": id.0, "rotation": 30}));
+    }
+    assert_ne!(render(&fitted).pixels, before.pixels, "the shape turns");
+    assert_alike(&render(&fitted), &render(&placed), "the turned shape");
+}
+
+/// Edit > Search stretches the copies of the replacement object to the size of the objects it finds.
+#[test]
+fn replacing_found_objects_keeps_the_gradient_where_the_effects_draw_it() {
+    let [mut fitted, mut placed] = twins(|s| {
+        let art = grown_linear(s);
+        bar(s);
+        art
+    });
+    for s in [&mut fitted, &mut placed] {
+        let paths = json!({"field": "type", "op": "is", "value": {"kind": "objectType", "value": "path"}});
+        let replace = json!({"kind": "shape", "value": bottom(s).0});
+        run(s, "edit.findReplace", json!({"query": {"conditions": [paths]}, "replace": replace}));
+    }
+    assert_eq!(vectors(&fitted).len(), 2, "the replacement object and its copy");
+    assert_alike(&render(&fitted), &render(&placed), "the copy");
+}
+
 /// Global Edit turns the objects like the edited one as the command turns that one.
 #[test]
 fn global_edit_keeps_the_gradients_of_the_objects_that_follow() {
@@ -225,5 +305,66 @@ fn a_gradient_stays_fitted_when_the_transform_keeps_the_fit() {
         grown(&mut s, "linear");
         run(&mut s, cmd, params);
         assert_eq!(vectors(&s), [None], "{cmd}");
+    }
+}
+
+/// The left, top, right and bottom edge of `n`, to a millionth of a point.
+fn edges(n: &Node) -> [f64; 4] {
+    let b = n.geometric_bounds().unwrap();
+    [b.x0, b.y0, b.x1, b.y1].map(|v| (v * 1e6).round() / 1e6)
+}
+
+/// The snap of a pixel-aligned live shape stretches it unevenly and leaves its gradient fitted, when the property is
+/// turned on and after an even scale.
+#[test]
+fn a_snap_to_the_pixel_grid_keeps_the_gradient_fit() {
+    let aligned = |s: &mut Session, rect: [f64; 4]| {
+        let id = rectangle(s, rect, "linear");
+        apply(s, "path.offsetPath", json!({"offset": 12}));
+        run(s, "object.setPixelAligned", json!({}));
+        id
+    };
+    let snapped = |s: &Session, id: NodeId| edges(s.doc().unwrap().doc.node(id).unwrap());
+
+    let mut s = session();
+    let id = aligned(&mut s, [10.3, 20.6, 40.4, 9.7]);
+    assert_eq!(snapped(&s, id), [10.0, 21.0, 51.0, 30.0]);
+    assert_eq!(vectors(&s), [None], "the property is turned on");
+
+    let mut s = session();
+    let id = aligned(&mut s, [10.0, 10.0, 41.0, 30.0]);
+    run(&mut s, "object.scale", json!({"sx": 50}));
+    let [left, _, right, _] = snapped(&s, id);
+    assert_eq!([left, right], [20.0, 41.0], "from 20.25 and 40.75");
+    assert_eq!(vectors(&s), [None], "an even scale");
+}
+
+/// The art of a linked opacity mask is stretched with a pixel-aligned object that snaps, and its gradient stays fitted.
+#[test]
+fn a_snap_to_the_pixel_grid_keeps_the_gradient_fit_in_the_mask() {
+    let live: fn(&mut Session) -> NodeId = |s| rectangle(s, [10.3, 20.6, 30.4, 9.7], "linear");
+    let plain: fn(&mut Session) -> NodeId = |s| id_of(&run(s, "path.create", json!({"d": "M10.3 20.6 L40.7 20.6 L40.7 30.3 L10.3 30.3 Z"})));
+    for (name, make) in [("a live rectangle", live), ("a path", plain)] {
+        let mut s = session();
+        let object = make(&mut s);
+        let mask = rectangle(&mut s, [12.0, 23.0, 27.0, 5.0], "linear");
+        apply(&mut s, "path.offsetPath", json!({"offset": 2}));
+        run(&mut s, "transparency.makeOpacityMask", json!({"ids": [object.0, mask.0]}));
+        let art = |s: &Session| {
+            let art = s.doc().unwrap().doc.node(object).unwrap().extras().mask.as_ref().expect("an opacity mask").art.clone();
+            let (mut boxes, mut places) = (vec![], vec![]);
+            art.walk(&mut |n| {
+                for g in n.appearance.drawing_gradients() {
+                    boxes.push(edges(n));
+                    places.push(g.geom);
+                }
+            });
+            (boxes, places)
+        };
+        let (before, _) = art(&s);
+        run(&mut s, "object.setPixelAligned", json!({"ids": [object.0]}));
+        let (after, places) = art(&s);
+        assert_ne!(after, before, "{name}: the mask follows the snap");
+        assert_eq!(places, [None], "{name}");
     }
 }

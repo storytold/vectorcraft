@@ -3,7 +3,6 @@
 use std::sync::Arc;
 
 use craft_geom::Affine;
-use vectorcraft_doc::node::{flattens, keeps_gradient_fit};
 use vectorcraft_doc::{Document, Node, NodeId, Scaling};
 use vectorcraft_render::effects::PinnedArt;
 
@@ -32,11 +31,6 @@ thread_local! {
 #[cfg(test)]
 pub(crate) fn drawn_gradients_evaluated() -> usize {
     EVALUATED.get()
-}
-
-/// Does a transform by `xf` with `sc` pin the fitted gradients of what it transforms?
-fn pins_fitted(xf: Affine, sc: Scaling) -> bool {
-    !keeps_gradient_fit(xf) && !(sc.keep_fit_when_flat && flattens(xf))
 }
 
 impl DrawnGradients {
@@ -77,7 +71,7 @@ impl DrawnGradients {
 
     /// [`Self::node`] for the object at index path `path`.
     pub(crate) fn node_at<'d>(&mut self, d: &'d mut Document, path: &[usize], xf: Affine, sc: Scaling, objects: bool) -> Option<&'d mut Node> {
-        if objects && pins_fitted(xf, sc) { self.pinned_at(d, path) } else { d.node_mut_at(path) }
+        if objects && sc.pins_gradients(xf) { self.pinned_at(d, path) } else { d.node_mut_at(path) }
     }
 
     /// The object `id` of `d`, ready for a warp, which pins the fitted gradients whatever its map is.
@@ -98,7 +92,7 @@ impl DrawnGradients {
     /// `n`, of which the document `d` gets copies, ready for a transform of a copy by `xf` with `sc`. All copies of `n`
     /// take one evaluation.
     pub(crate) fn source(&mut self, d: &Document, n: &Arc<Node>, xf: Affine, sc: Scaling) -> Arc<Node> {
-        if pins_fitted(xf, sc) { self.pinned(d, n).unwrap_or_else(|| n.clone()) } else { n.clone() }
+        if sc.pins_gradients(xf) { self.pinned(d, n).unwrap_or_else(|| n.clone()) } else { n.clone() }
     }
 
     /// [`Self::source`] for the object `id` of `d`.
@@ -109,7 +103,7 @@ impl DrawnGradients {
 
     /// Pins the gradients of `n`, which the document `d` need not hold, for a transform by `xf` with `sc`.
     pub(crate) fn pin(&mut self, d: &Document, n: &mut Node, xf: Affine, sc: Scaling) {
-        if pins_fitted(xf, sc) {
+        if sc.pins_gradients(xf) {
             self.pin_for_warp(d, n);
         }
     }

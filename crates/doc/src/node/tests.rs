@@ -586,6 +586,7 @@ const KEEP_CORNERS: Scaling = Scaling {
     patterns: false,
     pattern_frame: None,
     keep_fit_when_flat: false,
+    keep_fit: false,
     repeater_extent: RepeaterExtent::Whole,
     repeater_choice: None,
     stroke_scale: None,
@@ -609,6 +610,7 @@ fn transforms_with_another_choice_do_not_go_together() {
         ("stretch_corners", Scaling { stretch_corners: true, ..plain }),
         ("patterns", Scaling { patterns: true, ..plain }),
         ("keep_fit_when_flat", Scaling { keep_fit_when_flat: true, ..plain }),
+        ("keep_fit", Scaling { keep_fit: true, ..plain }),
         ("repeater_extent", Scaling { repeater_extent: RepeaterExtent::All, ..plain }),
         ("repeater_choice", Scaling { repeater_choice: Some(true), ..plain }),
         ("keep_box_angle", Scaling { keep_box_angle: true, ..plain }),
@@ -1062,6 +1064,30 @@ fn flattening_type_paths_can_keep_gradient_fit() {
                     }
                 }
                 assert_eq!(after.appearance.gradients().count(), geoms.len());
+            }
+        }
+    }
+}
+
+/// With `keep_fit`, an uneven scale leaves the fitted gradients of a type path fitted. Gradients that have a place
+/// still follow the scale.
+#[test]
+fn an_uneven_scale_can_keep_the_gradient_fit() {
+    let a = Affine::scale_non_uniform(2.0, 1.0);
+    for on_path in [false, true] {
+        for placed in [false, true] {
+            let mut n = gradient_type_path_node(on_path, placed);
+            let geoms = |n: &Node| n.type_path_shape().unwrap().appearance.gradients().map(|g| g.geom).collect::<Vec<_>>();
+            let before = geoms(&n);
+            n.transform(a, Scaling { keep_fit: true, ..Default::default() });
+            let after = geoms(&n);
+            assert_eq!((before.len(), after.len()), (2, 2), "{on_path} {placed}");
+            for (old, new) in before.iter().zip(&after) {
+                assert_eq!((old.is_some(), new.is_some()), (placed, placed), "{on_path} {placed}");
+                if let (Some(old), Some(new)) = (old, new) {
+                    assert!(new.start.distance(a * old.start) < 1e-9, "{on_path}: {new:?}");
+                    assert!(new.end.distance(a * old.end) < 1e-9, "{on_path}: {new:?}");
+                }
             }
         }
     }
