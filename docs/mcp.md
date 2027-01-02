@@ -17103,7 +17103,8 @@ glow replaces the object with the image). When each copy that a Transform effect
 object or of a fill or stroke, each copy gets an image of it under itself, and the image lies on the copies below. With the
 white background of the Document Raster Effects Settings, one image holds all raster effects of an object where the white
 of an image for each copy, fill or stroke would cover the object's paint. That image lies under all copies, fills and
-strokes when it holds only shadows and outer glows, and otherwise it replaces the object. White covers nothing in the
+strokes when it holds only shadows and outer glows, and otherwise it replaces the object. Shadows and glows in an image
+under the object do not show on the object's own paint, although the canvas draws them there. White covers nothing in the
 Multiply, Darken and Color Burn modes, so shadows and glows that all use the same one of these modes keep an image for
 each copy, fill and stroke. With Clipping Mask on, so do shadows of full opacity without blur that opaque fills and strokes
 cast: they cover the white that lies under them. PDF and SVG export, which make an image for each blend mode, treat the
