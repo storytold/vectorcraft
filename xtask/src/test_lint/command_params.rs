@@ -423,9 +423,11 @@ fn passes(m: &[u8], all: &[Callable], runs: &[Run], run: &Run) -> bool {
     let Given::Param(index) = run.keys else { return true };
     let is_changed = c.params.get(index).is_none_or(|name| {
         words(m, name.as_bytes(), c.span.0, c.body.1).into_iter().any(|at| {
-            // `mut p: Value`, `p: &mut Value` and `&mut p`.
+            // `mut p: Value`, `p: &mut Value`, `p: &'a mut Value` and `&mut p`.
             let ty = skip_ws(m, skip_ws(m, at + name.len()) + 1);
-            m[..at].trim_ascii_end().ends_with(b"mut") || m[ty..].starts_with(b"&mut")
+            let after = skip_ws(m, ty + 1);
+            let word = if m.get(after) == Some(&b'\'') { skip_ws(m, after + 1 + super::types::name_len(m, after + 1)) } else { after };
+            m[..at].trim_ascii_end().ends_with(b"mut") || m.get(ty) == Some(&b'&') && loops::is_word(m, word, b"mut")
         })
     });
     !is_changed && runs.iter().filter(|other| other.callee == run.callee && other.keys == run.keys).count() == 1

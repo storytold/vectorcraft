@@ -420,9 +420,24 @@ pub(super) fn one_item(file: &File, scope: &Scope, path: &str, at: usize) -> Opt
 /// The `impl Kit for Case` or `trait Kit` whose block holds the function at `at` directly, up to its `{`.
 pub(super) fn type_head(m: &[u8], at: usize) -> Option<(usize, usize)> {
     let open = enclosing_brace(m, at)?;
-    let head = m[..open].iter().rposition(|&c| matches!(c, b';' | b'{' | b'}')).map_or(0, |p| p + 1);
+    let head = head_start(m, open);
     let holds = |word: &[u8]| !words(m, word, head, open).is_empty();
     ((holds(b"impl") || holds(b"trait")) && !holds(b"fn")).then_some((head, open))
+}
+
+/// Where the head of the block that opens at `open` starts: after the `;`, `{` or `}` before it. The `;` of an array
+/// type (`[u8; 4]`) and the braces of a const argument (`Row<{ 4 }>`) are part of the head.
+pub(super) fn head_start(m: &[u8], open: usize) -> usize {
+    let mut at = open;
+    while let Some(before) = at.checked_sub(1) {
+        let ends_group = match m[before] {
+            b';' | b'{' => return at,
+            b'}' if !matches!(m.get(skip_ws(m, at)), Some(b'>' | b',')) => return at,
+            c => matches!(c, b')' | b']' | b'}'),
+        };
+        at = if ends_group { enclosing_open(m, before).unwrap_or(0) } else { before };
+    }
+    0
 }
 
 /// The inline modules and the blocks around `at`, the outermost first: a module by its name, and a
