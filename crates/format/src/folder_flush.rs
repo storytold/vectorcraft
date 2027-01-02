@@ -3,7 +3,7 @@
 //! Opening a folder can take forever: macOS may leave `open` of a folder unanswered while files in
 //! that folder open and rename normally, and a network share whose server is gone does the same to
 //! `fsync`. The flush therefore runs on a thread of its own, and [`flush_folder`] waits for it for a
-//! bounded time, [`FLUSH_WAIT`] after a write.
+//! bounded time, [`FLUSH_WAIT`] after a write. In a test build the wait for a real flush has no limit.
 
 use std::collections::BTreeMap;
 use std::fs::{File, Metadata};
@@ -78,6 +78,9 @@ fn silent() -> MutexGuard<'static, Silent> {
 ///
 /// Where the system starts no thread, the folder is flushed on the calling thread, for as long as
 /// that takes.
+///
+/// In a test build, a `wait` other than zero has no limit for a real flush, and a folder that is silent
+/// answers first. The flushes that stand in for a real one keep their own waits.
 pub(crate) fn flush_folder(folder: FolderId, wait: Duration, open: impl Fn() -> io::Result<File> + Send + Sync + 'static) -> io::Result<bool> {
     #[cfg(feature = "test-access")]
     if FAIL_NEXT_FLUSH.replace(false) {
@@ -91,7 +94,49 @@ pub(crate) fn flush_folder(folder: FolderId, wait: Duration, open: impl Fn() -> 
     if let Some((wait, injected)) = tests::INJECTED.with_borrow(Clone::clone) {
         return flush_within(folder, wait, injected);
     }
+    #[cfg(any(test, feature = "test-access"))]
+    let wait = if wait.is_zero() { Wait::AtMost(wait) } else { Wait::UntilItAnswers };
     flush_within(folder, wait, Arc::new(flush_opened(folder, open)))
+}
+
+/// How long a call waits for the flush of a folder.
+enum Wait {
+    /// For this long. A folder that is silent already is not waited for.
+    AtMost(Duration),
+    /// For as long as the disk takes, and before that for a silent folder to answer.
+    #[cfg(any(test, feature = "test-access"))]
+    UntilItAnswers,
+}
+
+impl From<Duration> for Wait {
+    fn from(limit: Duration) -> Self {
+        Self::AtMost(limit)
+    }
+}
+
+impl Wait {
+    /// The longest wait for a flush that has been started.
+    fn limit(&self) -> Duration {
+        match self {
+            Self::AtMost(limit) => *limit,
+            #[cfg(any(test, feature = "test-access"))]
+            Self::UntilItAnswers => Duration::MAX,
+        }
+    }
+}
+
+/// Waits until `folder` is not in `silent`, and returns the lock.
+#[cfg(any(test, feature = "test-access"))]
+fn settled(folder: FolderId, silent: MutexGuard<'static, Silent>) -> MutexGuard<'static, Silent> {
+    let waits = |silent: &mut Silent| {
+        let waits = silent.contains_key(&folder);
+        #[cfg(test)]
+        if waits {
+            tests::waiting();
+        }
+        waits
+    };
+    SETTLED.wait_while(silent, waits).unwrap_or_else(PoisonError::into_inner)
 }
 
 #[cfg(feature = "test-access")]
@@ -158,7 +203,7 @@ impl HeldFolder {
     /// answers again. From then on each write waits for its flush, which works.
     pub fn answer(&self, works: bool) {
         self.let_go(works);
-        drop(SETTLED.wait_while(silent(), |silent| silent.contains_key(&self.folder)).unwrap_or_else(PoisonError::into_inner));
+        drop(settled(self.folder, silent()));
     }
 
     fn let_go(&self, works: bool) {
@@ -215,8 +260,8 @@ fn run_flush(folder: FolderId, flush: &Flush) -> io::Result<bool> {
     result
 }
 
-/// [`flush_folder`] with `flush`, waiting `wait` at most.
-fn flush_within(folder: FolderId, wait: Duration, flush: Flush) -> io::Result<bool> {
+/// [`flush_folder`] with `flush`, waiting as `wait` says.
+fn flush_within(folder: FolderId, wait: impl Into<Wait>, flush: Flush) -> io::Result<bool> {
     let write = Unflushed::default();
     {
         let mut unflushed = UNFLUSHED.lock().unwrap_or_else(PoisonError::into_inner);
@@ -226,7 +271,7 @@ fn flush_within(folder: FolderId, wait: Duration, flush: Flush) -> io::Result<bo
         });
         unflushed.entry(folder).or_default().push(write.clone());
     }
-    let flushed = flush_for(folder, wait, flush);
+    let flushed = flush_for(folder, &wait.into(), flush);
     if !matches!(flushed, Ok(true)) {
         unflushed::note(write);
     }
@@ -234,9 +279,13 @@ fn flush_within(folder: FolderId, wait: Duration, flush: Flush) -> io::Result<bo
 }
 
 /// [`flush_within`] for a write that is in [`UNFLUSHED`] already.
-fn flush_for(folder: FolderId, wait: Duration, flush: Flush) -> io::Result<bool> {
+fn flush_for(folder: FolderId, wait: &Wait, flush: Flush) -> io::Result<bool> {
     {
         let mut silent = silent();
+        #[cfg(any(test, feature = "test-access"))]
+        if matches!(wait, Wait::UntilItAnswers) {
+            silent = settled(folder, silent);
+        }
         if let Some(next) = silent.get_mut(&folder) {
             // The flush this one replaces is dropped after the lock is freed: it can hold a handle
             // to the silent folder, and closing that must not hold writes to other folders.
@@ -280,7 +329,7 @@ fn flush_for(folder: FolderId, wait: Duration, flush: Flush) -> io::Result<bool>
     let _ = hand_over.send(flush);
     #[cfg(test)]
     tests::started();
-    match answered.recv_timeout(wait) {
+    match answered.recv_timeout(wait.limit()) {
         Ok(result) => result,
         Err(RecvTimeoutError::Disconnected) => Err(io::Error::other("the folder flush stopped")),
         Err(RecvTimeoutError::Timeout) => {
@@ -342,6 +391,15 @@ mod tests {
         static STARTED: Cell<usize> = const { Cell::new(0) };
         /// Run once, after the next folder flush this thread starts and before it is waited for.
         static WHILE_RUNNING: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+        /// Run once, when this thread is about to wait for a silent folder. The lock of [`SILENT`] is held.
+        static WHILE_WAITING: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+    }
+
+    /// This thread waits for a silent folder.
+    pub(super) fn waiting() {
+        if let Some(work) = WHILE_WAITING.take() {
+            work();
+        }
     }
 
     /// A thread was started for a folder flush.
@@ -359,6 +417,7 @@ mod tests {
             INJECTED.set(None);
             NO_THREADS.set(false);
             WHILE_RUNNING.set(None);
+            WHILE_WAITING.set(None);
         }
     }
 
@@ -411,8 +470,7 @@ mod tests {
     }
 
     fn wait_until_settled(folder: &Path) {
-        let folder = id(folder);
-        drop(SETTLED.wait_while(silent(), |silent| silent.contains_key(&folder)).unwrap_or_else(PoisonError::into_inner));
+        drop(settled(id(folder), silent()));
     }
 
     #[test]
@@ -586,6 +644,29 @@ mod tests {
         drop(release);
         wait_until_settled(&dir);
         assert_eq!((runs.load(Ordering::SeqCst), last.load(Ordering::SeqCst)), (1, 1));
+    }
+
+    /// A test build waits for the disk without a limit, also for a flush that was started without waiting for it.
+    /// A call that does not wait still returns at once.
+    #[test]
+    fn a_real_flush_has_no_limit_in_a_test_build() {
+        for works in [true, false] {
+            let dir = TempDir::new("flush-real");
+            let (path, folder) = (dir.join("doc.txt"), id(&dir));
+            std::fs::write(&path, b"new").unwrap();
+            let (release, _runs, gate) = blocked();
+            let opened = dir.to_path_buf();
+            let slow = move || gate().and_then(|()| if works { File::open(&opened) } else { Err(io::ErrorKind::PermissionDenied.into()) });
+            let (started, writes) = noting_unflushed(|| [flush_folder(folder, Duration::ZERO, slow), start_parent_flush(&path)]);
+            assert_eq!(started.map(Result::unwrap), [false, false], "a call that does not wait waited");
+            assert!(is_silent(&dir));
+            // The earlier flush is held until the call waits for it.
+            let _reset = Reset;
+            WHILE_WAITING.set(Some(Box::new(move || drop(release))));
+            assert!(parent_flushed(&path).unwrap(), "the earlier flush was not waited for");
+            assert_eq!(flushed(&writes), [true, true]);
+        }
+        assert_eq!(Wait::UntilItAnswers.limit(), Duration::MAX);
     }
 
     /// A flush that runs again flushes the folder it opened, not the one its path names by then.
