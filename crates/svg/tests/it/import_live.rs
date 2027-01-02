@@ -1536,8 +1536,15 @@ fn a_shadow_past_the_live_offset_stays_a_filter() {
 #[test]
 fn a_shadow_past_the_reach_of_a_filter_gives_a_warning() {
     let wide = r#"filterUnits="userSpaceOnUse" x="-20000" y="-20000" width="40000" height="40000""#;
-    let narrow = r#"filterUnits="userSpaceOnUse" x="0" y="0" width="5000" height="120""#;
+    // It reaches farther than a filter draws, but not to the shadow.
+    let narrow = r#"filterUnits="userSpaceOnUse" x="0" y="0" width="11000" height="120""#;
+    let chain = r#"<feGaussianBlur in="SourceAlpha" stdDeviation="2"/><feOffset dx="12000" dy="0" result="moved"/><feFlood flood-color="red"/>
+        <feComposite in2="moved" operator="in" result="shadow"/><feMerge><feMergeNode in="shadow"/><feMergeNode in="SourceGraphic"/></feMerge>"#;
     for (what, region, primitive, scale, warns) in [
+        ("a chain that makes a far shadow", wide, chain, 1, true),
+        ("art moved far in two steps", wide, r#"<feOffset dx="6000" dy="0"/><feOffset dx="6000" dy="0"/>"#, 1, true),
+        ("art moved far and back", wide, r#"<feOffset dx="12000" dy="0"/><feOffset dx="-11900" dy="0"/>"#, 1, false),
+        ("a far copy that nothing uses", wide, r#"<feOffset dx="12000" dy="0"/><feOffset in="SourceGraphic" dx="120" dy="0"/>"#, 1, false),
         ("a far shadow", wide, r#"<feDropShadow dx="12000" dy="0" stdDeviation="2"/>"#, 1, true),
         ("a far shadow above", wide, r#"<feDropShadow dx="0" dy="-12000" stdDeviation="2"/>"#, 1, true),
         ("art moved far", wide, r#"<feOffset dx="12000" dy="0"/>"#, 1, true),

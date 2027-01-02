@@ -12,7 +12,7 @@ use crate::export::KnockoutMark;
 use crate::{SvgError, chunks};
 use craft_svg::tree::usvg;
 use kurbo::BezPath;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use vectorcraft_color::GradientSpread;
 use vectorcraft_doc::SymbolBoxes;
 use vectorcraft_effects::svg_filter::MAX_OUTSET;
@@ -146,26 +146,60 @@ fn fits_region(painted: Rect, region: usvg::NonZeroRect, ts: Affine) -> bool {
 /// Does a filter of group `g`, whose user space `ts` maps to the document, move a copy of the art to where its
 /// region shows it and an SVG Filters effect doesn't: more than [`MAX_OUTSET`] points past the art?
 fn moves_past_reach(g: &usvg::Group, ts: Affine) -> bool {
-    use usvg::filter::Kind;
     let b = g.stroke_bounding_box();
-    let object = Rect::new(b.left().into(), b.top().into(), b.right().into(), b.bottom().into());
-    let art = ts.transform_rect_bbox(object);
-    g.filters().iter().any(|f| {
-        let region = region_rect(f.rect());
-        f.primitives().iter().any(|p| {
-            let (dx, dy) = match p.kind() {
-                Kind::Offset(o) => (o.dx(), o.dy()),
-                Kind::DropShadow(d) => (d.dx(), d.dy()),
-                _ => return false,
-            };
-            let moved = object + Vec2::new(dx.into(), dy.into());
-            if !moved.overlaps(region) {
-                return false;
-            }
-            let shown = ts.transform_rect_bbox(moved.intersect(region));
-            [art.x0 - shown.x0, art.y0 - shown.y0, shown.x1 - art.x1, shown.y1 - art.y1].into_iter().any(|reach| reach > MAX_OUTSET)
-        })
-    })
+    let mut object = Rect::new(b.left().into(), b.top().into(), b.right().into(), b.bottom().into());
+    for f in g.filters() {
+        let Some(shown) = copies_shown(f, object) else { return false };
+        let (from, to) = (ts.transform_rect_bbox(object), ts.transform_rect_bbox(shown));
+        if [from.x0 - to.x0, from.y0 - to.y0, to.x1 - from.x1, to.y1 - from.y1].into_iter().any(|reach| reach > MAX_OUTSET) {
+            return true;
+        }
+        object = shown;
+    }
+    false
+}
+
+/// The box around the copies of `object` in the result of filter `f`, in its user space, as its primitives move and
+/// cut them. Blurs and other spreads of a copy, and paint that doesn't come from the object, don't count. `None` when
+/// the result has no copy.
+fn copies_shown(f: &usvg::filter::Filter, object: Rect) -> Option<Rect> {
+    use usvg::filter::{CompositeOperator, Input, Kind};
+    let region = region_rect(f.rect());
+    let both = |a: Option<Rect>, b: Option<Rect>| a.zip(b).map(|(a, b)| a.union(b)).or(a).or(b);
+    let mut results: HashMap<&str, Option<Rect>> = HashMap::new();
+    let mut last = Some(object);
+    for p in f.primitives() {
+        let side = region.intersect(region_rect(p.rect()));
+        let cut = |b: Rect| b.overlaps(side).then(|| b.intersect(side));
+        let read = |input: &Input| match input {
+            Input::Reference(name) => results.get(name.as_str()).copied().flatten(),
+            _ => Some(object),
+        };
+        let moved = |input: &Input, dx: f32, dy: f32| read(input).and_then(|b| cut(b + Vec2::new(dx.into(), dy.into())));
+        let made = match p.kind() {
+            Kind::Offset(o) => moved(o.input(), o.dx(), o.dy()),
+            Kind::DropShadow(d) => both(read(d.input()), moved(d.input(), d.dx(), d.dy())),
+            Kind::Composite(c) => match (read(c.input1()), read(c.input2())) {
+                (Some(a), Some(b)) if c.operator() == CompositeOperator::In => a.overlaps(b).then(|| a.intersect(b)),
+                (a, b) => both(a, b),
+            },
+            Kind::Blend(b) => both(read(b.input1()), read(b.input2())),
+            Kind::DisplacementMap(d) => read(d.input1()),
+            Kind::Merge(m) => m.inputs().iter().map(read).fold(None, both),
+            Kind::ColorMatrix(c) => read(c.input()),
+            Kind::ComponentTransfer(c) => read(c.input()),
+            Kind::ConvolveMatrix(c) => read(c.input()),
+            Kind::DiffuseLighting(l) => read(l.input()),
+            Kind::SpecularLighting(l) => read(l.input()),
+            Kind::GaussianBlur(b) => read(b.input()),
+            Kind::Morphology(m) => read(m.input()),
+            Kind::Tile(t) => read(t.input()),
+            Kind::Flood(_) | Kind::Image(_) | Kind::Turbulence(_) => None,
+        };
+        last = made.and_then(cut);
+        results.insert(p.result(), last);
+    }
+    last
 }
 
 /// Bounds for a check against a clip path or the region of a filter or mask. With `include_descendants`, the paint

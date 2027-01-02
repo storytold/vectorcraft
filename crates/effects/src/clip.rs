@@ -2476,18 +2476,25 @@ fn unite(shapes: &[(BezPath, FillRule)]) -> BezPath {
     }
 }
 
-/// `shapes` as the subpaths of one path to fill non-zero. Those that run backward are reversed, so that where
-/// two shapes overlap they don't cancel out.
+/// `shapes` as the subpaths of one path to fill non-zero, all wound the same way, so that where two shapes overlap
+/// they don't cancel out. A shape with subpaths in both directions is resolved first. One that can't be resolved
+/// stays as it is.
 fn side_by_side(shapes: &[(BezPath, FillRule)]) -> BezPath {
     let mut all = BezPath::new();
-    for (bp, _) in shapes {
-        let mut path = PathData::from_bezpath(bp);
-        if path.subpaths.iter().map(craft_geom::SubPath::signed_area).sum::<f64>() < 0.0 {
-            path.reverse();
-            all.extend(path.to_bezpath());
-        } else {
+    for (bp, rule) in shapes {
+        let path = PathData::from_bezpath(bp);
+        let runs = |way: f64| path.subpaths.iter().any(|s| s.signed_area() * way > 0.0);
+        let is_mixed = runs(1.0) && runs(-1.0);
+        let resolve = || spend_union_work(&[&path]).then(|| craft_pathops::try_normalize(&path, *rule).ok()).flatten();
+        let Some(mut shape) = (if is_mixed { resolve() } else { Some(path.clone()) }) else {
             all.extend(bp.elements().iter().copied());
+            continue;
+        };
+        // The holes of a resolved shape run against its outlines, which have the larger area.
+        if shape.subpaths.iter().map(craft_geom::SubPath::signed_area).sum::<f64>() < 0.0 {
+            shape.reverse();
         }
+        all.extend(shape.to_bezpath());
     }
     all
 }
@@ -2581,6 +2588,12 @@ mod tests {
             let found = [5.0, 20.0, 37.0, 60.0, 90.0].map(covers);
             assert_eq!(found, [true, false, true, true, false], "{what}: {all:?}");
         }
+        // One shape with a small part forward, over the other shape, and a large part backward beside it.
+        let mut parts = square(0.0, 40.0);
+        parts.subpaths.extend(reversed(square(100.0, 200.0)).subpaths);
+        let all = side_by_side(&[parts, other()].map(|path| (path.to_bezpath(), FillRule::NonZero)));
+        let covers = |x: f64| craft_geom::Shape::winding(&all, craft_geom::Point::new(x, 20.0)) != 0;
+        assert_eq!([20.0, 37.0, 60.0, 90.0, 150.0].map(covers), [true, true, true, false, true], "{all:?}");
     }
 
     /// The refusal of the two halves counts like that of all the regions, and once none are left the

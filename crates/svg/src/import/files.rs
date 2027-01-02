@@ -1588,12 +1588,9 @@ impl Files {
                         if extra_channels {
                             self.extra_channels.store(true, Ordering::Relaxed);
                         }
-                        self.note_image(self.link_hash(&link), Some(kind(bytes)))
+                        self.note_image(fnv1a(link.as_bytes()), Some(kind(bytes)))
                     }
-                    Some(Source::Svg(file)) => {
-                        let hash = self.link_hash(&link);
-                        self.note_image(hash, self.svg(&file.text.clone(), Some(file), opts))
-                    }
+                    Some(Source::Svg(file)) => self.note_image(fnv1a(link.as_bytes()), self.svg(&file.text.clone(), Some(file), opts)),
                     // `data:` without a comma: not a URL usvg decodes.
                     None if is_data(&link) => leave_out(&self.unreadable, true),
                     // Blank links and `#id` references name no external file.
@@ -1693,29 +1690,25 @@ impl Files {
         Ok(self.note_image(hash, self.show(decoded, opts)))
     }
 
-    /// `image`, noted by the `hash` of its link or data URL when there is one.
+    /// `image`, noted by the `hash` of its link or data URL and the linked SVG file it is shown in when there is one.
     fn note_image(&self, hash: u64, image: Option<ImageKind>) -> Option<ImageKind> {
-        if image.is_some()
-            && let Ok(mut images) = self.images_in.lock()
-        {
-            images.push(hash);
+        if image.is_some() {
+            let within = self.within.lock().ok().and_then(|w| w.iter().rev().find_map(Clone::clone));
+            let place = fnv1a(format!("{}\n{hash:x}", within.as_ref().map_or("", |file| &*file.id)).as_bytes());
+            if let Ok(mut images) = self.images_in.lock() {
+                images.push(place);
+            }
         }
         image
     }
 
-    /// How many times usvg got each image, by the hash of its link or data URL. Placeholders don't count.
+    /// How many times usvg got each image, by the hashes that [`Self::note_image`] notes. Placeholders don't count.
     pub(in crate::import) fn came_in(&self) -> HashMap<u64, usize> {
         let mut counts = HashMap::new();
         for image in self.images_in.lock().iter().flat_map(|images| images.iter()) {
             *counts.entry(*image).or_insert(0) += 1;
         }
         counts
-    }
-
-    /// The hash of `link` where it is read: in a linked SVG file, or outside any SVG image.
-    fn link_hash(&self, link: &str) -> u64 {
-        let within = self.within.lock().ok().and_then(|w| w.last().cloned().flatten());
-        fnv1a(format!("{}\n{link}", within.as_ref().map_or("", |file| &*file.id)).as_bytes())
     }
 
     /// What data URL `url` decodes to, as usvg decodes it, in what is left of
@@ -3336,6 +3329,21 @@ mod tests {
         assert!(shown.iter().all(|b| Arc::ptr_eq(b, &shown[0]) && **b == png));
         assert_eq!(files.data_bytes.load(Ordering::Relaxed), png.len() as u64);
         assert!(files.left_out().is_empty(), "{:?}", files.left_out());
+    }
+
+    /// A data URL in the drawing counts apart from the same one in a linked SVG file, so copies in the file don't
+    /// stand in for the drawing's own.
+    #[test]
+    fn an_image_counts_apart_in_each_file_that_shows_it() {
+        let url = data("image/png", &png());
+        let (_, files) = read_links(&["a.svg", &url], &[("a.svg", linking(&[&url, &url]))], 0, 0);
+        // The drawing as usvg gets it, with the key of its data URL.
+        let keyed = String::from_utf8(linking(&["a.svg", &format!("{DATA_URL_KEY}0")])).unwrap();
+        let opts = usvg::Options { image_href_resolver: files.resolver(2), ..usvg::Options::default() };
+        usvg::Tree::from_str(&keyed, &opts).unwrap();
+        let mut counts: Vec<usize> = files.came_in().into_values().collect();
+        counts.sort_unstable();
+        assert_eq!(counts, [1, 1, 2], "the file, the image in the drawing, and that in the file");
     }
 
     /// Tabs and line breaks in a data URL are skipped, also those inside a percent escape, in the data and

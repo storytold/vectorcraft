@@ -613,7 +613,11 @@ pub(super) fn kept_later(
 
 /// Gives the one primitive of each `<filter>` in an SVG image, `xml`, another result when it is the one of a CSS
 /// function ([`is_function`]). The filters of an image are not kept as sources to tell them from functions by.
+/// Nothing changes when a style rule could match the name of the result.
 pub(super) fn rename_function_results(xml: &roxmltree::Document, edits: &mut super::prepass::Edits) {
+    if super::prepass::has_attribute_selectors(xml) {
+        return;
+    }
     for filter in xml.descendants().filter(|n| n.has_tag_name((super::SVG_NS, "filter"))) {
         let mut primitives = filter.children().filter(|p| p.tag_name().name().starts_with("fe"));
         let (Some(only), None) = (primitives.next(), primitives.next()) else { continue };
