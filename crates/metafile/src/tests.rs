@@ -2547,6 +2547,47 @@ fn the_color_of_a_pattern_without_tiles_is_the_one_its_art_shows() {
     }
 }
 
+/// The tile of a pattern can hold a blend, an envelope or a repeat. Where the tiles aren't written, as
+/// in WMF and PICT files, the fill and the stroke take the color of the art in it.
+#[test]
+fn a_pattern_of_live_art_without_tiles_takes_the_color_of_that_art() {
+    use vectorcraft_doc::{EnvelopeKind, RepeatSpec};
+    let own = || Paint::solid(Color::rgb8(208, 48, 32));
+    let square = |at: f64| Arc::new(path(shapes::rectangle(Rect::new(at, 0.0, at + 2.0, 2.0)), own(), Paint::None, 0.0));
+    let kind = EnvelopeKind::Warp { style: "arc".into(), bend: 20.0, h: 0.0, v: 0.0, horizontal: true, version: 1 };
+    let envelope = NodeKind::Envelope {
+        content: vec![square(0.0)],
+        kind: Box::new(kind),
+        frame: Box::new(Affine::IDENTITY),
+        options: Default::default(),
+        fidelity: 50.0,
+        editing: false,
+    };
+    let blend = NodeKind::Blend { children: vec![square(0.0), square(6.0)], spec: Default::default() };
+    for (what, art) in
+        [("a blend", blend), ("an envelope", envelope), ("a grid repeat", NodeKind::Repeat(RepeatSpec::grid(vec![square(0.0)], 1.0, 1.0)))]
+    {
+        let mut def = PatternDef::new("live", vec![Arc::new(Node::new(NodeId(0), art))]);
+        def.tile = Rect::new(0.0, 0.0, 10.0, 10.0);
+        let page = || shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 40.0));
+        for (fill, stroke) in [(pattern("live"), Paint::None), (Paint::None, pattern("live"))] {
+            let stroked = fill.is_none();
+            let mut d = doc_with(40.0, 40.0, vec![path(page(), fill, stroke, 2.0)]);
+            d.patterns.push(def.clone());
+            let (ops, warnings) = crate::scene::Scene::new(&d, d.artboards[0].rect, false).run();
+            let colors: Vec<[u8; 3]> = ops
+                .iter()
+                .filter_map(|op| match op {
+                    crate::scene::Op::Fill { rgb, .. } => Some(*rgb),
+                    crate::scene::Op::Stroke { pen, .. } => Some(pen.rgb),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(colors, [[208, 48, 32]], "{what}, stroked: {stroked}: {warnings:?}");
+        }
+    }
+}
+
 /// A pattern fill whose tiles hold more objects and points than the picture has left is written in
 /// its art's color, with a warning, and one that just fits keeps its tiles. The fills in the tiles
 /// take from the same room, and tiles written a second time don't take it twice.
