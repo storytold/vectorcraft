@@ -153,6 +153,18 @@ impl Session {
         self.explicit_undo_group.as_ref()?.owner.as_deref()
     }
 
+    /// Whether the undo group or the step with the number `number` ([`crate::interaction::new_step_id`]) is still open, in
+    /// whichever document: the group that `edit.undoGroup.begin` began, another undo group of a document, or an
+    /// interaction, also one that is set aside while a command runs.
+    pub(crate) fn step_is_open(&self, number: u64) -> bool {
+        self.explicit_undo_group.as_ref().is_some_and(|group| group.id == number)
+            || self.held_interaction.as_ref().is_some_and(|held| held.interaction.id == number)
+            || self
+                .docs
+                .iter()
+                .any(|st| st.undo_group.as_ref().is_some_and(|group| group.id == number) || st.interaction.as_ref().is_some_and(|it| it.id == number))
+    }
+
     /// Whether a scope ([`Session::begin_undo_scope`]) is open in the undo group that `edit.undoGroup.begin` began, such as
     /// that of a value the user drags. Once the group ends, canceling the scope takes nothing back.
     pub fn undo_group_holds_scope(&self) -> bool {

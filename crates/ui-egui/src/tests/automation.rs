@@ -2788,7 +2788,7 @@ fn an_undo_group_with_an_owner_ends_a_minute_after_the_last_request() {
 
 /// A control request that begins an undo group for another owner ends the group that an earlier owner left open once no
 /// request ran for ten seconds. Until then the earlier owner's batch may still run, and its group stays open. A begin that
-/// is refused, and one for the owner of the open group, leave it open too.
+/// is refused, one that only asks about a step, and one for the owner of the open group leave it open too.
 #[test]
 fn a_begin_for_another_owner_ends_the_undo_group_that_was_left_open() {
     let (mut app, tx) = controlled();
@@ -2798,7 +2798,8 @@ fn a_begin_for_another_owner_ends_the_undo_group_that_was_left_open() {
         (9.0, json!({"owner": "b"}), json!(false), "a"),
         (19.0, json!({"owner": "b", "label": ""}), Value::Null, "a"),
         (29.0, json!({"owner": "a"}), json!(false), "a"),
-        (39.0, json!({"owner": "b"}), json!(true), "b"),
+        (39.0, json!({"joined": 1}), json!(false), "a"),
+        (49.0, json!({"owner": "b"}), json!(true), "b"),
     ] {
         app.now_override = Some(now);
         let r = execute(&mut app, &tx, "edit.undoGroup.begin", begin);

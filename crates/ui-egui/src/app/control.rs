@@ -422,9 +422,10 @@ impl VectorcraftApp {
 
     /// Runs the command `id` with `params` for a control request. When an `edit.undoGroup.begin` names an owner, the group
     /// that another owner left open ends first, once no request has run for [`OWNER_GONE`]. Until then the other owner may
-    /// still make edits in its group, which stays open, and so does the owner's own group.
+    /// still make edits in its group, which stays open, and so does the owner's own group. A begin that only asks about a
+    /// step (`joined`) ends no group.
     pub(crate) fn run_for_client(&mut self, id: &str, params: Value) -> Result<Value, String> {
-        if id != "edit.undoGroup.begin" {
+        if id != "edit.undoGroup.begin" || !params["joined"].is_null() {
             return self.run(id, params);
         }
         let begun = self.run(id, params.clone())?;

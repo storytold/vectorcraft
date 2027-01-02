@@ -1894,8 +1894,9 @@ An undo group can name its owner. `edit.undoGroup.begin {owner: "a name you make
 `edit.undoGroup.end {owner}` returns `{ended}` and closes only the group that was begun with that name. A begin with an
 owner opens no group and returns `{began: false, joined}` while a group is open, and while the person is making a step in
 the active document that the edits would join, such as a number being dragged in the Transform panel. The edits then belong
-to that group or step, and `joined` is its number. The number stays the same until the group or step ends: when a later
-begin with an owner gives another number or opens a group, the edits made since then are not in the first one.
+to that group or step, and `joined` is its number. The number stays the same until the group or step ends.
+`edit.undoGroup.begin {joined: n}`, with that number and without `label` and `owner`, begins nothing and returns
+`{began: false, open}`: `open` says whether that group or step is still open, whichever document is active by then.
 Typing, a drag with a tool other than the Quick Pen, the preview of a dialog and a field of the Character panel are no
 such steps: the edits do not join them, and the begin opens a group. An end with an owner leaves the open group open when
 that group has another owner or none, and it leaves a step that the person is making open. A second
