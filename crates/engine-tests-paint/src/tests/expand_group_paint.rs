@@ -2191,7 +2191,7 @@ fn threaded_type_in_an_envelope_that_stays_keeps_its_place_and_its_text() {
         }
         // An envelope around a stroked path stays in a group with a stroke of its own that an effect reshapes.
         let stroked = made(&mut s, "shape.rectangle", json!({"x": 440, "y": 340, "width": 30, "height": 30}));
-        run(&mut s, "paint.setStroke", json!({"ids": [stroked], "color": "#008000", "width": 12}));
+        run(&mut s, "paint.setStroke", json!({"ids": [stroked], "color": "#008000"}));
         run(&mut s, "select.set", json!({"ids": [held, stroked]}));
         run(&mut s, "object.group", json!({}));
         let envelope = made(&mut s, "object.envelope.makeWithMesh", json!({"rows": 1, "cols": 1}));
