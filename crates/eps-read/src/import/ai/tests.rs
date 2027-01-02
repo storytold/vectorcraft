@@ -1340,9 +1340,26 @@ fn a_spot_ink_and_a_process_color_of_one_name_get_a_swatch_each() {
 /// A gradient mesh of two patches, one in the spot ink "Brand" and one in the process color, at the
 /// tints given.
 fn mesh_in_both(spot: &str, process: &str) -> String {
-    let spot = mesh_in("[0 1 0 0 /DeviceCMYK (Brand) /Spot]", spot);
-    let process = mesh_in("[1 0 0 0 /DeviceCMYK (Brand) /Process]", process).replace("%_[0 0] /P X#", "%_[0 1] /P X#");
-    format!("{}{}", spot.strip_suffix("/End X!\n").unwrap(), process.strip_prefix("/Mesh X!\n").unwrap())
+    mesh_of_two(("[0 1 0 0 /DeviceCMYK (Brand) /Spot]", spot), ("[1 0 0 0 /DeviceCMYK (Brand) /Process]", process))
+}
+
+/// A gradient mesh of two patches, each in a color space at the tint given.
+fn mesh_of_two(first: (&str, &str), second: (&str, &str)) -> String {
+    let (first, second) = (mesh_in(first.0, first.1), mesh_in(second.0, second.1).replace("%_[0 0] /P X#", "%_[0 1] /P X#"));
+    format!("{}{}", first.strip_suffix("/End X!\n").unwrap(), second.strip_prefix("/Mesh X!\n").unwrap())
+}
+
+/// The swatches that the points of the meshes of `doc` are linked to.
+fn mesh_links(doc: &Document) -> std::collections::BTreeSet<Option<String>> {
+    let mut links = std::collections::BTreeSet::new();
+    for node in art(doc) {
+        node.walk(&mut |n| {
+            if let NodeKind::Mesh(mesh) = &n.kind {
+                links.extend(mesh.points.iter().map(|p| p.swatch.clone()));
+            }
+        });
+    }
+    links
 }
 
 /// Two patches of one gradient mesh, one in the spot ink and one in the process color of a name, are
@@ -1350,15 +1367,7 @@ fn mesh_in_both(spot: &str, process: &str) -> String {
 #[test]
 fn a_mesh_keeps_a_spot_ink_and_a_process_color_of_one_name() {
     let doc = read_ok(&layer(&mesh_in_both("0.5", "0.5"))).doc;
-    let mut got = std::collections::BTreeSet::new();
-    for node in art(&doc) {
-        node.walk(&mut |n| {
-            if let NodeKind::Mesh(mesh) = &n.kind {
-                got.extend(mesh.points.iter().map(|p| p.swatch.clone()));
-            }
-        });
-    }
-    assert_eq!(got, [Some("Brand".to_string()), Some("Brand 2".to_string())].into());
+    assert_eq!(mesh_links(&doc), [Some("Brand".to_string()), Some("Brand 2".to_string())].into());
     let color = |name: &str| doc.swatch(name).map(|s| (s.paint.color(), s.spot));
     assert_eq!(color("Brand"), Some((Some(BRAND_SPOT.1), true)));
     assert_eq!(color("Brand 2"), Some((Some(BRAND_PROCESS.1), false)));
@@ -1421,16 +1430,47 @@ fn a_brushs_art_keeps_a_spot_ink_and_a_process_color_of_one_name() {
     assert_eq!(got, [("Brand".to_string(), 1.0, BRAND_SPOT.1, true), ("Brand 2".to_string(), 1.0, BRAND_PROCESS.1, false)]);
 }
 
+/// A spot ink and a process color of one name at 100%, and what gives the operator of either a tint that shows
+/// none of it.
+type AtNoTint = (&'static str, &'static str, fn(&str) -> String);
+
+/// "Brand" as both colors, for a tint of 0%, and for two light RGB colors for the lowest tint that the operand
+/// can have.
+const BRAND_AT_NO_TINT: [AtNoTint; 2] = [
+    (BRAND_SPOT.0, BRAND_PROCESS.0, |op| op.replace(" 0 0 X", " 1 0 X")),
+    ("1 0.9 0.9 (Brand) 0 1 Xx\n", "0.9 0.9 1 (Brand) 0 1 Xk\n", |op| op.replace(" 0 1 X", " 0.99999994 1 X")),
+];
+
 /// Art at no tint of a color shows nothing of it, so a warning tells that its link follows the name when
 /// it is in the color that got another one.
 #[test]
 fn no_tint_of_the_second_color_of_a_name_is_told_of() {
     let square = rect_path(0.0, 0.0, 10.0, 10.0);
-    for (last, told) in [(BRAND_PROCESS.0, true), (BRAND_SPOT.0, false)] {
-        let none = last.replace(" 0 0 X", " 1 0 X");
-        let r = read_ok(&layer(&format!("{}{square}f\n{}{square}f\n{none}{square}f\n", BRAND_SPOT.0, BRAND_PROCESS.0)));
-        assert_eq!(linked(&r.doc, &fill(&art(&r.doc)[2])).0, "Brand", "{none}");
-        assert_eq!(r.warnings.iter().any(|w| w.contains("at a 0% tint")), told, "{none}: {:?}", r.warnings);
+    for (spot, process, none) in BRAND_AT_NO_TINT {
+        for (last, told) in [(process, true), (spot, false)] {
+            let last = none(last);
+            let r = read_ok(&layer(&format!("{spot}{square}f\n{process}{square}f\n{last}{square}f\n")));
+            assert_eq!(linked(&r.doc, &fill(&art(&r.doc)[2])).0, "Brand", "{last}");
+            assert_eq!(r.warnings.iter().any(|w| w.contains("at a 0% tint")), told, "{last}: {:?}", r.warnings);
+        }
+    }
+}
+
+/// Where a local swatch has the name, the spot ink of a mesh gets another one. Art at no tint of the process color follows
+/// the ink there, with the warning.
+#[test]
+fn no_tint_of_a_process_color_follows_a_renamed_mesh_ink_with_a_warning() {
+    let square = rect_path(0.0, 0.0, 10.0, 10.0);
+    let local = "%AI5_BeginPalette\n0 0 Pb\n0 0 0 0.5 k\n(Brand)\nPc\nPB\n%AI5_EndPalette\n";
+    let mesh = mesh_in("[0.9 0.9 1 /DeviceRGB (Brand) /Spot]", "1");
+    for (left, link, told) in [("0.99999994", "Brand 2", true), ("0.5", "Brand", false)] {
+        let process = |left: &str| format!("1 0.9 0.9 (Brand) {left} 1 Xk\n{square}f\n");
+        let r = read_ok(&format!("{local}{}", layer(&format!("{}{}{mesh}", process("0"), process(left)))));
+        assert!(r.doc.swatch("Brand 2").is_some_and(|s| s.spot), "{left}: {:?}", r.warnings);
+        let paint = fill(&art(&r.doc)[1]);
+        let Paint::Solid { swatch, .. } = &paint else { panic!("{left}: {paint:?}") };
+        assert_eq!(swatch.as_deref(), Some(link), "{left}");
+        assert_eq!(r.warnings.iter().any(|w| w.contains("at a 0% tint")), told, "{left}: {:?}", r.warnings);
     }
 }
 
@@ -1457,20 +1497,20 @@ fn zero_tint_of_the_second_color_in_a_mesh_warns() {
 fn no_tint_of_the_second_color_in_a_brushs_art_is_told_of() {
     let square = rect_path(0.0, 0.0, 4.0, 4.0);
     let paths = |ops: &[&str]| ops.iter().map(|op| format!("{op}{square}f\n")).collect::<String>();
-    let none = |op: &str| op.replace(" 0 0 X", " 1 0 X");
-    let (spot, process) = (BRAND_SPOT.0, BRAND_PROCESS.0);
     let mist = plugin_object(SCATTER, "Mist", &SPRAY.replace("Dot art", "Dash art"));
-    for (dot, dash, warns) in [
-        (paths(&[spot, process]), paths(&[process]), false),
-        (paths(&[spot, process, &none(process)]), paths(&[process]), true),
-        (paths(&[spot, process]), paths(&[&none(process)]), true),
-        (paths(&[spot, process, &none(spot)]), paths(&[&none(spot)]), false),
-    ] {
-        let section = |name: &str, body: &str| format!("%AI8_BeginBrushPattern\n({name})\n0 A\nu\n{body}U\n%AI8_EndBrushPattern\n");
-        let defs = format!("{}{}", section("Dot art", &dot), section("Dash art", &dash));
-        let r = read_ok(&format!("{defs}{}{mist}{}", plugin_object(SCATTER, "Spray", SPRAY), layer("")));
-        assert!(r.doc.swatch("Brand 2").is_some_and(|s| !s.spot), "{:?}", r.warnings);
-        assert_eq!(r.warnings.iter().any(|w| w.contains("at a 0% tint")), warns, "{dot}, {dash}: {:?}", r.warnings);
+    for (spot, process, none) in BRAND_AT_NO_TINT {
+        for (dot, dash, warns) in [
+            (paths(&[spot, process]), paths(&[process]), false),
+            (paths(&[spot, process, &none(process)]), paths(&[process]), true),
+            (paths(&[spot, process]), paths(&[&none(process)]), true),
+            (paths(&[spot, process, &none(spot)]), paths(&[&none(spot)]), false),
+        ] {
+            let section = |name: &str, body: &str| format!("%AI8_BeginBrushPattern\n({name})\n0 A\nu\n{body}U\n%AI8_EndBrushPattern\n");
+            let defs = format!("{}{}", section("Dot art", &dot), section("Dash art", &dash));
+            let r = read_ok(&format!("{defs}{}{mist}{}", plugin_object(SCATTER, "Spray", SPRAY), layer("")));
+            assert!(r.doc.swatch("Brand 2").is_some_and(|s| !s.spot), "{:?}", r.warnings);
+            assert_eq!(r.warnings.iter().any(|w| w.contains("at a 0% tint")), warns, "{dot}, {dash}: {:?}", r.warnings);
+        }
     }
 }
 
@@ -1489,6 +1529,22 @@ fn a_palettes_two_swatches_of_one_name_are_told_apart() {
     assert_eq!(names, ["Brand", "Brand 2"]);
 }
 
+/// Where the palette has another color for a name than the art, which uses one color for the name both as a spot ink
+/// and as a process color, the art is linked to the process swatch that has its color, and a warning tells of it.
+#[test]
+fn art_in_another_color_than_the_palettes_swatch_of_its_name_has_its_own_swatch() {
+    let square = rect_path(0.0, 0.0, 10.0, 10.0);
+    let palette = "%AI5_BeginPalette\n0 0 Pb\n0 1 0 (Brand) 0 1 Xx\n(Brand)\nPc\nPB\n%AI5_EndPalette\n";
+    let body = format!("1 0 0 (Brand) 0 1 Xx\n{square}f\n1 0 0 (Brand) 0 1 Xk\n{square}f\n");
+    let r = read_ok(&format!("{palette}{}", layer(&body)));
+    let brand = r.doc.swatch("Brand").expect("the palette's swatch");
+    assert_eq!((brand.spot, brand.paint.color()), (true, Some(Color::rgb(0.0, 1.0, 0.0))));
+    let red = ("Brand 2".to_string(), 1.0, Color::rgb(1.0, 0.0, 0.0), false);
+    let got: Vec<_> = art(&r.doc).iter().map(|n| linked(&r.doc, &fill(n))).collect();
+    assert_eq!(got, [red.clone(), red]);
+    assert!(r.warnings.iter().any(|w| w.contains("share one swatch")), "{:?}", r.warnings);
+}
+
 /// A spot ink and a global process color with the same name and values keep the one swatch of the first,
 /// and a warning tells of it.
 #[test]
@@ -1500,6 +1556,89 @@ fn a_spot_ink_and_a_process_color_that_look_alike_share_a_swatch_with_a_warning(
     let brand = ("Brand".to_string(), 1.0, BRAND_SPOT.1, true);
     assert_eq!(got, [brand.clone(), brand]);
     assert!(r.warnings.iter().any(|w| w.contains("share one swatch")), "{:?}", r.warnings);
+}
+
+/// Art at a tint that the spot ink and the process color of one name both show alike is linked to the swatch
+/// of the name, whichever of the two it is in, and a warning tells of it. Art at 100%, where the two differ,
+/// is linked to its own. Where a local swatch has the name, the ink has another and the alike tints go there.
+#[test]
+fn a_tint_that_two_colors_of_one_name_show_alike_keeps_the_name() {
+    let square = rect_path(0.0, 0.0, 10.0, 10.0);
+    let in_rgb = RGB_INK.replace("0.18 1 1 0.1 ", "");
+    let art_in = |ink: &str, op: &str| ["0", "0.5"].map(|t| format!("{ink} {t} 1 {op}\n{square}f\n")).concat();
+    let (spot, process) = (art_in(RGB_INK, "Xx"), art_in(&in_rgb, "Xk"));
+    let local = "%AI5_BeginPalette\n0 0 Pb\n0 0 0 0.5 k\n(Ink Red)\nPc\nPB\n%AI5_EndPalette\n";
+    let mesh = mesh_in(&format!("[{RGB_FORM} /Spot]"), "1");
+    let (name, second) = ("Ink Red", "Ink Red 2");
+    for (what, palette, body, spot_has, want) in [
+        ("the ink first", "", format!("{spot}{process}"), name, [name, name, second, name]),
+        ("the process color first", "", format!("{process}{spot}"), second, [name, name, second, name]),
+        ("a local swatch of the name", local, format!("{spot}{process}{mesh}"), second, [second, second, name, second]),
+    ] {
+        let r = read_ok(&format!("{CMYK_MODEL}{palette}{}", layer(&body)));
+        let links: Vec<Paint> = art(&r.doc).iter().take(4).map(|n| fill(n)).collect();
+        let links: Vec<Option<&str>> = links.iter().map(|p| if let Paint::Solid { swatch, .. } = p { swatch.as_deref() } else { None }).collect();
+        assert_eq!(links, want.map(Some), "{what}");
+        assert!(r.doc.swatch(spot_has).is_some_and(|s| s.spot && s.paint.color() == Some(INK_CMYK)), "{what}");
+        assert!(r.warnings.iter().any(|w| w.contains("share one swatch")), "{what}: {:?}", r.warnings);
+    }
+}
+
+/// Two colors of one name that differ at 100% can round to one at a low tint. Art in the second one is then linked to
+/// the swatch of the name, and a warning tells of it, wherever in the file the tint is. Art in the first one keeps its
+/// own swatch, as does art at a tint where they differ.
+#[test]
+fn a_low_tint_that_two_colors_of_one_name_round_to_warns() {
+    let square = rect_path(0.0, 0.0, 10.0, 10.0);
+    let (first, second) = ("0.5 0 0 (Brand)", "0.500001 0 0 (Brand)");
+    let art_in = |ink: &str, left: &str, op: &str| format!("{ink} {left} 1 {op}\n{square}f\n");
+    let both = art_in(first, "0", "Xx") + &art_in(second, "0", "Xk");
+    let mesh = |tint: &str| mesh_in("[0.500001 0 0 /DeviceRGB (Brand) /Process]", tint);
+    let brush = |left: &str| {
+        let low = art_in(second, left, "Xk");
+        format!("%AI8_BeginBrushPattern\n(Dot art)\n0 A\nu\n{both}{low}U\n%AI8_EndBrushPattern\n{}", plugin_object(SCATTER, "Spray", SPRAY))
+    };
+    let stop = |left: &str| {
+        let ends = format!("%_1 0 1 6 50 100 Bs\n%_0 1 1 0 0.500001 0 0 (Brand) {left} 1 4 1 6 50 0 Bs\n");
+        format!("%AI5_BeginGradient: (Fade)\n(Fade) 0 2 Bd\n[\n{ends}BD\n%AI5_EndGradient\n")
+    };
+    let none = String::new;
+    for (what, before, body, link, told) in [
+        ("the second color", none(), art_in(second, "0.99", "Xk"), Some("Brand"), true),
+        ("the second color at 50%", none(), art_in(second, "0.5", "Xk"), Some("Brand 2"), false),
+        ("the first color", none(), art_in(first, "0.99", "Xx"), Some("Brand"), false),
+        ("a mesh", none(), mesh("0.01"), None, true),
+        ("a mesh at 50%", none(), mesh("0.5"), None, false),
+        ("a brush's art", brush("0.99"), none(), None, true),
+        ("a brush's art at 50%", brush("0.5"), none(), None, false),
+        ("a gradient stop", stop("0.99"), none(), None, true),
+        ("a gradient stop at 50%", stop("0.5"), none(), None, false),
+    ] {
+        let r = read_ok(&format!("{before}{}", layer(&format!("{both}{body}"))));
+        let is_spot = |name: &str| r.doc.swatch(name).map(|s| s.spot);
+        assert_eq!((is_spot("Brand"), is_spot("Brand 2")), (Some(true), Some(false)), "{what}");
+        if let Some(link) = link {
+            assert_eq!(linked(&r.doc, &fill(&art(&r.doc)[2])).0, link, "{what}");
+        }
+        assert_eq!(r.warnings.iter().any(|w| w.contains("share one swatch")), told, "{what}: {:?}", r.warnings);
+    }
+}
+
+/// The corners of a mesh in the spot ink and the process color of one name at a tint so low that it shows
+/// neither are linked to the swatch of the name, as at a 0% tint, with the warning on that.
+#[test]
+fn a_mesh_at_a_tint_too_low_to_show_keeps_the_name_of_its_two_colors() {
+    let (spot, process) = ("[1 0 0 /DeviceRGB (Brand) /Spot]", "[0 0 1 /DeviceRGB (Brand) /Process]");
+    for (first, second, spot_first) in [(spot, process, true), (process, spot, false)] {
+        for (tint, names, told) in [("0.00000001", vec!["Brand"], true), ("0.5", vec!["Brand", "Brand 2"], false)] {
+            let r = read_ok(&layer(&mesh_of_two((first, tint), (second, tint))));
+            let want = names.iter().map(|name| Some((*name).to_string())).collect();
+            assert_eq!(mesh_links(&r.doc), want, "{first} first, {tint}");
+            let is_spot = |name: &str| r.doc.swatch(name).map(|s| s.spot);
+            assert_eq!((is_spot("Brand"), is_spot("Brand 2")), (Some(spot_first), Some(!spot_first)), "{first} first, {tint}");
+            assert_eq!(r.warnings.iter().any(|w| w.contains("at a 0% tint")), told, "{first} first, {tint}: {:?}", r.warnings);
+        }
+    }
 }
 
 /// Type in a spot ink whose name the art uses for a global process color keeps the ink.
@@ -17571,6 +17710,26 @@ fn symbols_read_beside_a_page_say_when_some_are_past_the_limit() {
     assert!(crate::is_loss(read::DEFINITIONS_LEFT_OUT), "writing over the file would lose them");
 }
 
+/// A file that opens from its page has one note when it has more patterns than are read, with a palette and without one.
+/// The page keeps its own swatches where there is no palette.
+#[test]
+fn a_file_read_beside_a_page_says_when_patterns_are_past_the_limit() {
+    let white = "%AI5_BeginPalette\n0 0 Pb\n0 0 0 0 1 1 1 Xa\n(White)\nPc\nPB\n%AI5_EndPalette\n";
+    for (more, palette) in [(0, ""), (1, ""), (1, white)] {
+        let defs: String = (0..read::MAX_PATTERNS + more).map(|i| DOTS.replace("(Dots)", &format!("(P{i})"))).collect();
+        let private = crate::import::tests_native::private(&stream(&format!("{defs}{palette}")));
+        let page = Document::new(100.0, 100.0);
+        let own: Vec<String> = page.swatches.iter().map(|s| s.name.clone()).collect();
+        let (doc, warnings, read) = crate::layered_ai(&private, page, vec![], false, true, 1.0).unwrap();
+        assert!(!read, "{warnings:?}");
+        let notes = warnings.iter().filter(|w| *w == read::DEFINITIONS_LEFT_OUT).count();
+        assert_eq!(notes, more, "a palette of {} bytes: {warnings:?}", palette.len());
+        let names: Vec<&str> = doc.swatches.iter().map(|s| s.name.as_str()).collect();
+        let want: Vec<&str> = if palette.is_empty() { own.iter().map(String::as_str).collect() } else { vec!["[None]", "White"] };
+        assert_eq!(names, want, "{more} past the limit");
+    }
+}
+
 /// The symbols read for a file that opens from its page come with a note when a font name in them was cut short.
 #[test]
 fn symbols_read_beside_a_page_say_when_a_font_name_was_cut_short() {
@@ -32214,6 +32373,124 @@ fn a_version_8_brush_fallback_keeps_the_paths_state() {
     assert_eq!(tags(group), (String::new(), vec![("Source".into(), "original".into())]));
     let [drawn] = group.children().unwrap().as_slice() else { panic!("{a:#?}") };
     assert!(drawn.visible && !drawn.locked, "{a:#?}");
+}
+
+/// A version 8 path that comes out of its group has the group's tags after its own, those after the record of
+/// its brush included, and the group's name and URL where it has none, also as its drawn look. A note tells of
+/// the tags that don't fit.
+#[test]
+fn a_version_8_brushed_path_keeps_the_name_and_tags_of_its_group() {
+    let def = plugin_object(CALLIGRAPHIC, "Six D", SIX_D);
+    let good = calligraphic_record("Six D", [(6.0, 2.0), (40.0, 10.0), (30.0, 180.0)], [2, 5, 6]);
+    let look = format!("{RED}{}f\n", rect_path(20.0, 18.0, 100.0, 62.0));
+    let state = |name: &str, tags: &str| {
+        format!("%_/ArtDictionary :\n%_({name}) /String (AIArtName) ,\n%_;\n%_\n%_/AdobeURL (https://example.com/{name}) XT\n{tags}")
+    };
+    let of_group = state("group", "%_/Role (group) XT\n%_/Source (original) XT\n");
+    let group_tags = [tag("Role", "group"), tag("Source", "original")];
+    for (what, record, live) in [("live", good, true), ("its drawn look", vec![], false)] {
+        let path = version_8_brushed(CALLIGRAPHIC, &look, &record).replace("%_U\n", &format!("%_U\n{of_group}"));
+        for (own, after, name, kept) in [(0, 0, "group", 2), (62, 0, "path", 2), (63, 0, "path", 1), (0, 2, "group", 2), (62, 2, "path", 0)] {
+            let what = format!("{what}, {own} and {after}");
+            let of_path = if own == 0 { String::new() } else { state("path", &"%_/Role (path) XT\n".repeat(own)) };
+            let after: Vec<String> = (0..after).map(|i| format!("after {i}")).collect();
+            let after_record: String = after.iter().map(|value| format!("/Role ({value}) XT\n")).collect();
+            let path = path.replace("%_S\n", &format!("%_S\n{of_path}")) + &after_record;
+            let r = read_ok(&format!("{def}{}", layer(&path)));
+            let a = art(&r.doc);
+            let [object] = a.as_slice() else { panic!("{what}: {a:#?}") };
+            assert_eq!(matches!(object.kind, NodeKind::Path { .. }), live, "{what}: {a:#?}");
+            assert_eq!(object.name.as_deref(), Some(name), "{what}");
+            let (url, tags) = tags(object);
+            assert_eq!(url, format!("https://example.com/{name}"), "{what}");
+            let mut expected = vec![tag("Role", "path"); own];
+            expected.extend(after.iter().map(|value| tag("Role", value)));
+            expected.extend(group_tags.iter().take(kept).cloned());
+            assert_eq!(tags, expected, "{what}");
+            assert_eq!(r.warnings.iter().any(|w| w == read::GROUP_TAGS), kept < 2, "{what}: {:?}", r.warnings);
+        }
+    }
+}
+
+/// A tag after the opacity mask of a version 8 brushed path pushes out the last tag of the path's group, also where
+/// the mask has a brushed path of its own.
+#[test]
+fn a_version_8_brushed_path_in_a_mask_leaves_the_tags_of_the_masked_one() {
+    let def = plugin_object(CALLIGRAPHIC, "Six D", SIX_D);
+    let good = calligraphic_record("Six D", [(6.0, 2.0), (40.0, 10.0), (30.0, 180.0)], [2, 5, 6]);
+    let look = format!("{RED}{}f\n", rect_path(20.0, 18.0, 100.0, 62.0));
+    let inner = version_8_brushed(CALLIGRAPHIC, &look, &good);
+    let mask = format!("/ArtDictionary :\n/Mask :\nX=\n{inner}X+\n(Art) ,\n1 /Bool (Clipping) ,\n; (AI9_Mask) ,\n;\n");
+    for (what, record, live) in [("live", good, true), ("its drawn look", vec![], false)] {
+        let path = version_8_brushed(CALLIGRAPHIC, &look, &record)
+            .replace("%_S\n", &format!("%_S\n{}", "%_/Role (path) XT\n".repeat(62)))
+            .replace("%_U\n", "%_U\n%_/Role (group) XT\n%_/Source (original) XT\n");
+        let a = art(&read_ok(&format!("{def}{}", layer(&format!("{path}{mask}/Role (after) XT\n")))).doc);
+        let [object] = a.as_slice() else { panic!("{what}: {a:#?}") };
+        assert_eq!(matches!(object.kind, NodeKind::Path { .. }), live, "{what}: {a:#?}");
+        let in_mask = object.extras().mask.as_ref().expect("the mask").art.clone();
+        let mut brushed = 0;
+        in_mask.walk(&mut |n| brushed += usize::from(n.appearance.stroke().is_some_and(|s| s.brush.is_some())));
+        assert_eq!(brushed, 1, "{what}: {in_mask:#?}");
+        let mut expected = vec![tag("Role", "path"); 62];
+        expected.extend([tag("Role", "after"), tag("Role", "group")]);
+        assert_eq!(tags(object).1, expected, "{what}");
+    }
+}
+
+/// The drawn look of a version 8 brushed path keeps its own tags and takes those of the path's group that it has room
+/// for. A tag after it takes the place of one of the group's, and never of one of its own. A note tells of the tags
+/// that don't fit.
+#[test]
+fn a_version_8_brushs_drawn_look_takes_the_tags_it_has_room_for() {
+    let def = plugin_object(CALLIGRAPHIC, "Six D", SIX_D);
+    let look = format!("{RED}{}f\n", rect_path(20.0, 18.0, 100.0, 62.0));
+    let path = version_8_brushed(CALLIGRAPHIC, &look, &[]).replace("%_U\n", "%_U\n%_/Role (group) XT\n%_/Source (original) XT\n");
+    let (group, source, after) = (tag("Role", "group"), tag("Source", "original"), tag("Role", "after"));
+    for (drawn, later, rest, told) in [
+        (62, "", vec![group.clone(), source], false),
+        (63, "", vec![group.clone()], true),
+        (64, "", vec![], true),
+        (62, "/Role (after) XT\n", vec![after.clone(), group], true),
+        (63, "/Role (after) XT\n", vec![after], true),
+        (64, "/Role (after) XT\n", vec![], true),
+    ] {
+        let what = format!("{drawn} tags, then {later:?}");
+        let body = path.replace("U\n(", &format!("U\n{}(", "/Role (drawn) XT\n".repeat(drawn))) + later;
+        let r = read_ok(&format!("{def}{}", layer(&body)));
+        let a = art(&r.doc);
+        let [object] = a.as_slice() else { panic!("{what}: {a:#?}") };
+        assert!(matches!(object.kind, NodeKind::Group { .. }), "{what}: {a:#?}");
+        let mut expected = vec![tag("Role", "drawn"); drawn];
+        expected.extend(rest);
+        assert_eq!(tags(object).1, expected, "{what}");
+        assert_eq!(r.warnings.iter().any(|w| w == read::GROUP_TAGS), told, "{what}: {:?}", r.warnings);
+    }
+}
+
+/// A state block after the record of a version 8 brushed path, before or after its tag, is the path's, live and
+/// as its drawn look. One that ends as a layer's does is the layer's.
+#[test]
+fn a_state_block_after_a_version_8_brush_record_is_the_paths() {
+    let def = plugin_object(CALLIGRAPHIC, "Six D", SIX_D);
+    let good = calligraphic_record("Six D", [(6.0, 2.0), (40.0, 10.0), (30.0, 180.0)], [2, 5, 6]);
+    let look = format!("{RED}{}f\n", rect_path(20.0, 18.0, 100.0, 62.0));
+    let tag = "/Adobe_Brushed_Path () XT\n";
+    let (set, plain) = ((0.5, BlendMode::Multiply, [true; 3]), (1.0, BlendMode::Normal, [false; 3]));
+    for (what, record, live) in [("live", good, true), ("its drawn look", vec![], false)] {
+        let path = version_8_brushed(CALLIGRAPHIC, &look, &record);
+        for (end, of_path, of_layer) in [(6, set, plain), (7, plain, set)] {
+            let state = format!("1 0.5 1 1 1 Xy\n0 0 Xd\n{end} () XW\n");
+            for after in [format!("{state}{tag}"), format!("{tag}{state}")] {
+                let doc = read_ok(&format!("{def}{}", layer(&path.replace(tag, &after)))).doc;
+                let a = art(&doc);
+                let [object] = a.as_slice() else { panic!("{what}, {after}: {a:#?}") };
+                assert_eq!(matches!(object.kind, NodeKind::Path { .. }), live, "{what}, {after}: {a:#?}");
+                let of = |n: &Node| (n.opacity, n.blend, [n.isolate, n.knockout == Knockout::On, n.knockout_shape]);
+                assert_eq!((of(object), of(&doc.layers[0])), (of_path, of_layer), "{what}, {after}");
+            }
+        }
+    }
 }
 
 /// The settings a version 8 file's path gives its brush are the stroke's own where they differ from the

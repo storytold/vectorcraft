@@ -573,21 +573,27 @@ enum Item<'a> {
     Text(&'a Node),
 }
 
-/// The wrap objects and area text objects under `roots`, bottom first.
+/// The wrap objects and area text objects that show under `roots`, bottom first.
 fn items_of<'a>(roots: impl IntoIterator<Item = &'a Node>) -> Vec<Item<'a>> {
+    items_where(roots, &|n| n.visible)
+}
+
+/// [`items_of`] for the objects that `counts` accepts, whether they show or not.
+fn items_where<'a>(roots: impl IntoIterator<Item = &'a Node>, counts: &impl Fn(&Node) -> bool) -> Vec<Item<'a>> {
     let mut items = vec![];
     for root in roots {
         #[cfg(test)]
         ROOTS_WALKED.with(|c| c.set(c.get() + 1));
-        collect(root, None, &mut items);
+        collect(root, None, counts, &mut items);
     }
     items
 }
 
 /// `overlap` is `n` as [`Source::overlap`] holds it. A group with wrap options comes before the area
 /// type in it and the wrap objects above that type ([`Source::holds`]).
-fn collect<'a>(n: &'a Node, overlap: Option<&'a Arc<Node>>, out: &mut Vec<Item<'a>>) {
-    if !n.visible {
+/// An object that `counts` rejects is left out with what it holds.
+fn collect<'a>(n: &'a Node, overlap: Option<&'a Arc<Node>>, counts: &impl Fn(&Node) -> bool, out: &mut Vec<Item<'a>>) {
+    if !counts(n) {
         return;
     }
     let wraps = n.extras().wrap.is_some() && !matches!(n.kind, NodeKind::Layer { .. });
@@ -601,7 +607,7 @@ fn collect<'a>(n: &'a Node, overlap: Option<&'a Arc<Node>>, out: &mut Vec<Item<'
             let clip_at = n.clipping_path_index();
             let overlap = overlapping(children).filter(|_| *clip);
             for (i, c) in children.iter().enumerate() {
-                collect(c, overlap.filter(|_| Some(i) == clip_at), out);
+                collect(c, overlap.filter(|_| Some(i) == clip_at), counts, out);
             }
         }
         _ => {}
@@ -868,11 +874,20 @@ pub fn wrap_source_objects<'a>(doc: &'a Document, ids: &[NodeId], mut f: impl Fn
 /// The IDs of wrap objects with area type below them in their layer, or in the innermost group with wrap options that
 /// holds them, regardless of their outlines.
 pub fn wrap_ids_with_area_type_below(doc: &Document) -> impl Iterator<Item = NodeId> + '_ {
-    doc.layers.iter().flat_map(|layer| {
-        items_of([layer.as_ref()]).into_iter().skip_while(|item| !matches!(item, Item::Text(_))).filter_map(|item| match item {
-            Item::Wrap(source) => Some(source.node.id),
-            Item::Text(_) => None,
-        })
+    doc.layers.iter().flat_map(|layer| ids_above_area_type(items_of([layer.as_ref()])))
+}
+
+/// The IDs that [`wrap_ids_with_area_type_below`] gives when every object shows: hidden wrap objects, hidden area type
+/// and what is in hidden groups and layers count too. The objects `left_out` and what they hold don't count.
+pub fn wrap_ids_with_any_area_type_below<'a>(doc: &'a Document, left_out: &'a HashSet<NodeId>) -> impl Iterator<Item = NodeId> + 'a {
+    doc.layers.iter().flat_map(|layer| ids_above_area_type(items_where([layer.as_ref()], &|n| !left_out.contains(&n.id))))
+}
+
+/// The IDs of the wrap objects after the first area type in `items`.
+fn ids_above_area_type(items: Vec<Item<'_>>) -> impl Iterator<Item = NodeId> {
+    items.into_iter().skip_while(|item| !matches!(item, Item::Text(_))).filter_map(|item| match item {
+        Item::Wrap(source) => Some(source.node.id),
+        Item::Text(_) => None,
     })
 }
 
@@ -905,7 +920,7 @@ pub fn same_wrap_inputs(before: &[Arc<Node>], after: &[Arc<Node>]) -> bool {
     let inputs = |roots: &[Arc<Node>]| {
         let mut items = Vec::new();
         for root in roots {
-            collect(root, None, &mut items);
+            collect(root, None, &|n| n.visible, &mut items);
         }
         items
             .into_iter()

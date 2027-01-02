@@ -157,6 +157,7 @@ impl<'a> Reader<'a> {
             group_ended: self.group_ended,
             look_ended: self.look_ended,
             plugin_group: self.plugin_group,
+            group_tags: self.group_tags,
             legacy_apart: self.legacy_apart,
             legacy_clip: self.legacy_clip,
             mesh_ended: self.mesh_ended,
@@ -1108,13 +1109,15 @@ impl<'a> Reader<'a> {
 
     /// `kids`, the members of a compound path that ends, with the members of each plain group among them in the group's place,
     /// at any depth, with its look ([`Self::pass_look`]). The effects of a group that holds all the members are those of the
-    /// whole compound path, and are returned.
+    /// whole compound path, and are returned, also where a group beside it holds nothing.
     fn ungrouped_members(&mut self, mut kids: Vec<Node>) -> (Vec<Node>, Vec<Effect>) {
         let (mut around, mut effects) = (vec![], vec![]);
+        kids.retain(|k| !holds_nothing(k));
         while matches!(kids.as_slice(), [only] if matches!(only.kind, NodeKind::Group { clip: false, .. }))
             && let Some(mut group) = kids.pop()
         {
             kids = taken_children(&mut group);
+            kids.retain(|k| !holds_nothing(k));
             if !group.appearance.effects.is_empty() {
                 effects.splice(0..0, std::mem::take(&mut group.appearance.effects));
             }
@@ -1131,19 +1134,13 @@ impl<'a> Reader<'a> {
     }
 
     /// Add `k`, one of several members of a compound path that ends, to `out`, or its members where it is a plain group
-    /// ([`Self::ungrouped_members`]). Of its effects those that reshape paths go to its members. The compound path's own
-    /// appearance would have the others, such as a shadow, on all its paths, so they are left out, with a warning.
+    /// ([`Self::ungrouped_members`]). Of its effects those that reshape paths go to its members ([`Self::keep_reshaping`]).
     fn ungroup_into(&mut self, mut k: Node, out: &mut Vec<Node>) {
         if !matches!(k.kind, NodeKind::Group { clip: false, .. }) {
             out.push(k);
             return;
         }
-        if k.appearance.effects.iter().any(|e| e.visible && !is_geometry(e)) {
-            self.warn(PATH_EFFECTS_LEFT_OUT);
-        }
-        if !k.appearance.effects.is_empty() {
-            k.appearance.effects.retain(is_geometry);
-        }
+        self.keep_reshaping(&mut k);
         let start = out.len();
         for c in taken_children(&mut k) {
             self.ungroup_into(c, out);
@@ -1151,6 +1148,18 @@ impl<'a> Reader<'a> {
         let parts = out.get_mut(start..).unwrap_or_default();
         self.count_passed_effects(&mut k, parts.len());
         self.pass_look(&k, parts);
+    }
+
+    /// Leave `group`, a plain group beside other members of a compound path that ends, only its effects that reshape paths.
+    /// The compound path's own appearance would have the others, such as a shadow, on all its paths, so they are left out,
+    /// with a warning.
+    fn keep_reshaping(&mut self, group: &mut Node) {
+        if group.appearance.effects.iter().any(|e| e.visible && !is_geometry(e)) {
+            self.warn(PATH_EFFECTS_LEFT_OUT);
+        }
+        if !group.appearance.effects.is_empty() {
+            group.appearance.effects.retain(is_geometry);
+        }
     }
 
     /// Give the members of each plain group in `n`, itself included, that holds both type and paths its effects and
@@ -1166,26 +1175,30 @@ impl<'a> Reader<'a> {
         let reshaping: Vec<Effect> = effects.iter().filter(|e| is_geometry(e)).cloned().collect();
         let plane = n.extras().perspective.clone();
         let mut children = taken_children(n);
-        let paths = children.iter().filter(|c| members_drawn(c).1 > 0).count();
+        let paths_beside = beside_paths || children.iter().filter(|c| members_drawn(c).1 > 0).nth(1).is_some();
         for c in &mut children {
             let (types, others) = members_drawn(c);
             if plane.is_some() && others > 0 {
                 c.extras_mut().perspective = plane.clone();
             }
-            let passed = self.effects_for_mixed_child(c, beside_paths, (types, others), &effects, &reshaping);
+            let passed = self.effects_for_mixed_child(c, (beside_paths, paths_beside), (types, others), &effects, &reshaping);
             self.pass_effects(passed, std::slice::from_mut(c));
-            self.pass_effects_of_mixed(c, beside_paths || paths > 1);
+            self.pass_effects_of_mixed(c, paths_beside);
         }
         if let Some(to) = n.children_mut() {
             *to = children.into_iter().map(Arc::new).collect();
         }
     }
 
-    /// Pass effects that leave geometry alone directly to the paths of a plain group when it shares all the effects.
+    /// Those of `effects`, a mixed group's ([`Self::pass_effects_of_mixed`]), that its member `child` gets itself, in their
+    /// order. `paths_around`: the compound path has other paths than those in the mixed group, so that only the ones that
+    /// reshape paths (`reshaping`) go to paths. A plain group that holds all the paths gets all of them, and they become the
+    /// whole compound path's ([`Self::ungrouped_members`]). One with other paths beside it (`paths_beside`) would keep only
+    /// `reshaping`, so its paths get them instead, up to the limit of copies.
     fn effects_for_mixed_child<'b>(
         &mut self,
         child: &mut Node,
-        beside_paths: bool,
+        (paths_around, paths_beside): (bool, bool),
         (types, others): (usize, usize),
         effects: &'b [Effect],
         reshaping: &'b [Effect],
@@ -1193,31 +1206,42 @@ impl<'a> Reader<'a> {
         if types > 0 || others == 0 || effects.len() == reshaping.len() {
             return effects;
         }
-        if beside_paths {
+        if paths_around {
             if effects.iter().any(|e| e.visible && !is_geometry(e)) {
                 self.warn(PATH_EFFECTS_LEFT_OUT);
             }
             return reshaping;
         }
-        if matches!(child.kind, NodeKind::Group { clip: false, .. }) && only_paths(child) {
-            let local: Vec<_> = effects.iter().filter(|e| !is_geometry(e)).cloned().collect();
-            // The count for the group's immediate children includes one copy for this group.
-            if self.count_effect_copies(&local, others - 1) {
-                self.pass_effects_to_paths(child, &local);
-            }
+        if !paths_beside || !matches!(child.kind, NodeKind::Group { clip: false, .. }) || !only_paths(child) {
+            return effects;
+        }
+        // The count for the group's immediate children includes one copy for this group.
+        if !self.count_effect_copies(effects, others - 1) {
             return reshaping;
         }
-        effects
+        self.pass_effects_to_paths(child, effects);
+        &[]
     }
 
-    /// Add effects to each path or compound path, through any plain groups.
+    /// Add `effects` to each path or compound path in `n`, a path or a plain group of paths, after those that it gets from the
+    /// groups in `n` ([`Self::ungroup_into`]), which no longer have them.
     fn pass_effects_to_paths(&mut self, n: &mut Node, effects: &[Effect]) {
-        if let NodeKind::Group { children, clip: false } = &mut n.kind {
-            for child in children {
-                self.pass_effects_to_paths(Arc::make_mut(child), effects);
-            }
-        } else {
+        if !matches!(n.kind, NodeKind::Group { clip: false, .. }) {
             self.pass_effects(effects, std::slice::from_mut(n));
+            return;
+        }
+        let mut passed = vec![];
+        if !n.appearance.effects.is_empty() {
+            self.keep_reshaping(n);
+            self.count_passed_effects(n, ungrouped_count(n));
+            passed = std::mem::take(&mut n.appearance.effects);
+        }
+        passed.extend_from_slice(effects);
+        // The drawn look kept for the group doesn't show them.
+        self.masked_looks.remove(&n.id);
+        self.part_looks.remove(&n.id);
+        for child in n.children_mut().into_iter().flatten() {
+            self.pass_effects_to_paths(Arc::make_mut(child), &passed);
         }
     }
 
@@ -2749,18 +2773,11 @@ impl<'a> Reader<'a> {
         Some(slot)
     }
 
-    /// Give type its group's attributes where it has none of its own. Keep the type's tags first, then as many of the
-    /// group's as fit. The first tag with a given name counts where the name is written once, as in SVG.
+    /// [`merge_group_attributes`] for type, with a note on the tags that don't fit.
     fn merge_type_attributes(&mut self, slot: &mut Node, attrs: &ObjectAttributes) {
-        let own = slot.clone();
-        let room = MAX_TAGS.saturating_sub(own.extras().attrs.as_ref().map_or(0, |a| a.data.len()));
-        if attrs.data.len() > room {
+        if merge_group_attributes(slot, attrs) < attrs.data.len() {
             self.warn(GROUPED_TYPE_TAGS);
         }
-        slot.extras_mut().attrs = Some(Box::new(attrs.clone()));
-        slot.edit_attrs(|a| a.data.truncate(room));
-        take_attributes(slot, &own);
-        slot.edit_attrs(|a| a.data.rotate_left(attrs.data.len().min(room)));
     }
 
     /// Make the XML ids and the asset members that name a group whose type took its place
@@ -4602,6 +4619,7 @@ impl<'a> Reader<'a> {
             group_ended,
             look_ended,
             plugin_group,
+            group_tags,
             legacy_apart,
             legacy_clip,
             mesh_ended,
@@ -4635,6 +4653,7 @@ impl<'a> Reader<'a> {
         let about_it = matches!(o.ty.as_str(), "ArtDictionary" | LEGACY_TEXT) || (self.look_ended == look_ended && children.is_empty());
         self.look_ended = look_ended.filter(|_| about_it);
         self.plugin_group = plugin_group;
+        self.group_tags = group_tags;
         self.legacy_apart = legacy_apart;
         self.legacy_clip = legacy_clip;
         self.mesh_ended = mesh_ended;
@@ -6180,6 +6199,20 @@ pub(super) struct PathStates {
     restored: bool,
 }
 
+/// Give `object` the attributes `attrs` of the group whose place it takes where it has none of its own. Keep its own tags
+/// first, then as many of the group's as fit. The first tag with a given name counts where the name is written once, as in
+/// SVG. Returns how many of the group's fit.
+pub(super) fn merge_group_attributes(object: &mut Node, attrs: &ObjectAttributes) -> usize {
+    let own = object.clone();
+    let room = MAX_TAGS.saturating_sub(own.extras().attrs.as_ref().map_or(0, |a| a.data.len()));
+    let fit = attrs.data.len().min(room);
+    object.extras_mut().attrs = Some(Box::new(attrs.clone()));
+    object.edit_attrs(|a| a.data.truncate(fit));
+    take_attributes(object, &own);
+    object.edit_attrs(|a| a.data.rotate_left(fit));
+    fit
+}
+
 /// Remove a group and the lifted masks immediately before it, adjusting the places of the remaining clipping paths and wrap
 /// objects. Of the objects left out (`left_out`) that this puts side by side, one stays ([`join_left_out`]).
 pub(super) fn remove_group(
@@ -6355,6 +6388,11 @@ fn members_drawn(n: &Node) -> (usize, usize) {
         }),
         _ => (0, 1),
     }
+}
+
+/// Is `n` a plain group without an object in it at any depth?
+fn holds_nothing(n: &Node) -> bool {
+    matches!(&n.kind, NodeKind::Group { children, clip: false } if children.iter().all(|c| holds_nothing(c)))
 }
 
 /// Whether a node is a path, a compound path, or a plain group of these at any depth.
@@ -8192,39 +8230,93 @@ mod tests {
         assert!(children[0].appearance.effects.is_empty());
         assert_eq!(children[1].appearance.effects.len(), 1);
         assert_eq!(reader.warnings, [PATH_EFFECTS_LEFT_OUT]);
-        // The shadow reaches both paths through plain groups, which keep the transform until they are ungrouped.
+        // A plain group of all the paths keeps the transform and the shadow for the whole compound path, in their order.
         let mut compound = shifted.clone();
         compound.appearance.effects.clear();
         let paths = group_of(910, vec![path.clone(), group_of(911, vec![compound], false)], false);
-        let mut mixed = group(vec![paths, mask_type(908)]);
         let mut shadow = shifted.appearance.effects[0].clone();
         shadow.id = "stylize.dropShadow".into();
-        mixed.appearance.effects.push(shadow.clone());
-        let mut full = Reader::new(&[]);
-        full.nodes = MAX_NODES - 4;
-        let mut limited = mixed.clone();
-        full.pass_effects_of_mixed(&mut limited, false);
-        assert_eq!(full.nodes, MAX_NODES);
-        assert_eq!(full.warnings, [PATH_EFFECTS_LEFT_OUT]);
-        assert!(limited.children().unwrap()[0].children().unwrap()[0].appearance.effects.is_empty());
+        let effects = [shifted.appearance.effects[0].clone(), shadow.clone()];
+        let mixed_of = |kids: Vec<Node>| {
+            let mut mixed = group(kids);
+            mixed.appearance.effects.push(shadow.clone());
+            mixed
+        };
+        let mut mixed = mixed_of(vec![paths.clone(), mask_type(908)]);
         let mut reader = Reader::new(&[]);
         reader.pass_effects_of_mixed(&mut mixed, false);
-        assert_eq!(reader.nodes, 5);
-        let paths = &mixed.children().unwrap()[0];
-        assert_eq!(paths.appearance.effects, shifted.appearance.effects);
-        let mut parts = vec![];
-        reader.ungroup_into(Node::clone(paths), &mut parts);
+        assert_eq!(reader.nodes, 4);
+        assert_eq!(mixed.children().unwrap()[0].appearance.effects, effects);
+        let (parts, whole) = reader.ungrouped_members(vec![Node::clone(&mixed.children().unwrap()[0])]);
+        assert_eq!(whole, effects);
         assert_eq!(parts.len(), 2);
-        for part in parts {
-            assert_eq!(part.appearance.effects.as_slice(), &[shadow.clone(), shifted.appearance.effects[0].clone()]);
-        }
+        assert!(parts.iter().all(|part| part.appearance.effects.is_empty()), "{parts:?}");
         assert!(reader.warnings.is_empty());
+        // With another path beside that group, each of its paths has both itself, up to the limit of objects read: past it the
+        // group keeps the transform.
+        for (read, fits) in [(MAX_NODES - 8, true), (MAX_NODES - 7, false)] {
+            let mut mixed = mixed_of(vec![paths.clone(), other(907, 60.0), mask_type(908)]);
+            let mut reader = Reader::new(&[]);
+            reader.nodes = read;
+            reader.pass_effects_of_mixed(&mut mixed, false);
+            assert_eq!(reader.nodes, read + if fits { 8 } else { 6 });
+            assert_eq!(reader.warnings.iter().any(|w| w == PATH_EFFECTS_LEFT_OUT), !fits, "{:?}", reader.warnings);
+            let grouped = Node::clone(&mixed.children().unwrap()[0]);
+            assert_eq!(grouped.appearance.effects, effects[..usize::from(!fits)]);
+            let mut parts = vec![];
+            reader.nodes = 0;
+            reader.ungroup_into(grouped, &mut parts);
+            assert_eq!(parts.len(), 2);
+            for part in parts {
+                assert_eq!(part.appearance.effects.as_slice(), if fits { &effects[..] } else { &effects[..1] });
+            }
+        }
         // Past the limit of objects the effects are left out, with a warning.
         let mut reader = Reader::new(&[]);
         reader.nodes = usize::MAX;
         let (kids, _) = reader.ungrouped_members(vec![group(vec![path.clone()]), other(905, 120.0)]);
         assert!(kids[0].appearance.effects.is_empty(), "{kids:?}");
         assert_eq!(reader.warnings, [PATH_EFFECTS_LEFT_OUT]);
+    }
+
+    /// The effects of a group with type and paths in a compound path stay in the file's order where the paths are in a plain
+    /// group in it, after that group's own: a rotation or a scale turns or scales only the shadows before it. The compound path
+    /// has them when the plain group holds all its paths, also beside an empty group, and each path has them otherwise.
+    #[test]
+    fn the_effects_of_a_group_with_type_keep_their_order_on_its_grouped_paths() {
+        let (shifted, path) = nested_compound_with_effect();
+        let own = shifted.appearance.effects[0].clone();
+        let path = |id| {
+            let mut n = path.clone();
+            n.id = NodeId(id);
+            n
+        };
+        let effect = |id: &str, params: serde_json::Value| Effect { id: id.into(), params, visible: true };
+        let shadow = effect("stylize.dropShadow", serde_json::json!({"x": 10}));
+        for reshape in [serde_json::json!({"rotate": 90}), serde_json::json!({"scaleH": 50})] {
+            let reshape = effect("distort.transform", reshape);
+            for effects in [[reshape.clone(), shadow.clone()], [shadow.clone(), reshape.clone()]] {
+                for (what, beside) in [("nothing", None), ("an empty group", Some(group_of(924, vec![], false))), ("a path", Some(path(925)))] {
+                    let what = format!("{what} beside, {effects:?}");
+                    let many = beside.as_ref().is_some_and(is_path);
+                    let mut grouped = group_of(920, vec![path(921), group_of(922, vec![path(923)], false)], false);
+                    grouped.appearance.effects.push(own.clone());
+                    let mut mixed = group_of(926, [mask_type(927), grouped].into_iter().chain(beside).collect(), false);
+                    mixed.appearance.effects.extend(effects.iter().cloned());
+                    let mut reader = Reader::new(&[]);
+                    let (paths, _) = reader.beside_paths(vec![mixed], false).unwrap();
+                    let (parts, whole) = reader.ungrouped_members(paths);
+                    let in_order: Vec<Effect> = [own.clone()].into_iter().chain(effects.iter().cloned()).collect();
+                    assert_eq!(whole, if many { vec![] } else { in_order.clone() }, "{what}");
+                    let of_parts: Vec<(u64, &[Effect])> = parts.iter().map(|n| (n.id.0, n.appearance.effects.as_slice())).collect();
+                    let of_grouped = if many { in_order.as_slice() } else { &[] };
+                    let mut expected = vec![(921, of_grouped), (923, of_grouped)];
+                    expected.extend(many.then_some((925, &effects[..])));
+                    assert_eq!(of_parts, expected, "{what}");
+                    assert!(!reader.warnings.iter().any(|w| w == PATH_EFFECTS_LEFT_OUT), "{what}: {:?}", reader.warnings);
+                }
+            }
+        }
     }
 
     #[test]

@@ -515,6 +515,8 @@ pub(super) struct Frame {
     pub(super) look_ended: Option<NodeId>,
     /// [`Reader::plugin_group`] when it opened.
     pub(super) plugin_group: Option<NodeId>,
+    /// [`Reader::group_tags`] when it opened.
+    pub(super) group_tags: Option<(NodeId, usize)>,
     /// [`Reader::legacy_apart`] when it opened.
     pub(super) legacy_apart: Option<(NodeId, bool)>,
     /// [`Reader::legacy_clip`] when it opened.
@@ -988,7 +990,7 @@ pub(super) struct BrushArtColors {
 impl BrushArtColors {
     /// Keep at most `limit` names, using the first definition in color operator and image ink,
     /// mesh corner, then gradient stop order. A name that is both a spot ink's and a process color's
-    /// keeps the first definition of each kind, and counts twice. The first use at a 0% tint is kept
+    /// keeps the first definition of each kind, and counts twice. The first use at each other tint is kept
     /// too ([`FirstColors`]).
     pub(super) fn keep_first(&mut self, limit: usize) {
         let mut first = FirstColors::new(limit);
@@ -999,30 +1001,38 @@ impl BrushArtColors {
 }
 
 /// Picks the first definition of each name and kind out of the named colors of brush art, up to a number
-/// of them. The first use of a kept one at a 0% tint is picked too, without counting: the warning about
-/// such links needs it (`Reader::file_swatches`).
+/// of them. The first use of a kept one at each other tint is picked too, which the warnings about links at such
+/// tints need (`Reader::file_swatches`): up to the same number in all, and apart from that the first one at a tint
+/// that shows none of it ([`Named::is_blank`]). Past that number the warning on alike tints can be missing.
 #[derive(Debug)]
 pub(super) struct FirstColors {
     limit: usize,
-    /// The names and kinds kept, each with whether a use at a 0% tint was.
-    kept: HashMap<(String, bool), bool>,
+    /// The names and kinds kept, each with the bits of the tints that a use of it was kept for. All tints that show
+    /// none of it are one.
+    kept: HashMap<(String, bool), HashSet<u32>>,
+    /// How many uses were kept for another tint than the first one of their name and kind, without those that show none
+    /// of the color.
+    more_tints: usize,
 }
 
 impl FirstColors {
     pub(super) fn new(limit: usize) -> Self {
-        Self { limit, kept: HashMap::new() }
+        Self { limit, kept: HashMap::new(), more_tints: 0 }
     }
 
     /// Whether `n`, the next color in order, is kept.
     pub(super) fn keep(&mut self, n: &Named) -> bool {
-        let zero = n.tint <= 0.0;
+        let blank = n.is_blank();
+        let tint = if blank { 0.0_f32 } else { n.tint }.to_bits();
         let key = (n.name.clone(), n.spot);
-        if let Some(had) = self.kept.get_mut(&key) {
-            return zero && !std::mem::replace(had, true);
+        if let Some(tints) = self.kept.get_mut(&key) {
+            let new = (blank || self.more_tints < self.limit) && tints.insert(tint);
+            self.more_tints += usize::from(new && !blank);
+            return new;
         }
         let room = self.kept.len() < self.limit;
         if room {
-            self.kept.insert(key, zero);
+            self.kept.insert(key, HashSet::from([tint]));
         }
         room
     }
