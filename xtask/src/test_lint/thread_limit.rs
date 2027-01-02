@@ -532,13 +532,12 @@ fn goes_away(file: &File, all: &[Callable], known: &Known, limit_folder: &str, (
     };
     let calls = calls_at(m, from, to).into_iter().filter(|(_, _, method)| !method);
     let call = calls.filter_map(leads).find(|away| happens(file, all, away.at, (from, to), 0));
-    // `each(later)` gives the closure to something that can run it.
+    // `each(later)` gives the closure or the function to something that can run it.
     let given = |(at, name): (usize, String)| {
         let runs = || value_runs(file, all, (at, at + name.len()), 0).into_iter().any(|run| happens(file, all, run, (from, to), 0));
         through(&name, at, called(file, all, &name, at)).filter(|_| runs())
     };
-    let closure = |(_, name): &(usize, String)| all.iter().any(|c| c.scope.is_some() && c.name == *name);
-    call.or_else(|| locals(m, (from, to)).into_iter().filter(closure).find_map(given))
+    call.or_else(|| locals(m, (from, to)).into_iter().find_map(given))
 }
 
 /// Whether the code at `at` runs in the code `span`: for a closure or a function that is written there, where
@@ -730,6 +729,9 @@ mod tests {
             "let inner = || open(&b);\n    let later = || inner();\n    later();\n    TEST_MAX.set(old);",
             "fn later() {\n        open(&[]);\n    }\n    later();\n    TEST_MAX.set(old);",
             "let r = list.iter().map(|b| open(b)).count();\n    TEST_MAX.set(old);",
+            // A function that another one can run, also one whose name a closure has in a block.
+            "fn later() {\n        open(&[]);\n    }\n    each(later);\n    TEST_MAX.set(old);",
+            "fn later() {\n        open(&[]);\n    }\n    {\n        let later = || read(&b, 0);\n        each(later);\n    }\n    each(later);\n    TEST_MAX.set(old);",
         ];
         for body in bad {
             assert_eq!(hits(&format!("let old = TEST_MAX.replace(2);\n    {body}")).len(), 1, "{body}");
@@ -740,6 +742,8 @@ mod tests {
             "let later = || open(&b);\n    TEST_MAX.set(old);\n    each(later);",
             "let inner = || open(&b);\n    let later = || inner();\n    TEST_MAX.set(old);\n    later();",
             "fn later() {\n        open(&[]);\n    }\n    TEST_MAX.set(old);\n    later();",
+            "fn later() {\n        open(&[]);\n    }\n    TEST_MAX.set(old);\n    each(later);",
+            "fn later() {\n        open(&[]);\n    }\n    {\n        let later = || read(&b, 0);\n        each(later);\n    }\n    TEST_MAX.set(old);\n    each(later);",
         ];
         for body in good {
             assert_eq!(hits(&format!("let old = TEST_MAX.replace(2);\n    {body}")), [], "{body}");

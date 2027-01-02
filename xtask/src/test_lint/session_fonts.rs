@@ -14,7 +14,7 @@
 
 use std::collections::BTreeSet;
 
-use super::flow::{Callable, Source, Span, arguments, callables, called, calls_of, holder, locals, never_runs, source};
+use super::flow::{Callable, Source, Span, arguments, binding, callables, called, calls_of, holder, locals, never_runs, source};
 use super::{File, Hit, Rule, TestFn, calls_at, contains, enclosing_open, is_ident, norm, statement_start, words};
 
 /// Ways to name composite fonts.
@@ -63,7 +63,7 @@ pub(super) fn hits(file: &File) -> Vec<Hit> {
                 let nested = |call: usize| all.iter().any(|c| c.scope.is_none() && t.open < c.span.0 && c.span.0 < call && call < c.span.1);
                 let runs = |call: usize| t.open < call && call < t.close && (file.exec[call] == m[call] || nested(call));
                 let calls = calls_of(file, &all, own).into_iter().filter(|(call, _)| runs(*call) && !never_runs(file, &all, *call));
-                let from = laid_out_params(m, &all, own, at);
+                let from = laid_out_params(file, &all, own, at);
                 // A closure can also lay out a local of the test around it.
                 let captured = if all[own].scope.is_some() { arguments(m, at) } else { vec![] };
                 let given = |args: Vec<Span>| args.into_iter().enumerate().filter(|(i, _)| from.contains(i)).map(|(_, arg)| arg);
@@ -92,14 +92,20 @@ pub(super) fn hits(file: &File) -> Vec<Hit> {
 
 /// The parameters of the function `own` that give what the layout at `at` in it lays out. Every one
 /// that the body names, when the locals do not lead to them or the function can change what they hold.
-fn laid_out_params(m: &[u8], all: &[Callable], own: usize, at: usize) -> BTreeSet<usize> {
+fn laid_out_params(file: &File, all: &[Callable], own: usize, at: usize) -> BTreeSet<usize> {
+    let m = &file.m;
     let Callable { params, span, body, .. } = &all[own];
     let traced = || {
         if !words(m, b"mut", span.0, body.0).is_empty() {
             return None;
         }
-        // A closure can read any parameter.
-        let closure = |(from, to): Span| calls_at(m, from, to).iter().any(|(_, name, _)| all.iter().any(|c| c.scope.is_some() && c.name == *name));
+        // A closure can read any parameter, and so can one that a local gets later (`add = |t| …`).
+        let runs_closure = |(at, name, method): &(usize, String, bool)| {
+            let again =
+                || all.iter().any(|c| c.scope.is_some() && c.name == *name) && binding(m, all, name, *at).is_some_and(|(_, source)| source.is_none());
+            !method && (called(file, all, name, *at).into_iter().any(|own| all[own].scope.is_some()) || again())
+        };
+        let closure = |(from, to): Span| calls_at(m, from, to).iter().any(runs_closure);
         let mut found = BTreeSet::new();
         let mut open: Vec<Span> = arguments(m, at).into_iter().skip(1).collect();
         for _ in 0..STEPS {
@@ -232,6 +238,11 @@ mod tests {
             (two, "t.walk(|t| own(layout(t)));\ns.width()", 1),
             (two, "let make = || joined(t, s);\nlayout(&make()).width()", 1),
             (two, "let add = |t| joined(t, s);\nlayout(&add(t)).width()", 1),
+            (two, "let add = |t| joined(t, s);\nlet other = add;\nlayout(&other(t)).width()", 1),
+            (two, "let mut add = |t| part(t);\nadd = |t| joined(t, s);\nlayout(&add(t)).width()", 1),
+            // A closure whose name is not in scope, and a method of its name.
+            (two, "{\nlet part = |t| joined(t, s);\nnoted(part(t));\n}\nlayout(&part(t)).width()", 0),
+            (two, "let part = |t| joined(t, s);\nnoted(part(t));\nlayout(&t.part()).width()", 0),
             ("t: &mut Text, s: &Session", "t.paste(s);\nlayout(t).width()", 1),
             ("mut t: Text, s: &Session", "t.paste(s);\nlayout(&t).width()", 1),
             ("t: &Node, _s: &Session", "t.walk(|n| own(layout(n)))", 0),
