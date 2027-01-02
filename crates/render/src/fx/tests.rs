@@ -9642,18 +9642,22 @@ fn beveled_type_clips_to_its_outlines_between_pixels() {
     let group = Arc::make_mut(&mut Arc::make_mut(&mut clipped.layers[0]).children_mut().unwrap()[0]);
     Arc::make_mut(&mut group.children_mut().unwrap()[0]).appearance.effects =
         vec![Effect { id: bevel.0.into(), params: bevel.1.clone(), visible: true }];
-    // A hidden clip group beside the type, which nothing draws.
-    let mut hiding = member(true);
-    let square = Node::path(hiding.alloc_id(), shapes::rectangle(Rect::new(20.0, 20.0, 30.0, 30.0)), Appearance::default());
-    let mut hidden = Node::new(hiding.alloc_id(), NodeKind::Group { children: vec![Arc::new(square)], clip: true });
-    hidden.visible = false;
-    let group = Arc::make_mut(&mut Arc::make_mut(&mut hiding.layers[0]).children_mut().unwrap()[0]);
-    group.children_mut().unwrap().push(Arc::new(hidden));
+    // A clip group of a square without paint beside the type, which draws nothing.
+    let beside = |visible| {
+        let mut d = member(true);
+        let square = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(20.0, 20.0, 30.0, 30.0)), Appearance::default());
+        let mut clip = Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(square)], clip: true });
+        clip.visible = visible;
+        let group = Arc::make_mut(&mut Arc::make_mut(&mut d.layers[0]).children_mut().unwrap()[0]);
+        group.children_mut().unwrap().push(Arc::new(clip));
+        d
+    };
     let cases = [
         ("Inner Glow around the type", in_group(member(false), glow.clone())),
         ("Feather around the type", in_group(member(false), feather)),
         ("Inner Glow around a group with a bevel", in_group(member(true), glow.clone())),
-        ("Inner Glow around a group with a bevel and a hidden clip group", in_group(hiding, glow)),
+        ("Inner Glow around a group with a bevel and a hidden clip group", in_group(beside(false), glow.clone())),
+        ("Inner Glow around a group with a bevel and a clip group", in_group(beside(true), glow)),
         ("a clip group", clipped),
     ];
     for (name, d) in cases {

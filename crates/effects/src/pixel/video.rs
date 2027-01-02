@@ -26,11 +26,26 @@ struct Bounds {
     soft: bool,
     /// Half the width and height of a pixel's box in document units.
     half: Vec2,
+    /// Half the sides of a pixel in document units, when they are not along the axes of the document.
+    turned: Option<[Vec2; 2]>,
     /// How far outside the bounds a point on their edge can lie for its rounding error.
     slack: f64,
 }
 
 impl Bounds {
+    /// The bounds `art` for pixels that `to_doc` takes into the document and `to_px` takes the frame to, with
+    /// lines this tall.
+    fn new(to_doc: Affine, to_px: Affine, art: ArtBounds, line: f64) -> Self {
+        let [a, b, c, d, ..] = to_doc.as_coeffs();
+        let half = Vec2::new(0.5 * (a.abs() + c.abs()), 0.5 * (b.abs() + d.abs()));
+        let [u, v] = [Vec2::new(0.5 * a, 0.5 * b), Vec2::new(0.5 * c, 0.5 * d)];
+        let slack = 1e-6 * line;
+        // A pixel along the axes of the document is its box.
+        let along = (u.y.abs() <= slack && v.x.abs() <= slack) || (u.x.abs() <= slack && v.y.abs() <= slack);
+        let turned = Some([u, v]).filter(|_| !along && u.cross(v) != 0.0);
+        Self { to_doc: to_doc * to_px, bounds: art.rect, soft: art.soft, half, turned, slack }
+    }
+
     fn hold(&self, q: Point) -> bool {
         let (p, b) = (self.to_doc * q, self.bounds.inflate(self.slack, self.slack));
         p.x >= b.x0 && p.x <= b.x1 && p.y >= b.y0 && p.y <= b.y1
@@ -44,13 +59,23 @@ impl Bounds {
         p.x >= b.x0 && p.x <= b.x1 && p.y >= b.y0 && p.y <= b.y1
     }
 
-    /// The fraction of the pixel at `q` that the art covers: the share of its box inside the bounds, with
-    /// slack for fully covered pixels. With hard edges it is all of the pixel or none, by its center.
+    /// The fraction of the pixel at `q` that the art covers: the share of it inside the bounds, with slack
+    /// for fully covered pixels. With hard edges it is all of the pixel or none, by its center.
     fn cover(&self, q: Point) -> f64 {
         if !self.soft {
             return f64::from(u8::from(self.hold(q)));
         }
         let (p, b) = (self.to_doc * q, self.bounds);
+        if let Some([u, v]) = self.turned {
+            let inner = b.inflate(self.slack - self.half.x, self.slack - self.half.y);
+            if p.x >= inner.x0 && p.x <= inner.x1 && p.y >= inner.y0 && p.y <= inner.y1 {
+                return 1.0;
+            }
+            let pixel = [p - u - v, p + u - v, p + u + v, p - u + v];
+            let corners = [(b.x0, b.y0), (b.x1, b.y0), (b.x1, b.y1), (b.x0, b.y1)].map(Point::from);
+            let inside = crate::clip::signed_area(&crate::clip::convex_intersection(&pixel, &corners)).abs();
+            return (inside / (8.0 * u.cross(v).abs())).min(1.0);
+        }
         let share = |low: f64, high: f64, half: f64| {
             if low <= -half + self.slack && high >= half - self.slack {
                 return 1.0;
@@ -94,11 +119,7 @@ pub(super) fn deinterlace(
     // The line a pixel center at `y` lies in. One on the edge of two lines lies in the lower one,
     // whatever its rounding error.
     let line_at = |y: f64| (y / line + 1e-6).floor();
-    let object = object.map(|(to_doc, art)| {
-        let [a, b, c, d, ..] = to_doc.as_coeffs().map(f64::abs);
-        let half = Vec2::new(0.5 * (a + c), 0.5 * (b + d));
-        Bounds { to_doc: to_doc * to_px, bounds: art.rect, soft: art.soft, half, slack: 1e-6 * line }
-    });
+    let object = object.map(|(to_doc, art)| Bounds::new(to_doc, to_px, art, line));
     let held = |q: Point| object.as_ref().is_none_or(|o| o.hold(q));
     let cover = |q: Point| object.as_ref().map_or(1.0, |o| o.cover(q));
     let middle = |k: f64| (k + 0.5) * line;
@@ -340,6 +361,34 @@ pub(super) fn ntsc(px: &mut [[u8; 4]]) {
         if chroma > 1.0 {
             let [r, g, b] = [p[0], p[1], p[2]].map(|v| (f32::from(v) / chroma).round() as u8);
             *p = [r, g, b, p[3]];
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The edge of soft art at 0.25 cuts a corner off a unit pixel with its center at 0. At 45 degrees that
+    /// corner is a right triangle as tall as the corner reaches past the edge, with that height squared as its
+    /// area. An edge that only the box of a turned pixel reaches covers nothing of it.
+    #[test]
+    fn a_turned_pixel_is_covered_by_the_share_of_its_own_area() {
+        let corner = std::f64::consts::FRAC_1_SQRT_2;
+        let right = |x: f64| Rect::new(-10.0, -10.0, x, 10.0);
+        let cases = [
+            ("turned", 45.0, right(0.25), 1.0 - (corner - 0.25).powi(2)),
+            ("turned, past its middle", 45.0, right(-0.25), (corner - 0.25).powi(2)),
+            ("turned, inside", 45.0, right(1.0), 1.0),
+            ("turned, outside", 45.0, right(-1.0), 0.0),
+            ("turned, at the corner of the art", 45.0, Rect::new(-10.0, -10.0, -0.4, -0.4), 0.0),
+            ("upright", 0.0, right(0.25), 0.75),
+            ("a quarter turn", 90.0, right(0.25), 0.75),
+        ];
+        for (what, angle, rect, want) in cases {
+            let bounds = Bounds::new(Affine::rotate(f64::to_radians(angle)), Affine::IDENTITY, ArtBounds { rect, soft: true }, 1.0);
+            let got = bounds.cover(Point::ZERO);
+            assert!((got - want).abs() < 1e-9, "{what}: {got}, want {want}");
         }
     }
 }

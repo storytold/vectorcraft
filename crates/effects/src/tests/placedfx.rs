@@ -833,6 +833,13 @@ fn a_placed_document_forgets_the_effects_that_are_gone_from_around_it() {
     let cases = [
         ("turned", edited(&turn_badge), true),
         ("in another turned group", wrapped, true),
+        ("another effect after it", edited(&|n| n.appearance.effects.push(transform(json!({"rotate": 20})))), true),
+        ("another effect before it", edited(&|n| n.appearance.effects.insert(0, transform(json!({"rotate": 20})))), true),
+        (
+            "another effect in its place",
+            edited(&|n| n.appearance.effects = vec![transform(json!({"rotate": 20})), transform(json!({"rotate": 10}))]),
+            false,
+        ),
         ("effect removed", edited(&|n| n.appearance.effects.clear()), false),
         ("effect hidden", edited(&|n| n.appearance.effects[0].visible = false), false),
         ("effect changed", edited(&|n| n.appearance.effects[0].params = json!({"rotate": 30})), false),

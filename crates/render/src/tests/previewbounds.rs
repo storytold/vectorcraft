@@ -1042,6 +1042,45 @@ fn an_image_holds_the_brush_art_of_a_stroke() {
     }
 }
 
+/// Create Clipping Mask around type keeps the image on white of an inline graphic, 8 pt past the graphic on
+/// every side, also when a Transform effect moves the type first.
+#[test]
+fn a_mask_around_moved_type_holds_the_white_image_of_its_inline_graphic() {
+    use vectorcraft_doc::text::{CharStyle, InlineArt, TextObject, TextRun};
+
+    let measured = |moved: bool| {
+        let mut d = doc();
+        let graphic = with(square(&mut d, 0.0, 0.0, 20.0), &[rasterize(true, false, 8.0)]);
+        d.symbols.push(Symbol { dynamic: false, name: "Mark".into(), art: Arc::new(graphic) });
+        let style = CharStyle { size: 20.0, ..Default::default() };
+        let mut t = TextObject::point(Point::new(100.0, 200.0), "", style.clone());
+        t.runs = vec![TextRun::inline(InlineArt::new("Mark"), style)];
+        let n = Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)));
+        let transform = moved.then(|| effect("distort.transform", json!({"moveH": 30})));
+        let effects: Vec<Effect> = transform.into_iter().chain([rasterize(true, true, 0.0)]).collect();
+        let id = insert(&mut d, with(n, &effects));
+        d.resolve_inline_art();
+        effects::preview::bounds_of(&d, &[id], true).unwrap()
+    };
+    let (plain, moved) = (measured(false), measured(true));
+    assert!(plain.width() > 35.0 && plain.height() > 35.0, "{plain:?}");
+    assert!(near(moved, plain + craft_geom::Vec2::new(30.0, 0.0), 1e-6), "{moved:?}, {plain:?}");
+}
+
+/// The image of a Rasterize on white around a symbol instance holds the brush art of a line in it beside an
+/// object with a 3D effect.
+#[test]
+fn an_image_holds_the_brush_art_beside_a_3d_effect_in_a_symbol() {
+    let mut d = doc();
+    let look = wide_nib(&mut d);
+    let line = path(&mut d, shapes::line((100.0, 200.0).into(), (200.0, 200.0).into()), look);
+    let solid = with(square(&mut d, 145.0, 195.0, 10.0), &[effect("threeD.extrude", json!({"depth": 5}))]);
+    let art = group(&mut d, vec![line, solid]);
+    let n = with(instance(&mut d, art, Affine::IDENTITY), &[rasterize(true, false, 0.0)]);
+    let measured = assert_measured_as_painted(d, n, 1.0, "a line beside a solid");
+    assert!(near(measured, Rect::new(80.0, 180.0, 220.0, 220.0), 1.0), "{measured:?}");
+}
+
 /// The room that a Rasterize on white adds around the brush art of a line counts once, also with Crop Marks
 /// around the image. Preview bounds leave the marks out.
 #[test]

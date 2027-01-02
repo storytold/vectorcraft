@@ -373,8 +373,13 @@ fn has_fixed_art(n: &Node) -> bool {
 
 /// Checks whether the art and the definitions it shows draw the same when translated by inline placement.
 pub fn inline_art_moves(d: &Document, art: &Node) -> bool {
-    // Vector Halftone uses the document origin and De-Interlace uses the document's raster lines.
-    let reads_position = |e: &Effect| e.visible && matches!(e.id.as_str(), crate::addons::halftone::HALFTONE | "video.deinterlace");
+    // Vector Halftone uses the document origin and De-Interlace uses the document's raster lines. A plug-in
+    // is given the place of the art in the document.
+    let reads_position = |e: &Effect| {
+        e.visible
+            && (matches!(e.id.as_str(), crate::addons::halftone::HALFTONE | "video.deinterlace")
+                || vectorcraft_plugins::effect::plugin_id(&e.id).is_some())
+    };
     let has_fixed_effect = |look: &Appearance| look_holds(look, reads_position);
     let mut left = vec![art];
     let mut nodes = HashSet::new();
@@ -1016,9 +1021,14 @@ pub fn drop_stale_around(before: &Document, doc: &mut Document) {
     }
 }
 
-/// The linear part of what the Transform effects of `n` do to its art.
-fn own_step(n: &Node) -> Affine {
-    crate::raster::contents_step(&n.appearance.effects, n.id.0).unwrap_or(Affine::IDENTITY)
+/// The linear parts of what the Transform effects of `n` do to its art, the one that is applied last first.
+/// Effects that together leave the art as it is, and those that make copies, are one step that changes
+/// nothing.
+fn own_steps(n: &Node) -> impl Iterator<Item = Affine> {
+    let step = move |effects: &[Effect]| crate::raster::contents_step(effects, n.id.0);
+    let moves = step(&n.appearance.effects).is_some();
+    let each = n.appearance.effects.iter().rev().filter(move |_| moves).filter_map(move |e| step(std::slice::from_ref(e)));
+    (!moves).then_some(Affine::IDENTITY).into_iter().chain(each)
 }
 
 /// The first of `steps` that starts some in a row that make the map `made`.
@@ -1034,7 +1044,7 @@ fn first_making(steps: &[Affine], made: Affine) -> Option<usize> {
 }
 
 /// Whether placed document `n` keeps what Transform effects around it did to its art, and those are gone
-/// or changed. `steps` has the [`own_step`] of the objects around `n`, outermost first, and its own: some
+/// or changed. `steps` has the [`own_steps`] of the objects around `n`, outermost first, and its own: some
 /// of them in a row make the map that was kept, also with other Transform effects around those.
 fn is_stale(n: &Node, steps: &[Affine]) -> bool {
     let around = n.extras().placed_around.as_deref().filter(|_| matches!(n.kind, NodeKind::PlacedDocument(_)));
@@ -1046,8 +1056,7 @@ fn is_stale(n: &Node, steps: &[Affine]) -> bool {
 /// for to those of `shown`: other ones added between them are around the objects too.
 fn saved_around(doc: &Document, shown: &Node) -> Option<[Affine; 3]> {
     let [file, placed, made] = shown.extras().placed_around.as_deref().copied()?;
-    let mut steps: Vec<Affine> = doc.stored_ancestors(shown.id).into_iter().map(own_step).collect();
-    steps.push(own_step(shown));
+    let steps: Vec<Affine> = doc.stored_ancestors(shown.id).into_iter().chain([shown]).flat_map(own_steps).collect();
     let all = first_making(&steps, made).map_or(made, |first| steps.iter().skip(first).fold(Affine::IDENTITY, |map, step| map * *step));
     Some([file, placed, all])
 }
@@ -1055,11 +1064,12 @@ fn saved_around(doc: &Document, shown: &Node) -> Option<[Affine; 3]> {
 /// Whether an object in `n`, itself and opacity masks included, [`is_stale`]. `steps` has those of the
 /// objects around `n`.
 fn holds_stale(n: &Node, steps: &mut Vec<Affine>) -> bool {
-    steps.push(own_step(n));
+    let around = steps.len();
+    steps.extend(own_steps(n));
     let found = is_stale(n, steps)
         || n.extras().mask.as_deref().is_some_and(|m| holds_stale(&m.art, &mut vec![]))
         || n.children().into_iter().flatten().any(|c| holds_stale(c, steps));
-    steps.pop();
+    steps.truncate(around);
     found
 }
 
@@ -1067,14 +1077,14 @@ fn holds_stale(n: &Node, steps: &mut Vec<Affine>) -> bool {
 fn change_holds_stale(before: &[Arc<Node>], after: &[Arc<Node>], steps: &mut Vec<Affine>) -> bool {
     use std::slice::from_ref;
     vectorcraft_doc::changed_nodes(before, after).any(|(_, n, was)| {
-        let step = own_step(n);
-        let Some(was) = was.filter(|was| own_step(was) == step) else { return holds_stale(n, steps) };
-        steps.push(step);
+        let Some(was) = was.filter(|was| own_steps(was).eq(own_steps(n))) else { return holds_stale(n, steps) };
+        let around = steps.len();
+        steps.extend(own_steps(n));
         let mask_was = was.extras().mask.as_deref().map_or(&[][..], |m| from_ref(&m.art));
         let found = is_stale(n, steps)
             || n.extras().mask.as_deref().is_some_and(|m| change_holds_stale(mask_was, from_ref(&m.art), &mut vec![]))
             || n.children().is_some_and(|now| change_holds_stale(was.children().map_or(&[][..], Vec::as_slice), now, steps));
-        steps.pop();
+        steps.truncate(around);
         found
     })
 }
@@ -1085,7 +1095,8 @@ fn drop_stale(n: &mut Arc<Node>, steps: &mut Vec<Affine>) {
         return;
     }
     let n = Arc::make_mut(n);
-    steps.push(own_step(n));
+    let around = steps.len();
+    steps.extend(own_steps(n));
     if is_stale(n, steps) {
         n.extras_mut().placed_around = None;
     }
@@ -1095,7 +1106,7 @@ fn drop_stale(n: &mut Arc<Node>, steps: &mut Vec<Affine>) {
     for c in n.children_mut().into_iter().flatten() {
         drop_stale(c, steps);
     }
-    steps.pop();
+    steps.truncate(around);
 }
 
 /// Makes the effects of `look` and of its fills and strokes follow `a` ([`follow_effects`]), and

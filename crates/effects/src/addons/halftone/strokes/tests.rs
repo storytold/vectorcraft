@@ -690,6 +690,10 @@ fn crop_marks_draw_without_paint_rows() {
     let mut n = leaf(5, 0.0, vec![]);
     n.appearance.effects.push(crate::new_effect(crate::CROP_MARKS, &json!({})).unwrap());
     assert!(draws(&n));
+    let mut guide_path = n.clone();
+    let NodeKind::Path { guide, .. } = &mut guide_path.kind else { panic!("a path") };
+    *guide = true;
+    assert!(!draws(&guide_path), "a guide draws no marks");
     n.appearance.effects[0].visible = false;
     assert!(!draws(&n));
 }

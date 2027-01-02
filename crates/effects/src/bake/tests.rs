@@ -447,6 +447,7 @@ fn a_moving_groups_adjustment_waits_for_the_instances_that_become_paths() {
         n.visible = false;
         n
     };
+    let in_changed = |n: &Node, params| with_effects(Node::group(NodeId(51), vec![Arc::new(n.clone())]), &[("distort.transform", params)]);
     let reshaped_group = || with_effects(Node::group(NodeId(56), vec![Arc::new(blue_square(53, 10.0))]), std::slice::from_ref(&offset));
     let solid_beside_hidden = |n: Node| {
         let members = vec![Arc::new(blue_square(53, 10.0)), Arc::new(hidden(n))];
@@ -461,7 +462,14 @@ fn a_moving_groups_adjustment_waits_for_the_instances_that_become_paths() {
         ("a turned image of an instance", image.clone(), false),
         ("65 images of an instance", with_effects(mark.clone(), &[(crate::RASTERIZE, json!({})), copies]), true),
         ("a flattened image of an instance", with_effects(mark.clone(), &[(crate::RASTERIZE, json!({})), flat.clone()]), true),
-        ("a turned image in a flattened copy of a group", with_effects(Node::group(NodeId(51), vec![Arc::new(image)]), &[flat]), true),
+        ("a turned image in a flattened copy of a group", in_changed(&image, flat.1), true),
+        (
+            "a turned image in a group that scales strokes in place",
+            in_changed(&image, json!({"scaleH": 50, "objects": false, "strokes": true})),
+            true,
+        ),
+        ("a turned image in a group that moves patterns in place", in_changed(&image, json!({"moveH": 5, "objects": false, "patterns": true})), true),
+        ("a turned image in a group that moves its strokes alone", in_changed(&image, json!({"moveH": 5, "objects": false, "strokes": true})), false),
         ("a solid of an instance", with_effects(mark.clone(), std::slice::from_ref(&extrude)), true),
         ("a solid of a path", with_effects(blue_square(53, 10.0), std::slice::from_ref(&extrude)), true),
         ("a rendered solid of a path", with_effects(blue_square(53, 10.0), std::slice::from_ref(&rendered)), false),
@@ -12452,6 +12460,7 @@ fn inline_graphics_with_page_position_effects_bake_at_each_position() {
     let cases = [
         (crate::addons::halftone::HALFTONE, false),
         ("video.deinterlace", false),
+        ("plugin.test.effects.absent", false),
         ("pixelate.colorHalftone", true),
         ("sketch.halftonePattern", true),
     ];

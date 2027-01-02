@@ -54,8 +54,9 @@ pub fn joining_precision(op: PathfinderOp, precision: f64) -> f64 {
 
 /// The paths of `paths`, back to front, that change for an operation that joins them at `precision` points,
 /// by their index. Where an edge of a path runs beside an edge of one behind it with a gap of at most
-/// `precision`, and at most [`WIDEST_CLOSED_GAP`], that part of it is put on the edge behind it. Gaps inside
-/// one path stay, and so do paths that overlap, that meet at a point or whose edges only pass near each other.
+/// `precision`, and at most [`WIDEST_CLOSED_GAP`], that part of it is put on the edge behind it, unless another
+/// path behind it ends between them. Gaps inside one path stay, and so do paths that overlap, that meet at a
+/// point or whose edges only pass near each other.
 pub fn close_gaps(paths: &[(&PathData, FillRule)], precision: f64) -> Result<Vec<(usize, PathData)>, TooManyEdges> {
     close_gaps_within(paths, precision, MAX_STEPS)
 }
@@ -140,14 +141,26 @@ fn may_run_beside(front: &PathSeg, back: &PathSeg, widest: f64, work: &Work) -> 
         work.spend(LINE_STEPS)?;
         // Edges that run along each other have about the same direction ([`runs_along`]). A piece of a long curve
         // that still turns can have any.
-        let [of_a, of_b] = [&a, &b].map(|seg| [0.0, 1.0].map(|t| bez::tangent(seg, t)));
-        let turns = |[from, to]: [Vec2; 2]| from.dot(to) < 0.98;
-        let along = turns(of_a) || turns(of_b) || of_a[0].dot(of_b[0]).abs() >= 0.8;
+        let along = may_turn(&a) || may_turn(&b) || bez::tangent(&a, 0.0).dot(bez::tangent(&b, 0.0)).abs() >= 0.8;
         if along && (leaves_gap(&a, back) || leaves_gap(&b, front)) {
             return Ok(true);
         }
     }
     Ok(false)
+}
+
+/// Can `seg` turn by more than about eleven degrees, at its ends or anywhere between them? Its directions lie
+/// between those of the lines from each control point to the next.
+fn may_turn(seg: &PathSeg) -> bool {
+    let [first, second] = handles(*seg);
+    let points = [seg.start(), first, second, seg.end()];
+    let lines: Vec<Vec2> = points.iter().zip(points.iter().skip(1)).map(|(a, b)| *b - *a).collect();
+    // The direction of a far shorter line is mostly rounding.
+    let least = 1e-6 * lines.iter().map(|line| line.hypot()).fold(0.0, f64::max);
+    let along = lines.into_iter().filter(|line| line.hypot() > least).map(Vec2::normalize);
+    let mut directions = vec![bez::tangent(seg, 0.0), bez::tangent(seg, 1.0)];
+    directions.extend(along);
+    directions.iter().enumerate().any(|(i, a)| directions.iter().skip(i + 1).any(|b| a.dot(*b) < 0.98))
 }
 
 /// [`close_gaps`] between the shapes, back to front, that `op` joins where they touch ([`joining_precision`]):
@@ -396,10 +409,12 @@ struct Stretch {
 /// `widest`, by their index in the path, with those edges put on the edges behind.
 fn moved_onto<'e>(front: &Edges, behind: impl Iterator<Item = &'e Edges>, widest: f64, work: &Work) -> Result<Vec<(usize, BezPath)>, TooManyEdges> {
     let mut found: BTreeMap<usize, Vec<Stretch>> = BTreeMap::new();
-    for back in behind {
+    let behind: Vec<&Edges> = behind.collect();
+    for &back in &behind {
         for edge in front.bands.near(&front.boxes, back.bounds.inflate(widest, widest), work)? {
             for k in back.bands.near(&back.boxes, front.boxes[edge].inflate(widest, widest), work)? {
-                let pair = Pair { front, edge, back, along: Back { seg: back.segs[k], corners: back.corners[k] }, widest, work };
+                let along = Back { seg: back.segs[k], corners: back.corners[k] };
+                let pair = Pair { front, edge, back, along, behind: &behind, widest, work };
                 let stretches = pair.stretches()?;
                 if !stretches.is_empty() {
                     found.entry(edge).or_default().extend(stretches);
@@ -438,6 +453,8 @@ struct Pair<'e> {
     edge: usize,
     back: &'e Edges,
     along: Back,
+    /// All the shapes behind the one in front, `back` included.
+    behind: &'e [&'e Edges],
     widest: f64,
     work: &'e Work,
 }
@@ -447,7 +464,24 @@ impl Pair<'_> {
         &self.front.segs[self.edge]
     }
 
-    /// The gap where the edge in front runs beside the other one at `t`, with nothing filled between them.
+    /// Does another shape behind end between `p` and `at`, so that it is nearer to one of them?
+    fn is_parted(&self, p: Point, at: Point) -> Result<bool, TooManyEdges> {
+        let (across, around, gap) = (Line::new(p, at), Rect::from_points(p, at), p.distance(at));
+        for other in self.behind.iter().filter(|other| !std::ptr::eq(**other, self.back) && overlaps(other.bounds, around)) {
+            for i in other.bands.near(&other.boxes, around, self.work)? {
+                for hit in other.segs[i].intersect_line(across) {
+                    let between = hit.line_t * gap > MEETS && (1.0 - hit.line_t) * gap > MEETS;
+                    if between && other.bounds_fill(&other.segs[i], hit.segment_t, self.widest, self.work)? {
+                        return Ok(true);
+                    }
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    /// The gap where the edge in front runs beside the other one at `t`, with nothing filled between them and no
+    /// other shape that ends there.
     fn gap_at(&self, t: f64) -> Result<Option<f64>, TooManyEdges> {
         let p = self.seg().eval(t);
         let f = foot(&self.along.seg, p);
@@ -467,6 +501,9 @@ impl Pair<'_> {
             if self.front.fills(between, self.work)? || self.back.fills(between, self.work)? {
                 return Ok(None);
             }
+        }
+        if self.is_parted(p, f.at)? {
+            return Ok(None);
         }
         Ok(Some(f.gap))
     }
