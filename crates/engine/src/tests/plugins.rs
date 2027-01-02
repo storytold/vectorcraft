@@ -5443,7 +5443,7 @@ fn a_refused_filter_on_the_kept_document_restores_typing() {
     });
     assert!(matches!(result, Err(EngineError::Cancelled)));
     assert!(s.in_interaction());
-    let NodeKind::Text(text) = &node(&s, t).kind else { panic!("type") };
+    let NodeKind::Text(text) = &s.doc().unwrap().doc.node(t).unwrap().kind else { panic!("type") };
     assert_eq!(text.plain_text(), "AB");
     assert_eq!(labels(&s), before);
     assert_eq!(s.tool_options(), tool);
