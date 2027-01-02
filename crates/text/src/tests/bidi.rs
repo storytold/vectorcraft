@@ -221,6 +221,53 @@ fn arrows_step_through_both_caret_stops_of_a_cluster_without_advance() {
     assert_eq!(arrow_steps(&l, 0, false, 4), [6, 9, 12, 12]);
 }
 
+/// The Left and Right arrows follow a path the way it runs: the caret takes the same stops in type
+/// that mixes directions on a path to the right, to the left and up the page as in point type.
+#[test]
+fn arrows_follow_a_path_the_way_it_runs() {
+    let s = "ab שלום cd";
+    let point = text_layout(s);
+    let steps = s.chars().count();
+    let (right, left) = (arrow_steps(&point, 0, true, steps), arrow_steps(&point, s.len(), false, steps));
+    assert_eq!((right[0], right[steps - 1], left[steps - 1]), (1, s.len(), 0), "{right:?} {left:?}");
+    // The logical start of the Hebrew stands at its right end.
+    let hebrew = (3, 11);
+    assert!(caret_right_of(&point, hebrew.0, hebrew.1 - 2));
+    for (from, to) in [((0.0, 0.0), (400.0, 0.0)), ((400.0, 0.0), (0.0, 0.0)), ((0.0, 400.0), (0.0, 0.0))] {
+        let mut t = TextObject::point(Point::ZERO, s, CharStyle::default());
+        let path = craft_geom::PathData::from_bezpath(&craft_geom::Line::new(from, to).to_path(0.1));
+        t.kind = TextKind::OnPath { path, start: 0.0, end: None };
+        let l = layout(FontDb::global(), &t);
+        assert!(l.on_path && !l.overflow);
+        assert_eq!(arrow_steps(&l, 0, true, steps), right, "right, {from:?} to {to:?}");
+        assert_eq!(arrow_steps(&l, s.len(), false, steps), left, "left, {from:?} to {to:?}");
+        for (a, b) in [(0, 2), (2, 0), (hebrew.0, hebrew.1 - 2), (hebrew.1 - 2, hebrew.0), (1, 1)] {
+            assert_eq!(caret_right_of(&l, a, b), caret_right_of(&point, a, b), "{a} and {b}, {from:?} to {to:?}");
+        }
+    }
+    // A glyph that kerning takes back past its own start: the caret after it stands before the one
+    // in front of it, on a path as in point type.
+    let clusters = [(0, 1, 10.0), (1, 1, -4.0), (2, 1, 10.0)];
+    let (point, mut l) = (lines_of_clusters(&[&clusters], false), lines_of_clusters(&[&clusters], false));
+    l.on_path = true;
+    for l in [&point, &l] {
+        assert!(caret_right_of(l, 1, 2) && !caret_right_of(l, 2, 1));
+        assert_eq!((arrow_steps(l, 0, true, 3), arrow_steps(l, 3, false, 3)), (vec![2, 1, 3], vec![1, 2, 0]), "on a path: {}", l.on_path);
+    }
+    // A cluster of two glyphs, the second without an advance, is one step, and a character without an
+    // advance is a step of its own, in both directions.
+    for (clusters, rtl, right, left) in [
+        ([(0, 2, 10.0), (0, 2, 0.0), (2, 1, 0.0), (3, 1, 10.0)], false, [2, 3, 4], [3, 2, 0]),
+        ([(3, 1, 10.0), (2, 1, 0.0), (0, 2, 0.0), (0, 2, 10.0)], true, [3, 2, 0], [2, 3, 4]),
+    ] {
+        let mut l = lines_of_clusters(&[&clusters], rtl);
+        l.on_path = true;
+        let (start, end) = if rtl { (4, 0) } else { (0, 4) };
+        assert_eq!(arrow_steps(&l, start, true, 3), right, "right, right to left: {rtl}");
+        assert_eq!(arrow_steps(&l, end, false, 3), left, "left, right to left: {rtl}");
+    }
+}
+
 #[test]
 fn arrows_keep_to_their_line_where_a_wrapped_line_starts_at_the_same_x() {
     // A soft wrap at byte 2: the end of the first line is the start of the second, at the same x

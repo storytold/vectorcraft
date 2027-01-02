@@ -28727,7 +28727,8 @@ top; on a line of several sizes the largest em box is used, and vertical type me
 edge. The em box is the one leading measured from em box top to top uses: an ideograph's cell in the font's
 vertical metrics, or 0.88 em above the baseline when the font has none (VectorCraft's own rule). With every kind but
 `fixed`, `firstBaselineMin` is the least distance from the top to the first baseline; with `fixed` it is the
-distance. Each threaded frame keeps its own setting. Native files and `.ai` files save `emBoxHeight` and open it again; other values are refused. The help
+distance. With every kind but `fixed`, an inline graphic that Character Alignment raises beside larger type moves the
+first line down as far as keeps the graphic inside the type area, and no further than the graphic is raised. Each threaded frame keeps its own setting. Native files and `.ai` files save `emBoxHeight` and open it again; other values are refused. The help
 page describes the option:
 https://helpx.adobe.com/illustrator/desktop/design-with-text/add-manage-text/add-margins-to-text-and-adjust-the-first-baseline.html
 
@@ -30529,7 +30530,13 @@ paragraph showed it, then a tab. They are set in the marker's font, size and col
 character without the attributes the marker leaves out. The paragraph leaves its list. A paragraph at a list level
 past the first keeps the level's indent in its left indent, so its marker and text stay where they were. A marker aligned right
 (`listAlign` `right`) is written the same way: its characters go to the first line's start, where a marker aligned left
-is drawn, and the text after its tab stays where it was. When the marker's tab went to the left indent, the paragraph gets a left-aligned tab stop without a leader there, in place of any stop there, so that
+is drawn, and the text after its tab stays where it was. In left-to-right area type aligned right, a tab would take the
+marker to the left edge, so a first line without a tab of its own gets no-break spaces in place of the tab. Their kerning
+makes them as wide as the marker's tab, and the paragraph gets no tab stop. With System Layout on or Fractional Widths off
+they take the whole points that fit in that width, so the marker can move right by less than a point, and with a Desired Glyph Scaling other than 100% each of its characters
+can move by a little more. In type that Scale Text Attributes scaled, the scaled point takes the place of the point. In horizontal type
+the characters get the inverse of a Desired Glyph Scaling other than 100% in their Horizontal Scale, so they keep the
+marker's shape. When the marker's tab went to the left indent, the paragraph gets a left-aligned tab stop without a leader there, in place of any stop there, so that
 the text after the tab starts where it started after the marker. When the marker's tab went to a tab stop, the
 converted tab goes to the same place when that stop is left-aligned and no stop there or past it has a leader. When a
 stop there or past it has a leader or is not left-aligned, or a right, center or decimal stop lies between the marker
@@ -31517,6 +31524,15 @@ it from where it starts and no further before the path. Past the path's end, tex
 for other type on a path. SVG import reads a `<textPath>` anchored or offset before an open path's start this way, and
 SVG export writes it as a negative `startOffset`. Releasing it to point type keeps the first drawn character where it
 was drawn.
+
+While the Type tool edits type on a path, the Right arrow moves the caret the way the path runs and the Left arrow moves
+it back, also in vertical type, where the path runs to the left on the page and where the type holds right-to-left text. With a selection,
+each arrow goes to the end of the selection on its side.
+
+SVG export writes type on a path with a paragraph break between its characters as outlines, with a warning, because a
+`<textPath>` would show a space there. A break that ends the text does the same only for centered and right-aligned type.
+Centered and right-aligned type that overflows an open path is written from the start bracket, where the canvas starts
+it.
 
 ```json
 {"name":"run_command","arguments":{"command":"type.pathOptions","params":{"start":0.25,"end":0.75,"flip":true}}}

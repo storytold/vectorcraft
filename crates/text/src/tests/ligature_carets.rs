@@ -403,6 +403,9 @@ fn negative_kerning_keeps_a_ligature_caret_past_the_advance() {
     assert_eq!(q.len(), 1, "{q:?}");
     let (x0, x1) = (q[0][0].x.min(q[0][1].x), q[0][0].x.max(q[0][1].x));
     assert!((x0 - end).abs() < 1e-6 && (x1 - x).abs() < 1e-6, "{q:?}");
+    // The arrows and the ends of a selection take the two carets in the order in which they are drawn.
+    let in_drawn_order = |l: &TextLayout| caret_right_of(l, 1, 2) && !caret_right_of(l, 2, 1) && caret_horizontal(l, 0, true) == 2;
+    assert!(in_drawn_order(&l), "in point type");
     // On a path, a click at the advance's end goes to the end of the ligature as well.
     let mut line = BezPath::new();
     line.move_to((0.0, 0.0));
@@ -413,6 +416,7 @@ fn negative_kerning_keeps_a_ligature_caret_past_the_advance() {
     let d = Vec2::new(g.angle.cos(), g.angle.sin());
     assert_eq!(hit_byte(&l, g.origin + d * g.advance), 2);
     assert_eq!(hit_byte(&l, g.origin + d * (g.width * 150.0 / face.advance(gid) + 0.3)), 1);
+    assert!(l.on_path && in_drawn_order(&l), "on a path");
 }
 
 /// On a path, a ligature whose negative kerning ends its advance before its font caret is followed

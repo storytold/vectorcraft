@@ -105,6 +105,11 @@ pub fn is_format_control(ch: char) -> bool {
 /// The zero-width space: a format control that is a line break opportunity.
 const ZERO_WIDTH_SPACE: char = '\u{200B}';
 
+/// Whether the desired letter spacing lookup stops at this character.
+pub fn letter_spacing_boundary(ch: char) -> bool {
+    !is_format_control(ch) || ch == ZERO_WIDTH_SPACE
+}
+
 /// A glyph that may take the letter spacing before the next character: a visible glyph that is
 /// not a space, a line break, an inline graphic or a format control.
 fn gap_owner(g: &SGlyph) -> bool {
@@ -158,8 +163,7 @@ pub(crate) fn apply_desired(sg: &mut [SGlyph], j: &JustificationOptions, scale_g
         let trailing_control = format && !inside_tcy && owner.is_some_and(|i| i >= block_start);
         let carries_gap = zero_width_space || trailing_control;
         let scans = carries_gap || !format;
-        let next =
-            if scans { sg.get(k + 1..).and_then(|rest| rest.iter().find(|n| !is_format_control(n.ch) || n.ch == ZERO_WIDTH_SPACE)) } else { None };
+        let next = if scans { sg.get(k + 1..).and_then(|rest| rest.iter().find(|n| letter_spacing_boundary(n.ch))) } else { None };
         let space_gap = if carries_gap && !inside_tcy && !sg[k].keeps_next && continues_word(&sg[k], next) {
             owner.and_then(|o| sg.get(o)).map(space_width)
         } else {

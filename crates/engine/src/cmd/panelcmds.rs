@@ -82,7 +82,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Convert to Text",
             ["Type"],
             None,
-            "{ids?|id?, start?: byte, end?: byte, typeSelection?: bool = false (as text.setFormat)} (Type › Bullets and Numbering › Convert to Text: the paragraphs of the selected type, or of `ids`, or those a start/end range touches; after Select All in a frame of threaded text, without `ids`, `id` or a range, every paragraph of every frame of the story, locked and hidden frames included) the marker of each list paragraph becomes characters of its text: the bullet, or the number and its period as the paragraph showed it, then a tab, at the start of the paragraph in the marker's font, size and color; the list is turned off. When the marker's tab went to the left indent, the paragraph gets a left-aligned tab stop without a leader there, in place of any stop there, which keeps the text after the tab where it started; when it went to a tab stop and a stop there or past it has a leader or is not left-aligned, or a right, center or decimal stop lies between the marker and that place, the paragraph gets a left-aligned stop without a leader where the marker's tab ended, in place of any stop there and of those right, center and decimal stops before it (past the left indent only in a paragraph with no tab of its own). In threaded type the numbers are those counted through the story's frames, and a paragraph that continues into a later frame is converted where its text starts. An empty list paragraph has no marker and only leaves the list. A paragraph with no direction set gets the direction it ran in when the characters would change it (a letter or roman numeral before right-to-left text). With the Every-line Composer, a paragraph with a tab is broken line by line, so a converted paragraph can break its lines at other places. While the Type tool edits, its typing ends first and its anchor and caret move past the characters inserted at or before them (a whole story that Select All selected stays selected when the call converts all of it); in threaded type, when the caret's character moved to another frame, the tool edits that frame, which becomes the selection when it was not selected. One undo step → {ids, converted: paragraphs, inserted: [{id, at: byte before the change, length: bytes}]}",
+            "{ids?|id?, start?: byte, end?: byte, typeSelection?: bool = false (as text.setFormat)} (Type › Bullets and Numbering › Convert to Text: the paragraphs of the selected type, or of `ids`, or those a start/end range touches; after Select All in a frame of threaded text, without `ids`, `id` or a range, every paragraph of every frame of the story, locked and hidden frames included) the marker of each list paragraph becomes characters of its text: the bullet, or the number and its period as the paragraph showed it, then a tab, at the start of the paragraph in the marker's font, size and color; the list is turned off. In left-to-right area type aligned right, a first line without a tab of its own gets no-break spaces as wide as the marker's tab in place of the tab, and no tab stop. When the marker's tab went to the left indent, the paragraph gets a left-aligned tab stop without a leader there, in place of any stop there, which keeps the text after the tab where it started; when it went to a tab stop and a stop there or past it has a leader or is not left-aligned, or a right, center or decimal stop lies between the marker and that place, the paragraph gets a left-aligned stop without a leader where the marker's tab ended, in place of any stop there and of those right, center and decimal stops before it (past the left indent only in a paragraph with no tab of its own). In threaded type the numbers are those counted through the story's frames, and a paragraph that continues into a later frame is converted where its text starts. An empty list paragraph has no marker and only leaves the list. A paragraph with no direction set gets the direction it ran in when the characters would change it (a letter or roman numeral before right-to-left text). With the Every-line Composer, a paragraph with a tab is broken line by line, so a converted paragraph can break its lines at other places. While the Type tool edits, its typing ends first and its anchor and caret move past the characters inserted at or before them (a whole story that Select All selected stays selected when the call converts all of it); in threaded type, when the caret's character moved to another frame, the tool edits that frame, which becomes the selection when it was not selected. One undo step → {ids, converted: paragraphs, inserted: [{id, at: byte before the change, length: bytes}]}",
             has_doc,
             convert_list_to_text
         ),
@@ -1642,6 +1642,140 @@ fn marker_extent(
     })
 }
 
+/// Whether a tab after the marker of a converted list paragraph would set the marker apart from its
+/// text: in area type aligned right, the text before a line's last tab goes to the left edge and the
+/// rest to the right one. `text` is the plain text of `t`, `index` and `bytes` are the paragraph's,
+/// and `own_tabs` says whether the paragraph holds a tab. `lay` is the layout of `t`.
+fn tab_parts_marker(
+    t: &vectorcraft_doc::TextObject,
+    lay: &vectorcraft_text::TextLayout,
+    text: &str,
+    (index, bytes): (usize, &std::ops::Range<usize>),
+    own_tabs: bool,
+) -> bool {
+    if t.para_at(index).justify != vectorcraft_doc::Justify::Right || !matches!(t.kind, vectorcraft_doc::TextKind::Area { .. }) {
+        return false;
+    }
+    // A paragraph the layout leaves out (overset text) has no line to look at.
+    let after = lay.lines.partition_point(|line| line.start <= bytes.start);
+    match after.checked_sub(1).and_then(|at| lay.lines.get(at)).filter(|line| bytes.start <= line.end) {
+        Some(line) => !line.para_rtl && text.get(line.start..line.end).is_none_or(|part| !part.contains('\t')),
+        None => !own_tabs && !vectorcraft_text::paragraph_is_rtl(text.get(bytes.clone()).unwrap_or_default(), t.para_at(index).direction),
+    }
+}
+
+/// Point type with the settings of `t`, its first paragraph's attributes and no text.
+fn empty_point_type(t: &vectorcraft_doc::TextObject) -> vectorcraft_doc::TextObject {
+    let mut empty = t.clone();
+    empty.kind = vectorcraft_doc::TextKind::Point;
+    empty.runs.clear();
+    empty.ruby.clear();
+    empty.first_para_continues = false;
+    (empty.source_lines, empty.source_spacing) = (None, None);
+    empty.set_all_paras(t.para_at(0).clone());
+    empty
+}
+
+/// The marker `marker` of a paragraph with the attributes `para` in `style` as text that is `extent`
+/// points wide: its characters, then no-break spaces whose kerning gives them the rest of the width.
+/// Where every advance is a whole number of points, they take the whole points that fit in it. The
+/// spaces are measured in `empty`, the [`empty_point_type`] of the paragraph's type, before `next`,
+/// the start of the paragraph's text. `None` when they can't be measured.
+fn spaced_marker(
+    empty: &vectorcraft_doc::TextObject,
+    para: &vectorcraft_doc::ParaStyle,
+    marker: &str,
+    next: &[TextRun],
+    style: &vectorcraft_doc::CharStyle,
+    extent: f64,
+) -> Option<Vec<TextRun>> {
+    // The widest kerning the Character panel takes, in 1/1000 em.
+    const WIDEST: f64 = 10_000.0;
+    const MOST_SPACES: f64 = 100.0;
+    const TRIES: usize = 4;
+    const ROUNDED_TRIES: usize = 24;
+    // `more` is what the last space is kerned by past the others.
+    let runs = |spaces: usize, kerning: f64, more: f64| {
+        let spaced = |kerning: f64| vectorcraft_doc::CharStyle { kerning: Some(kerning), ..style.clone() };
+        let alike = if more == 0.0 { spaces } else { spaces.saturating_sub(1) };
+        let mut runs = vec![TextRun::new(marker, style.clone())];
+        if alike > 0 {
+            runs.push(TextRun::new("\u{a0}".repeat(alike), spaced(kerning)));
+        }
+        if alike < spaces {
+            runs.push(TextRun::new("\u{a0}", spaced(kerning + more)));
+        }
+        runs
+    };
+    let mut probe = empty.clone();
+    probe.set_all_paras(vectorcraft_doc::ParaStyle { list: None, ..para.clone() });
+    let mut width = |spaces: usize, kerning: f64, more: f64| {
+        let prefix = runs(spaces, kerning, more);
+        let end = prefix.iter().map(|run| run.text.len()).sum::<usize>();
+        probe.runs = prefix;
+        probe.runs.extend_from_slice(next);
+        let lay = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &probe);
+        lay.glyphs.iter().filter(|g| g.byte < end).map(|g| g.advance).sum::<f64>()
+    };
+    // The width that kerning of 1 em adds to one space.
+    let plain = width(1, 0.0, 0.0);
+    let em = (width(1, WIDEST, 0.0) - plain) * 1000.0 / WIDEST;
+    if !em.is_finite() || em <= 1e-6 {
+        return None;
+    }
+    let spaces = ((extent - plain).max(0.0) / (em * WIDEST / 1000.0)).ceil().clamp(1.0, MOST_SPACES) as usize;
+    let whole = empty.whole_widths();
+    let target = match whole {
+        Some(unit) => ((extent + 1e-6) / unit).floor() * unit,
+        None => extent,
+    };
+    // Whole-point advances don't grow evenly with the kerning: the widest try that fits is taken.
+    let (mut kerning, mut best) = (0.0, None::<(f64, f64)>);
+    for _ in 0..=TRIES {
+        let wide = width(spaces, kerning, 0.0);
+        if wide <= target + 1e-6 && best.is_none_or(|(widest, _)| wide > widest) {
+            best = Some((wide, kerning));
+        }
+        if !wide.is_finite() || (wide - target).abs() <= 1e-6 {
+            break;
+        }
+        kerning += (target - wide) / (em * spaces as f64) * 1000.0;
+    }
+    // Let the last space take the remainder. A rounded width can skip the target on the first
+    // try, so bracket its kerning and keep the widest measured result that fits.
+    let mut more = 0.0;
+    if let Some((wide, kerning)) = best
+        && (whole.is_some() || spaces > 1)
+        && target - wide > 1e-6
+    {
+        let gap = target - wide;
+        let mut try_more = gap / em * 1000.0;
+        let mut low = 0.0;
+        // For widths rounded to whole units, the estimate of one em can be off by one unit
+        // over the ten-em sample, and the last width by one unit over its adjustment.
+        let mut high = whole.map_or(try_more, |unit| 2.0 * (gap + unit) / em * 1000.0);
+        let mut widest = wide;
+        let tries = if whole.is_some() { ROUNDED_TRIES } else { 1 };
+        for _ in 0..tries {
+            let adjusted = width(spaces, kerning, try_more);
+            if adjusted <= target + 1e-6 {
+                if adjusted > widest {
+                    (widest, more) = (adjusted, try_more);
+                }
+                if (adjusted - target).abs() <= 1e-6 {
+                    break;
+                }
+                low = try_more;
+            } else {
+                high = try_more;
+            }
+            try_more = (low + high) * 0.5;
+        }
+    }
+    let kerning = best.map_or(kerning, |(_, kerning)| kerning);
+    kerning.is_finite().then(|| runs(spaces, kerning, more))
+}
+
 /// Whether tab stop `tab` is at position `x`.
 fn stop_at(tab: &vectorcraft_doc::TabStop, x: f64) -> bool {
     (tab.position - x).abs() <= 1e-6
@@ -1928,7 +2062,8 @@ fn convert_list_to_text(s: &mut Session, p: &Value) -> Result<Value> {
     // Per frame: the paragraphs whose list goes (with the style each gets) and the characters that
     // go in at a byte.
     type Stops = Vec<(usize, vectorcraft_doc::ParaStyle)>;
-    type Inserts = Vec<(usize, TextRun)>;
+    type Inserts = Vec<(usize, Vec<TextRun>)>;
+    let inserted_len = |runs: &[TextRun]| runs.iter().map(|run| run.text.len()).sum::<usize>();
     let mut edits: Vec<(NodeId, Stops, Inserts)> = vec![];
     let mut converted = 0;
     for story in &stories {
@@ -1983,6 +2118,8 @@ fn convert_list_to_text(s: &mut Session, p: &Value) -> Result<Value> {
             })
             .collect();
         let mut frame_edits: Vec<(Stops, Inserts)> = vec![(vec![], vec![]); frames.len()];
+        // The type that measures the spaces of a frame's markers, by the frame's place.
+        let mut empties: HashMap<usize, vectorcraft_doc::TextObject> = HashMap::new();
         for (para, own_tabs, story_para) in main_parts {
             converted += 1;
             let mut stop = None;
@@ -2026,9 +2163,35 @@ fn convert_list_to_text(s: &mut Session, p: &Value) -> Result<Value> {
                         direction = Some(if was { vectorcraft_doc::ParaDirection::RightToLeft } else { vectorcraft_doc::ParaDirection::LeftToRight });
                     }
                 }
-                let run = TextRun { text: format!("{marker}\t"), style: ParaList::marker_style(&char_style_at(t, para.bytes.start)), inline: None };
+                let mut style = ParaList::marker_style(&char_style_at(t, para.bytes.start));
+                // Desired Glyph Scaling sets the characters of horizontal type wider or narrower, but
+                // not a marker: its characters take the inverse as Horizontal Scale.
+                let scaling = t.para_at(para.index).justification.glyph_scaling[1] / 100.0;
+                if !t.vertical && scaling.is_finite() && scaling > 0.0 && scaling != 1.0 {
+                    style.h_scale /= scaling;
+                }
+                // Where a tab would set the marker apart from the text, spaces as wide take its
+                // place, and the paragraph needs no stop for them. Shrink Text to Fit scales them
+                // with the type.
+                let text = plains.get(para.frame).map_or("", String::as_str);
+                let spaced = tab_parts_marker(t, lay, text, (para.index, &para.bytes), own_tabs)
+                    .then(|| {
+                        let empty = empties.entry(para.frame).or_insert_with(|| empty_point_type(t));
+                        // As far as the character that Desired Letter Spacing sets its gap before.
+                        let start = para.bytes.start;
+                        let body = text.get(para.bytes.clone()).unwrap_or_default();
+                        let length = body
+                            .char_indices()
+                            .find(|&(_, ch)| vectorcraft_text::letter_spacing_boundary(ch))
+                            .map_or(body.len(), |(at, ch)| at + ch.len_utf8());
+                        let next = vectorcraft_text::edit::slice_runs(&t.runs, start, start + length);
+                        spaced_marker(empty, t.para_at(para.index), marker, &next, &style, (width + gap) / lay.fit_scale)
+                    })
+                    .flatten();
+                stop = stop.filter(|_| spaced.is_none());
+                let runs = spaced.unwrap_or_else(|| vec![TextRun::new(format!("{marker}\t"), style)]);
                 if let Some((_, inserts)) = frame_edits.get_mut(para.frame) {
-                    inserts.push((para.bytes.start, run));
+                    inserts.push((para.bytes.start, runs));
                 }
             }
             // A paragraph in several frames is changed in its main part and in its empty parts:
@@ -2063,10 +2226,10 @@ fn convert_list_to_text(s: &mut Session, p: &Value) -> Result<Value> {
     let changed: Vec<u64> = edits.iter().map(|(id, _, _)| id.0).collect();
     let inserted: Vec<Value> = edits
         .iter()
-        .flat_map(|(id, _, inserts)| inserts.iter().map(move |(at, run)| json!({"id": id.0, "at": at, "length": run.text.len()})))
+        .flat_map(|(id, _, inserts)| inserts.iter().map(move |(at, runs)| json!({"id": id.0, "at": at, "length": inserted_len(runs)})))
         .collect();
     let insertions: Vec<(NodeId, usize, usize)> =
-        edits.iter().flat_map(|(id, _, inserts)| inserts.iter().map(move |(at, run)| (*id, *at, run.text.len()))).collect();
+        edits.iter().flat_map(|(id, _, inserts)| inserts.iter().map(move |(at, runs)| (*id, *at, inserted_len(runs)))).collect();
     if !edits.is_empty() {
         s.edit("Convert to Text", |d, _| {
             for (id, stops, mut inserts) in edits {
@@ -2076,9 +2239,9 @@ fn convert_list_to_text(s: &mut Session, p: &Value) -> Result<Value> {
                 }
                 // From the last paragraph to the first, so that each byte still names its place.
                 inserts.sort_by_key(|(at, _)| std::cmp::Reverse(*at));
-                for (at, run) in inserts {
-                    let len = run.text.len();
-                    vectorcraft_text::edit::replace_range_styled(&mut t.runs, at, at, &[run]);
+                for (at, runs) in inserts {
+                    let len = inserted_len(&runs);
+                    vectorcraft_text::edit::replace_range_styled(&mut t.runs, at, at, &runs);
                     t.ruby_after_replace(at, at, len);
                 }
                 super::typecmd::refresh_bounds(t);
