@@ -19,8 +19,21 @@ use super::brushsym::{CURRENT_SYMBOL, Placement, natural_size, normalize, place_
 use super::clipboard::Clipboard;
 use super::clipboard::resources::{Imported, SwatchChoices};
 use super::swatchlib::recorded_names;
-use super::swatchlib::{FileData, LibraryFile, LibraryInfo, concealed_library_id, concealed_library_ids, shown_id, shown_library_id, stem};
+use super::swatchlib::{
+    Commands, FileData, LibraryFile, LibraryInfo, concealed_library_id, concealed_library_ids, has_folder, shown_id, shown_library_id, stem,
+};
 use super::{CommandSpec, Result, Session, always, bad, cmd, has_doc, number_or, recorded_switch_or, str_param, u64_req};
+
+/// The commands for User Defined symbol libraries.
+const USER: Commands<SymbolLibrary> = Commands {
+    rename: "symbol.renameLibrary",
+    delete: "symbol.deleteLibrary",
+    list: "symbol.libraries",
+    noun: "symbol library",
+    of: |s| &mut s.symbol_libraries,
+    all: libraries,
+    find: library,
+};
 
 /// The extension of saved symbol libraries: native documents.
 pub const SYMBOLS_EXT: &str = vectorcraft_format::EXTENSION;
@@ -81,7 +94,44 @@ pub fn specs() -> Vec<CommandSpec> {
             always,
             load
         ),
+        cmd!(
+            "symbol.copyLibraryToUser",
+            "Copy Symbol Library to User Defined",
+            ["Window", "Symbol Libraries"],
+            None,
+            "{library: id or name of a loaded library (category \"loaded\", symbol.loadLibrary)} copy it, unless its file changed since it was loaded, into the user library folder of the desktop app, whose libraries VectorCraft lists as User Defined every time it starts → {library: the copy's id, name, copied: false when the folder already has the same file, path?}. A .vectorcraft file is copied as it is; the symbols of any other document are written to one. No file is replaced. Not an undo step",
+            has_user_folder,
+            copy_to_user
+        ),
+        cmd!(
+            "symbol.renameLibrary",
+            "Rename Symbol Library",
+            ["Window", "Symbol Libraries"],
+            None,
+            "{library: id or name of a User Defined library, name: its new name (1 to 256 characters, without white space around it; another symbol library can't have it, compared without case)} rename a library in the user library folder → {library: its id now, name, renamed: false when it has that name already, path?}. A symbol library is named after its file, which gets `-` for characters a file name can't have and never replaces another file. Open panels and settings follow. An error, with the libraries listed again, when the file was changed since it was listed. Not an undo step",
+            has_user_folder,
+            |s, p| USER.rename(s, p)
+        ),
+        cmd!(
+            "symbol.deleteLibrary",
+            "Delete Symbol Library",
+            ["Window", "Symbol Libraries"],
+            None,
+            "{library: id or name of a User Defined library, sha256?: the hexadecimal SHA-256 of the only version of its file to delete} delete a library and its file from the user library folder → {library, name, deleted: false when the file was gone already}. This can't be undone, and runs without asking. Symbols already in documents stay. Built-in and loaded libraries can't be deleted. An error, with the libraries listed again, when the file was changed since it was listed",
+            has_user_folder,
+            |s, p| USER.delete(s, p)
+        ),
     ]
+}
+
+/// There is a user library folder for symbol libraries (the desktop app sets one).
+fn has_user_folder(s: &Session) -> std::result::Result<(), String> {
+    has_folder(&s.symbol_libraries)
+}
+
+fn copy_to_user(s: &mut Session, p: &Value) -> Result<Value> {
+    const C: &str = "symbol.copyLibraryToUser";
+    USER.copy(s, p, C, SYMBOLS_EXT, |lib| encoded(lib, C))
 }
 
 /// A symbol library: its name and a document holding its symbols (in panel order) with the
@@ -1417,11 +1467,16 @@ fn save(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(C, "the document has no symbols to save"));
     }
     let mut out = json!({ "count": lib.len() });
-    let doc = super::links::with_previews_apart(&lib.doc);
-    let bytes = vectorcraft_format::save_with(&doc, &vectorcraft_format::SaveOptions::for_doc(&doc)).map_err(|e| bad(C, e.to_string()))?;
+    let bytes = encoded(&lib, C)?;
     let files = super::fileio::DataFiles::of(s, C);
     s.symbol_libraries.write(p, &lib.name, SYMBOLS_EXT, FileData::Binary(bytes), &mut out, &files)?;
     Ok(out)
+}
+
+/// The bytes of a file holding library `lib`, for command `cmd`.
+fn encoded(lib: &SymbolLibrary, cmd: &str) -> Result<Vec<u8>> {
+    let doc = super::links::with_previews_apart(&lib.doc);
+    vectorcraft_format::save_with(&doc, &vectorcraft_format::SaveOptions::for_doc(&doc)).map_err(|e| bad(cmd, e.to_string()))
 }
 
 fn load(s: &mut Session, p: &Value) -> Result<Value> {

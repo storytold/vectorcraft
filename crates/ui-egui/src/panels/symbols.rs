@@ -874,6 +874,11 @@ impl LibraryKind for SymbolLibraries {
     const OPEN: &str = "window.symbolLibrary";
     const LIST: &str = "symbol.libraries";
     const LOAD: &str = "symbol.loadLibrary";
+    const COPY: &str = "symbol.copyLibraryToUser";
+    const RENAME: &str = "symbol.renameLibrary";
+    const DELETE: &str = "symbol.deleteLibrary";
+    const MANAGE: &str = "window.symbolLibrary.manage";
+    const MANAGE_TITLE: &str = "Manage Symbol Libraries";
     const MENU: &str = "Symbol Libraries Menu";
     const ADD: &str = "Add to Symbols";
     /// Symbols need room to show their art.
@@ -904,6 +909,9 @@ impl LibraryKind for SymbolLibraries {
     }
     fn path(app: &VectorcraftApp, id: &str) -> Option<String> {
         app.session.symbol_libraries.path(id).map(str::to_string)
+    }
+    fn user(app: &VectorcraftApp) -> &dyn vectorcraft_engine::cmd::swatchlib::UserLibraries {
+        &app.session.symbol_libraries
     }
     /// Compare the original library even if its wrapper was rebuilt.
     fn same(a: &Self::Lib, b: &Self::Lib) -> bool {
@@ -1013,6 +1021,7 @@ pub(crate) fn window_menu() -> Vec<crate::menus::Node> {
         Sep,
         c("Other Library…", "window.symbolLibrary.other"),
         c("Save Symbols…", "ui.saveSymbolLibrary"),
+        c("Manage Libraries…", SymbolLibraries::MANAGE),
     ]);
     items
 }

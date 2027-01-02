@@ -1889,6 +1889,30 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "{path?} (default: pick a file) load a .vcswatches, .gpl, .ase or .acb (color book) library, or another document's swatches (engine: swatch.library.load), and open it in its library panel",
     ),
     (
+        "window.swatchLibrary.manage",
+        "Manage Libraries…",
+        "",
+        "{} open Manage Swatch Libraries, the list of the User Defined swatch libraries with Open, Rename, Show in Folder, Import… (copies a library file into the user library folder) and Delete, which asks first. An error where there is no user library folder. Without a dialog: swatch.library.rename, swatch.library.delete and swatch.library.copyToUser",
+    ),
+    (
+        "ui.libraryPanel.rename",
+        "Rename Library…",
+        "",
+        "{panel: the id of a library panel that shows a User Defined library} ask for the library's new name; OK runs its kind's rename command (swatch.library.rename, graphicStyle.renameLibrary, symbol.renameLibrary or brush.renameLibrary)",
+    ),
+    (
+        "ui.libraryPanel.delete",
+        "Delete Library…",
+        "",
+        "{panel: the id of a library panel that shows a User Defined library} ask whether to delete the library and its file, which can't be undone; OK runs its kind's delete command (swatch.library.delete, graphicStyle.deleteLibrary, symbol.deleteLibrary or brush.deleteLibrary)",
+    ),
+    (
+        "ui.libraryPanel.reveal",
+        "Show in Folder",
+        "",
+        "{panel: the id of a library panel that shows a User Defined library} show the library's file in the system's file manager (desktop). Refused for control and MCP requests",
+    ),
+    (
         "ui.libraryPanel",
         "Library Panel Options",
         "",
@@ -2079,6 +2103,12 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "{path?} (default: pick a file) load a .vcstyles library, or another document's graphic styles (engine: graphicStyle.loadLibrary), and open it in its library panel",
     ),
     (
+        "window.graphicStyleLibrary.manage",
+        "Manage Libraries…",
+        "",
+        "{} open Manage Graphic Style Libraries, as window.swatchLibrary.manage does for swatch libraries. Without a dialog: graphicStyle.renameLibrary, graphicStyle.deleteLibrary and graphicStyle.copyLibraryToUser",
+    ),
+    (
         "ui.saveGraphicStyleLibrary",
         "Save Graphic Style Library…",
         "",
@@ -2130,6 +2160,12 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "{path?} (default: pick a file) load the symbols of another document or a saved symbol library (engine: symbol.loadLibrary), and open them in a library panel",
     ),
     (
+        "window.symbolLibrary.manage",
+        "Manage Libraries…",
+        "",
+        "{} open Manage Symbol Libraries, as window.swatchLibrary.manage does for swatch libraries. Without a dialog: symbol.renameLibrary, symbol.deleteLibrary and symbol.copyLibraryToUser",
+    ),
+    (
         "ui.saveSymbolLibrary",
         "Save Symbols…",
         "",
@@ -2156,6 +2192,12 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "Other Library…",
         "",
         "{path?} (default: pick a file) load the brushes of another document or a saved brush library (engine: brush.loadLibrary), and open them in a library panel",
+    ),
+    (
+        "window.brushLibrary.manage",
+        "Manage Libraries…",
+        "",
+        "{} open Manage Brush Libraries, as window.swatchLibrary.manage does for swatch libraries. Without a dialog: brush.renameLibrary, brush.deleteLibrary and brush.copyLibraryToUser",
     ),
     (
         "ui.saveBrushLibrary",

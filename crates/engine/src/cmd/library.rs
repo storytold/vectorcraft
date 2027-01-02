@@ -3207,7 +3207,7 @@ fn name_param(p: &Value, cmd: &str) -> Result<Option<String>> {
 }
 
 /// An error of command `cmd` when `name`, the new name of a library or an item, has more than [`MAX_NAME`] characters.
-fn check_name(name: &str, cmd: &str) -> Result<()> {
+pub(super) fn check_name(name: &str, cmd: &str) -> Result<()> {
     if name.chars().count() > MAX_NAME {
         let (label, max) = ("`name`", MAX_NAME);
         return Err(bad(cmd, format!("{label} must be at most {max} characters")));

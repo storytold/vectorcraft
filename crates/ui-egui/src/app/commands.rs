@@ -744,6 +744,9 @@ impl VectorcraftApp {
         }
         placing::settle_swatch_paste(self);
         dialogs::color_picker::follow_swatch_renames(self);
+        if panels::library_panel::manage::changes_libraries(id) {
+            panels::library_panel::manage::follow(self);
+        }
         result
     }
 

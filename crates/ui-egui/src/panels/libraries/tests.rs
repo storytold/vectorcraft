@@ -210,6 +210,25 @@ fn an_empty_library_takes_art_anywhere() {
     assert_eq!(graphics(&mut panel.app()).len(), 1);
 }
 
+/// The status bar names the graphic that art dropped on the panel became and where it is, and says
+/// when the search hides it and when the library had it already.
+#[test]
+fn a_drop_of_art_says_where_the_art_went() {
+    for (search, hidden) in [("", ""), ("Patterns", ". Clear the search to see it")] {
+        let mut panel = logos();
+        panel.app().ui.library_search = search.into();
+        panel.frame();
+        let drag = art_drag(&mut panel.app(), 50.0);
+        drop_at(&mut panel, drag.clone(), BELOW);
+        let names = graphics(&mut panel.app());
+        let [_, _, name] = names.as_slice() else { panic!("the art is the third graphic: {names:?}") };
+        assert_eq!(panel.app().ui.status, format!("Added {name} to Brand under Graphics{hidden}"));
+        drop_at(&mut panel, drag, BELOW);
+        assert_eq!(graphics(&mut panel.app()).len(), 3);
+        assert_eq!(panel.app().ui.status, format!("Brand already has {name} under Graphics{hidden}"));
+    }
+}
+
 #[test]
 fn a_library_drop_does_not_collect_unrelated_artwork_after_a_document_switch() {
     let mut app = app();
@@ -664,6 +683,9 @@ fn dragged_type_is_added_as_text_or_with_the_command_key_as_a_graphic() {
         panel.frame();
         let lib = panel.app().session.libraries.get("Brand").unwrap().clone();
         assert_eq!((lib.texts.len(), lib.graphics.len()), want, "with art {with_art}, {mods:?}");
+        let under = if want.0 == 1 { " to Brand under Text" } else { " to Brand under Graphics" };
+        let status = panel.app().ui.status.clone();
+        assert!(status.ends_with(under), "{status}");
     }
 }
 

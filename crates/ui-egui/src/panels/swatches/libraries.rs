@@ -221,6 +221,11 @@ impl LibraryKind for SwatchLibraries {
     const OPEN: &'static str = "window.swatchLibrary";
     const LIST: &'static str = "swatch.library.list";
     const LOAD: &'static str = "swatch.library.load";
+    const COPY: &'static str = "swatch.library.copyToUser";
+    const RENAME: &'static str = "swatch.library.rename";
+    const DELETE: &'static str = "swatch.library.delete";
+    const MANAGE: &'static str = "window.swatchLibrary.manage";
+    const MANAGE_TITLE: &'static str = "Manage Swatch Libraries";
     const MENU: &'static str = "Swatch Libraries Menu";
     const ADD: &'static str = "Add to Swatches";
     type Lib = Arc<SwatchLibrary>;
@@ -239,6 +244,9 @@ impl LibraryKind for SwatchLibraries {
     }
     fn path(app: &VectorcraftApp, id: &str) -> Option<String> {
         app.session.swatch_libraries.path(id).map(str::to_string)
+    }
+    fn user(app: &VectorcraftApp) -> &dyn swatchlib::UserLibraries {
+        &app.session.swatch_libraries
     }
     fn same(a: &Self::Lib, b: &Self::Lib) -> bool {
         Arc::ptr_eq(a, b)
@@ -403,6 +411,7 @@ pub(crate) fn window_menu() -> Vec<Node> {
         Sep,
         c("Other Library…", "window.swatchLibrary.other"),
         c("Save Swatch Library…", "ui.saveSwatchLibrary"),
+        c("Manage Libraries…", SwatchLibraries::MANAGE),
     ]);
     items
 }

@@ -76,6 +76,7 @@ mod svgfilter;
 mod swatchcmds;
 mod swatches;
 mod swatchlib;
+mod swatchlib_patterns;
 mod symbol_nine_slice;
 mod symbolbounds;
 mod symboledit;

@@ -42,6 +42,7 @@ use craft::ui::style::SurfaceKind;
 use craft::ui::text::{NumberField, TextField};
 use serde_json::{Value, json};
 use vectorcraft_doc::{Document, Node};
+use vectorcraft_engine::cmd::swatchlib::design_libraries;
 
 use crate::VectorcraftApp;
 
@@ -317,7 +318,7 @@ struct Lists {
     drawing: (u64, u64),
     /// The document's design names.
     designs: Vec<String>,
-    /// The loaded libraries' designs the document lacks ([`library_designs`]).
+    /// The loaded and User Defined libraries' designs the document lacks ([`library_designs`]).
     libraries: Vec<(String, String, Vec<String>)>,
     /// Whether art is selected: New Design needs it.
     has_art: bool,
@@ -337,12 +338,7 @@ impl Lists {
             has_art: !st.selection.is_empty(),
             doc: st.doc.clone(),
             doc_revision: st.revision,
-            lib_docs: app
-                .session
-                .graph_design_libraries
-                .iter()
-                .map(|l| LibraryDoc { id: l.id.clone(), generation: l.generation, doc: l.doc.clone() })
-                .collect(),
+            lib_docs: design_libraries(&app.session).map(|l| LibraryDoc { id: l.id, generation: l.generation, doc: l.doc }).collect(),
         })
     }
 
@@ -858,17 +854,15 @@ fn names(app: &VectorcraftApp) -> Result<Vec<String>, String> {
     Ok(st.doc.graph_designs.iter().map(|d| d.name.clone()).collect())
 }
 
-/// The designs of the loaded libraries that the document lacks (the document's own design of a name
+/// The designs of the loaded and User Defined libraries that the document lacks (the document's own design of a name
 /// is the one used), by library: its id, its name and the design names, libraries with none left
 /// out.
 fn library_designs(app: &VectorcraftApp) -> Vec<(String, String, Vec<String>)> {
     let own: HashSet<&str> = app.session.active().into_iter().flat_map(|st| st.doc.graph_designs.iter()).map(|g| g.name.as_str()).collect();
-    app.session
-        .graph_design_libraries
-        .iter()
+    design_libraries(&app.session)
         .filter_map(|l| {
             let names: Vec<_> = l.doc.graph_designs.iter().filter(|g| !own.contains(g.name.as_str())).map(|g| g.name.clone()).collect();
-            (!names.is_empty()).then(|| (l.id.clone(), l.name.clone(), names))
+            (!names.is_empty()).then_some((l.id, l.name, names))
         })
         .collect()
 }

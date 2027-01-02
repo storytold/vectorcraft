@@ -49,6 +49,12 @@ view.smartGuides.rotationTickStep
 reason: a copy of the text in a panel, as Edit › Copy has the icon
 ui.copyScriptConsole
 
+reason: a list of the libraries that a person saved, as the Save command of the same libraries has the icon
+window.brushLibrary.manage
+window.graphicStyleLibrary.manage
+window.swatchLibrary.manage
+window.symbolLibrary.manage
+
 reason: about the app itself
 app.quit
 help.about

@@ -1601,6 +1601,10 @@ impl Work {
     /// Reads the art for fields set since the last frame, as the next frame would; the first time,
     /// the steps start ([`seed`]).
     fn begin(&mut self, app: &mut VectorcraftApp) {
+        // The limit follows its library when that is renamed or deleted.
+        if let Some(limit) = crate::panels::library_panel::manage::limit_now(app, &self.fields.str("limitTo")) {
+            self.fields.fields.insert("limitTo".into(), limit.into());
+        }
         let baseline = self.steps.opened.take().map(|opened| seed(app, &self.fields, &opened));
         sync(app, &mut self.fields);
         sync_theme(app, &mut self.fields);
