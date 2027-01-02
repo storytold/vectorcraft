@@ -1509,9 +1509,12 @@ fn an_older_save_recovers_placed_art_in_the_original_pattern() {
         }
         assert!(paths >= 2 && images == 0, "the original tile holds {paths} paths and {images} images");
 
+        // The open document holds the art that it read. Opened without the file, it has the preview.
         std::fs::remove_file(&linked).unwrap();
-        let saved = s.execute("file.saveCopy", &params).unwrap();
-        assert_eq!(saved["warnings"], json!([PLACED_AS_PREVIEW]));
+        assert_eq!(s.execute("file.saveCopy", &params).unwrap()["warnings"], json!([]));
+        s = session();
+        open(&mut s, &parent);
+        assert_eq!(s.execute("file.saveCopy", &params).unwrap()["warnings"], json!([PLACED_AS_PREVIEW]));
     }
 }
 
