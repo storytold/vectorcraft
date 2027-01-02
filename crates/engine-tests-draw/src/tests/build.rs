@@ -2798,10 +2798,28 @@ fn shape_builder_gradient_edits_follow_the_proxy_in_front() {
     for kind in ["diamond", "linear"] {
         let tool_fill = s.paint.fill.clone();
         let p = json!({ "kind": kind });
+        let start = s.journal.len();
         s.execute("paint.editGradient", &p).unwrap();
         assert_ne!(s.paint.fill, tool_fill, "{p}: the tool's fill takes the edit");
         assert_eq!(node(&s, a).appearance, before.appearance, "{p}: the selection keeps its paint");
+        // The saved step changes the default fill again, with the Stroke proxy still in front.
+        let (id, saved) = s.journal.since(start).last().cloned().unwrap();
+        let edited = (s.paint.fill.clone(), s.paint.stroke.clone());
+        s.paint.fill = tool_fill;
+        s.replay(&id, &saved).unwrap();
+        assert_eq!((&s.paint.fill, &s.paint.stroke), (&edited.0, &edited.1), "{saved}");
+        assert_eq!(node(&s, a).appearance, before.appearance, "{saved}: the selection keeps its paint");
     }
+    // A step saved with the Fill proxy in front changes the default fill with the Stroke proxy in front too.
+    s.fill_active = true;
+    let (start, plain) = (s.journal.len(), s.paint.fill.clone());
+    s.execute("paint.editGradient", &json!({"dither": true})).unwrap();
+    let (id, saved) = s.journal.since(start).last().cloned().unwrap();
+    let dithered = std::mem::replace(&mut s.paint.fill, plain.clone());
+    assert_ne!(dithered, plain);
+    s.fill_active = false;
+    s.replay(&id, &saved).unwrap();
+    assert_eq!(s.paint.fill, dithered, "{saved}");
     // A freeform stroke on the selection, its row active and the Fill proxy in front: a point
     // edit without `stroke` is for the tool's fill, which has no points, and changes nothing.
     s.execute("paint.editGradient", &json!({"ids": [a.0], "stroke": true, "kind": "freeform"})).unwrap();
@@ -4453,6 +4471,89 @@ fn live_paint_bucket_commands_replay_from_the_journal_with_another_tool() {
         ("stroke.setAdvanced", json!({"brush": "3 pt. Round", "defaultsOnly": true})),
     ] {
         assert!(s.execute(cmd, &params).is_err(), "{cmd} {params}");
+    }
+}
+
+/// A paint or stroke step saved while another tool was active has no `defaultsOnly`. Replaying it alone or in a batch
+/// changes the selected object as the step did when it was recorded, also while the Live Paint Bucket or the Shape
+/// Builder is active. Every command that fails is listed.
+#[test]
+fn steps_saved_without_defaults_only_paint_the_selection_while_a_painting_tool_is_active() {
+    // A selected rectangle with a linear gradient, a red default fill and a library with a fill color.
+    let setup = |s: &mut Session| {
+        let art = rect(s, 300.0, 300.0, 40.0, 40.0);
+        let lib = s.execute("library.create", &json!({})).unwrap()["id"].as_str().unwrap().to_string();
+        s.execute("paint.setFill", &json!({"color": "#00ff00", "ids": [art.0]})).unwrap();
+        let item = s.execute("library.add", &json!({"library": lib, "kind": "fillColor", "ids": [art.0]})).unwrap()["name"].clone();
+        let stops = json!([{"offset": 0, "color": "#102030"}, {"offset": 1, "color": "#405060"}]);
+        s.execute("paint.setFill", &json!({"gradient": {"kind": "linear", "stops": stops}, "ids": [art.0]})).unwrap();
+        s.execute("select.set", &json!({"ids": [art.0]})).unwrap();
+        s.execute("paint.setFill", &json!({"color": "#ff0000", "defaultsOnly": true})).unwrap();
+        s.last_solid = Color::from_hex("#0000ff").unwrap();
+        s.fill_active = true;
+        (art, lib, item)
+    };
+    let cases = [
+        ("paint.setFill", json!({"color": "#00ffff"})),
+        ("paint.setStroke", json!({"color": "#00ffff"})),
+        ("paint.none", json!({})),
+        ("paint.swap", json!({})),
+        ("paint.default", json!({})),
+        ("paint.lastColor", json!({"stroke": false})),
+        ("paint.invert", json!({"stroke": false})),
+        ("paint.sampleColor", json!({"color": "#00ffff", "stroke": false})),
+        ("paint.sampleColor", json!({"color": "#00ffff", "stroke": false, "stop": 0})),
+        ("paint.editGradient", json!({"stroke": false, "stop": {"index": 0, "color": "#00ffff"}})),
+        ("gradient.presets.apply", json!({"name": "vignette"})),
+        ("stroke.set", json!({"weight": 5})),
+        ("stroke.weightUp", json!({})),
+        ("swatch.library.add", json!({"library": "web-safe-216", "names": ["#FF6600"], "apply": "fill"})),
+        ("library.use", json!({"kind": "fillColor"})),
+    ];
+    let mut failed = vec![];
+    for (cmd, params) in &cases {
+        let mut params = params.clone();
+        let mut a = session();
+        let (art, lib, item) = setup(&mut a);
+        if *cmd == "library.use" {
+            params["library"] = json!(lib);
+            params["item"] = item;
+        }
+        let (before, start) = (node(&a, art).appearance, a.journal.len());
+        a.execute(cmd, &params).unwrap();
+        let painted = node(&a, art).appearance;
+        assert_ne!(painted, before, "{cmd} {params} changes the selected object");
+        let (id, recorded) = a.journal.since(start).last().cloned().unwrap();
+        assert_eq!(recorded.get("defaultsOnly"), None, "{cmd} {params}");
+        for tool in ["livePaintBucket", "shapeBuilder"] {
+            for batch in [false, true] {
+                let mut b = session();
+                let (art, ..) = setup(&mut b);
+                b.select_tool(tool, ViewInfo::default()).unwrap();
+                let replayed = if batch {
+                    b.replay("command.batch", &json!({"commands": [{"command": id, "params": recorded}]}))
+                } else {
+                    b.replay(&id, &recorded)
+                };
+                if let Err(e) = replayed {
+                    failed.push(format!("{cmd} {params} ({tool}, batch {batch}): {e}"));
+                } else if node(&b, art).appearance != painted {
+                    failed.push(format!("{cmd} {params} ({tool}, batch {batch}): the selected object has other paint"));
+                }
+            }
+        }
+    }
+    assert!(failed.is_empty(), "{failed:#?}");
+    // A step that changed only the defaults still does, and a command that is no saved step follows the tool.
+    let cyan = Paint::solid(Color::from_hex("#00ffff").unwrap());
+    for (saved, params) in [(true, json!({"color": "#00ffff", "defaultsOnly": true})), (false, json!({"color": "#00ffff"}))] {
+        let mut s = session();
+        let (art, ..) = setup(&mut s);
+        s.select_tool("livePaintBucket", ViewInfo::default()).unwrap();
+        let before = node(&s, art);
+        let ran = if saved { s.replay("paint.setFill", &params) } else { s.execute("paint.setFill", &params) };
+        ran.unwrap();
+        assert_eq!((node(&s, art), &s.paint.fill), (before, &cyan), "saved {saved}");
     }
 }
 

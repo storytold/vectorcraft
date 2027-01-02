@@ -520,6 +520,45 @@ fn a_pasted_graph_brings_and_follows_its_label_styles_and_paints() {
     assert_eq!(graph_links(&s, ids_of(&v)[0]), (vec!["Brand".to_string(); 4], None, None));
 }
 
+/// Paste without Formatting names the undo step it records, unless the step is that of a named undo group. In a batch, or
+/// as a later edit of an undo group, it records none of its own, and the step from before keeps its name.
+#[test]
+fn paste_without_formatting_names_only_the_step_it_records() {
+    let paste = json!({"commands": [{"command": "edit.pasteWithoutFormatting", "params": {}}]});
+    for (case, grouped, command, params, named) in [
+        ("alone", false, "edit.pasteWithoutFormatting", json!({}), true),
+        ("in a batch", false, "command.batch", paste, false),
+        ("in an undo group", true, "edit.pasteWithoutFormatting", json!({}), false),
+    ] {
+        let mut s = session();
+        let r = rect(&mut s, 20.0, 20.0, 40.0, 40.0);
+        copy(&mut s, &[r]);
+        if grouped {
+            s.execute("edit.undoGroup.begin", &json!({})).unwrap();
+        }
+        s.execute("object.move", &json!({"dx": 5, "dy": 0})).unwrap();
+        let labels = |s: &Session| s.doc().unwrap().history.undo.iter().map(|e| e.label.clone()).collect::<Vec<_>>();
+        let (before, objects) = (labels(&s), doc(&s).layers[0].children().unwrap().len());
+        s.execute(command, &params).unwrap();
+        assert_eq!(doc(&s).layers[0].children().unwrap().len(), objects + 1, "{case}: the paste adds the object");
+        let after = labels(&s);
+        assert_eq!(after[..before.len()], before, "{case}: the steps from before keep their names");
+        assert_eq!(after.last().unwrap() == "Paste without Formatting", named, "{case}: {after:?}");
+    }
+    // The first edit of an undo group records the group's step, which takes the paste's name only when the group has none.
+    for (group, step) in [(json!({}), "Paste without Formatting"), (json!({"label": "My Step"}), "My Step")] {
+        let mut s = session();
+        let r = rect(&mut s, 20.0, 20.0, 40.0, 40.0);
+        copy(&mut s, &[r]);
+        let steps = s.doc().unwrap().history.undo.len();
+        s.execute("edit.undoGroup.begin", &group).unwrap();
+        s.execute("edit.pasteWithoutFormatting", &json!({})).unwrap();
+        s.execute("edit.undoGroup.end", &json!({})).unwrap();
+        let undo = &s.doc().unwrap().history.undo;
+        assert_eq!((undo.len(), undo.last().unwrap().label.as_str()), (steps + 1, step), "{group}");
+    }
+}
+
 /// Text pasted without formatting takes the document's Normal styles, its language and its black,
 /// whatever a swatch the copied objects use has for a color there.
 #[test]

@@ -211,10 +211,15 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
     // changes (as paint.editGradient chooses).
     let for_tool = super::paint::tool_gradient_params(s, p, C)?;
     let p = for_tool.as_ref().unwrap_or(p);
-    let item = item_target(s, p, C)?;
-    let stroke = match super::gradient::characters_edit_stroke(s, p, C)? {
-        Some(stroke) => stroke,
-        None => edits_stroke(s, p, item, !s.fill_active, C)?,
+    let stroke = if super::typepath::plays_frame_edit(s, p) {
+        // The row of a saved frame edit is one of the type path's, which the selected type can lack.
+        super::switch_or(p, "stroke", !s.fill_active, C)?
+    } else {
+        let item = item_target(s, p, C)?;
+        match super::gradient::characters_edit_stroke(s, p, C)? {
+            Some(stroke) => stroke,
+            None => edits_stroke(s, p, item, !s.fill_active, C)?,
+        }
     };
     let g = &preset.gradient;
     let mut edit = p.clone();
@@ -234,7 +239,13 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
     if !stroke {
         o.insert("dither".into(), json!(g.dither));
     }
-    let out = s.execute("paint.editGradient", &edit)?;
+    let beside_art = super::typepath::row_beside_design_art(s, &edit, stroke, C)?;
+    let (out, noted) = s.execute_step("paint.editGradient", &edit)?;
+    if let Some(row) = beside_art {
+        super::typepath::note_frame_edit(s, p, row, Some(stroke));
+    } else if super::typepath::note_recorded_frames(s, &noted) {
+        s.note_journal("stroke", json!(stroke));
+    }
     Ok(json!({"name": preset.name, "ids": out.get("ids").cloned().unwrap_or_else(|| json!([]))}))
 }
 
