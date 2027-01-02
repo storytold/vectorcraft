@@ -217,9 +217,10 @@ pub enum FormatError {
     TooBig,
     #[error("the document is too large to save compressed ({0}): save it with Use Compression off")]
     TooBigToCompress(String),
-    /// The saved document would have more objects than any memory holds ([`check_size`]), or it would exceed the
-    /// native reader's object or anchor budget. That only happens in the web app: what VectorCraft writes for an
-    /// object or an anchor takes more of the JSON than its share of [`DOCUMENT_CHUNK`].
+    /// The saved document would have more objects than any memory holds ([`check_size`]), more than the free
+    /// memory holds in the version 1 form, or more objects or anchors than the native reader's budget. The last
+    /// only happens in the web app: what VectorCraft writes for an object or an anchor takes more of the JSON than
+    /// its share of [`DOCUMENT_CHUNK`].
     #[error("the document has more objects or path points than a VectorCraft file can hold. Save it in another format or split it.")]
     TooMuchArt,
     /// Every artboard reaches beyond the canvas, whose coordinate limit this holds. Reading removes such
@@ -467,14 +468,24 @@ fn body(doc: &Document, o: &SaveOptions) -> Result<Body, FormatError> {
         d.live_stars_to_paths();
     }
     d.prune_svg_source_ids();
-    let v1 = if version == 1 {
-        let mut v = serde_json::to_value(&d).map_err(encode_err)?;
-        legacy::anchors_to_v1(&mut v);
-        Some(v)
-    } else {
-        None
-    };
+    let v1 = if version == 1 { Some(v1_form(&d)?) } else { None };
     Ok(Body { d, v1, blobs, linked, limited })
+}
+
+/// Bytes of memory for an object in the version 1 form of a document, less than any object takes: its JSON map
+/// alone takes more.
+const V1_OBJECT: u64 = 256;
+
+/// The version 1 form of `d`. It is made in memory, with the art of an opacity mask for each object that has the
+/// mask, so a document whose objects do not fit in the free memory is the error [`FormatError::TooMuchArt`].
+fn v1_form(d: &Document) -> Result<serde_json::Value, FormatError> {
+    let (objects, _) = d.native_read_size();
+    if free_memory().is_some_and(|free| (objects as u64).saturating_mul(V1_OBJECT) > free) {
+        return Err(FormatError::TooMuchArt);
+    }
+    let mut v = serde_json::to_value(d).map_err(encode_err)?;
+    legacy::anchors_to_v1(&mut v);
+    Ok(v)
 }
 
 /// The bytes that one program can address at most: 47 bits on a 64-bit processor.
@@ -2900,6 +2911,29 @@ mod tests {
         let objects = 1 + 3 + 2 * (3 + 2 * (3 + 2));
         load_file_within(&bytes, objects, vectorcraft_doc::node::MAX_BUFFERED_VALUES).unwrap();
         assert!(load_file_within(&bytes, objects - 1, vectorcraft_doc::node::MAX_BUFFERED_VALUES).is_err());
+    }
+
+    /// A version 1 save makes the whole document in memory, so it refuses one whose objects, those of shared
+    /// masks counted for each object that has the mask, do not fit in the free memory. Other versions are written
+    /// without that, and where the free memory isn't known every version is saved.
+    #[test]
+    fn a_version_1_save_needs_free_memory_for_the_art_of_shared_masks() {
+        use vectorcraft_doc::shared_mask_art::nested;
+        use vectorcraft_doc::source::with_free;
+        use vectorcraft_doc::{Node, NodeId};
+
+        let mut doc = Document::new(100.0, 100.0);
+        let art = nested(&mut doc, Node::group(NodeId(900), vec![]), 3);
+        doc.insert(doc.default_layer(), 0, art).unwrap();
+        let (objects, _) = doc.native_read_size();
+        let enough = objects as u64 * V1_OBJECT;
+        for (version, free, saved) in [(1, Some(enough), true), (1, Some(enough - 1), false), (1, None, true), (2, Some(0), true)] {
+            let options = SaveOptions { version, ..SaveOptions::default() };
+            let mut bytes = vec![];
+            let out = with_free(free, None, || save_to(&doc, &options, &mut bytes));
+            assert_eq!(out.is_ok(), saved, "version {version}, {free:?} bytes free");
+            assert_eq!(matches!(out, Err(FormatError::TooMuchArt)), bytes.is_empty(), "version {version}, {free:?} bytes free");
+        }
     }
 
     /// A document of `n` ellipses on one layer.

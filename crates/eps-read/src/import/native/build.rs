@@ -5273,7 +5273,8 @@ fn scale_read_document(
 ) -> HashSet<NodeId> {
     let mut placed = HashMap::new();
     if !type_made.is_empty() {
-        doc.layers.iter().for_each(|layer| type_areas(layer, type_made, &mut placed));
+        let mut seen = HashSet::new();
+        doc.layers.iter().for_each(|layer| type_areas(layer, type_made, &mut seen, &mut placed));
     }
     scale_document(doc, k, styles, own_size);
     if styles {
@@ -5292,11 +5293,7 @@ fn scale_read_document(
         }
     }
     let enlarged = enlarged_type(doc, k, &placed);
-    if !enlarged.is_empty() {
-        for layer in &mut doc.layers {
-            put_type(Arc::make_mut(layer), &enlarged);
-        }
-    }
+    put_type(&mut doc.layers, &enlarged);
     for layer in &mut doc.layers {
         Arc::make_mut(layer).keep_strokes_in_range();
     }
@@ -5315,8 +5312,9 @@ fn scale_read_document(
 
 /// Adds to `areas` how many times the matrix of each type object of `type_made` in `n` (opacity masks
 /// included) enlarges areas, by the object's id. The labels of a graph are left out: the graph sets
-/// them in its own units and draws them through its transform.
-fn type_areas(n: &Node, type_made: &HashSet<NodeId>, areas: &mut HashMap<NodeId, f64>) {
+/// them in its own units and draws them through its transform. `seen` holds the art of the masks looked at
+/// so far, while the trees stay unchanged.
+fn type_areas(n: &Node, type_made: &HashSet<NodeId>, seen: &mut HashSet<*const Node>, areas: &mut HashMap<NodeId, f64>) {
     if n.extras().graph.is_some() {
         return;
     }
@@ -5325,10 +5323,12 @@ fn type_areas(n: &Node, type_made: &HashSet<NodeId>, areas: &mut HashMap<NodeId,
     {
         areas.insert(n.id, t.xf.determinant());
     }
-    if let Some(mask) = n.extras().mask.as_deref() {
-        type_areas(&mask.art, type_made, areas);
+    if let Some(mask) = n.extras().mask.as_deref()
+        && seen.insert(Arc::as_ptr(&mask.art))
+    {
+        type_areas(&mask.art, type_made, seen, areas);
     }
-    n.children().into_iter().flatten().for_each(|c| type_areas(c, type_made, areas));
+    n.children().into_iter().flatten().for_each(|c| type_areas(c, type_made, seen, areas));
 }
 
 /// The type on the layers of `doc` (opacity masks included) whose matrix a scale by `k` has changed
@@ -5338,8 +5338,9 @@ fn type_areas(n: &Node, type_made: &HashSet<NodeId>, areas: &mut HashMap<NodeId,
 /// type flows between the frames of one with the lengths it has.
 fn enlarged_type(doc: &Document, k: f64, areas: &HashMap<NodeId, f64>) -> HashMap<NodeId, TextObject> {
     let mut scaled: HashMap<NodeId, &TextObject> = HashMap::new();
+    let mut seen = HashSet::new();
     for layer in &doc.layers {
-        vectorcraft_doc::swatches::walk_with_masks(layer, &mut |n| {
+        vectorcraft_doc::swatches::walk_with_masks_once(layer, &mut seen, &mut |n| {
             let NodeKind::Text(t) = &n.kind else { return };
             let now = t.xf.determinant();
             if areas.get(&n.id).is_some_and(|was| (now - was * k * k).abs() <= 1e-9 * now.abs()) {
@@ -5374,24 +5375,24 @@ fn enlarged_type(doc: &Document, k: f64, areas: &HashMap<NodeId, f64>) -> HashMa
     enlarged
 }
 
-/// Puts the type objects of `enlarged` ([`enlarged_type`]) in the place of those of their id in `n`,
-/// opacity masks included.
-fn put_type(n: &mut Node, enlarged: &HashMap<NodeId, TextObject>) {
-    if let NodeKind::Text(t) = &mut n.kind
-        && let Some(large) = enlarged.get(&n.id)
-    {
-        **t = large.clone();
+/// Puts the type objects of `enlarged` ([`enlarged_type`]) in the place of those of their id in `layers`,
+/// opacity masks included. Art without such type stays shared, and objects that share a mask share the
+/// changed one.
+fn put_type(layers: &mut [Arc<Node>], enlarged: &HashMap<NodeId, TextObject>) {
+    if enlarged.is_empty() {
+        return;
     }
-    if let Some(mask) = n.extras_if_any().and_then(|extras| extras.mask.as_mut()) {
-        // The art of a mask at its own size stays shared.
-        let mut holds = false;
-        vectorcraft_doc::swatches::walk_with_masks(&mask.art, &mut |c| holds |= enlarged.contains_key(&c.id));
-        if holds {
-            put_type(Arc::make_mut(&mut mask.art), enlarged);
+    let is_enlarged = |n: &Node| matches!(n.kind, NodeKind::Text(_)) && enlarged.contains_key(&n.id);
+    let mut put = |n: &mut Node| {
+        if let NodeKind::Text(t) = &mut n.kind
+            && let Some(large) = enlarged.get(&n.id)
+        {
+            **t = large.clone();
         }
-    }
-    for child in n.children_mut().into_iter().flatten() {
-        put_type(Arc::make_mut(child), enlarged);
+    };
+    let mut masks = ChangedMasks::default();
+    for layer in layers {
+        vectorcraft_doc::edit_branches_where(layer, &is_enlarged, &mut put, &mut masks);
     }
 }
 
@@ -7540,6 +7541,9 @@ mod candidate_tests {
             let offset = if row.shared > 0 || row.copies > 1 { 60.0 } else { 6.0 };
             assert_eq!(read_each(&n, |n| n.extras().wrap.map(|w| w.offset)), vec![offset; row.copies], "wrap options in {}", row.name);
             assert_eq!(shared_levels(&n), row.shared, "wrap options in {}", row.name);
+            let mut page = Document::new(100.0, 100.0);
+            page.layers = vec![Arc::new(n)];
+            assert!(any_wraps(&page), "wrap options in {}", row.name);
         }
 
         let spec = BlendSpec { spacing: BlendSpacing::Distance(8.0), ..BlendSpec::default() };
@@ -7560,6 +7564,31 @@ mod candidate_tests {
             let sizes = read_each(&n, |n| n.extras().live_paint_gaps.as_ref().map(|gaps| gaps.size));
             assert_eq!(sizes, vec![GapSize::Custom(30.0); row.copies], "gaps in {}", row.name);
             assert_eq!(shared_levels(&n), row.shared, "gaps in {}", row.name);
+        }
+    }
+
+    /// Type in the art of a shared mask takes the scale of a change of units into its lengths once, and the
+    /// objects still share the mask.
+    #[test]
+    fn a_change_of_units_enlarges_the_type_in_a_shared_mask_once() {
+        use vectorcraft_doc::shared_mask_art::{read_each, rows, shared_levels};
+
+        let mut doc = Document::new(100.0, 100.0);
+        let style = vectorcraft_doc::CharStyle { size: 3.0, ..Default::default() };
+        let text = TextObject::point(craft_geom::Point::ZERO, "Type", style);
+        let text = Node::new(doc.alloc_id(), NodeKind::Text(Box::new(text)));
+        let sizes = |n: &Node| read_each(n, |n| if let NodeKind::Text(t) = &n.kind { Some(t.runs[0].style.size) } else { None });
+        for row in rows(&mut doc, &text) {
+            let mut areas = HashMap::new();
+            type_areas(&row.art, &HashSet::from([text.id]), &mut HashSet::new(), &mut areas);
+            assert_eq!(areas, HashMap::from([(text.id, 1.0)]), "{}", row.name);
+            let mut page = Document::new(100.0, 100.0);
+            page.layers = vec![Arc::new(row.art)];
+            Arc::make_mut(&mut page.layers[0]).transform(Affine::scale(10.0), Scaling::default());
+            let enlarged = enlarged_type(&page, 10.0, &areas);
+            put_type(&mut page.layers, &enlarged);
+            assert_eq!(sizes(&page.layers[0]), vec![30.0; row.copies], "{}", row.name);
+            assert_eq!(shared_levels(&page.layers[0]), row.shared, "{}", row.name);
         }
     }
 
