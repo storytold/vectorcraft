@@ -405,6 +405,21 @@ mod tests {
         assert_eq!(done, Ok(vec![(0, true), (1, true), (2, true)]));
     }
 
+    /// A panic while an item is made fails the list with the error for a stroke that is too complex, also when the
+    /// thread that asks for the list makes the item itself.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_panic_in_one_item_fails_the_list() {
+        use super::super::outline::{TooComplex, each_shared};
+
+        let lookup = RegionLookup::capture();
+        let work = |item: &usize| if *item == 3 { panic!("stop") } else { Ok(*item) };
+        for threads in [1, 4] {
+            assert_eq!(each_shared(&[0, 1, 2, 3, 4, 5], &work, &lookup, || threads), Err(TooComplex), "{threads} threads");
+            assert_eq!(each_shared(&[0, 1, 2], &work, &lookup, || threads), Ok(vec![0, 1, 2]), "{threads} threads");
+        }
+    }
+
     /// The areas stay until they are cleared, and none is added once they are full. A thread that only reads
     /// adds none.
     #[test]
