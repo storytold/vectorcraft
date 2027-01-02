@@ -5758,12 +5758,13 @@ fn an_inline_bitmap_with_refused_nested_placements_is_not_kept() {
     {
         let _frame = placed_document::ExpansionFrame::begin();
         let mut budget = placed_document::Expansions::default();
-        for _ in 0..placed_document::MAX_PLACED_EXPANSIONS {
-            assert!(budget.admit(0));
-        }
+        let limit = placed_document::PLACEMENT_LIMIT.replace(2);
+        assert!(budget.admit(0));
         let before = placed_document::refused_placed_expansions();
         placed_document::make_here(p, blob.clone(), 2.0, Box::new(|make| make()));
-        assert!(placed_document::refused_placed_expansions() > before, "the make reached a nested placement");
+        assert_eq!(placed_document::refused_placed_expansions(), before, "discarded work does not report a drawing refusal");
+        assert_eq!(budget.snapshot().admitted(), 1, "discarded work restores the earlier sibling's allowance");
+        placed_document::PLACEMENT_LIMIT.set(limit);
         assert!(!placed_document::bitmap_kept_for(key), "an incomplete bitmap cannot be kept");
         assert!(!placed_document::failed_for(key), "a later frame may retry");
         assert!(!placed_document::bitmap_unkept_for(key), "the inherited allowance is only temporarily exhausted");
@@ -5873,4 +5874,34 @@ fn transparent_bitmap_ink_passes_replay_nested_placement_work() {
     placed_document::PLACEMENT_LIMIT.set(limit);
     assert!(placed_document::EXPANDED.with(|n| n.get()) >= 8, "at least both ink draws visit the placements");
     assert_eq!(placed_document::refused_placed_expansions(), before);
+}
+
+#[test]
+fn inline_bitmap_refusal_draws_exactly_instead_of_a_placeholder() {
+    let _serial = serial();
+    settle();
+    let key = "placement-budget-inline-exact-1";
+    let d = doc_with(key, b"wide 2");
+    placed_document::make_here_for(key);
+    let draw = |progressive| {
+        let _frame = placed_document::ExpansionFrame::begin();
+        let limit = placed_document::PLACEMENT_LIMIT.replace(2);
+        let mut budget = placed_document::Expansions::default();
+        assert!(budget.admit(0));
+        let before = placed_document::refused_placed_expansions();
+        let image = render(&d, progressive);
+        let refusals = placed_document::refused_placed_expansions() - before;
+        let admitted = budget.snapshot().admitted();
+        placed_document::PLACEMENT_LIMIT.set(limit);
+        (image, refusals, admitted)
+    };
+    let (inline, refused, admitted) = draw(true);
+    assert_eq!(placed_document::scheduled(key), 1, "the inline bitmap was attempted");
+    assert!(!placed_document::bitmap_unkept_for(key), "the inherited limit is not permanent");
+    assert!(!placed_document::bitmap_kept_for(key));
+    let (exact, exact_refused, exact_admitted) = draw(false);
+    assert_eq!(inline.pixels, exact.pixels, "a declined bitmap draws the exact fallback");
+    assert_eq!((refused, admitted), (exact_refused, exact_admitted));
+    assert_eq!(admitted, 2);
+    assert!(refused > 0, "the exact fallback itself reaches the limit");
 }

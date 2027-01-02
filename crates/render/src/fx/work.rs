@@ -17,6 +17,7 @@ use super::pixels::DrawWork;
 use super::raster::{BandPixels, BandRecord, TileId};
 use super::renderer::SymbolRepeats;
 use crate::made_art::MadeArt;
+use crate::placed_document::{Expansions, PlacementCharge};
 
 #[cfg(test)]
 mod tests;
@@ -239,9 +240,8 @@ impl Content<'_> {
 #[derive(Clone)]
 pub(super) struct RasterCharge {
     work: RasterWork,
-    /// A nested placement's particular admission footprint depends on the frame. Do not retain
-    /// rasters that visit one: reusing them would skip those visits in a later band or ink pass.
-    nested_placements: bool,
+    /// Complete and replayable nested placement admissions, or None for a refused or complex draw.
+    placements: Option<PlacementCharge>,
     /// Source pixels planned for Rasterize bands, with every shared draw the raster holds.
     bands: BandPixels,
     /// The content's [`Kept`] images charged before and after the raster was made.
@@ -256,16 +256,21 @@ pub(super) struct WorkState {
     charges: KeptCharges,
     /// [`crate::RenderOptions::made_art`].
     made_limit: Option<u64>,
+    placements: Expansions,
 }
 
 impl RasterCharge {
     pub(super) fn reusable(&self) -> bool {
-        !self.nested_placements
+        self.placements.is_some()
+    }
+
+    pub(super) fn has_placements(&self) -> bool {
+        self.placements.as_ref().is_none_or(|p| !p.is_empty())
     }
 
     /// Whether making the raster again in a frame at `state` charges and shows the same.
     pub(super) fn repeats_in(&self, state: &WorkState) -> bool {
-        self.reusable()
+        self.placements.as_ref().is_some_and(|p| state.placements.admits_footprint(p))
             && self.work.repeats_at(&state.start)
             && self.work.repeats_made_at(&state.start, state.made_limit)
             && same_charges(&self.before, &state.charges)
@@ -303,7 +308,9 @@ pub(super) type ShortShadow = (usize, (u64, u64, u64));
 /// around it asked.
 pub(super) struct Measure {
     start: WorkStart,
-    placements: u64,
+    placements: Expansions,
+    placement_visits: u64,
+    refused_placements: u64,
     charges: KeptCharges,
     outer: WorkAsked,
     bands: BandRecord,
@@ -420,7 +427,13 @@ impl Renderer {
     /// What a kept raster of `content` is checked against in a frame with the limit `made_limit` on made
     /// art ([`crate::RenderOptions::made_art`]).
     pub(super) fn work_state(&self, content: &Content, made_limit: Option<u64>) -> WorkState {
-        WorkState { start: self.work_start(content), bands: self.band_pixels.clone(), charges: content.kept_charges(), made_limit }
+        WorkState {
+            start: self.work_start(content),
+            bands: self.band_pixels.clone(),
+            charges: content.kept_charges(),
+            made_limit,
+            placements: self.placed_expanded.snapshot(),
+        }
     }
 
     /// Start measuring what making a raster of `content` charges.
@@ -432,7 +445,9 @@ impl Renderer {
         }
         Measure {
             start,
-            placements: crate::placed_document::placement_expansion_visits(),
+            placements: self.placed_expanded.snapshot(),
+            placement_visits: crate::placed_document::placement_expansion_visits(),
+            refused_placements: crate::placed_document::refused_placed_expansions(),
             charges: content.kept_charges(),
             outer,
             bands: self.start_band_record(),
@@ -445,7 +460,13 @@ impl Renderer {
         let work = self.end_work(measure.start, measure.outer);
         RasterCharge {
             work,
-            nested_placements: crate::placed_document::placement_expansion_visits() != measure.placements,
+            placements: (crate::placed_document::refused_placed_expansions() == measure.refused_placements)
+                .then(|| {
+                    self.placed_expanded
+                        .snapshot()
+                        .footprint(&measure.placements, crate::placed_document::placement_expansion_visits().wrapping_sub(measure.placement_visits))
+                })
+                .flatten(),
             bands,
             before: measure.charges,
             after: content.kept_charges(),
@@ -474,6 +495,9 @@ impl Renderer {
     /// Charge a reused raster of `content` as making it did.
     pub(super) fn repeat_raster_work(&mut self, content: &Content, charge: &RasterCharge) {
         let start = self.work_start(content);
+        if let Some(placements) = &charge.placements {
+            self.placed_expanded.replay_footprint(placements);
+        }
         self.repeat_work(&charge.work, start);
         let mut charges = content.kept_charges();
         self.replay_band_pixels(&charge.bands_in(&charges));

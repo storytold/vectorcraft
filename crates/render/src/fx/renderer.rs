@@ -732,14 +732,14 @@ impl Renderer {
         // raster or draws the silhouette.
         let charge = self.end_raster_work(content, work);
         self.undo_raster_work(content, &charge);
-        self.placed_expanded.replay_from(&placement_start);
+        self.placed_expanded.restore(placement_start);
         crate::placed_document::restore_refused_expansions(refused_placements);
         let warnings = warnings.take();
         let contours = self.stats.contours_since(before);
         self.stats.restore_contours(before);
         drop(off);
         let warnings = warnings.in_raster(raster_room);
-        if !charge.reusable()
+        if charge.has_placements()
             || effects::render_allowance::refused()
             || self.shadows.get(&old).is_none_or(|e| silhouette(&pm, colored) != e.made.pixels)
         {

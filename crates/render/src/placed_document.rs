@@ -158,7 +158,62 @@ fn placement_limit() -> u32 {
     }
 }
 
+/// A bounded footprint of visits made by a complete raster. Complex repeated
+/// draws whose net visits do not describe all their admission work stay uncached.
+#[derive(Clone, Default)]
+pub(crate) struct PlacementCharge(Vec<(u64, u32)>);
+
+impl PlacementCharge {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
 impl Expansions {
+    pub(crate) fn footprint(&self, before: &Self, visits: u64) -> Option<PlacementCharge> {
+        if visits == 0 {
+            return Some(PlacementCharge::default());
+        }
+        let mut keys = Vec::new();
+        let mut total = 0;
+        for (&key, &(allowed, seen)) in self.visits.iter() {
+            let (old_allowed, old_seen) = before.visits.get(&key).copied().unwrap_or_default();
+            let n = seen.checked_sub(old_seen)?;
+            if allowed.checked_sub(old_allowed)? > n {
+                return None;
+            }
+            if n != 0 {
+                // Raster caches have pixel budgets, so keep the auxiliary footprint small.
+                if keys.len() == 128 {
+                    return None;
+                }
+                keys.push((key, n));
+                total += u64::from(n);
+            }
+        }
+        (total == visits).then_some(PlacementCharge(keys))
+    }
+
+    pub(crate) fn admits_footprint(&self, footprint: &PlacementCharge) -> bool {
+        let needed: u32 = footprint
+            .0
+            .iter()
+            .map(|&(key, count)| {
+                let (allowed, seen) = self.visits.get(&key).copied().unwrap_or_default();
+                count.saturating_sub(allowed.saturating_sub(seen))
+            })
+            .sum();
+        self.admitted.saturating_add(needed) <= placement_limit()
+    }
+
+    pub(crate) fn replay_footprint(&mut self, footprint: &PlacementCharge) {
+        for &(key, count) in &footprint.0 {
+            for _ in 0..count {
+                let admitted = self.admit(key);
+                debug_assert!(admitted, "a raster footprint must fit before reuse");
+            }
+        }
+    }
     /// Replay just the content drawn after `before`, preserving both admitted work and visits
     /// by earlier siblings. Repeated draws can admit new kinds of placements within the cap.
     pub(crate) fn replay_from(&mut self, before: &Self) {
@@ -231,6 +286,39 @@ impl Expansions {
         *seen += 1;
         true
     }
+}
+
+#[test]
+fn a_raster_footprint_can_replay_only_if_all_its_visits_fit() {
+    let limit = PLACEMENT_LIMIT.replace(4);
+    let mut cold = Expansions::default();
+    assert!(cold.admit(10));
+    let before = cold.snapshot();
+    let visits = placement_expansion_visits();
+    assert!(cold.admit(20));
+    assert!(cold.admit(20));
+    assert!(cold.admit(30));
+    let footprint = cold.footprint(&before, placement_expansion_visits() - visits).unwrap();
+    assert!(!footprint.is_empty());
+
+    let mut warm = Expansions::default();
+    assert!(warm.admit(10));
+    assert!(warm.admits_footprint(&footprint));
+    warm.replay_footprint(&footprint);
+    assert_eq!(warm.admitted(), 4);
+    assert!(!warm.admit(40), "a cache hit leaves no extra allowance for later siblings");
+    warm.replay();
+    assert!(warm.admit(10));
+    assert!(warm.admits_footprint(&footprint));
+    warm.replay_footprint(&footprint);
+    assert!(!warm.admit(40), "a repeated pass reuses the same admissions");
+
+    let mut short = Expansions::default();
+    assert!(short.admit(10));
+    assert!(short.admit(11));
+    assert!(!short.admits_footprint(&footprint));
+    assert_eq!(short.admitted(), 2, "a rejected cache hit spends nothing");
+    PLACEMENT_LIMIT.set(limit);
 }
 
 #[test]
@@ -1611,8 +1699,9 @@ fn pixels(v: f64) -> u16 {
 /// even when the saved preview is missing or cannot be decoded. The key is not marked as failed.
 /// A bitmap asked for again while it is being made, and out of date when it is done (using the
 /// kept bitmap's updated inputs when it stays), is made again before it stops being pending, up
-/// to four makes in all.
-fn run(r: &mut Renderer, mut job: Job) {
+/// to four makes in all. Returns true when a draw was refused and exact drawing should be used.
+fn run(r: &mut Renderer, mut job: Job) -> bool {
+    let mut exact = false;
     let scope = job.scope.take();
     let cms = job.cms.clone();
     let trim = job.key.4;
@@ -1633,11 +1722,19 @@ fn run(r: &mut Renderer, mut job: Job) {
             let (ended, paused) = (pauses_ended(), PAUSED_READS.get());
             let refused = refused_placed_expansions();
             let fresh = fresh_expansion_allowance();
+            let placements = FRAME_EXPANSIONS.with_borrow(Clone::clone);
+            let work_fallbacks = crate::fx::band_work_fallbacks();
             let mut bitmap = make(r, &job.object, &job.blob, job.step, job.key.2);
             // Do not replace a valid bitmap with one truncated by the enclosing frame.
             // With a fresh allowance the file itself is too large: use exact drawing, which
             // can show its saved previews, rather than repeatedly queueing an impossible bitmap.
             if refused_placed_expansions() != refused {
+                if let Some(placements) = placements {
+                    FRAME_EXPANSIONS.with_borrow_mut(|frame| *frame = Some(placements));
+                    restore_refused_expansions(refused);
+                    crate::fx::restore_band_work_fallbacks(work_fallbacks);
+                }
+                exact = true;
                 if fresh && lock(&UNKEPT).insert(job.key.clone()) {
                     made(&job.key.0);
                 }
@@ -1694,6 +1791,7 @@ fn run(r: &mut Renderer, mut job: Job) {
     // The bitmap shows the nested files, also when it is made on the thread drawing the frame.
     let _reads = CanvasReads::for_canvas();
     vectorcraft_color::cms::with_active(cms, || with_trim_inner_lobes(trim, draw));
+    exact
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1755,12 +1853,13 @@ mod workers {
 }
 
 /// Make `job`'s bitmap in the background (here and now where there are no threads).
-fn schedule(job: Job) {
+/// True if an inline make declined the bitmap and the caller should draw exactly.
+fn schedule(job: Job) -> bool {
     {
         let mut pending = lock(&PENDING);
         if !pending.insert(job.key.clone()) {
             lock(&RETRY).insert(job.key.clone());
-            return;
+            return false;
         }
     }
     #[cfg(test)]
@@ -1772,25 +1871,28 @@ fn schedule(job: Job) {
     }
     #[cfg(not(target_arch = "wasm32"))]
     let job = match workers::submit(workers::Work::Bitmap(Box::new(job))) {
-        Ok(()) => return,
+        Ok(()) => return false,
         Err(workers::Work::Bitmap(job)) => *job,
-        Err(workers::Work::Nested(_)) => return,
+        Err(workers::Work::Nested(_)) => return false,
     };
-    run_here(job);
+    run_here(job)
 }
 
 /// [`run`] `job` on this thread. When it panics, its bitmap failed (it is not asked for again)
 /// and stops being pending, and the panic goes on to the caller. As on a worker, the images it could
 /// not draw are not counted in the frame that asked for it, which may show another bitmap.
-fn run_here(job: Job) {
+fn run_here(job: Job) -> bool {
     let key = job.key.clone();
     let failures = crate::paint::DecodeMark::now();
     let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&mut Renderer::new(), job)));
     failures.restore();
-    if let Err(panic) = ran {
-        lock(&FAILED).insert(key.clone());
-        finish(&key);
-        std::panic::resume_unwind(panic);
+    match ran {
+        Ok(exact) => exact,
+        Err(panic) => {
+            lock(&FAILED).insert(key.clone());
+            finish(&key);
+            std::panic::resume_unwind(panic);
+        }
     }
 }
 
@@ -3503,7 +3605,11 @@ impl Renderer {
             _ if lock(&FAILED).contains(&key) => found.or(nearest.map(|(pm, drawn)| (pm, Inputs { no_inks: false, ..drawn }))),
             _ => {
                 let from_file = shown_key(&cms, p, None);
-                schedule(Job { key: key.clone(), object: p.clone(), blob, step, keep, scope: Some(capture_scope()), cms, from_file });
+                if schedule(Job { key: key.clone(), object: p.clone(), blob, step, keep, scope: Some(capture_scope()), cms, from_file }) {
+                    // An inline make ran out of the frame's allowance. Exact drawing gets
+                    // the restored allowance and can use the nested files' previews.
+                    return false;
+                }
                 // Made here and now (no threads), or meanwhile the one made before or another step's,
                 // or one made now that is already out of date.
                 let mut b = lock(&BITMAPS);

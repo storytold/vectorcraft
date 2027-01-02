@@ -12967,9 +12967,9 @@ fn placement_work_in_a_child_raster_is_not_skipped_in_the_next_band() {
         RASTERIZE_BUDGET.set(budget);
         PLACEMENT_LIMIT.set(limit);
         assert!(composed);
-        assert_eq!(child_draws, 2, "nested-placement rasters are drawn again rather than cached");
+        assert_eq!(child_draws, 1, "complete nested-placement rasters can be reused");
         assert_eq!(sibling_counts, [2, 2], "both bands leave the following sibling the same allowance");
-        assert!(r.pixel_fx.is_empty(), "the child raster cannot be reused without its admission footprint");
+        assert_eq!(r.pixel_fx.len(), 1, "the child raster retains its admission footprint");
     });
 }
 
@@ -13014,4 +13014,31 @@ fn repeated_effect_draw_keeps_placement_visits_from_both_draws() {
         assert!(!r.placed_expanded.admit(2), "the first draw's distinct visit remains consumed");
         PLACEMENT_LIMIT.set(limit);
     });
+}
+
+#[test]
+fn shadow_with_one_nested_placement_is_reused_in_the_next_frame() {
+    use crate::placed_document::PLACEMENT_LIMIT;
+    use crate::tests::placed_document::{doc_with, serial};
+    let _serial = serial();
+    let mut d = doc_with("placement-budget-shadow-reuse", b"wide 1");
+    d.node_mut(vectorcraft_doc::NodeId(50)).unwrap().appearance.effects.push(Effect {
+        id: "stylize.dropShadow".into(),
+        params: json!({"x": 5, "y": 5, "blur": 2, "opacity": 75}),
+        visible: true,
+    });
+    d.with_placed_art(); // resolve source reads before measuring cache hits
+    let opts = RenderOptions { progressive_placed: false, background: None, artboards: false, ..Default::default() };
+    let limit = PLACEMENT_LIMIT.replace(8);
+    let mut r = Renderer::new();
+    let before = crate::placed_document::refused_placed_expansions();
+    let silhouettes = super::renderer::silhouettes();
+    let cold = r.render(&d, 100, 100, Affine::IDENTITY, &opts);
+    let after = super::renderer::silhouettes();
+    let warm = r.render(&d, 100, 100, Affine::IDENTITY, &opts);
+    PLACEMENT_LIMIT.set(limit);
+    assert_eq!(after - silhouettes, 1, "the first frame draws one shadow silhouette");
+    assert_eq!(super::renderer::silhouettes(), after, "the second frame reuses the shadow");
+    assert_eq!(crate::placed_document::refused_placed_expansions(), before);
+    assert_eq!(warm.pixels, cold.pixels);
 }
