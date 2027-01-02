@@ -1088,10 +1088,17 @@ fn a_refused_delete_of_a_deleted_preset_chooses_none() {
     let mut expected = fields(&panel.app());
     expected["preset"] = Value::Null;
     panel.secondary_click_role("Preset", craft::ui::contract::Role::COMBO_BOX);
-    let delete = panel.menu_item_center("Delete");
+    let item = craft::ui::contract::Role::MENU_ITEM;
+    for _ in ["Rename…", "Delete"] {
+        if !panel.focused_role("Delete", item) {
+            panel.key(egui::Key::ArrowDown, egui::Modifiers::NONE);
+        }
+    }
+    assert!(panel.focused_role("Delete", item), "the arrow keys reach Delete");
     panel.app().run("pdf.preset.delete", json!({"name": "Mine"})).unwrap();
-    // The dialog gets the list without the preset at the end of this frame, so the menu still has it.
-    panel.click_at_next_frame(delete);
+    // The dialog gets the list without the preset at the end of the frame with the key, so the menu still has it. A
+    // click takes two frames, and the menu has no such preset in the second one.
+    panel.key(egui::Key::Enter, egui::Modifiers::NONE);
     panel.frame();
     let mut app = panel.app();
     assert!(app.ui.status.contains("no saved PDF preset named `Mine`"), "{}", app.ui.status);
