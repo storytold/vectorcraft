@@ -8,18 +8,19 @@
 //! The rule reads the functions of the test's file that read an access list with one of [`READS`] and return
 //! it, which is anything but nothing or a `bool`. It reports an assertion that compares what one of them
 //! returns, also through locals, when the test has not protected a file before: with one of [`PROTECTS`], or
-//! with a function of the file that has one. Code that a `cfg` leaves out on Windows does not count, and
+//! with a function of the file that has one. The message of an assertion and a printed text protect nothing, and
+//! neither does a closure that the test only drops. Code that a `cfg` leaves out on Windows does not count, and
 //! neither does a comparison of a part of the list ([`PARTS`]). The rule does not check that the protected
 //! file is the one that is compared, and does not find a list that the test reads without a function of its
 //! own.
 
 use std::collections::BTreeSet;
 
-use super::flow::{Callable, callables};
+use super::flow::{Callable, arguments, callables, is_dropped};
 use super::os_paths::grouping_paren;
 use super::{
     File, Hit, Rule, Target, WINDOWS_TARGET, blank, calls_at, cfg_spans_of, cfg_value_in_build, contains, enclosing_open, guard_arg_count,
-    in_regions, is_assert_macro, is_ident, let_binding, macro_calls, matching, skip_turbofish, skip_ws, statement_start, words,
+    in_regions, is_assert_macro, is_ident, let_binding, macro_calls, matching, norm, skip_turbofish, skip_ws, statement_start, words,
 };
 
 /// What reads the access list of a file.
@@ -31,6 +32,9 @@ const PROTECTS: &[&str] = &["/inheritance:r", "/inheritance:d", "D:P", "D:AIP", 
 
 /// Methods that choose entries of a list, or look for one.
 const PARTS: &[&[u8]] = &[b"all", b"any", b"contains", b"ends_with", b"filter", b"filter_map", b"find", b"matches", b"starts_with"];
+
+/// Macros that print a text or panic with one.
+const SHOWS: &[&str] = &["eprint", "eprintln", "panic", "print", "println", "todo", "unimplemented", "unreachable"];
 
 /// The hits in `file`, whose module the `module_cfgs` predicates gate.
 pub(super) fn hits(file: &File, module_cfgs: &[String]) -> Vec<Hit> {
@@ -58,6 +62,9 @@ fn hits_on(target: &Target, file: &File, module_cfgs: &[String]) -> Vec<Hit> {
         let span = if file.m.get(from) == Some(&b'{') { (from + 1, to) } else { (from, to + 1) };
         blank(&mut src, span.0, span.1);
     }
+    for (from, to) in shown_text(file) {
+        blank(&mut src, from, to);
+    }
     let src = String::from_utf8_lossy(&src);
     let file = &File::new(file.path, &src);
     let m = &file.m;
@@ -65,8 +72,9 @@ fn hits_on(target: &Target, file: &File, module_cfgs: &[String]) -> Vec<Hit> {
         let code = file.src_norm((from, to));
         names.iter().any(|name| code.contains(name))
     };
-    let all: Vec<Callable> = callables(m).into_iter().filter(|own| own.scope.is_none() && in_regions(&file.regions, own.body.0)).collect();
-    let helpers: Vec<&Callable> = all.iter().filter(|own| !file.tests.iter().any(|test| test.open == own.body.0)).collect();
+    let all = callables(m);
+    let functions = all.iter().filter(|own| own.scope.is_none() && in_regions(&file.regions, own.body.0));
+    let helpers: Vec<&Callable> = functions.filter(|own| !file.tests.iter().any(|test| test.open == own.body.0)).collect();
     let named = |is: &dyn Fn(&Callable) -> bool| helpers.iter().filter(|own| is(own)).map(|own| own.name.as_str()).collect::<BTreeSet<_>>();
     let readers = named(&|own| gives_text(m, own) && has(own.body, READS));
     let protecting = named(&|own| has(own.body, PROTECTS));
@@ -87,7 +95,7 @@ fn hits_on(target: &Target, file: &File, module_cfgs: &[String]) -> Vec<Hit> {
             }
             let compares = reads.iter().any(|&at| from <= at && at < to) || lists.iter().any(|&list| list_uses(m, list, (from, to)).next().is_some());
             let protects = |part: &(usize, usize)| has(*part, PROTECTS) || !calls_of(m, *part, &protecting).is_empty();
-            if compares && !parts_that_run(m, (test.open, call.at)).iter().any(protects) {
+            if compares && !parts_that_run(m, &all, (test.open, call.at)).iter().any(protects) {
                 let note = format!("{}! compares an access list that can hold entries of the folder", call.name);
                 hits.push(file.hit(call.at, Rule::InheritedAccess, &test.name, note));
             }
@@ -108,15 +116,58 @@ fn calls_of(m: &[u8], (from, to): (usize, usize), names: &BTreeSet<&str>) -> Vec
     calls_at(m, from, to).into_iter().filter(|(_, name, method)| !method && names.contains(name.as_str())).map(|(at, ..)| at).collect()
 }
 
-/// The parts of `from..to` without the bodies of functions and of closures with a name that nothing else there
-/// names, so that they do not run before `to`.
-fn parts_that_run(m: &[u8], (from, to): (usize, usize)) -> Vec<(usize, usize)> {
-    // Its declaration is the one use of the name.
-    let is_idle = |own: &Callable| {
-        let uses = words(m, own.name.as_bytes(), from, to);
-        from < own.body.0 && own.body.1 < to && uses.into_iter().filter(|at| !(own.body.0..own.body.1).contains(at)).count() < 2
+/// The texts that only tell what happened: the message of an assertion, and what an `expect` and the macros of
+/// [`SHOWS`] write. A call among the values that such a macro prints runs, so these values are left out.
+fn shown_text(file: &File) -> Vec<(usize, usize)> {
+    let m = &file.m;
+    let is_text = |&(from, _): &(usize, usize)| {
+        let text = &file.src[skip_ws(m, from)..];
+        [&b"\""[..], b"r\"", b"r#"].iter().any(|start| text.starts_with(start))
     };
-    let mut idle: Vec<(usize, usize)> = callables(m).into_iter().filter(is_idle).map(|own| own.body).collect();
+    let mut found = vec![];
+    for call in macro_calls(m, 0, m.len()) {
+        match guard_arg_count(&call.name) {
+            0 if SHOWS.contains(&call.name.as_str()) => found.extend(call.args.into_iter().filter(is_text)),
+            0 => {}
+            count => found.extend(call.args.into_iter().skip(count)),
+        }
+    }
+    for (at, name, method) in calls_at(m, 0, m.len()) {
+        if method && matches!(name.as_str(), "expect" | "expect_err") {
+            found.extend(arguments(m, at).into_iter().filter(is_text));
+        }
+    }
+    found
+}
+
+/// Whether the closure or the value in the local at `at` is not called there: it goes to `drop` or to `_`.
+fn is_discarded(m: &[u8], all: &[Callable], from: usize, (at, end): (usize, usize)) -> bool {
+    let head = norm(&m[statement_start(m, from, at)..at]);
+    is_dropped(m, all, (at, end)) || head.trim_end_matches('&') == "let_=" && m.get(skip_ws(m, end)) == Some(&b';')
+}
+
+/// The parts of `from..to` without the bodies of functions and of closures with a name that nothing else there
+/// uses, so that they do not run before `to`. To drop a closure is no use of it, and neither is a call in a body
+/// that does not run. `all` are the functions and the closures of the file.
+fn parts_that_run(m: &[u8], all: &[Callable], (from, to): (usize, usize)) -> Vec<(usize, usize)> {
+    let inside: Vec<&Callable> = all.iter().filter(|own| from < own.body.0 && own.body.1 < to).collect();
+    let mut idle: Vec<(usize, usize)> = vec![];
+    loop {
+        let is_used = |own: &Callable, at: usize| {
+            let in_body = |body: &(usize, usize)| (body.0..body.1).contains(&at);
+            !in_body(&own.body) && !idle.iter().any(in_body) && !is_discarded(m, all, from, (at, at + own.name.len()))
+        };
+        // Its declaration is the one use of the name.
+        let is_idle = |own: &&&Callable| {
+            let uses = words(m, own.name.as_bytes(), from, to).into_iter().filter(|&at| is_used(own, at));
+            !idle.contains(&own.body) && uses.count() < 2
+        };
+        let more: Vec<(usize, usize)> = inside.iter().filter(is_idle).map(|own| own.body).collect();
+        if more.is_empty() {
+            break;
+        }
+        idle.extend(more);
+    }
     idle.sort_unstable();
     let mut parts = vec![];
     let mut start = from;
@@ -250,6 +301,14 @@ mod tests {
             "        let _later = || make_private(&path);\n        assert_eq!(access(&path), before);",
             "        let _later = move || { set_list(&path, \"D:P(A;;FA;;;OW)\"); };\n        assert_eq!(access(&path), before);",
             "        fn later(path: &Path) {\n            make_private(path);\n        }\n        assert_eq!(access(&path), before);",
+            "        let protect = || make_private(&path);\n        drop(protect);\n        assert_eq!(access(&path), before);",
+            "        let protect = || make_private(&path);\n        let _ = &protect;\n        assert_eq!(access(&path), before);",
+            "        let protect = || make_private(&path);\n        let later = || protect();\n        drop(later);\n        assert_eq!(access(&path), before);",
+            // A text that is only shown protects nothing.
+            "        assert!(!protected(&path), \"D:P must be absent\");\n        assert_eq!(access(&path), before);",
+            "        assert_eq!(size(&path), 3, \"{} {}\", \"/inheritance:r\", name);\n        assert_eq!(access(&path), before);",
+            "        println!(\"no D:P in {path:?}\");\n        assert_eq!(access(&path), before);",
+            "        open(&path).expect(r\"a list with D:P\");\n        assert_eq!(access(&path), before);",
             // The list goes through a second local.
             "        let own = access(&path);\n        let expected = &own;\n        assert_eq!(now, *expected);",
             "        assert_eq!(access(&path).trim().to_owned(), before);",
@@ -272,6 +331,12 @@ mod tests {
             "        let protect = || make_private(&path);\n        protect();\n        assert_eq!(access(&path), before);",
             "        with_folder(|| make_private(&path));\n        assert_eq!(access(&path), before);",
             "        fn protect(path: &Path) {\n            make_private(path);\n        }\n        protect(&path);\n        assert_eq!(access(&path), before);",
+            "        let protect = || make_private(&path);\n        protect();\n        drop(protect);\n        assert_eq!(access(&path), before);",
+            "        let protect = || make_private(&path);\n        let _ = protect();\n        assert_eq!(access(&path), before);",
+            "        let protect = || make_private(&path);\n        let first = || protect();\n        first();\n        assert_eq!(access(&path), before);",
+            // The assertion and the macro run what protects the file.
+            "        assert!(set_list(&path, \"D:P(A;;FA;;;OW)\"), \"no list\");\n        assert_eq!(access(&path), before);",
+            "        println!(\"{:?}\", set_list(&path, \"D:P(A;;FA;;;OW)\"));\n        assert_eq!(access(&path), before);",
             // One entry, and whether the list is protected.
             "        assert!(access(&path).contains(\"me:(F)\"));",
             "        assert_eq!(access(&path).contains(\"me:(F)\"), true);",
