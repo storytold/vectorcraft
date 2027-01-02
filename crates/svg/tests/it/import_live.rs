@@ -1630,6 +1630,14 @@ fn a_shadow_past_the_reach_of_a_filter_gives_a_warning() {
             true,
         ),
         ("a tile repeated across a large region", wide, format!("{cell}<feTile/>").as_str(), 1, true),
+        // An offset of a result keeps the cell of that result.
+        (
+            "a tile moved before it is repeated",
+            wide,
+            format!(r#"{cell}<feOffset x="-20000" y="-20000" width="40000" height="40000" dx="5" dy="0"/><feTile/>"#).as_str(),
+            1,
+            true,
+        ),
         ("a tile repeated across a small area", wide, format!(r#"{cell}<feTile x="0" y="0" width="500" height="120"/>"#).as_str(), 1, false),
         ("a tile as large as the region", wide, r#"<feOffset dx="120" dy="0"/><feTile/>"#, 1, false),
         // The cell is 12,000 points wide, and the second copy is past the area.

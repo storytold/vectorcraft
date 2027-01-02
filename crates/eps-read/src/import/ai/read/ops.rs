@@ -5037,16 +5037,27 @@ fn is_shown(item: &AppearanceItem) -> bool {
 /// The drawn look `n` without the objects, fills and strokes that don't show. A clipping path stays. Of an object at
 /// 0% opacity in a group with paint of its own, the shape stays, which that paint follows ([`bare_shape`]).
 fn shown_art(n: &Node) -> Node {
-    shown_member(n, false)
+    shown_member(n, MemberPaint::default())
 }
 
-/// [`shown_art`] of `n`, `painted` when a group around it has fills or strokes that show.
-fn shown_member(n: &Node, painted: bool) -> Node {
+/// What the groups around an object paint along it.
+#[derive(Clone, Copy, Default)]
+struct MemberPaint {
+    /// A fill, a stroke or an effect of one draws.
+    any: bool,
+    /// One of them draws along a shape without area too.
+    along_lines: bool,
+}
+
+/// [`shown_art`] of `n`, in groups that paint `around` it.
+fn shown_member(n: &Node, around: MemberPaint) -> Node {
     let mut n = n.clone();
     if !n.appearance.items.iter().all(is_shown) {
         n.appearance.items.retain(is_shown);
     }
-    let painted = painted || n.appearance.paints_members();
+    let own = &n.appearance;
+    let along_lines = own.has_drawn_stroke() || own.items.iter().any(AppearanceItem::paints_without_input);
+    let around = MemberPaint { any: around.any || own.paints_members(), along_lines: around.along_lines || along_lines };
     if let NodeKind::Group { children, clip } = &mut n.kind {
         let clipping = if *clip { vectorcraft_doc::clipping_path_in(children) } else { None };
         let shown = |(i, c): (usize, &Arc<Node>)| {
@@ -5055,9 +5066,9 @@ fn shown_member(n: &Node, painted: bool) -> Node {
                 // The objects of a group that clips shape what shows also at 0% opacity.
                 Some(c.clone())
             } else if clips || (c.visible && c.opacity > 0.0) {
-                Some(Arc::new(shown_member(c, painted)))
-            } else if painted {
-                bare_shape(c).map(Arc::new)
+                Some(Arc::new(shown_member(c, around)))
+            } else if around.any {
+                bare_shape(c, around.along_lines).map(Arc::new)
             } else {
                 None
             }
@@ -5067,18 +5078,32 @@ fn shown_member(n: &Node, painted: bool) -> Node {
     n
 }
 
+/// Can a fill paint object `n`: is it a path or compound path with a subpath whose points don't lie on one line, or
+/// another object?
+fn has_area(n: &Node) -> bool {
+    let Some((path, _)) = whole_path(n) else { return true };
+    path.subpaths.iter().any(|sp| {
+        let Some(start) = sp.anchors.first().map(|a| a.p) else { return false };
+        let points = || sp.anchors.iter().flat_map(|a| [a.h_in, a.p, a.h_out]).map(move |p| p - start);
+        let far = points().fold(Vec2::ZERO, |far, v| if v.hypot2() > far.hypot2() { v } else { far });
+        points().any(|v| far.cross(v).abs() > 1e-6 * far.hypot())
+    })
+}
+
 /// What the paint of a group follows of its member `n` when `n` itself doesn't show: `n` without its own fills and
 /// strokes and those of its members. `None` for an object that such paint doesn't cover: a hidden one, a guide, an
-/// image and a symbol instance.
-fn bare_shape(n: &Node) -> Option<Node> {
+/// image, a symbol instance and, unless the paint draws `along_lines`, a path without area.
+fn bare_shape(n: &Node, along_lines: bool) -> Option<Node> {
     let covered = !matches!(n.kind, NodeKind::Image(_) | NodeKind::SymbolInstance { .. }) && !n.extras().operand_instance;
-    if !n.visible || n.is_guide() || !covered {
+    if !n.visible || n.is_guide() || !covered || !(along_lines || has_area(n)) {
         return None;
     }
     let mut n = n.clone();
     n.appearance.items.clear();
     match &mut n.kind {
-        NodeKind::Group { children, clip: false } => *children = children.iter().filter_map(|c| bare_shape(c).map(Arc::new)).collect(),
+        NodeKind::Group { children, clip: false } => {
+            *children = children.iter().filter_map(|c| bare_shape(c, along_lines).map(Arc::new)).collect();
+        }
         NodeKind::Text(t) => {
             for run in &mut t.runs {
                 (run.style.fill, run.style.stroke) = (Paint::None, Paint::None);
@@ -7417,14 +7442,24 @@ mod tests {
         // Art that shows, with a member at 0% far below it that the group's stroke doesn't paint.
         let shows = Node::path(NodeId(6), shapes::rectangle(drawn), Appearance::basic(black(), Paint::None, 0.0));
         let far = Node { opacity: 0.0, ..Node::path(NodeId(7), shapes::rectangle(drawn + Vec2::new(0.0, 300.0)), Appearance::default()) };
-        let mut weightless = painted(vec![shows, far], black());
+        let mut weightless = painted(vec![shows.clone(), far], black());
         weightless.appearance = Appearance::basic(Paint::None, black(), 0.0).into();
+        // A fill doesn't paint a slanted line.
+        let with_line = |paint: Appearance| {
+            let slanted = PathData::single(SubPath::polyline(&[Point::new(0.0, 300.0), Point::new(90.0, 360.0)], false));
+            let line = Node { opacity: 0.0, ..Node::path(NodeId(8), slanted, Appearance::default()) };
+            let mut group = painted(vec![shows.clone(), line], black());
+            group.appearance = paint.into();
+            group
+        };
         for (what, look, fits) in [
             ("a member at 0%", painted(vec![member(0.0)], black()), true),
             ("a member of a group at 0%", painted(vec![nested(0.0, 1.0)], black()), true),
             ("a member at 0% of a group that shows", painted(vec![nested(1.0, 0.0)], black()), true),
             ("a symbol instance at 0% beside it", painted(vec![member(0.0), instance], black()), true),
             ("a stroke of no weight", weightless, true),
+            ("a fill around a line far below", with_line(Appearance::basic(black(), Paint::None, 0.0)), true),
+            ("a stroke around a line far below", with_line(Appearance::basic(Paint::None, black(), 1.0)), false),
             ("a group without paint", painted(vec![member(0.0)], Paint::None), false),
             ("a hidden member", painted(vec![Node { visible: false, ..member(0.0) }], black()), false),
         ] {

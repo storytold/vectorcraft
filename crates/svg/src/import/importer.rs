@@ -266,7 +266,12 @@ fn copies_shown(f: &usvg::filter::Filter, object: Rect) -> Option<Rect> {
             Kind::Flood(_) | Kind::Image(_) | Kind::Turbulence(_) => None,
         };
         last = made.and_then(cut);
-        results.insert(p.result(), (last, side, clear));
+        // The renderer gives an offset of another result the area of that one, which an `feTile` then repeats.
+        let held = match p.kind() {
+            Kind::Offset(o) if matches!(o.input(), Input::Reference(_)) => area(o.input()),
+            _ => side,
+        };
+        results.insert(p.result(), (last, held, clear));
     }
     last
 }
