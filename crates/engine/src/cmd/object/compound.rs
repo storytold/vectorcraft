@@ -592,6 +592,10 @@ fn clipping_selection(s: &Session) -> Result<(Vec<NodeId>, NodeId)> {
     } else {
         check_clipping_path(node)?;
     }
+    // The clip group takes the place of the topmost object. The parts of a live object hold no such group.
+    if let Some(why) = doc.parent_of(top).and_then(|parent| crate::cmd::create::refuses_art(doc, parent, false)) {
+        return Err(crate::cmd::bad("object.clippingMask.make", why));
+    }
     Ok((ids, top))
 }
 

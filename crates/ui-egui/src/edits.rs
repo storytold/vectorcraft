@@ -377,6 +377,10 @@ pub(crate) fn settle_open_preview(app: &mut VectorcraftApp, id: GestureId) {
 /// Applies one event. Only the events of the pass that received the input are applied, so a rerun
 /// pass gives none and nothing runs twice. A gesture whose preview or undo scope another edit settles applies no more values;
 /// its Commit or Cancel clears the record and leaves the committed step intact.
+///
+/// Characters typed on the canvas and still open are kept as their own undo step before a scope opens, so a cancel,
+/// which takes the whole scope back, leaves them. A preview keeps them the same way with its first value
+/// ([`VectorcraftApp::begin_interaction`]).
 pub(crate) fn apply_event<V: Clone>(
     app: &mut VectorcraftApp,
     event: &EditEvent<V>,
@@ -400,6 +404,7 @@ pub(crate) fn apply_event<V: Clone>(
     match event {
         EditEvent::Begin { id, .. } => {
             if scoped {
+                crate::panels::character::end_typing(app);
                 begin_scope(app, *id);
             }
         }
@@ -733,6 +738,49 @@ mod tests {
             phases.set(seen);
         });
         assert_eq!(phases.take(), [Live::Released]);
+    }
+
+    /// Characters typed with the Type tool before a gesture of an object's or a stroke's value stay when it is canceled,
+    /// as their one undo step. A gesture that ends is an undo step after theirs.
+    #[test]
+    fn a_canceled_object_or_stroke_gesture_keeps_the_typing_before_it() {
+        let apply = |a: &mut VectorcraftApp, stroke: bool, v: f64| {
+            if stroke {
+                crate::panels::character::range_style(a, json!({"strokeOptions": {"weight": v}}));
+            } else {
+                a.run("object.setProps", json!({"opacity": v})).unwrap();
+            }
+        };
+        for stroke in [false, true] {
+            for canceled in [true, false] {
+                let case = format!("stroke {stroke}, canceled {canceled}");
+                let mut a = app();
+                let id = a.run("text.create", json!({"x": 20, "y": 40, "text": "ab", "size": 12})).unwrap()["id"].as_u64().unwrap();
+                a.run("select.set", json!({"ids": [id]})).unwrap();
+                a.select_tool("type");
+                a.session.set_tool_option("textSelection", &json!({"editing": id, "anchor": 2, "caret": 2}));
+                let base = steps(&a);
+                a.session.tool_text("ef", vectorcraft_engine::ViewInfo::default()).unwrap();
+                a.session.set_tool_option("select", &json!({"start": 0, "end": 4}));
+                let end = if canceled { cancel(1, CancelReason::Escape) } else { commit(1, 30.0) };
+                let shown = |a: &VectorcraftApp| {
+                    let node = a.session.active().unwrap().doc.node(vectorcraft_doc::NodeId(id)).unwrap();
+                    let vectorcraft_doc::NodeKind::Text(text) = &node.kind else { panic!("text") };
+                    let value = if stroke { text.runs[0].style.stroke_width } else { (f64::from(node.opacity) * 100.0).round() };
+                    (text.plain_text(), value)
+                };
+                let with = |v: f64| ("abef".to_owned(), v);
+                let own = if stroke { 0.0 } else { 100.0 };
+                assert_eq!(shown(&a), with(own), "{case}: before");
+                for event in [begin(1), update(1, 20.0)] {
+                    apply_event(&mut a, &event, &EditPath::Scope, &mut |a, v, _| apply(a, stroke, *v));
+                }
+                assert_eq!(shown(&a), with(20.0), "{case}: while it runs");
+                apply_event(&mut a, &end, &EditPath::Scope, &mut |a, v, _| apply(a, stroke, *v));
+                assert_eq!(shown(&a), with(if canceled { own } else { 30.0 }), "{case}");
+                assert_eq!(steps(&a), base + if canceled { 1 } else { 2 }, "{case}");
+            }
+        }
     }
 
     /// Forgetting a gesture's preview record leaves its interaction open, and its later removal ends nothing.

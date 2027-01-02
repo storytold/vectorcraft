@@ -1174,47 +1174,104 @@ fn clearing_and_recreating_stops_does_not_revive_the_recovered_pick() {
     }
 }
 
-/// A batch that clears the stops and makes the same list again retires the pick. One that is rolled back or discarded,
-/// or that clears the stops of other text, also of text that an earlier step selects, keeps it.
+/// A batch that clears the stops and makes the same list again retires the pick, also when it names a group that holds
+/// the text or selects the text first. One that is rolled back or discarded, or that clears the stops of other text, also
+/// of text that an earlier step selects, keeps it.
 #[test]
 fn a_batch_that_recreates_the_stops_retires_the_recovered_pick() {
     for (case, picked) in [
         ("recreated", false),
         ("recreated in the selection", false),
+        ("recreated in the text selected again", false),
+        ("recreated in its group", false),
         ("rolled back", true),
+        ("rolled back in the text selected again", true),
+        ("rolled back in its group", true),
         ("discarded", true),
         ("other text", true),
         ("other text selected first", true),
     ] {
         let (mut panel, id) = stops_panel(&[30.0, 32.0, 60.0], 0);
         let other = panel.app().session.execute("text.create", &json!({"x": 20, "y": 180, "text": "other"})).unwrap()["id"].clone();
+        let group = case.ends_with("its group").then(|| panel.app().run("object.group", json!({"ids": [id, other]})).unwrap()["id"].clone());
         panel.app().run("select.set", json!({"ids": [id]})).unwrap();
         panel.frame();
         panel.wheel_field("X:", 5);
         panel.app().run("edit.clearHistory", json!({})).unwrap();
         panel.end_wheel();
         let moved = current(&panel.app()).unwrap().1;
-        let target = match case {
-            "other text" => json!({"ids": [other]}),
-            "recreated in the selection" | "other text selected first" => json!({}),
+        let selected_again = case.ends_with("selected again");
+        let target = match (case, group) {
+            ("other text", _) => json!({"ids": [other]}),
+            ("recreated in the selection" | "other text selected first", _) => json!({}),
+            _ if selected_again => json!({}),
+            (_, Some(group)) => json!({"ids": [group]}),
             _ => json!({"ids": [id]}),
         };
         let mut set = target.clone();
         set["stops"] = stops_json(&moved);
         let mut commands = vec![json!({"command": "text.tabs.clear", "params": target}), json!({"command": "text.tabs.set", "params": set})];
-        if case == "rolled back" {
+        let rolled_back = case.starts_with("rolled back");
+        if rolled_back {
             commands.push(json!({"command": "text.tabs.set", "params": {"stops": [{"position": 200000}]}}));
+        }
+        if selected_again {
+            commands.insert(0, json!({"command": "select.set", "params": {"ids": [id]}}));
         }
         if case == "other text selected first" {
             commands.insert(0, json!({"command": "select.set", "params": {"ids": [other]}}));
             commands.push(json!({"command": "select.set", "params": {"ids": [id]}}));
         }
         let ran = panel.app().run("command.batch", json!({"commands": commands, "discard": case == "discarded"})).is_ok();
-        assert_eq!(ran, case != "rolled back", "{case}");
+        assert_eq!(ran, !rolled_back, "{case}");
         assert_eq!(led_stops(&panel, id), led(&[(32.0, "b"), (35.0, "a"), (60.0, "c")]), "{case}");
         tab_command(&mut panel.app(), DELETE_TAB);
         let left = if picked { [(32.0, "b"), (60.0, "c")] } else { [(35.0, "a"), (60.0, "c")] };
         assert_eq!(led_stops(&panel, id), led(&left), "{case}");
+    }
+}
+
+/// Which steps of a batch clear the recovered pick. The text counts as cleared when a step names it or an object that
+/// holds it, and when a step names nothing while the text is selected or the steps before leave the selection unknown.
+#[test]
+fn the_steps_of_a_batch_tell_whether_they_clear_the_picks_text() {
+    let (mut panel, id) = stops_panel(&[30.0, 32.0, 60.0], 0);
+    let [other, group] = {
+        let mut app = panel.app();
+        let mut text = |y: u32| app.run("text.create", json!({"x": 20, "y": y, "text": "other"})).unwrap()["id"].as_u64().unwrap();
+        let [other, member] = [180, 220].map(&mut text);
+        let group = app.run("object.group", json!({"ids": [id, member]})).unwrap()["id"].as_u64().unwrap();
+        app.run("select.set", json!({"ids": [id]})).unwrap();
+        [other, group]
+    };
+    panel.frame();
+    panel.wheel_field("X:", 5);
+    panel.app().run("edit.clearHistory", json!({})).unwrap();
+    panel.end_wheel();
+    let app = panel.app();
+    let step = |command: &str, params: Value| json!({"command": command, "params": params});
+    let select = |id: u64| step("select.set", json!({"ids": [id]}));
+    let clear = |params: Value| step("text.tabs.clear", params);
+    let grouped = || step("object.group", json!({"ids": [id, other]}));
+    let new = u64::from(u32::MAX);
+    let cases: [(&str, Vec<Value>, bool); _] = [
+        ("no step", vec![], false),
+        ("the text selected again", vec![select(id), clear(json!({}))], true),
+        ("its group selected", vec![select(group), clear(json!({}))], true),
+        ("its group named", vec![clear(json!({"ids": [group]}))], true),
+        ("its group named alone", vec![clear(json!({"id": group}))], true),
+        ("a range of it", vec![clear(json!({"id": id, "start": 0, "end": 1}))], false),
+        ("other text selected", vec![select(other), clear(json!({}))], false),
+        ("nothing selected", vec![step("select.none", json!({})), clear(json!({}))], false),
+        ("everything selected after other text", vec![select(other), step("select.all", json!({})), clear(json!({}))], true),
+        ("a group made in the batch", vec![grouped(), clear(json!({"ids": [new]}))], true),
+        ("other text after a group is made", vec![grouped(), clear(json!({"ids": [other]}))], false),
+        ("a recovered document", vec![step("file.recovery.restore", json!({})), select(other), clear(json!({}))], true),
+    ];
+    for (case, steps, cleared) in cases {
+        let batch = |discard: bool| picks_batch_clears(&app, &json!({"commands": steps, "discard": discard})).recovered;
+        assert_eq!(batch(false), cleared, "{case}");
+        assert!(!batch(true), "{case}: a discarded batch clears nothing");
     }
 }
 

@@ -86,6 +86,36 @@ fn a_scrub_over_a_threaded_frames_end_sets_each_value_on_every_paragraph_of_the_
     }
 }
 
+/// A canceled scrub of a Paragraph row leaves the characters typed on the canvas before it, as their one undo step, in
+/// one frame and in a threaded story.
+#[test]
+fn a_canceled_paragraph_scrub_keeps_the_typing_before_it() {
+    let space = ParagraphChange::SpaceBefore;
+    for threaded in [false, true] {
+        let (mut app, a) = if threaded {
+            let (app, a, _) = two_frames("ab\ncd", 60);
+            (app, a)
+        } else {
+            let mut app = VectorcraftApp::new(Session::new(), Default::default());
+            app.run("file.new", json!({"width": 600, "height": 300})).unwrap();
+            let a = app.run("text.create", json!({"x": 10, "y": 40, "text": "ab\ncd", "size": 12})).unwrap()["id"].as_u64().unwrap();
+            (app, a)
+        };
+        edit_range(&mut app, a, 2, 2);
+        let undo = app.session.active().unwrap().history.undo.len();
+        app.session.tool_text("ef", vectorcraft_engine::ViewInfo::default()).unwrap();
+        assert_eq!(app.session.tool_options()["typing"], json!(true));
+        apply_paragraph_event(&mut app, &EditEvent::begin(scrub(), Mixed::Same(space(0.0)), "Paragraph".into(), None));
+        apply_paragraph_event(&mut app, &EditEvent::update(scrub(), space(5.0)));
+        assert_eq!(frame(&app, a).para_at(0).space_before, 5.0, "threaded {threaded}: while it runs");
+        let reason = craft::behavior::CancelReason::Escape;
+        apply_paragraph_event(&mut app, &EditEvent::cancel(scrub(), reason, None));
+        assert_eq!(frame(&app, a).para_at(0).space_before, 0.0, "threaded {threaded}");
+        assert_eq!(frame(&app, a).plain_text(), "abef\ncd", "threaded {threaded}: the typing stays");
+        assert_eq!(app.session.active().unwrap().history.undo.len(), undo + 1, "threaded {threaded}: the typing is the one step");
+    }
+}
+
 /// An indent or a space past the largest that `text.setFormat` takes is sent as the largest.
 #[test]
 fn a_length_past_the_limit_is_set_to_the_limit() {

@@ -123,6 +123,116 @@ fn the_top_object_must_be_able_to_clip() {
     assert!(err.is_err(), "an empty sublayer has nothing to clip by");
 }
 
+/// Two overlapping squares at `x`, selected.
+fn squares(s: &mut Session, x: f64) -> [NodeId; 2] {
+    let pair = [rect(s, x, 20.0, 30.0, 40.0), rect(s, x + 20.0, 20.0, 30.0, 40.0)];
+    select(s, &pair);
+    pair
+}
+
+/// Runs `command`, which makes a new object → its id.
+fn made(s: &mut Session, command: &str, params: serde_json::Value) -> NodeId {
+    id_of(&s.execute(command, &params).unwrap())
+}
+
+/// Makes group `id` the generated art of a plug-in.
+fn generate(s: &mut Session, id: NodeId) {
+    s.edit("Generated Art", |d, _| {
+        let settings = vectorcraft_doc::generated::GeneratedArt::new("test.plugin", "Test", serde_json::Map::new());
+        d.node_mut(id).unwrap().extras_mut().generated = Some(Box::new(settings));
+        Ok(())
+    })
+    .unwrap();
+}
+
+/// The Layers panel's button and `layer.clippingMask.toggle` make no mask in a group that draws its contents from a source
+/// or from settings of its own, nor in a group inside one. Object > Clipping Mask > Make refuses the members of such a
+/// group for the same reason.
+#[test]
+fn no_clipping_mask_is_made_in_a_group_that_draws_its_own_contents() {
+    let mut s = session();
+    let plain = {
+        squares(&mut s, 0.0);
+        made(&mut s, "object.group", json!({}))
+    };
+    squares(&mut s, 100.0);
+    let paint = made(&mut s, "livePaint.make", json!({}));
+    squares(&mut s, 200.0);
+    let shaper = made(&mut s, "shaper.scribble", json!({"points": [[215, 40], [240, 40]]}));
+    let inner = squares(&mut s, 300.0);
+    let member = made(&mut s, "object.group", json!({}));
+    let front = rect(&mut s, 340.0, 20.0, 30.0, 40.0);
+    select(&mut s, &[member, front]);
+    let shape = made(&mut s, "object.compoundShape.make", json!({}));
+    let params = json!({"type": "column", "x": 100, "y": 200, "width": 300, "height": 200, "csv": ",2024\nQ1,3\nQ2,5"});
+    let graph = made(&mut s, "graph.create", params);
+    let dimension = made(&mut s, "dimension.create", json!({"a": [20, 250], "b": [120, 250]}));
+    let flare = made(&mut s, "shape.flare", json!({"cx": 60, "cy": 220, "diameter": 20}));
+    let (path, bead) = (rect(&mut s, 20.0, 150.0, 60.0, 40.0), rect(&mut s, 150.0, 150.0, 8.0, 8.0));
+    let beads = made(&mut s, "object.objectsOnPath.attach", json!({"path": path.0, "ids": [bead.0]}));
+    let drawn = squares(&mut s, 400.0);
+    let generated = made(&mut s, "object.group", json!({}));
+    generate(&mut s, generated);
+    // A black square on white, traced.
+    let image = vectorcraft_trace::Raster::from_fn(60, 60, |x, y| {
+        if (20..40).contains(&x) && (20..40).contains(&y) { [0, 0, 0, 255] } else { [255, 255, 255, 255] }
+    });
+    let image = vectorcraft_format::base64_encode(&image.encode_png());
+    let image = s.execute("file.place", &json!({"name": "square.png", "dataBase64": image})).unwrap()["ids"][0].clone();
+    let tracing = made(&mut s, "imageTrace.make", json!({"id": image}));
+
+    let (before, steps) = (layer(&s), s.doc().unwrap().history.undo.len());
+    for (group, members, says) in [
+        (graph, None, "is a graph"),
+        (shaper, None, "is a Shaper group"),
+        (paint, None, "is a Live Paint group"),
+        (shape, Some([member, front]), "is a compound shape"),
+        (member, Some(inner), "is inside a compound shape"),
+        (tracing, None, "is an Image Trace object"),
+        (dimension, None, "is a dimension"),
+        (flare, None, "is a flare"),
+        (beads, Some([path, bead]), "is an Objects on Path group"),
+        (generated, Some(drawn), "is a plug-in's generated art"),
+    ] {
+        select(&mut s, &[group]);
+        assert!(!cmd::can_toggle_layer_clip(s.doc().unwrap()), "{says}");
+        let why = s.execute("layer.clippingMask.toggle", &json!({})).unwrap_err().to_string();
+        assert!(why.contains(says), "{says}: {why}");
+        if let Some(members) = members {
+            select(&mut s, &members);
+            let why = s.execute("object.clippingMask.make", &json!({})).unwrap_err().to_string();
+            assert!(why.contains(says), "the members, {says}: {why}");
+        }
+        assert_eq!(layer(&s), before, "{says}");
+        assert_eq!(s.doc().unwrap().history.undo.len(), steps, "{says}");
+    }
+    select(&mut s, &[plain]);
+    assert!(cmd::can_toggle_layer_clip(s.doc().unwrap()), "a plain group");
+    assert!(toggle(&mut s));
+}
+
+/// A mask that is already in a plug-in's generated art is released, in the group itself and in a group inside it.
+#[test]
+fn a_clipping_mask_in_generated_art_is_released() {
+    for nested in [false, true] {
+        let mut s = session();
+        squares(&mut s, 0.0);
+        let clip = made(&mut s, "object.clippingMask.make", json!({}));
+        let generated = if nested {
+            let beside = rect(&mut s, 60.0, 20.0, 30.0, 40.0);
+            select(&mut s, &[clip, beside]);
+            made(&mut s, "object.group", json!({}))
+        } else {
+            clip
+        };
+        generate(&mut s, generated);
+        select(&mut s, &[clip]);
+        assert!(cmd::can_toggle_layer_clip(s.doc().unwrap()), "nested: {nested}");
+        assert!(!toggle(&mut s), "nested: {nested}");
+        assert!(!s.doc().unwrap().doc.node(clip).unwrap().clips(), "nested: {nested}");
+    }
+}
+
 #[test]
 fn send_to_back_in_a_clipping_layer_goes_below_the_clipping_path_which_still_clips() {
     // #3188, for a clipping layer: the art went under the clipping path and became the clip. Now

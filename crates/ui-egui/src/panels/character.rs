@@ -932,6 +932,7 @@ const GESTURE_LABEL: &str = "Character";
 /// each value of a gesture is a preview on the text the gesture began with, and the release runs the last value's
 /// command on that text. A change to the Type tool's target keeps the preview as its own undo step. A target change
 /// or a closed interaction stops later values and leaves typing open. A cancel ends only a preview the gesture owns.
+/// Characters typed on the canvas before the gesture are an undo step of their own, which a cancel leaves.
 pub(crate) fn apply_text_event<V: Clone>(app: &mut VectorcraftApp, event: &EditEvent<V>, apply: impl Fn(&mut VectorcraftApp, &V)) {
     if let EditEvent::Begin { id, .. } = event
         && !app.settled_previews.contains(id)
@@ -996,8 +997,7 @@ pub(crate) fn apply_text_event<V: Clone>(app: &mut VectorcraftApp, event: &EditE
 /// Applies one event of a number field that sets the type, as [`apply_text_event`] does. A field whose number is deleted
 /// gives the number it showed when the edit began, or no value where the text differs. The text then goes back to what it
 /// was when the edit began, so a value the text takes from elsewhere is not set on it, and a field left blank keeps it
-/// so. Typing in progress is kept as its own undo step when the edit begins, so taking the number back leaves the typed
-/// characters.
+/// so.
 pub(crate) fn apply_text_number(app: &mut VectorcraftApp, event: &EditEvent<Option<f64>>, apply: impl Fn(&mut VectorcraftApp, f64)) {
     let blank = blank_commit(event);
     let event = blank.as_ref().unwrap_or(event);
@@ -1005,7 +1005,6 @@ pub(crate) fn apply_text_number(app: &mut VectorcraftApp, event: &EditEvent<Opti
         && !app.settled_previews.contains(id)
     {
         app.text_number_start = if let Mixed::Same(Some(number)) = before { Some((*id, *number)) } else { None };
-        end_typing(app);
     }
     let taken_back = match event {
         EditEvent::Update { id, value, .. } if value.is_none_or(|number| app.text_number_start == Some((*id, number))) => Some(*id),

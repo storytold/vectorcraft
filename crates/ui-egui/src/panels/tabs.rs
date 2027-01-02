@@ -1067,6 +1067,11 @@ impl BatchDocuments {
         open.iter().find(|doc| doc.front).map_or(self.more, |doc| doc.uid == Some(uid))
     }
 
+    /// Whether the document `uid` is known to be in front.
+    fn is_front(&self, uid: u64) -> bool {
+        self.open.as_ref().is_some_and(|open| open.iter().any(|doc| doc.front && doc.uid == Some(uid)))
+    }
+
     /// Follows `step`. Returns whether it is a command that opens, closes, moves or shows a document, which leaves the
     /// selection of the others as it is.
     fn follow(&mut self, step: &Value) -> bool {
@@ -1138,15 +1143,61 @@ pub(crate) fn picks_batch_clears(app: &VectorcraftApp, params: &Value) -> Cleare
     ClearedPicks { recovered: app.ui.tabs_panel.recovered_pick.as_ref().is_some_and(clears), pending: pending_pick(app).as_ref().is_some_and(clears) }
 }
 
+/// The text that holds a pick, as the steps of a batch in its document leave it.
+struct PickedText<'a> {
+    /// The document before the batch.
+    doc: &'a Document,
+    /// The text, and the groups and layers that hold it in `doc`.
+    within: Vec<NodeId>,
+    /// Whether the text is in the selection, or can be when the selection is not known.
+    selected: bool,
+    /// Whether a step may have put the text in another group or layer.
+    moved: bool,
+}
+
+impl<'a> PickedText<'a> {
+    fn new(doc: &'a Document, selection: &Selection, text: NodeId) -> Self {
+        let within = doc.ancestry(text).unwrap_or_else(|| vec![text]);
+        let selected = selection.objects.iter().any(|id| within.contains(id));
+        Self { doc, within, selected, moved: false }
+    }
+
+    /// Whether the object `id` is the text or holds it, or can hold it once the text may have moved.
+    fn held_by(&self, id: &Value) -> bool {
+        let Some(id) = id.as_u64().map(NodeId) else { return true };
+        let can_hold = || self.doc.node(id).is_none_or(|node| node.children().is_some());
+        self.within.contains(&id) || self.moved && can_hold()
+    }
+
+    /// Follows `step`, which runs in the text's document for certain when `in_front` is set. Tab commands leave the
+    /// selection as it is, and `select.set` and `select.none` say what they select. After any other command the text
+    /// counts as selected.
+    fn follow(&mut self, step: &Value, in_front: bool) {
+        let command = step["command"].as_str().unwrap_or_default();
+        let params = &step["params"];
+        let only_ids = || params["ids"].as_array().filter(|_| params.as_object().is_some_and(|given| given.len() == 1));
+        let selects = match command {
+            _ if command.starts_with("text.tabs.") => return,
+            "select.none" => false,
+            "select.set" => only_ids().is_none_or(|ids| ids.iter().any(|id| self.held_by(id))),
+            _ => {
+                self.moved = true;
+                true
+            }
+        };
+        self.selected = selects || self.selected && !in_front;
+    }
+}
+
 /// Whether one of the batch's `steps` clears all the stops of the text that holds `pick`, or sets an empty list there,
-/// in its own document: another document can have an object with the same id. A step that names no object clears the
-/// stops of the selection, so it counts only while the steps before it in that document are tab commands, which leave
-/// the selection as it is. A step for a range of the text, or for a group that holds it, does not count.
+/// in its own document: another document can have an object with the same id. A step for a group or layer that holds the
+/// text counts, and so does one that names no object while the text is selected or the selection is not known
+/// ([`PickedText::follow`]). A step for a range of the text does not count.
 fn steps_clear_pick(app: &VectorcraftApp, steps: &[Value], pick: &PositionPick) -> bool {
-    let owner = pick.target.paragraph.node;
     let Some((uid, _)) = pick.target.paragraph.document else { return false };
+    let Some(state) = app.session.documents().iter().find(|st| st.uid == uid) else { return false };
     let mut documents = BatchDocuments::new(app.session.documents().iter().map(|st| st.uid), app.session.active_index());
-    let mut selected = app.session.documents().iter().any(|st| st.uid == uid && st.selection.objects.contains(&owner));
+    let mut text = PickedText::new(&state.doc, &state.selection, pick.target.paragraph.node);
     steps.iter().any(|step| {
         if documents.follow(step) || !documents.may_be_front(uid) {
             return false;
@@ -1155,13 +1206,12 @@ fn steps_clear_pick(app: &VectorcraftApp, steps: &[Value], pick: &PositionPick) 
         let empties =
             step["command"] == "text.tabs.clear" || step["command"] == "text.tabs.set" && given["stops"].as_array().is_some_and(Vec::is_empty);
         let clears = empties && given["start"].is_null() && given["end"].is_null() && given[TYPE_SELECTION] != true;
-        selected &= step["command"].as_str().is_some_and(|id| id.starts_with("text.tabs."));
-        let names = |id: &Value| id.as_u64() == Some(owner.0);
+        text.follow(step, documents.is_front(uid));
         clears
             && match (&given["ids"], &given["id"]) {
-                (Value::Null, Value::Null) => selected,
-                (Value::Null, id) => names(id),
-                (ids, _) => ids.as_array().is_some_and(|ids| ids.iter().any(names)),
+                (Value::Null, Value::Null) => text.selected,
+                (Value::Null, id) => text.held_by(id),
+                (ids, _) => ids.as_array().is_some_and(|ids| ids.iter().any(|id| text.held_by(id))),
             }
     })
 }

@@ -10332,8 +10332,13 @@ not clipped, on screen and in SVG and PDF.
 `layer.clippingMask.toggle {id?}` is the Layers panel's clipping mask button: the top object of the layer `id` (default:
 the one highlighted layer or group row, else the one selected group, else the current layer) becomes its clipping path (unpainted, staying on top of the layer;
 art added later, over it, is clipped too); called again it releases the mask. It returns `{clip}`, and the Layers panel
-underlines clipping-path names. Making a mask in a Shaper group is refused and changes nothing, since the group's
-source art stays at its bottom.
+underlines clipping-path names.
+
+Some groups draw their contents from a source or from settings of their own: a graph, a Shaper group, a Live Paint
+group, a compound shape, an Image Trace object, a dimension, a flare, an Objects on Path group and a plug-in's generated
+art. In such a group, and in a group inside one, both commands return an error and change nothing:
+`layer.clippingMask.toggle` when the group does not clip yet, and `object.clippingMask.make` when the topmost selected
+object is a member. A mask that such a group already has can be released.
 
 ## Object selection
 
@@ -11898,7 +11903,8 @@ already walks Image Trace. Short agent entry points:
   The panel highlights the brush that the top strokes of all the selected objects draw with, or the current brush when
   none of them draws with one. When they differ, no brush is highlighted, and Brush Options is disabled until one is
   clicked. A single brush picked with a Cmd/Ctrl-click, Shift-click or secondary click is the one that Brush Options
-  opens, whatever the objects draw with.
+  opens, whatever the objects draw with. With several brushes highlighted, or none after Cmd/Ctrl-clicks, Brush Options is
+  disabled, and `ui.brushOptions` without a `name` returns the error `no brush selected`.
   Each group takes the text wrap options of the object it replaces, unless its outline has more than 20,000 anchors and
   subpaths and is larger than the object's, or type below would take too much work to wrap around it. A negative offset and an
   inverted wrap also need pieces with at most 800 anchors and subpaths together, or one piece alone. The reply has the Text Wrap warning in
@@ -16951,8 +16957,8 @@ and `layerRows`, the rows highlighted in the panel.
   `layersOnly: true`, which the panel sends while Show Layers Only is on, as Locate Layer, highlights the innermost
   layer or sublayer holding the object instead, or a layer `id` itself, and returns `{id, objectId, ancestry}`; with a
   group or object isolated, the panel's Locate Layer is off)
-  and `layer.clippingMask.toggle`. The footer turns Make/Release Clipping Mask off when its target has no eligible clipping path
-  and no mask to release. It turns Delete Selection off when the target rows include every top-level layer or there is nothing to delete.
+  and `layer.clippingMask.toggle`. The footer turns Make/Release Clipping Mask off when its target has no mask to release and either
+  has no eligible clipping path or is a group in which no mask can be made (see Clipping masks). It turns Delete Selection off when the target rows include every top-level layer or there is nothing to delete.
 - **Panel menu**: `layer.duplicate {ids?}`, `layer.merge {ids?}` (into the layer highlighted last, keeping the
   stacking order; refused for the clipping path of another clip group or clipping layer, when a sublayer
   that is a clipping path would be merged into another layer, when art would leave a clipping path or go into one, for the

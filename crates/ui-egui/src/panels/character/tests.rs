@@ -2154,6 +2154,80 @@ fn a_scrub_in_threaded_text_keeps_the_typing_before_it() {
     }
 }
 
+/// Text with the characters `ef` typed into it on the canvas and not ended, and all it held before and `ef` selected, in
+/// one frame or in the first frame of a threaded story → the app, its frames, and the undo steps before the typing.
+fn text_with_open_typing(threaded: bool) -> (VectorcraftApp, Vec<u64>, usize) {
+    let (mut app, frames) = if threaded {
+        let (app, a, b, c) = three_frame_story(60);
+        (app, vec![a, b, c])
+    } else {
+        let (app, a, _) = two_texts();
+        (app, vec![a])
+    };
+    edit_range(&mut app, frames[0], 2, 2);
+    let undo = undo_steps(&app);
+    app.session.tool_text("ef", vectorcraft_engine::ViewInfo::default()).unwrap();
+    assert_eq!(app.session.tool_options()["typing"], json!(true));
+    app.session.set_tool_option("select", &json!({"start": 0, "end": 4}));
+    (app, frames, undo)
+}
+
+/// A canceled scrub of a Character row leaves the characters typed on the canvas before it, as their one undo step. A
+/// scrub that ends is an undo step after theirs.
+#[test]
+fn a_canceled_character_scrub_keeps_the_typing_before_it() {
+    type Read = fn(&CharStyle) -> f64;
+    let rows: [(&str, fn(f32) -> CharacterChange, Read, [f32; 2]); _] = [
+        ("size", CharacterChange::Size, |s| s.size, [12.0, 20.0]),
+        ("tracking", CharacterChange::Tracking, |s| s.tracking, [0.0, 50.0]),
+        ("baseline shift", CharacterChange::BaselineShift, |s| s.baseline_shift, [0.0, 3.0]),
+    ];
+    for (row, change, read, [own, set]) in rows {
+        for (threaded, cancel) in [(false, true), (false, false), (true, true), (true, false)] {
+            let case = format!("{row}, threaded {threaded}, cancel {cancel}");
+            let (mut app, frames, undo) = text_with_open_typing(threaded);
+            begin_scrub(&mut app, change(own));
+            scrub_to(&mut app, change(set));
+            let shown = |app: &VectorcraftApp| {
+                (story_frame(app, frames[0]).plain_text()[2..4].to_owned(), story_bytes(app, &frames[..1], read)[..4].to_vec())
+            };
+            let text = |value: f32| ("ef".to_owned(), vec![f64::from(value); 4]);
+            assert_eq!(shown(&app), text(set), "{case}: while it runs");
+            if cancel {
+                cancel_scrub(&mut app);
+            } else {
+                release_scrub(&mut app, change(own), change(set));
+            }
+            assert_eq!(shown(&app), text(if cancel { own } else { set }), "{case}");
+            assert_eq!(undo_steps(&app), undo + if cancel { 1 } else { 2 }, "{case}");
+            app.run("edit.undo", json!({})).unwrap();
+            let typed = story_frame(&app, frames[0]).plain_text().get(2..4) == Some("ef");
+            assert_eq!(typed, !cancel, "{case}: the last step is the typing or the scrub");
+        }
+    }
+}
+
+/// Escape in the Tracking field takes back the number typed there and leaves the characters typed on the canvas before
+/// it. Focus alone ends no typing.
+#[test]
+fn escape_in_the_tracking_field_keeps_the_typing_before_it() {
+    use crate::tests::panel_harness::Panel;
+    for threaded in [false, true] {
+        let (app, frames, undo) = text_with_open_typing(threaded);
+        let mut p = Panel::new(app, show);
+        p.focus("Tracking");
+        assert_eq!(p.app().session.tool_options()["typing"], json!(true), "threaded {threaded}: only focused");
+        let tracking = |p: &Panel| story_bytes(&p.app(), &frames[..1], |s| s.tracking)[..4].to_vec();
+        retype(&mut p, "50");
+        assert_eq!(tracking(&p), [50.0; 4], "threaded {threaded}: typed");
+        p.key(egui::Key::Escape, egui::Modifiers::NONE);
+        p.frame();
+        assert_eq!(tracking(&p), [0.0; 4], "threaded {threaded}: canceled");
+        assert_eq!(story_frame(&p.app(), frames[0]).plain_text()[2..4], *"ef", "threaded {threaded}: the typing stays");
+        assert_eq!(undo_steps(&p.app()), undo + 1, "threaded {threaded}: the typing is the one step");
+    }
+}
+
 /// Characters typed on the canvas while a wheel run's preview is open stay when the run goes on, ends or is canceled.
 #[test]
 fn a_scrub_in_threaded_text_keeps_the_typing_during_it() {

@@ -196,7 +196,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Make/Release Clipping Mask",
             ["Window", "Layers"],
             None,
-            "{id?: layer or group (default: the one highlighted layer or group row, else the one selected group, else the current layer)} make: its top object (a path, compound path or text, which loses its paint) clips the rest and stays on top (new art added over it is clipped too; a Shaper group is refused and changes nothing); release: it stops clipping, the clipping path stays unpainted → {clip, warning? (objects lost text wrap options because wrapping text around them would take too much work)}",
+            "{id?: layer or group (default: the one highlighted layer or group row, else the one selected group, else the current layer)} make: its top object (a path, compound path or text, which loses its paint) clips the rest and stays on top (new art added over it is clipped too); an error, with nothing changed, for a graph, a Shaper group, a Live Paint group, a compound shape, an Image Trace object, a dimension, a flare, an Objects on Path group, a plug-in's generated art, and a group inside one of these; release: it stops clipping, the clipping path stays unpainted → {clip, warning? (objects lost text wrap options because wrapping text around them would take too much work)}",
             has_doc,
             clip_toggle
         ),
@@ -560,9 +560,19 @@ fn top_clip_object(n: &Node) -> Option<&Node> {
 /// Whether the Layers panel can make or release a clipping mask on its current target.
 pub fn can_toggle_layer_clip(st: &crate::DocState) -> bool {
     default_clip_target(st).and_then(|id| st.doc.node(id)).is_some_and(|n| {
-        matches!(n.kind, NodeKind::Layer { .. } | NodeKind::Group { .. })
-            && (n.clips() || (n.extras().shaper.is_none() && top_clip_object(n).is_some_and(super::object::is_clipping_path_kind)))
+        n.clips()
+            || (matches!(n.kind, NodeKind::Layer { .. } | NodeKind::Group { .. })
+                && top_clip_object(n).is_some_and(super::object::is_clipping_path_kind)
+                && refuses_mask(&st.doc, n).is_none())
     })
+}
+
+/// Why no clipping mask can be made of the objects in layer or group `n`, which then are parts of a
+/// live object ([`super::create::refuses_art`]). None when one can, and when `n` clips already: that
+/// mask can be released.
+fn refuses_mask(d: &Document, n: &Node) -> Option<String> {
+    let container = matches!(n.kind, NodeKind::Layer { .. } | NodeKind::Group { .. });
+    if container && !n.clips() { super::create::refuses_art(d, n.id, false) } else { None }
 }
 
 /// The Layers panel's clipping mask button: the top object of a layer (or group) clips the rest,
@@ -575,10 +585,9 @@ fn clip_toggle(s: &mut Session, p: &Value) -> Result<Value> {
         None => None,
     };
     let id = given.or_else(|| default_clip_target(st)).ok_or_else(|| bad("layer.clippingMask.toggle", "no layer"))?;
-    // A Shaper group keeps its source art first; a clipping path there would replace it. The
-    // check comes before the edit so that a refused call leaves any typing as it is.
-    if st.doc.node(id).is_some_and(|n| !n.clips() && n.extras().shaper.is_some()) {
-        return Err(bad("layer.clippingMask.toggle", format!("{} is a Shaper group, whose contents are made from its source art", id.0)));
+    // The check comes before the edit so that a refused call leaves any typing as it is.
+    if let Some(why) = st.doc.node(id).and_then(|n| refuses_mask(&st.doc, n)) {
+        return Err(bad("layer.clippingMask.toggle", why));
     }
     let toggle = |d: &mut Document| -> Result<bool> {
         let n = d.node(id).ok_or(EngineError::NoNode(id))?;

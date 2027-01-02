@@ -467,6 +467,37 @@ fn the_panel_shows_a_brush_only_when_every_selected_object_draws_with_it() {
     assert_eq!(shown(&group), none, "the members of the group differ");
 }
 
+/// Brush Options and its panel menu entry are on with one brush highlighted and open that brush. With several highlighted,
+/// or none after a Cmd/Ctrl-click takes the last one out, they are off, whatever the selected art draws with.
+#[test]
+fn brush_options_opens_only_the_one_brush_highlighted() {
+    let mut t = Trial::new();
+    let a = rect(&t, 10.0);
+    let options = CommandRef::new("ui.brushOptions");
+    let menu = |t: &Trial| {
+        let mut states = CommandStates::new();
+        menu_states(&t.app(), &mut states);
+        states.get(&options).is_some_and(CommandState::is_enabled)
+    };
+    let three = select_three(&mut t, a);
+    assert_eq!(selected_brush(&t.app(), None).as_deref(), Some(three[0].as_str()), "the art draws with a highlighted brush");
+    for (clicked, shown) in [(None, 3), (Some(&three[1]), 2), (Some(&three[0]), 1), (Some(&three[2]), 0)] {
+        if let Some(name) = clicked {
+            t.click(name, Modifiers::COMMAND);
+        }
+        let highlighted = t.shown_selected();
+        assert_eq!(highlighted.len(), shown, "{highlighted:?}");
+        assert_eq!(menu(&t), shown == 1, "{highlighted:?}");
+        let opened = t.app().run("ui.brushOptions", json!({}));
+        assert_eq!(opened.is_ok(), shown == 1, "{highlighted:?}: {opened:?}");
+        let dialog = t.dialog().map(|(_, fields)| fields["name"].clone());
+        assert_eq!(dialog, (shown == 1).then(|| json!(three[2])), "{highlighted:?}");
+        if shown == 1 {
+            t.answer(false);
+        }
+    }
+}
+
 /// After other art is selected, a Shift-click selects the range from that art's brush, not from
 /// the brush clicked before.
 #[test]

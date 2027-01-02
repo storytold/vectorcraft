@@ -411,14 +411,12 @@ fn targets(app: &VectorcraftApp, list: &[(String, String)], current: Option<&str
     picked(app, list, current).map_or_else(|| selected_brush(app, current).into_iter().collect(), |sel| sel.items)
 }
 
-/// The brush Brush Options opens on without a name: the multi-selection's when it holds one brush, else the one of the
-/// selected objects ([`selected_brush`]).
+/// The brush Brush Options opens on without a name: the one the panel shows selected ([`targets`]), and none when it
+/// shows several or none.
 pub(crate) fn options_brush(app: &VectorcraftApp) -> Option<String> {
     let (list, current) = brushes(app);
-    match picked(app, &list, current.as_deref()).map(|sel| sel.items).as_deref() {
-        Some([name]) => Some(name.clone()),
-        _ => selected_brush(app, current.as_deref()),
-    }
+    let mut shown = targets(app, &list, current.as_deref());
+    if shown.len() == 1 { shown.pop() } else { None }
 }
 
 /// Runs `brush.delete` or `brush.duplicate` on `names`.
