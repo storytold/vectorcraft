@@ -1169,6 +1169,8 @@ fn compose(request: PrintRequest) -> Result<ComposedPrint> {
     // The artboards' background colors print behind the art.
     let filled = include_fill.then(|| full.with_artboard_fills(0..full.artboards.len())).flatten();
     let warning_art = filled.as_ref().unwrap_or(&full);
+    // The flattening of a deep document needs a deep thread: refused before the print is made, not on the caller's stack.
+    super::rasterfx::refuse_without_deep_stack(warning_art).map_err(EngineError::Other)?;
     let band_fallbacks = vectorcraft_render::rasterize_band_fallbacks();
     let left_out = super::rasterfx::LeftOut::so_far();
     let uncut_before = vectorcraft_render::addons::halftone::uncut_strokes();

@@ -311,6 +311,8 @@ fn encode_flattening(
     base: LinkBase<'_>,
     flatten: impl Fn(&Document, bool) -> (Option<Document>, LostImages, crate::cmd::rasterfx::BlendLosses),
 ) -> Result<Encoded, String> {
+    // Its flattening of a deep document needs a deep thread: refused before anything is written, not on the caller's stack.
+    crate::cmd::rasterfx::refuse_without_deep_stack(doc)?;
     let uncut_before = vectorcraft_render::addons::halftone::uncut_strokes();
     let (mut opts, boards, chosen) = plan(doc, p)?;
     // Preserve editing embeds the native document (once, shared by every file).

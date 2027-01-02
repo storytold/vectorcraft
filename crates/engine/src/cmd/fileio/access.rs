@@ -233,6 +233,8 @@ pub(crate) fn check_images_in(cmd: &str, format: &str, d: &vectorcraft_doc::Docu
     };
     // The opacity-mask and symbol editing layers are never written.
     let d = &*d.without_edit_modes();
+    // Its flattening of a deep document needs a deep thread, as the SVG encoder's does.
+    crate::cmd::rasterfx::refuse_without_deep_stack(d).map_err(crate::EngineError::Other)?;
     let names = |d: &vectorcraft_doc::Document| crate::cmd::links::svg_names_hidden_image(d, base, link, hidden, tiny);
     // The SVG draws the objects with effects it has no filters for as images of them, as the
     // encoder and the clipboard prepare them.

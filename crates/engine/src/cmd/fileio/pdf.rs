@@ -1316,6 +1316,8 @@ fn encode_carrying_at(
     native: impl FnOnce(&mut Vec<Note>) -> Result<Option<Vec<u8>>>,
     private: impl FnOnce(&Document) -> Result<Option<(vectorcraft_pdf::PrivateData, Vec<String>)>>,
 ) -> Result<(Vec<u8>, Vec<Note>)> {
+    // Its flattening of a deep document needs a deep thread: refused before anything is written, not on the caller's stack.
+    crate::cmd::rasterfx::refuse_without_deep_stack(doc).map_err(EngineError::Other)?;
     let cut_before = vectorcraft_brush::strokes_cut();
     // The pages and the editing copy draw no fill in an open path when Document Setup says so; the
     // native document keeps it.

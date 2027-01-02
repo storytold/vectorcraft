@@ -47,6 +47,7 @@ pub(super) fn encode_flattening(
     kind: Kind,
     flatten: impl FnOnce(&Document) -> (Option<Document>, LostImages),
 ) -> Result<Encoded> {
+    super::super::rasterfx::refuse_without_deep_stack(doc).map_err(EngineError::Other)?;
     let f = super::format(kind.id()).ok_or_else(|| bad(C, "no metafile format"))?;
     let pick: ArtboardPick = super::encode::options(f, p)?;
     let n = doc.artboards.len();

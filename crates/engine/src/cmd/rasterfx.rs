@@ -4028,13 +4028,52 @@ fn on_deep_stack_if<T: Send>(deep: bool, work: impl Fn() -> T + Sync) -> T {
         return work();
     }
     let inherited = Carried::here();
-    let (done, ended) = vectorcraft_text::with_deep_stack(|| {
+    let (done, ended) = vectorcraft_text::with_deep_stack(deep_run(&inherited, &work));
+    ended.set();
+    done
+}
+
+/// [`on_deep_stack_if`] for an export that can say it failed: where the work is deep and no deep thread can be
+/// started, it is refused ([`vectorcraft_doc::depth::NoDeepStack`]) and does not run, so no output is made.
+fn on_deep_stack_or_refuse<T: Send>(deep: bool, work: impl Fn() -> T + Sync) -> std::result::Result<T, vectorcraft_doc::depth::NoDeepStack> {
+    if !deep || ON_DEEP_STACK.get() {
+        return Ok(work());
+    }
+    let inherited = Carried::here();
+    let (done, ended) = vectorcraft_text::try_with_deep_stack(deep_run(&inherited, &work))?;
+    ended.set();
+    Ok(done)
+}
+
+/// `work` as a deep thread runs it: with the state of this thread in `inherited` put there, and the deep
+/// stack marked, and with the state that the work leaves there read back for this thread.
+fn deep_run<'a, T>(inherited: &'a Carried, work: &'a (impl Fn() -> T + Sync)) -> impl Fn() -> (T, Carried) + Sync + 'a {
+    move || {
         inherited.set();
         let _deep = OnDeepStack::enter();
         (work(), Carried::here())
-    });
-    ended.set();
-    done
+    }
+}
+
+/// Refuses an export of `doc` that needs a deep stack when no deep thread can be had, before any of its work runs, so
+/// that its flattening never falls back to the caller's stack, where a deep document could overflow it (and where the
+/// web has no thread at all). Exports that flatten raster effects call it first. An export that goes on to flatten
+/// a deep document on a deep thread it got here still runs its flattening through [`on_deep_stack`].
+pub(super) fn refuse_without_deep_stack(doc: &Document) -> std::result::Result<(), String> {
+    if ON_DEEP_STACK.get() || !vectorcraft_doc::depth::draws_past_max_depth(doc) {
+        return Ok(());
+    }
+    on_deep_stack_or_refuse(true, || ()).map_err(|e| e.to_string())
+}
+
+/// [`on_deep_stack`] for an export that returns its result: an export that needs a deep stack and can't get one
+/// is an error for the PDF writer, which makes no output then.
+fn on_deep_stack_for_pdf<T: Send>(
+    doc: &Document,
+    work: impl Fn() -> std::result::Result<T, vectorcraft_pdf::PdfError> + Sync,
+) -> std::result::Result<T, vectorcraft_pdf::PdfError> {
+    let deep = !ON_DEEP_STACK.get() && vectorcraft_doc::depth::draws_past_max_depth(doc);
+    on_deep_stack_or_refuse(deep, work).map_err(|e| vectorcraft_pdf::PdfError::Unsupported(e.to_string()))?
 }
 
 /// [`flatten`], with the images that failed to decode in the effects it drew and those that lose a
@@ -4235,7 +4274,7 @@ pub fn export_pdf_with_report(
 ) -> std::result::Result<vectorcraft_pdf::ExportReport, vectorcraft_pdf::PdfError> {
     use super::fileio::HiddenArtwork;
 
-    on_deep_stack(doc, || -> std::result::Result<vectorcraft_pdf::ExportReport, vectorcraft_pdf::PdfError> {
+    on_deep_stack_for_pdf(doc, || -> std::result::Result<vectorcraft_pdf::ExportReport, vectorcraft_pdf::PdfError> {
         let (mut r, lost) = export_pdf_noting_here(doc, opts)?;
         let hidden = if vectorcraft_pdf::writes_hidden_layers(doc, opts)? { HiddenArtwork::PdfLayers } else { HiddenArtwork::Omitted };
         lost.note_unturned(doc, Some(&vectorcraft_pdf::page_art_areas(doc, opts)?), hidden, false, &mut r.warnings);
@@ -4333,7 +4372,7 @@ pub(super) fn export_pdf_noting(
     doc: &Document,
     opts: &vectorcraft_pdf::PdfOptions,
 ) -> std::result::Result<(vectorcraft_pdf::ExportReport, LostImages), vectorcraft_pdf::PdfError> {
-    on_deep_stack(doc, || export_pdf_noting_here(doc, opts))
+    on_deep_stack_for_pdf(doc, || export_pdf_noting_here(doc, opts))
 }
 
 /// [`export_pdf_noting`] on this thread ([`on_deep_stack`]).
