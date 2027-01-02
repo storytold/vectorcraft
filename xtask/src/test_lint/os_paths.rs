@@ -2,7 +2,7 @@
 //! between names, and `std::fs::canonicalize` there returns paths that start with `\\?\`.
 
 use std::borrow::Cow;
-use std::cell::OnceCell;
+use std::cell::{OnceCell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use super::flow::{Callable, callables, closure_around, runs, value_runs};
@@ -324,6 +324,8 @@ struct Source<'a> {
     excluded: Vec<(usize, usize)>,
     branches: Vec<Branch>,
     constants: OnceCell<Constants>,
+    /// What is known about the initializers followed so far, by where each starts. It is `None` while one is followed.
+    initializers: RefCell<HashMap<usize, Option<Value>>>,
     /// The functions and the named closures of the file.
     callables: OnceCell<Vec<Callable>>,
 }
@@ -335,6 +337,8 @@ struct Constants {
     values: HashMap<Vec<String>, Value>,
     /// The constants of each `impl` and `trait`: its head up to the `{`, the name and the value.
     associated: Vec<((usize, usize), String, Value)>,
+    /// Where the initializer of each declaration starts. It ends with the declaration.
+    initializers: HashMap<(usize, usize), usize>,
 }
 
 /// A branch and the conditions selecting it, including preceding else-if tests.
@@ -380,6 +384,7 @@ pub(super) fn hits(file: &File, module_cfgs: &[String]) -> Vec<Hit> {
             excluded,
             branches,
             constants: OnceCell::new(),
+            initializers: RefCell::default(),
             callables: OnceCell::new(),
         };
         let runs_on_windows = |at: usize| {
@@ -736,10 +741,11 @@ impl Source<'_> {
             let name = String::from_utf8_lossy(&m[from..to]).into_owned();
             let several = self.literals(eq + 1, end).iter().any(|(_, text)| text.contains(['/', '\\']));
             let bound = std::iter::once((start, end)).chain(self.branch_gates(start)).collect();
-            Some((start, name, Value { plain: !several, several, bound, ..Value::default() }))
+            Some(((start, end), eq + 1, name, Value { plain: !several, several, bound, ..Value::default() }))
         });
-        let (mut values, mut associated) = (HashMap::<Vec<String>, Value>::new(), vec![]);
-        for (start, name, value) in items {
+        let (mut values, mut associated, mut initializers) = (HashMap::<Vec<String>, Value>::new(), vec![], HashMap::new());
+        for ((start, end), initializer, name, value) in items {
+            initializers.insert((start, end), initializer);
             if let Some(head) = type_head(m, start) {
                 associated.push((head, name, value));
                 continue;
@@ -754,7 +760,32 @@ impl Source<'_> {
         }
         let scope = Scope::of_items(self.file, values.keys().cloned().collect(), |at| self.active(at));
         let values = values.into_iter().map(|(path, value)| (scope.crate_path(&path), value)).collect();
-        Constants { scope, values, associated }
+        Constants { scope, values, associated, initializers }
+    }
+
+    /// The `value` of a constant with what other constants bring that its declarations name, as `STEM` in
+    /// `const ALIAS: &str = STEM;`.
+    fn with_named_constants(&self, mut value: Value, initializers: &HashMap<(usize, usize), usize>) -> Value {
+        let own: Vec<_> = value.bound.iter().filter_map(|declared| Some((*initializers.get(declared)?, declared.1))).collect();
+        for (from, to) in own {
+            let named = self.initializer(from, to);
+            value.several |= named.several;
+            value.plain &= !named.several;
+            value.comes_from(named.bound);
+        }
+        value
+    }
+
+    /// What is known about the initializer in `from..to`. One that leads back to itself adds nothing.
+    fn initializer(&self, from: usize, to: usize) -> Value {
+        let known = self.initializers.borrow().get(&from).cloned();
+        if let Some(known) = known {
+            return known.unwrap_or_default();
+        }
+        self.initializers.borrow_mut().insert(from, None);
+        let value = self.value(from, to, &[]);
+        self.initializers.borrow_mut().insert(from, Some(value.clone()));
+        value
     }
 
     /// The constant that `path`, as `Case::NAME` or `Self::NAME`, names at `at` in an `impl` or a `trait` of this file.
@@ -771,10 +802,12 @@ impl Source<'_> {
     /// The initializer of the constant that `path` names at `at`.
     fn constant(&self, path: &[u8], at: usize) -> Value {
         let path = String::from_utf8_lossy(path);
-        let Constants { scope, values, associated } = self.constants.get_or_init(|| self.constants());
-        let Some(mut value) = scope.leads_to(self.file, &path, at).and_then(|name| values.get(&name)).cloned() else {
-            return self.associated(&path, at, associated).unwrap_or(Value { plain: true, ..Value::default() });
+        let Constants { scope, values, associated, initializers } = self.constants.get_or_init(|| self.constants());
+        let Some(value) = scope.leads_to(self.file, &path, at).and_then(|name| values.get(&name)).cloned() else {
+            let value = self.associated(&path, at, associated).unwrap_or(Value { plain: true, ..Value::default() });
+            return self.with_named_constants(value, initializers);
         };
+        let mut value = self.with_named_constants(value, initializers);
         for span in scope.led_by(self.file, &path, at) {
             value.bound.push(span);
             value.bound.extend(self.branch_gates(span.0));
@@ -786,7 +819,10 @@ impl Source<'_> {
     /// among them stands for all of them, and so does a path in a list.
     fn parts(&self, open: usize, close: usize, locals: &[Local]) -> Value {
         let items = split_args(&self.m[..close], open + 1, close);
-        if let ([(from, to)], b'(') = (items.as_slice(), self.m[open]) {
+        // A comma makes `(value,)` a tuple, and changes nothing after the argument of a call.
+        let head = self.m[..open].trim_ascii_end();
+        let is_tuple = self.m[open + 1..close].trim_ascii_end().ends_with(b",") && (grouping_paren(&self.m, open) || head.ends_with(b"=>"));
+        if let ([(from, to)], b'(', false) = (items.as_slice(), self.m[open], is_tuple) {
             return self.value(*from, *to, locals);
         }
         let values: Vec<_> = items.into_iter().map(|(from, to)| self.value(from, to, locals)).collect();
@@ -2455,6 +2491,41 @@ use nested::STEM;
     }
 
     #[test]
+    fn path_text_follows_a_constant_through_its_aliases() {
+        let stem = r#"const STEM: &str = "sub/a.png";"#;
+        for (aliases, name, count) in [
+            ("const ALIAS: &str = STEM;", "ALIAS", 1),
+            ("const N: &str = STEM;", "N", 1),
+            ("const ALIAS: &str = OTHER; const OTHER: &str = (STEM);", "ALIAS", 1),
+            ("static ALIAS: &&str = &STEM;", "ALIAS", 1),
+            ("const FILES: &[&str] = &[\"b.png\", STEM];", "FILES[1]", 1),
+            ("mod names { pub(super) const OTHER: &str = super::STEM; } const ALIAS: &str = names::OTHER;", "ALIAS", 1),
+            ("impl Case { const OWN: &str = STEM; const ALIAS: &str = Self::OWN; }", "Case::ALIAS", 1),
+            ("const ALIAS: &str = STEM;", "format!(\"{ALIAS}.bak\")", 1),
+            // A number that comes from the text holds no separator.
+            ("const SIZE: usize = STEM.len();", "format!(\"{SIZE}.png\")", 0),
+            // Names that lead back to themselves end the search.
+            ("const ALIAS: &str = OTHER; const OTHER: &str = ALIAS;", "ALIAS", 0),
+        ] {
+            let check = |stem: &str| {
+                let test = format!("#[test]\nfn t() {{\n    assert_eq!(shown, root.join({name}).to_string_lossy());\n}}\n");
+                hits_in("crates/x/src/tests.rs", &format!("{stem} {aliases}\n{test}"))
+            };
+            assert_eq!(check(stem), vec![(4, "path-text"); count], "{aliases}, {name}");
+            assert_eq!(check(&stem.replace("sub/", "")), [], "{aliases}, {name}");
+        }
+    }
+
+    #[test]
+    fn a_hit_depends_on_the_constant_behind_an_alias() {
+        let src = "const STEM: &str = \"sub/a.png\";\nconst ALIAS: &str = STEM;\nconst OTHER: &str = \"b\";\n#[test]\nfn t() {\n    assert_eq!(shown, root.join(ALIAS).to_string_lossy());\n}\n";
+        let hits = lint_file("crates/x/src/tests.rs", src, &Ctx::default());
+        let hit = hits.iter().find(|hit| hit.rule == Rule::PathText).unwrap();
+        let counted: Vec<usize> = (1..=3).filter(|&line| touches(hit, Some(&[line].into()))).collect();
+        assert_eq!(counted, [1, 2]);
+    }
+
+    #[test]
     fn path_text_counts_changes_to_the_constant_that_supplies_a_separator() {
         for name in [r#"format!("{STEM}.png")"#, r#"format!("{name}.png", name = STEM)"#, "STEM"] {
             let src = format!(
@@ -2661,6 +2732,25 @@ use nested::STEM;
         ] {
             assert_eq!(in_test(&format!("let actual = {list};\n    assert_eq!(actual, {want});")), hits, "{list}, {want}");
         }
+    }
+
+    /// The comma in `(value,)` makes a tuple with one item, which `(value)` is not.
+    #[test]
+    fn path_text_keeps_a_tuple_with_one_item_apart_from_a_group() {
+        let raw = "q.to_string_lossy().into_owned()";
+        let both = format!("[portable_path(&p), {raw}]");
+        for (text, want, hits) in [
+            (format!("({both},)"), format!("({both},)"), vec![]),
+            (format!("({both})"), both.clone(), vec![]),
+            (format!("(({both},), 3)"), format!("(({both},), 3)"), vec![]),
+            (format!("({raw},)"), "(portable_path(&p),)".to_owned(), vec![(4, "path-text")]),
+            (format!("({raw})"), "portable_path(&p)".to_owned(), vec![(4, "path-text")]),
+        ] {
+            assert_eq!(in_test(&format!("let actual = {text};\n    assert_eq!(actual, {want});")), hits, "{text}, {want}");
+        }
+        // The comma after the argument of a call makes no tuple.
+        let pushed = "let mut paths = vec![];\n    paths.push(root.join(\"sub/a.png\"),);\n    assert_eq!(shown, paths[0].to_string_lossy());";
+        assert_eq!(in_test(pushed), [(5, "path-text")]);
     }
 
     /// A side that is from `portable_path` in one case only is not the same on every system.
