@@ -249,10 +249,17 @@ pub(crate) fn check_keys(c: &str, p: &Value) -> Result<()> {
     command_of(c).map_or(Ok(()), |(_, command)| check_run_keys(c, &command.params, p))
 }
 
-/// Whether command `id` can install, replace or remove a plug-in: the commands that do, and those that can change the
-/// Additional Plug-ins Folder preference. A script can run none of them.
-pub(crate) fn changes_installed(id: &str) -> bool {
-    matches!(id, "plugin.install" | "plugin.remove" | "plugin.reload" | "plugin.retry" | "prefs.set" | "prefs.reset")
+/// Whether command `id` with the params `p` can install, replace or remove a plug-in: the commands that do, and a
+/// change of the Additional Plug-ins Folder preference. A script can run none of them.
+pub(crate) fn changes_installed(id: &str, p: &Value) -> bool {
+    const FOLDER: &str = "pluginsFolder";
+    match id {
+        "plugin.install" | "plugin.remove" | "plugin.reload" | "plugin.retry" => true,
+        "prefs.set" => str_param(p, "key") == Some(FOLDER) || p.get("values").is_some_and(|values| values.get(FOLDER).is_some()),
+        "prefs.reset" => str_param(p, "category")
+            .is_none_or(|category| super::prefscmds::spec(FOLDER).is_some_and(|pref| pref.category.eq_ignore_ascii_case(category))),
+        _ => false,
+    }
 }
 
 /// The params `p` of run command `c` have only its own keys, the parameters `declared` lists and the keys a recorded

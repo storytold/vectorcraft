@@ -247,6 +247,32 @@ fn a_batch_checks_an_effect_against_the_version_an_earlier_step_installs() {
     s.execute("plugin.remove", &json!({"id": id})).unwrap();
 }
 
+/// A batch step after a preference step is checked before the batch runs, except when the preference step can change the
+/// Additional Plug-ins Folder.
+#[test]
+fn a_batch_checks_an_effect_first_after_a_preference_that_changes_no_plugin() {
+    let id = "test.engine.params.preference";
+    let effect = vectorcraft_plugins::effect::effect_id(id);
+    let (mut s, _) = square();
+    let manifest = tpl::manifest(id, "effect", r#"{"amount":{"type":"number","min":0,"max":10,"default":3}}"#);
+    let wasm = wat::parse_str(tpl::returning(&manifest, r#"{"objects":[]}"#)).unwrap();
+    s.execute("plugin.install", &json!({"dataBase64": vectorcraft_format::base64_encode(&wasm)})).unwrap();
+    for (command, params, waits) in [
+        ("prefs.set", json!({"key": "pdfTextAs", "value": "outlines"}), false),
+        ("prefs.set", json!({"values": {"pdfTextAs": "outlines"}}), false),
+        ("prefs.reset", json!({"category": "File Handling"}), false),
+        ("prefs.set", json!({"key": "pluginsFolder", "value": ""}), true),
+        ("prefs.set", json!({"values": {"pluginsFolder": ""}}), true),
+        ("prefs.reset", json!({"category": "plug-ins & scratch disks"}), true),
+        ("prefs.reset", json!({}), true),
+    ] {
+        let apply = json!({"command": "effect.apply", "params": {"effect": effect, "params": {"amout": 1}}});
+        let checked = check_params("command.batch", &json!({"commands": [{"command": command, "params": params}, apply]}));
+        assert_eq!(checked.is_ok(), waits, "{command} {params}: {checked:?}");
+    }
+    s.execute("plugin.remove", &json!({"id": id})).unwrap();
+}
+
 /// The `settings` of each print command take the keys of the print settings, in the objects and the inks inside them
 /// too. `printerOptions` takes any name, as the printer's driver names them.
 #[test]

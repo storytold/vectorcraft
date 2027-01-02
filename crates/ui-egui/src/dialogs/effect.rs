@@ -504,12 +504,16 @@ fn normalized(app: &VectorcraftApp, id: &str, values: Map<String, Value>, fresh:
     values
 }
 
-/// The params `rows` show for `fields`, as the effect `id` takes them: Rasterize's preset back to its resolution.
+/// The params `rows` show for `fields`, as the effect `id` takes them: Rasterize's preset back to its resolution, and
+/// only the parameters that an installed effect plug-in declares.
 pub(crate) fn params_of_rows(id: &str, rows: &[Param], fields: &DialogFields) -> Map<String, Value> {
     let mut params = form::json_of(rows, fields);
     // Drop the slider table's custom row key only for the built-in adjustment dialogs that add it;
     // plug-ins may declare parameters named `sliders` or `effect`.
-    if vectorcraft_plugins::effect::installed(id).is_none() && rows.iter().any(|r| r.key == super::effect_adjust::SLIDERS_ROW) {
+    if let Some(plugin) = vectorcraft_plugins::effect::installed(id) {
+        let declared = &plugin.manifest().params;
+        params.retain(|key, _| declared.iter().any(|(name, _)| name == key));
+    } else if rows.iter().any(|r| r.key == super::effect_adjust::SLIDERS_ROW) {
         params.remove(super::effect_adjust::SLIDERS_ROW);
     }
     if id == vectorcraft_effects::RASTERIZE {
@@ -1250,6 +1254,33 @@ mod tests {
             assert_eq!((stored["size"].as_f64(), stored.get("old")), (Some(4.0), None), "{command}");
         }
         app().run("plugin.remove", json!({"id": id})).unwrap();
+    }
+
+    /// OK applies a plug-in effect without a changed value of a parameter that the plug-in no longer declares, when it
+    /// was replaced while the dialog was open.
+    #[test]
+    fn ok_leaves_out_a_changed_value_that_a_replaced_plugin_no_longer_takes() {
+        use vectorcraft_plugins::wat as tpl;
+
+        let id = "test.ui.effect_dialog.replaced";
+        let install = |app: &mut VectorcraftApp, declared: &str| {
+            let wasm = wat::parse_str(tpl::returning(&tpl::manifest(id, "effect", declared), r#"{"objects":[]}"#)).unwrap();
+            app.run("plugin.install", json!({"dataBase64": vectorcraft_format::base64_encode(&wasm), "replace": true})).unwrap();
+        };
+        let number = r#"{"type":"number","min":0,"max":10,"default":3}"#;
+        let mut app = app();
+        install(&mut app, &format!(r#"{{"size":{number},"old":{number}}}"#));
+        let node = rect(&mut app, 10);
+        app.run("select.set", json!({"ids": [node]})).unwrap();
+        super::open_last(&mut app, &vectorcraft_plugins::effect::effect_id(id), json!({})).unwrap();
+        set(&mut app, "size", json!(4));
+        set(&mut app, "old", json!(5));
+        install(&mut app, &format!(r#"{{"size":{number}}}"#));
+        ok(&mut app);
+        assert!(app.effect_dialogs.effect.is_none(), "OK applies the effect");
+        let stored = params(&app, node);
+        assert_eq!((stored["size"].as_f64(), stored.get("old")), (Some(4.0), None));
+        app.run("plugin.remove", json!({"id": id})).unwrap();
     }
 
     /// The rows show the numbers and switches that the effect draws with, whichever way a file stores them.

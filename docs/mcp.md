@@ -5738,7 +5738,8 @@ and save commands below, and for the parameters of the plug-in in `plugin.run`.
 
 The parameters stand in `params`, or at the top level in its place: one at the top level beside `params` is an error too.
 A batch checks them before its first step runs. A step after `plugin.install`, `plugin.remove`, `plugin.reload`,
-`plugin.retry`, `prefs.set` or `prefs.reset` is checked when it runs, against the plug-in that is installed then.
+`plugin.retry`, or a `prefs.set` or `prefs.reset` that can change `pluginsFolder`, is checked when it runs, against the
+plug-in that is installed then.
 A replayed journal or action plays with a parameter that the plug-in no longer declares, and leaves it out.
 
 The `params` for an exporter plug-in (`file.exportAs` with a path, `document.export`, `document.exportSelection`,

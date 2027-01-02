@@ -1545,7 +1545,7 @@ fn check_params_in(id: &str, params: &Value, in_batch: bool, plugins_change: &mu
             }
         }
     }
-    *plugins_change |= super::plugin::changes_installed(id);
+    *plugins_change |= super::plugin::changes_installed(id, params);
     Ok(())
 }
 
