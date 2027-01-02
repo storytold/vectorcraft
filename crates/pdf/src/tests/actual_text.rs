@@ -182,10 +182,10 @@ fn a_hyphen_read_as_a_soft_hyphen_stays_visible() {
     // So does that of a glyph without an outline that the font maps to a hyphen.
     let map = to_unicode(&[("20", "002D"), ("43", "0043"), ("61", "0061"), ("62", "0062")]);
     let content = format!("(ab) Tj /Span << /ActualText {} >> BDC ( ) Tj EMC (C) Tj", utf16("\u{ad}"));
-    assert_eq!(plain(&open_mapped(&content, Some(&map))).matches('-').count(), 0, "a blank glyph");
+    assert_eq!(plain(&open_mapped(&content, Some(&map))), "ab\u{ad}C", "a blank glyph");
     // A path ends the line within the span, whose second glyph is still to come.
     let content = format!("(ab) Tj /Span << /ActualText {} >> BDC (-) Tj ET 300 300 20 20 re f BT /F 20 Tf 20 600 Td (x) Tj EMC", utf16("\u{ad}"));
-    assert_eq!(plain(&open_positioned(&content)).matches('-').count(), 0, "the soft hyphen replaces both glyphs");
+    assert_eq!(plain(&open_positioned(&content)), "ab\u{ad}", "the soft hyphen replaces both glyphs");
 }
 
 #[test]

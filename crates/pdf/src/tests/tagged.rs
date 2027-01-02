@@ -1417,6 +1417,60 @@ fn a_tab_between_two_sizes_keeps_the_line_whole() {
     }
 }
 
+/// Words with a tab between them open as one type object, with and without tags: where the tab is narrower
+/// than the space of the font, in wide type, in narrow type, in type that tracking closes up and in a type
+/// object that is stretched, and where it is wider than three ems until the type object is condensed.
+#[test]
+fn a_tab_keeps_a_line_of_wide_or_narrow_type_whole() {
+    for (h_scale, tracking, past, stretch) in [
+        (150.0, 0.0, 5.0, 1.0),
+        (200.0, 0.0, 1.0, 1.0),
+        (50.0, 0.0, 2.0, 1.0),
+        (100.0, -100.0, 1.0, 1.0),
+        (100.0, 0.0, 5.0, 3.0),
+        (100.0, 0.0, 80.0, 0.3),
+    ] {
+        let case = format!("{h_scale}%, tracking {tracking}, {past} points, stretched {stretch} times");
+        let st = CharStyle { font_family: "JetBrains Mono".into(), size: 20.0, h_scale, tracking, ..style() };
+        let mut t = TextObject::point(Point::new(20.0, 90.0), "One\tTwo", st);
+        t.xf *= Affine::scale_non_uniform(stretch, 1.0);
+        let places = |t: &TextObject| {
+            let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
+            let at = |byte: usize| layout.glyphs.iter().find(|g| g.byte == byte).unwrap();
+            let end = at(2).origin.x + at(2).advance;
+            (end - at(0).origin.x, at(4).origin.x - end)
+        };
+        let end = places(&t).0;
+        t.para.tabs = vec![TabStop { position: end + past, align: TabAlign::Left, leader: String::new(), align_on: '.' }];
+        let gap = places(&t).1;
+        assert!((gap - past).abs() < 1e-6, "{case}: {gap}");
+        let d = type_object(t);
+        let pdf = tagged(&d, json!({}));
+        assert_eq!(in_content_order(&pdf), "One Two", "{case}");
+        let opened = imported(&pdf);
+        let [line] = &opened[..] else { panic!("{case}: {opened:?}") };
+        assert_eq!(line.split_whitespace().collect::<Vec<_>>(), ["One", "Two"], "{case}");
+        assert_eq!(imported(&untagged(&d)).len(), 1, "{case}");
+    }
+}
+
+/// The space after a right-to-left letter that stands alone in left-to-right type is between the letter and
+/// the next word, which is to its right.
+#[test]
+fn the_space_after_a_lone_right_to_left_letter_is_before_the_next_word() {
+    let Some(face) = super::hebrew_face() else {
+        eprintln!("SKIPPED: the_space_after_a_lone_right_to_left_letter_is_before_the_next_word; no font covers Hebrew");
+        return;
+    };
+    let st = CharStyle { font_family: face.family.clone(), ..style() };
+    let d = type_object(TextObject::point(Point::new(20.0, 60.0), "A א\tTwo", st));
+    let words = |pdf: &[u8]| imported(pdf).iter().map(|t| t.split_whitespace().map(str::to_string).collect()).collect::<Vec<Vec<String>>>();
+    let pdf = tagged(&d, json!({}));
+    let [p] = &read(&pdf)[..] else { panic!("one paragraph") };
+    assert_eq!((p.actual.as_deref(), in_content_order(&pdf).as_str()), (None, "A א Two"));
+    assert_eq!(words(&pdf), words(&untagged(&d)));
+}
+
 /// The element spells its text out where the font has no space to write between two lines.
 #[test]
 fn a_font_without_a_space_leaves_the_words_to_actual_text() {

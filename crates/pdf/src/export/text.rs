@@ -96,6 +96,17 @@ impl Exporter<'_> {
         }
     }
 
+    /// The glyphs of `layout`, the type `t`, by run. A tagged paragraph whose characters are read from its
+    /// glyphs has the spaces between its words too ([`word_spaces`]). `real`: the type is written as text.
+    fn run_glyphs<'l>(&self, layout: &'l TextLayout, t: &TextObject, real: bool) -> RunGlyphs<'l> {
+        let mut glyphs = RunGlyphs::new(layout, t.runs.len());
+        // The characters of a tagged paragraph are read in the order they are written in.
+        if real && matches!(&self.tagging, Tagging::Inside(tag) if tag.written) {
+            glyphs.spaces = Some(word_spaces(layout, &glyphs, t));
+        }
+        glyphs
+    }
+
     /// Paint the type path behind the characters, reporting unsupported stack effects.
     /// Inline graphics ([`vectorcraft_doc::TextRun::inline`]) are drawn as their symbols' art
     /// (vector paths, like symbol instances) where the layout placed them; their characters
@@ -180,11 +191,7 @@ impl Exporter<'_> {
         // flattens the type.
         let text_page = (t.xf.determinant().abs() > 0.0).then(|| t.xf.inverse().transform_rect_bbox(page));
         let bars = vectorcraft_text::decorations(&layout, vectorcraft_text::FontDb::global(), t);
-        let mut glyphs = RunGlyphs::new(&layout, t.runs.len());
-        // The characters of a tagged paragraph are read in the order they are written in.
-        if plain.is_some() && matches!(&self.tagging, Tagging::Inside(tag) if tag.written) {
-            glyphs.spaces = Some(word_spaces(&layout, &glyphs, t.runs.len(), &t.plain_text()));
-        }
+        let glyphs = self.run_glyphs(&layout, t, plain.is_some());
         let ruby = ByRun::new(&layout.ruby, t.runs.len(), |g| g.run);
         let bars = ByRun::new(&bars, t.runs.len(), |(run, _)| *run);
         // The characters' tiles, strokes and color glyphs' art are placed in text space.
@@ -1472,20 +1479,26 @@ const WORD_SPACE: &str = " ";
 struct SpacePlace {
     /// How far above the baseline.
     raise: f64,
-    /// The room up to the next word. A wider space starts over the word before it, and ends where the
-    /// next one starts.
+    /// The room up to the next word. A wider space is narrowed to it ([`NARROWEST_SPACE`]).
     gap: f64,
+    /// Whether it is to the left of the glyph it follows, as in right-to-left type.
+    left: bool,
 }
 
-/// The glyphs of `layout`, type of `runs` runs of the plain text `text`, after which a tagged paragraph
-/// has a space, and where that is. `glyphs`, by run, are in the order of their characters. A space goes
-/// where a line or paragraph break or a tab sets two words apart and neither has a space of its own there,
-/// after the last word when such a character follows it, and after a list marker. The space is on the
-/// baseline before text less than three ems (of that text or of the first glyph of the line, whichever is
-/// larger) away: an import keeps type so far apart on one line. At the end of a line, and
-/// before text further away, it is above the line: readers that go by position take a space at the end of a
-/// line's baseline for one where the line wraps.
-fn word_spaces(layout: &TextLayout, glyphs: &RunGlyphs, runs: usize, text: &str) -> HashMap<usize, SpacePlace> {
+/// The least width of a space that is narrowed to the gap it is in, as a part of its own width. It starts
+/// over the word before it where the gap is narrower still.
+const NARROWEST_SPACE: f64 = 0.1;
+
+/// The glyphs of `layout`, the type `t`, after which a tagged paragraph has a space, and where that is.
+/// `glyphs`, by run, are in the order of their characters. A space goes where a line or paragraph break or
+/// a tab sets two words apart and neither has a space of its own there, after the last word when such a
+/// character follows it, and after a list marker. The space is on the baseline before text less than three
+/// ems (of that text or of the first glyph of the line, whichever is larger) away, as `t` is placed: an
+/// import keeps type so far apart on one line. At the end of a line, and before text further away, it is
+/// above the line: readers that go by position take a space at the end of a line's baseline for one where
+/// the line wraps.
+fn word_spaces(layout: &TextLayout, glyphs: &RunGlyphs, t: &TextObject) -> HashMap<usize, SpacePlace> {
+    let text = t.plain_text();
     let db = vectorcraft_text::FontDb::global();
     let mut upems: HashMap<u32, f64> = HashMap::new();
     let mut size = |g: &PositionedGlyph| {
@@ -1499,7 +1512,7 @@ fn word_spaces(layout: &TextLayout, glyphs: &RunGlyphs, runs: usize, text: &str)
     }
     let own = |g: &PositionedGlyph| text.get(g.byte..g.byte + g.len).unwrap_or_default();
     let written = |g: &PositionedGlyph| g.len > 0 && g.gid != 0 && !g.off_path && !draws_nothing(g, own(g));
-    let shown: Vec<(usize, &PositionedGlyph)> = (0..runs).flat_map(|i| glyphs.of(i)).filter(|(_, g)| written(g)).collect();
+    let shown: Vec<(usize, &PositionedGlyph)> = (0..t.runs.len()).flat_map(|i| glyphs.of(i)).filter(|(_, g)| written(g)).collect();
     let mut first_of_line: HashMap<usize, &PositionedGlyph> = HashMap::new();
     for &(_, g) in &shown {
         first_of_line.entry(g.line).or_insert(g);
@@ -1509,10 +1522,16 @@ fn word_spaces(layout: &TextLayout, glyphs: &RunGlyphs, runs: usize, text: &str)
         let on_line = next.filter(|next| next.line == g.line);
         // A list marker stands before the first character of its line.
         let first = first_of_line.get(&g.line).copied().filter(|_| g.len > 0).unwrap_or(g);
-        let near = on_line.map(|next| ((next.origin - g.origin).hypot() - g.advance, size(first).max(size(next)) * 3.0));
+        // The next word is to the right of a right-to-left letter that stands alone in left-to-right type.
+        let left = g.rtl && on_line.is_none_or(|next| is_left_of(next, g));
+        let near = on_line.map(|next| {
+            let between = if left { next.advance } else { g.advance };
+            let apart = next.origin - g.origin;
+            (apart.hypot() - between, size(first).max(size(next)) * 3.0 / stretch_along(t.xf, apart))
+        });
         let place = match near.filter(|(gap, limit)| gap < limit) {
-            Some((gap, _)) => SpacePlace { raise: 0.0, gap: gap.max(0.0) },
-            None => SpacePlace { raise: largest.get(&g.line).copied().unwrap_or_default(), gap: f64::INFINITY },
+            Some((gap, _)) => SpacePlace { raise: 0.0, gap: gap.max(0.0), left },
+            None => SpacePlace { raise: largest.get(&g.line).copied().unwrap_or_default(), gap: f64::INFINITY, left },
         };
         spaces.insert(gi, place);
     };
@@ -1544,9 +1563,25 @@ fn word_spaces(layout: &TextLayout, glyphs: &RunGlyphs, runs: usize, text: &str)
     spaces
 }
 
+/// How much longer `xf` makes a length along `dir` than it makes the height of type set in that direction,
+/// across it. 1 for a transform that stretches nothing one way.
+fn stretch_along(xf: Affine, dir: craft_geom::Vec2) -> f64 {
+    let [a, b, c, d, ..] = xf.as_coeffs();
+    let drawn = (a * dir.x + c * dir.y).hypot(b * dir.x + d * dir.y);
+    if dir.hypot() > 0.0 { drawn * drawn / (dir.hypot2() * xf.determinant().abs()) } else { 1.0 }
+}
+
+/// Whether glyph `other` starts to the left of glyph `g`, along the baseline of `g`.
+fn is_left_of(other: &PositionedGlyph, g: &PositionedGlyph) -> bool {
+    let [x, y, ..] = g.xf.as_coeffs();
+    let to = other.origin - g.origin;
+    to.x * x + to.y * y < 0.0
+}
+
 /// The space after glyph `g`, whose font `font` has `upem` units per em, as a line of its own at `at`
-/// ([`word_spaces`]). `text` ends with [`WORD_SPACE`] and [`BREAK_HYPHENS`]. `None` when the font has no
-/// space or draws something for it.
+/// ([`word_spaces`]). It is set narrower where the gap has no room for it: an import starts another type
+/// object at a glyph that is far over the one before it. `text` ends with [`WORD_SPACE`] and
+/// [`BREAK_HYPHENS`]. `None` when the font has no space or draws something for it.
 fn word_space(font: krilla::text::Font, g: &PositionedGlyph, upem: f64, at: SpacePlace, text: &str) -> Option<GlyphLine> {
     let db = vectorcraft_text::FontDb::global();
     let face = db.face_by_id(g.font_id)?;
@@ -1555,20 +1590,24 @@ fn word_space(font: krilla::text::Font, g: &PositionedGlyph, upem: f64, at: Spac
         return None;
     }
     let (mut group, advance) = TextGroup::of(g, upem, None, false, None);
-    let width = face.advance(gid) / upem * group.size;
+    let full = face.advance(gid) / upem * group.size;
     // Glyph space is stretched along the line by the horizontal scale.
     let [a, b, c, d, ..] = g.xf.as_coeffs();
-    let room = width.min(at.gap * c.hypot(d) / a.hypot(b));
+    let gap = at.gap * c.hypot(d) / a.hypot(b);
+    let narrowed = full.min(gap.max(full * NARROWEST_SPACE));
     // Upright glyphs of vertical type follow each other down the column.
-    let place = match (g.upright, g.rtl) {
-        (true, _) => (at.raise, group.size),
-        (_, true) => (-room, -at.raise),
-        _ => (advance + room - width, -at.raise),
+    let (place, width) = match (g.upright, at.left) {
+        (true, _) => ((at.raise, group.size), full),
+        (_, true) => ((-gap.min(narrowed), -at.raise), narrowed),
+        _ => ((advance + gap.min(narrowed) - narrowed, -at.raise), narrowed),
     };
     group.frame *= Affine::translate(place);
+    if width < full {
+        group.frame *= Affine::scale_non_uniform(width / full, 1.0);
+    }
     let end = text.len().checked_sub(BREAK_HYPHENS.len())?;
     let range = end.checked_sub(WORD_SPACE.len())?..end;
-    Some(GlyphLine { font, group, glyphs: vec![(gid, Point::ORIGIN, width, range)] })
+    Some(GlyphLine { font, group, glyphs: vec![(gid, Point::ORIGIN, full, range)] })
 }
 
 /// The characters a line-break hyphen can stand for, as real text: '-' and U+2010 (HYPHEN).
