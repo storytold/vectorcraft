@@ -1078,6 +1078,32 @@ impl DocState {
             looked_for_document_fonts: None,
         }
     }
+    /// A copy for another session ([`crate::Session::fork`]): a [`DocState::uid`] and a document of its
+    /// own, and none of what the clones of a document share. The undo and redo steps keep their documents
+    /// until the copy turns to them ([`DocState::turn_to`]).
+    #[cfg(feature = "test-access")]
+    pub(crate) fn fork(&self) -> Self {
+        let mut fork = Self {
+            uid: NEXT_DOC_UID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            own_file: Default::default(),
+            plugin_effects: Default::default(),
+            ..self.clone()
+        };
+        fork.doc = fork.own_copy(&self.doc, self.doc.retired_artboard_id.detached());
+        fork
+    }
+    /// Whether an undo or redo step keeps something that names an open document by its uid: a selected
+    /// gradient stop, midpoint or freeform point, an Appearance row, or the paints for new art.
+    #[cfg(feature = "test-access")]
+    pub(crate) fn steps_name_a_document(&self) -> bool {
+        let History { undo, redo, set_aside, symbol_edit_return: back, .. } = &self.history;
+        let names = |e: &HistoryEntry| {
+            e.gradient_marks.is_some_and(cmd::gradient::GradientMarks::names_a_document)
+                || matches!(e.appearance_item, Some(Some(_)))
+                || e.color_mode_paints.is_some()
+        };
+        back.outer.is_some() || undo.iter().chain(redo).chain(set_aside.iter().flatten()).chain(back.redo.iter()).any(names)
+    }
     /// The [`SelectionRecord`] of the selection now: `None` when the document or the selected
     /// objects changed since it was made, or when anything besides whole objects is selected
     /// ([`objects_only`]). Only a new [`Document`] makes the record stale: the document's new art
@@ -1607,6 +1633,26 @@ impl DocState {
     fn restore_document(&mut self, before: &Arc<Document>) {
         self.doc = before.clone();
         self.inline_resolved = self.inline_resolved.take().filter(|(measured, _)| Arc::ptr_eq(measured, &self.doc));
+    }
+
+    /// Puts the document `doc` of an undo or redo step in the place of this one, which it returns. After a
+    /// fork ([`crate::Session::fork`]) the two sessions share the documents of the steps before it. The one
+    /// that turns to such a step gets a document of its own.
+    pub(crate) fn turn_to(&mut self, doc: Arc<Document>) -> Arc<Document> {
+        let ids = self.doc.retired_artboard_id.clone();
+        let doc = if doc.retired_artboard_id.is_shared_with(&ids) { doc } else { self.own_copy(&doc, ids) };
+        std::mem::replace(&mut self.doc, doc)
+    }
+
+    /// A copy of `doc`, a document of another session, for this one, which goes on with the artboard ids
+    /// `ids`. What the history says of `doc`, it says of the copy.
+    fn own_copy(&mut self, doc: &Arc<Document>, ids: vectorcraft_doc::RetiredArtboardId) -> Arc<Document> {
+        let mut own = Document::clone(doc);
+        own.retired_artboard_id = ids;
+        let own = Arc::new(own);
+        self.unsaved_changes.replaced(Arc::downgrade(doc), &own);
+        self.history.rebind_bookmarks(Arc::as_ptr(doc), &own);
+        own
     }
 
     /// Record the undo step `step` of an edit of `before`. For an `unchanged` edit

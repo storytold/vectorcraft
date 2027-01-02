@@ -255,7 +255,7 @@ pub(crate) fn leave(s: &mut Session, _: &Value) -> Result<Value> {
         && st.history.symbol_edit_return.before.as_ref().is_some_and(|b| Arc::ptr_eq(b, &entry.doc))
         && let Some(entry) = st.history.undo.pop()
     {
-        let now = std::mem::replace(&mut st.doc, entry.doc);
+        let now = st.turn_to(entry.doc);
         st.take_freed_svg_source_targets(now.peek_next_id());
         // What changed outside the undo history while editing (the current symbol and brush, the
         // perspective grid's view, export settings, the grid preferences) stays as it is now.

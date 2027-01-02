@@ -1012,7 +1012,7 @@ fn undo(s: &mut Session, p: &Value) -> Result<Value> {
     let swatch_edits = e.swatch_edits.clone();
     let editing = st.doc.mask_edit.map(|m| m.layer);
     let editing_symbol = st.doc.symbol_edit.clone();
-    let doc = std::mem::replace(&mut st.doc, e.doc);
+    let doc = st.turn_to(e.doc);
     let was = Arc::as_ptr(&st.doc);
     let back = keep_unrecorded(&doc, &e.unrecorded, &mut st.doc);
     st.history.rebind_bookmarks(was, &st.doc);
@@ -1095,7 +1095,7 @@ fn redo(s: &mut Session, p: &Value) -> Result<Value> {
     let swatch_edits = e.swatch_edits.clone();
     let editing = st.doc.mask_edit.map(|m| m.layer);
     let editing_symbol = st.doc.symbol_edit.clone();
-    let doc = std::mem::replace(&mut st.doc, e.doc);
+    let doc = st.turn_to(e.doc);
     let was = Arc::as_ptr(&st.doc);
     let back = keep_unrecorded(&doc, &e.unrecorded, &mut st.doc);
     st.history.rebind_bookmarks(was, &st.doc);
@@ -1206,6 +1206,7 @@ fn new_document_from_state(s: &mut Session, p: &Value) -> Result<Value> {
     settle_interaction(s)?;
     let st = s.doc()?;
     let mut doc = Document::clone(chosen.as_ref().unwrap_or(&st.doc));
+    doc.retired_artboard_id = st.doc.retired_artboard_id.detached();
     let (imported_from, import_losses, opened_by) = (st.imported_from.clone(), st.import_losses.clone(), st.opened_by.clone());
     let (also_imported_from, other_losses) = (st.also_imported_from.clone(), st.other_losses.clone());
     let base = super::links::LinkBase::of(st);
@@ -1225,9 +1226,6 @@ fn new_document_from_state(s: &mut Session, p: &Value) -> Result<Value> {
     }
     doc.puppet = None;
     doc.new_art.set(Arc::default());
-    let retired = vectorcraft_doc::RetiredArtboardId::default();
-    retired.raise(doc.retired_artboard_id.get());
-    doc.retired_artboard_id = retired;
     doc.title = s.next_untitled();
     doc.metadata.created = clock_date(s, "created", created);
     doc.metadata.modified = None;

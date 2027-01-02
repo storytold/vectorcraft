@@ -346,7 +346,7 @@ impl Session {
                     self.paint = before;
                     paints_restored = true;
                 }
-                let undone = std::mem::replace(&mut st.doc, e.doc);
+                let undone = st.turn_to(e.doc);
                 // The restored document no longer belongs to the open preview's snapshot.
                 // Discard it so a later update, cancel or commit cannot resurrect the canceled group.
                 if active == Some(st.uid)
@@ -988,7 +988,7 @@ impl Session {
                 steps.push((m.entry, vec![(step, BatchUndoStep::Command(None))]));
             }
         }
-        let undone = std::mem::replace(&mut st.doc, doc);
+        let undone = st.turn_to(doc);
         // The journal drops the scope's entries: Transform Again goes back to what it repeated
         // before the scope, or to what an Undo or Redo the journal keeps left, as on playback.
         scope.transform_again.restore(st);

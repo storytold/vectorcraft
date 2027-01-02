@@ -119,8 +119,16 @@ fn tool(name: &str, title: &str, desc: &str, schema: Value, read_only: bool) -> 
     })
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Tests: how many times [`tool_definitions`] ran on this thread.
+    pub(crate) static DEFINITION_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// All tools, in `tools/list` order.
 pub fn tool_definitions() -> Vec<Value> {
+    #[cfg(test)]
+    DEFINITION_BUILDS.with(|n| n.set(n.get() + 1));
     let empty = || obj(json!({}), &[]);
     vec![
         tool(
