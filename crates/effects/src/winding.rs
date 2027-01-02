@@ -33,27 +33,28 @@ const SAME_POINT: f64 = 1e-6;
 /// stretch. Open subpaths are closed by a line. A part about as thin as the error of path operations can be missed.
 ///
 /// A path with more than [`MAX_CROSSED`] segments, or with crossings that are too tangled, is looked at from top to
-/// bottom instead ([`sweep::winds_both_ways`]). That finds its parts down to about twice the same error. When it
-/// takes more than half of [`MAX_WORK`], because very many edges lie side by side, about [`PLACES`] places on the
-/// path are looked at, and a part between them can be missed. When these take more than the rest of the work, the
-/// answer is whether the subpaths wind unlike ([`wind_unlike`]).
+/// bottom first ([`sweep::winds_both_ways`]). That finds parts with room for a square with sides of about twice
+/// the same error. When it finds none, or takes more than half of [`MAX_WORK`] because very many edges lie side
+/// by side, about [`PLACES`] places on the path are looked at too. A narrower part between these places, and after
+/// a search that took too much a part of any size, can be missed. When the places take more than the rest of the
+/// work, the answer is that of the search from top to bottom, or without one whether the subpaths wind unlike
+/// ([`wind_unlike`]).
 pub(crate) fn winds_both_ways(path: &PathData) -> bool {
     let (closed, outlines) = closed_outlines(path);
     let Some(aside) = precision(&outlines) else { return false };
     let count: usize = closed.subpaths.iter().map(SubPath::segment_count).sum();
     let crossed = (count <= MAX_CROSSED).then(|| crossings(&[&closed], true)).flatten();
     let mut half = MAX_WORK / 2;
-    if crossed.is_none()
-        && let Some(both) = sweep::winds_both_ways(&outlines, aside, &mut half)
-    {
-        return both;
+    let swept = if crossed.is_none() { sweep::winds_both_ways(&outlines, aside, &mut half) } else { None };
+    if swept == Some(true) {
+        return true;
     }
     let mut cuts = cuts(&closed, count, crossed);
     let (mut left, mut with, mut against) = (MAX_WORK / 2 + half, false, false);
     for (sp, cuts) in closed.subpaths.iter().zip(&mut cuts) {
         for (place, normal) in places(sp, cuts) {
             for side in [place + normal * aside, place - normal * aside] {
-                let Some(turns) = winding_at(&outlines, side, &mut left) else { return wind_unlike(&outlines) };
+                let Some(turns) = winding_at(&outlines, side, &mut left) else { return swept.unwrap_or_else(|| wind_unlike(&outlines)) };
                 with |= turns > 0;
                 against |= turns < 0;
             }
@@ -288,24 +289,42 @@ mod tests {
 
     /// Beside a square, the first part is wide enough at one end only. The second leans, and each of its short
     /// lines moves it to the side by less than its width. The third consists of strips that are too narrow alone.
+    /// The last has short tabs on its left side, and every second one touches it.
     #[test]
     fn narrow_parts_are_found_from_top_to_bottom() {
         let square = path("M0 10h20v20h-20z").subpaths;
         let side = |x: f64| (0..=40).map(move |k| Point::new(x + 0.003 * f64::from(k), 0.001 * f64::from(k)));
         let leaning: Vec<Point> = side(0.0).chain(side(0.05).rev()).collect();
-        let strip = |k: i32| {
-            let (left, right, top) = (0.0075 * f64::from(k), 0.0075 * f64::from(k + 1), 0.1 * f64::from(k));
-            SubPath::polyline(&[(left, top), (left, 1.0), (right, 1.0), (right, top)].map(Point::from), true)
+        let upright = |(left, right): (f64, f64), (top, bottom): (f64, f64)| {
+            SubPath::polyline(&[(left, top), (left, bottom), (right, bottom), (right, top)].map(Point::from), true)
+        };
+        let strip = |k: i32| upright((0.0075 * f64::from(k), 0.0075 * f64::from(k + 1)), (0.1 * f64::from(k), 1.0));
+        let tab = |k: i32| {
+            let sides = [(-0.05, -0.03), (-0.05, 0.0), (-0.025, -0.01), (-0.025, 0.0)][k as usize % 4];
+            upright(sides, (0.004 * f64::from(k), 0.004 * f64::from(k + 1)))
         };
         for (what, part) in [
             ("tapered", path("M0 0L1 .1L.12 0Z").subpaths),
             ("leaning", vec![SubPath::polyline(&leaning, true)]),
             ("strips side by side", (0..4).map(strip).collect()),
+            ("tabs", std::iter::once(upright((0.0, 0.1), (0.0, 0.08))).chain((0..20).map(tab)).collect()),
         ] {
             for (against, part) in [(true, PathData::new(part.clone())), (false, turned(&PathData::new(part)))] {
                 let both = PathData::new(square.iter().chain(&part.subpaths).cloned().collect());
                 assert_eq!([swept(&both), swept(&turned(&both))], [Some(against); 2], "{what}, against the square: {against}");
             }
+        }
+    }
+
+    /// A slanting strip beside the square is 0.012 pt wide. It has no room for an upright square with sides of 0.01
+    /// pt, but a place 0.01 pt beside one of its long sides lies in it.
+    #[test]
+    fn a_narrow_slanting_strip_beside_a_path_of_many_segments_is_found() {
+        let strip = path("M1100 0L1200 100L1200.0085 99.9915L1100.0085 -.0085Z");
+        for (against, strip) in [(true, strip.clone()), (false, turned(&strip))] {
+            let mut both = square_with_small_loop(false);
+            both.subpaths.extend(strip.subpaths);
+            assert_eq!([winds_both_ways(&both), winds_both_ways(&turned(&both))], [against; 2], "against the square: {against}");
         }
     }
 

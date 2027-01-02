@@ -40,7 +40,7 @@ pub(super) fn winds_both_ways(outlines: &[Outline], least: f64, left: &mut usize
     }
     edges.sort_unstable_by(|a, b| a.top.y.total_cmp(&b.top.y));
     let mut rest = edges.into_iter().peekable();
-    let (mut active, mut found) = (vec![], Found { least, slack, ..Found::default() });
+    let (mut active, mut found) = (vec![], Found::new(heights.first().copied().unwrap_or(0.0), least, slack));
     for (top, bottom) in heights.iter().copied().zip(heights.iter().skip(1).copied()) {
         active.retain(|e: &Edge| e.bottom.y > top);
         while let Some(edge) = rest.next_if(|e| e.top.y <= top) {
@@ -49,7 +49,7 @@ pub(super) fn winds_both_ways(outlines: &[Outline], least: f64, left: &mut usize
         let mut at = top;
         // Each pass takes some of the work that is left.
         loop {
-            *left = left.checked_sub((active.len() + 1).saturating_mul(EDGE_WORK))?;
+            *left = left.checked_sub((active.len() + 1 + found.extra_columns(active.len())).saturating_mul(EDGE_WORK))?;
             let next = sort_to_crossing(&mut active, at, bottom, slack);
             found.look(&active, at, next);
             if found.with.seen && found.against.seen {
@@ -149,13 +149,12 @@ fn sort_to_crossing(active: &mut [Edge], at: f64, bottom: f64, slack: f64) -> f6
     next.max(below)
 }
 
-/// What the search has found so far.
-#[derive(Default)]
+/// What the search has found so far. It looks at one strip after another, each as high as a part is at least.
 struct Found {
     with: Side,
     against: Side,
-    /// How far down the search has looked.
-    end: f64,
+    /// The top of the strip.
+    top: f64,
     /// The width and the height that a part has at least.
     least: f64,
     /// The distance up to which two edges lie on each other.
@@ -167,42 +166,64 @@ struct Found {
 struct Side {
     /// Is there a part with enough room?
     seen: bool,
-    /// The columns that lie in such a part down to where the search is, from left to right, and those of the
-    /// band before.
-    columns: Vec<Column>,
-    before: Vec<Column>,
+    /// From where to where such parts cover the strip from its top down to where the search is, from left to
+    /// right, and the same for the band before.
+    columns: Vec<(f64, f64)>,
+    before: Vec<(f64, f64)>,
     /// How many of `before` lie to the left of where the search is.
     passed: usize,
 }
 
-/// The upright area from `from` to `to` that a part covers from `top` down to where the search is.
-#[derive(Clone, Copy)]
-struct Column {
-    from: f64,
-    to: f64,
-    top: f64,
-}
-
 impl Found {
-    /// Look at the band from `top` to `bottom`, in which the sorted edges `active` do not cross. The room between
-    /// two straight edges is widest at one end of the band, so the two ends of a band higher than the least height
-    /// are enough.
-    fn look(&mut self, active: &[Edge], top: f64, bottom: f64) {
-        if bottom - top > self.least {
-            self.look_at(active, top, top + self.least);
-            self.look_at(active, bottom - self.least, bottom);
-        } else {
-            self.look_at(active, top, bottom);
+    fn new(top: f64, least: f64, slack: f64) -> Self {
+        let mut found = Self { with: Side::default(), against: Side::default(), top, least, slack };
+        found.start(top);
+        found
+    }
+
+    /// Start on the strip below `top`.
+    fn start(&mut self, top: f64) {
+        self.top = top;
+        for side in [&mut self.with, &mut self.against] {
+            side.columns.clear();
+            side.columns.push((f64::NEG_INFINITY, f64::INFINITY));
         }
     }
 
-    /// Look at the whole height from `top` to `bottom`, which is at most the least height of a part. Edges that lie
-    /// on each other count as one, so a part goes on across an edge that two contours share.
+    /// How many more columns there are than `edges`.
+    fn extra_columns(&self, edges: usize) -> usize {
+        (self.with.columns.len() + self.against.columns.len()).saturating_sub(edges)
+    }
+
+    /// Look at the band from `top` to `bottom`, in which the sorted edges `active` do not cross. The room between
+    /// two straight edges is widest at one end of the band, so of a band higher than a strip, the rest of the strip
+    /// that the search is in and one strip at each end of the band are enough.
+    fn look(&mut self, active: &[Edge], top: f64, bottom: f64) {
+        let high = bottom - top > self.least;
+        let mut at = top;
+        loop {
+            let end = (self.top + self.least).min(bottom);
+            self.look_at(active, at, end);
+            if high || end >= bottom {
+                break;
+            }
+            at = end;
+        }
+        if high {
+            for top in [top, bottom - self.least] {
+                self.start(top);
+                self.look_at(active, top, top + self.least);
+            }
+            self.start(bottom);
+        }
+    }
+
+    /// Look at the whole height from `top` to `bottom`, which lies in the strip. At the end of the strip, each
+    /// column that is left is a part with enough room, and the next strip starts. Edges that lie on each other
+    /// count as one, so a part goes on across an edge that two contours share.
     fn look_at(&mut self, active: &[Edge], top: f64, bottom: f64) {
-        let follows = top == self.end;
-        self.with.next_band(follows);
-        self.against.next_band(follows);
-        self.end = bottom;
+        self.with.next_band();
+        self.against.next_band();
         let (mut turns, mut was, mut from) = (0_i32, 0, 0.0);
         let mut places = active.iter().map(|edge| (edge.turn, edge.x_at(top), edge.x_at(bottom))).peekable();
         while let Some((turn, a, b)) = places.next() {
@@ -212,48 +233,45 @@ impl Found {
                 continue;
             }
             if was > 0 {
-                self.with.take((from, a.min(b)), (top, bottom), self.least);
+                self.with.take(from, a.min(b), self.least);
             } else if was < 0 {
-                self.against.take((from, a.min(b)), (top, bottom), self.least);
+                self.against.take(from, a.min(b), self.least);
             }
             from = a.max(b);
             was = turns.signum();
+        }
+        if bottom >= self.top + self.least {
+            self.with.seen |= !self.with.columns.is_empty();
+            self.against.seen |= !self.against.columns.is_empty();
+            self.start(bottom);
         }
     }
 }
 
 impl Side {
-    /// Start on a band, which `follows` the one before it without a gap or not.
-    fn next_band(&mut self, follows: bool) {
+    /// Start on the next band of the strip.
+    fn next_band(&mut self) {
         std::mem::swap(&mut self.columns, &mut self.before);
         self.columns.clear();
         self.passed = 0;
-        if !follows {
-            self.before.clear();
-        }
     }
 
-    /// Take the part between `from` and `to` in the band from `top` to `bottom`. A column of the band before goes
-    /// on where at least the width `least` of it lies in the part, and the one that starts highest is kept.
-    /// Without one, a column as wide as the part starts here.
-    fn take(&mut self, (from, to): (f64, f64), (top, bottom): (f64, f64), least: f64) {
+    /// Take the part between `from` and `to` in the band. Each column of the band before goes on where at least the
+    /// width `least` of it lies in the part.
+    fn take(&mut self, from: f64, to: f64, least: f64) {
         if self.seen || to - from < least {
             return;
         }
-        let mut column = Column { from, to, top };
-        while let Some(before) = self.before.get(self.passed).filter(|before| before.from < to) {
-            let shared = Column { from: before.from.max(from), to: before.to.min(to), top: before.top };
-            if shared.to - shared.from >= least && shared.top < column.top {
-                column = shared;
+        while let Some(&(left, right)) = self.before.get(self.passed).filter(|before| before.0 < to) {
+            let shared = (left.max(from), right.min(to));
+            if shared.1 - shared.0 >= least {
+                self.columns.push(shared);
             }
-            if before.to > to {
+            if right > to {
                 // The next part can lie below this column too.
                 break;
             }
             self.passed += 1;
         }
-        // Rounding can make a band of this height a little lower.
-        self.seen = bottom - column.top >= 0.999 * least;
-        self.columns.push(column);
     }
 }
