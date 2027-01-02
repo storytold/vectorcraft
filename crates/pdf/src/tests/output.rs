@@ -2404,6 +2404,38 @@ fn clear_overprinting_paint_gives_no_warning() {
     }
 }
 
+/// A clear fill or stroke among others of the art of an overprinting brush stroke shows nothing, so the export
+/// does not warn that its color knocks out.
+#[test]
+fn clear_paint_in_overprinting_brush_art_gives_no_warning() {
+    use vectorcraft_brush::{Brush, BrushKind, Scatter, store};
+    use vectorcraft_doc::{AppearanceItem, FillLayer};
+    let knock_outs = |opacity: f32| {
+        let (red, inks) = (Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::solid(Color::cmyk(0.5, 0.5, 0.5, 0.5)));
+        let mut look = Appearance::basic(red.clone(), red, 2.0);
+        for item in &mut look.items {
+            match item {
+                AppearanceItem::Fill(f) => f.opacity = opacity,
+                AppearanceItem::Stroke(st) => st.opacity = opacity,
+            }
+        }
+        look.items.insert(0, AppearanceItem::Fill(FillLayer::new(inks.clone())));
+        let mut d = Document::new(200.0, 100.0);
+        d.color_mode = ColorMode::Rgb;
+        let art = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), look);
+        store(&mut d, &[Brush { name: "Stamp".into(), kind: BrushKind::Scatter(Scatter { art, ..Default::default() }) }]);
+        let mut look = Appearance::basic(Paint::None, inks, 1.0);
+        let stroke = look.stroke_mut().unwrap();
+        (stroke.brush, stroke.overprint) = (Some("Stamp".into()), true);
+        let n = Node::path(d.alloc_id(), shapes::line(Point::new(20.0, 50.0), Point::new(180.0, 50.0)), look);
+        let l = d.layers[0].id;
+        d.insert(Some(l), 0, n).unwrap();
+        let r = pdf(&d, json!({}));
+        r.warnings.iter().filter(|w| *w == crate::export::SOLIDS_KNOCK_OUT).count()
+    };
+    assert_eq!([1.0, 0.0].map(knock_outs), [1, 0]);
+}
+
 /// An overprinting solid gray is written as black ink in a CMYK file: a DeviceGray one would knock out
 /// the other inks below it, as only DeviceCMYK colors overprint with `/OPM 1` (#15139).
 #[test]

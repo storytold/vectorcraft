@@ -612,7 +612,9 @@ impl<'a> Blanks<'a> {
     fn marks_and_symbols(n: &Node, mut show: impl FnMut(&str)) -> bool {
         let mut found = false;
         n.walk(&mut |c| {
-            found |= vectorcraft_effects::has_crop_marks(c);
+            // The walk leaves out the path of type, which has marks of its own.
+            let type_path = if let NodeKind::Text(t) = &c.kind { t.type_path_appearance() } else { None };
+            found |= vectorcraft_effects::has_crop_marks(c) || type_path.is_some_and(Appearance::has_crop_marks);
             if let NodeKind::SymbolInstance { symbol, .. } = &c.kind {
                 show(symbol);
             }
@@ -1107,6 +1109,28 @@ mod tests {
         found.sort_unstable();
         let want = [("First", true), ("Fourth", false), ("Marked", true), ("Missing", false), ("Second", true), ("Third", false)];
         assert_eq!(found, want);
+    }
+
+    /// Empty area type in a symbol whose type path alone has Crop Marks draws at the corners of its frame, and not
+    /// on an artboard inside the frame.
+    #[test]
+    fn crop_marks_on_a_type_path_in_a_symbol_draw_only_at_the_corners() {
+        use vectorcraft_doc::{CharStyle, TextKind, TextObject};
+
+        let mut doc = Document::new(400.0, 400.0);
+        let mut text = TextObject::point(craft_geom::Point::ZERO, "", CharStyle::default());
+        text.kind = TextKind::Area { frame: craft_geom::shapes::rectangle(Rect::new(50.0, 50.0, 350.0, 350.0)) };
+        let marks = Effect { id: vectorcraft_effects::CROP_MARKS.into(), params: serde_json::json!({}), visible: true };
+        text.type_path_paint = Some(Box::new(Appearance { effects: vec![marks], ..Appearance::default() }));
+        let art = Arc::new(Node::new(NodeId(1), NodeKind::Text(Box::new(text))));
+        doc.symbols.push(Symbol { name: "Frame".into(), art, dynamic: false });
+        let instance = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Frame".into(), xf: Affine::IDENTITY });
+        doc.insert(doc.default_layer(), 0, instance).unwrap();
+
+        let mut blanks = Blanks::new(&doc);
+        assert!(blanks.symbol_holds_marks("Frame"));
+        assert!(blanks.is_blank(Rect::new(180.0, 180.0, 220.0, 220.0)), "inside the frame");
+        assert!(!blanks.is_blank(Rect::new(0.0, 0.0, 100.0, 100.0)), "around a corner of the frame");
     }
 
     /// A document with a 1 pt line from (100, 100) to (100, 200), in a group, drawn with 10 pt stamps that a live

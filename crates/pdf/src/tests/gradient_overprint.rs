@@ -101,6 +101,23 @@ fn an_overprinting_gradient_is_written_in_only_the_process_inks_its_stops_use() 
     }
 }
 
+/// The outside colors of a gradient with two stops at each end take room past its ends. Near the largest number
+/// a PDF file holds there is none, and the gradient is written without them.
+#[test]
+fn a_gradient_that_ends_at_the_largest_coordinates_is_written() {
+    for end in [500.0, 999_999_000.0] {
+        let stops = [(0.0, CYAN), (0.0, YELLOW), (1.0, TINT), (1.0, MAGENTA)].map(|(at, color)| GradientStop::new(at, color));
+        let mut fill = GradientPaint::new(Gradient::new(GradientKind::Linear, stops.to_vec()));
+        let ends = (Point::new(0.0, 50.0), Point::new(end, 50.0));
+        fill.geom = Some(vectorcraft_color::GradientGeom { start: ends.0, end: ends.1, aspect: 1.0, focal: None });
+        let mut d = Document::new(100.0, 100.0);
+        d.color_mode = ColorMode::Cmyk;
+        add(&mut d, square(20.0, 60.0, Paint::Gradient(Box::new(fill))));
+        let pdf = text(&export_with_report(&d, &options()).unwrap());
+        assert!(pdf.contains("/ShadingType 2"), "to {end}: {pdf}");
+    }
+}
+
 #[test]
 fn a_gradient_that_does_not_overprint_is_written_in_cmyk() {
     let mut d = magenta(ColorMode::Cmyk);
@@ -1380,7 +1397,8 @@ fn a_covering_gradient_names_the_spot_inks_of_the_art_it_covers() {
 }
 
 /// The own fills of the members of a compound path are not drawn, nor are those in a group that is a clipping
-/// path. The steps of a blend show the ink of its hidden keys.
+/// path. The steps of a blend show the ink of its hidden keys. A symbol instance shows the inks it gives its art,
+/// and type only those of the fills and strokes that show.
 #[test]
 fn a_covering_gradient_names_only_the_inks_that_groups_of_covered_objects_draw() {
     use vectorcraft_doc::{BlendSpacing, BlendSpec};
@@ -1403,6 +1421,24 @@ fn a_covering_gradient_names_only_the_inks_that_groups_of_covered_objects_draw()
     let alone = clear_fill.clone();
     let opaque_key = Arc::new(square(6.0, 2.0, Paint::solid(YELLOW)));
     let faded = Node::new(NodeId(0), NodeKind::Blend { children: vec![Arc::new(clear_fill), opaque_key], spec });
+    // Instances of "Square", and type with an ink that it does not show.
+    let instance = || Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: "Square".into(), xf: craft_geom::Affine::IDENTITY });
+    let yellow_paint = || Paint::solid(YELLOW);
+    let (mut overridden, mut recolored, mut stained) = (instance(), instance(), instance());
+    overridden.extras_mut().symbol_overrides =
+        vec![vectorcraft_doc::SymbolOverride { path: vec![], fill: Some(yellow_paint()), ..Default::default() }];
+    recolored.extras_mut().repeater_color = Some(Box::new(yellow_paint()));
+    stained.appearance = Appearance::basic(yellow_paint(), Paint::None, 0.0).into();
+    let clear_type = |(fill, fill_opacity): (Paint, f32), path: Option<Appearance>| {
+        let style = CharStyle { size: 8.0, fill, fill_opacity, ..Default::default() };
+        let mut t = TextObject::point(Point::new(0.0, 8.0), "M", style);
+        t.kind = vectorcraft_doc::TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)) };
+        t.type_path_paint = path.map(Box::new);
+        Node::new(NodeId(0), NodeKind::Text(Box::new(t)))
+    };
+    let mut clear_path = Appearance::basic(full("Under"), full("Under"), 1.0);
+    clear_path.fill_mut().unwrap().opacity = 0.0;
+    clear_path.stroke_mut().unwrap().visible = false;
     let covered = "/Cyan/Magenta/Yellow/Black/Under";
     for (case, art, inks) in [
         ("the members of a compound path", ring, vec![]),
@@ -1412,14 +1448,38 @@ fn a_covering_gradient_names_only_the_inks_that_groups_of_covered_objects_draw()
         ("the hidden keys of a blend", steps, vec![covered]),
         ("a fill at 0% opacity in a key of a blend", faded, vec![covered]),
         ("a fill at 0% opacity in no blend", alone, vec![]),
+        ("a symbol instance", instance(), vec![covered]),
+        ("an instance with a fill of its own", overridden, vec![]),
+        ("an instance in the color of a repeater", recolored, vec![]),
+        ("a stained instance", stained, vec![]),
+        ("characters", clear_type((full("Under"), 1.0), None), vec![covered]),
+        ("characters at 0% opacity", clear_type((full("Under"), 0.0), None), vec![]),
+        ("the clear fill and hidden stroke of a type path", clear_type((yellow_paint(), 1.0), Some(clear_path)), vec![]),
     ] {
         let mut d = art_over(vec![square(0.0, 10.0, pattern_paint("Tile"))], square(0.0, 10.0, paint(ramp(CYAN, TINT))), &["Under"]);
         d.patterns.push(PatternDef { tile: Rect::new(0.0, 0.0, 10.0, 10.0), ..PatternDef::new("Tile", vec![Arc::new(art)]) });
         d.patterns
             .push(PatternDef { tile: Rect::new(0.0, 0.0, 2.0, 2.0), ..PatternDef::new("Dots", vec![Arc::new(square(0.0, 1.0, full("Under")))]) });
+        d.symbols.push(vectorcraft_doc::Symbol { name: "Square".into(), art: under(), dynamic: true });
         let pdf = text(&export_with_report(&d, &options()).unwrap());
         assert!(pdf.contains("/ShadingType 2"), "{case}: {pdf}");
         assert_eq!(device_n_inks(&pdf), BTreeSet::from_iter(inks), "{case}: {pdf}");
+    }
+}
+
+/// A group that is a clipping path only clips, so a gradient over what it clips names none of the inks of its
+/// members.
+#[test]
+fn a_covering_gradient_leaves_out_the_inks_of_a_group_that_only_clips() {
+    let group = |clip: bool| {
+        let inner = vec![Arc::new(square(0.0, 10.0, Paint::None)), Arc::new(square(0.0, 10.0, full("Under")))];
+        Arc::new(Node::new(NodeId(0), NodeKind::Group { children: inner, clip }))
+    };
+    for (case, clips) in [("a clipping group", group(true)), ("a group", group(false))] {
+        let clipped = Node::new(NodeId(0), NodeKind::Group { children: vec![clips, Arc::new(square(0.0, 10.0, full("Other")))], clip: true });
+        let d = art_over(vec![clipped], square(0.0, 10.0, paint(ramp(CYAN, TINT))), &["Under", "Other"]);
+        let pdf = text(&export_with_report(&d, &options()).unwrap());
+        assert_eq!(device_n_inks(&pdf), BTreeSet::from(["/Cyan/Magenta/Yellow/Black/Other"]), "{case}: {pdf}");
     }
 }
 
@@ -1657,11 +1717,25 @@ fn flat_colors_of_covering_gradients_and_meshes_set_every_process_plate() {
 
     let one_stop = Gradient { stops: vec![GradientStop::new(0.0, YELLOW)], ..ramp(NONE, NONE) };
     let exported = export_with_report(&spot_over_cyan("Ink", square(0.0, 10.0, paint(one_stop))), &options()).unwrap().bytes;
-    for (case, bytes, flat) in [("a mesh in a composite print job", printed, "0 0.5 0 0 k"), ("a gradient of one stop", exported, "0 0 1 0 k")] {
+    let one_gray = Gradient { stops: vec![GradientStop::new(0.0, Color::gray(0.5))], ..ramp(NONE, NONE) };
+    let gray = spot_over_cyan("Ink", square(0.0, 10.0, paint(one_gray)));
+    // Grays are black ink in PDF/X-4.
+    let mut x4 = options();
+    (x4.settings.standard, x4.settings.compatibility) = (Standard::PdfX4, Standard::PdfX4.version());
+    let black = export_with_report(&gray, &x4).unwrap().bytes;
+    for (case, bytes, flat) in [
+        ("a mesh in a composite print job", printed, "0 0.5 0 0 k"),
+        ("a gradient of one stop", exported, "0 0 1 0 k"),
+        ("a gradient of one gray stop in PDF/X-4", black, "0 0 0 0.5 k"),
+    ] {
         let pdf = String::from_utf8_lossy(&bytes);
         assert_eq!(device_n_inks(&pdf), BTreeSet::from(["/Cyan/Magenta/Yellow/Black"]), "{case}: {pdf}");
         assert!(!pdf.contains(flat), "{case}: {pdf}");
     }
+    // Elsewhere the gray stays a DeviceGray color, which sets every process plate itself.
+    let pdf = text(&export_with_report(&gray, &options()).unwrap());
+    assert_eq!(device_n_inks(&pdf), BTreeSet::new(), "{pdf}");
+    assert!(pdf.contains(" 0.5 g ") && !pdf.contains("0 0 0 0.5 k"), "{pdf}");
 }
 
 /// The pieces of a mesh that is written in process colors without its spot ink set the plate of a covered spot
@@ -1962,20 +2036,36 @@ fn an_inkless_gradient_drawn_as_an_image_keeps_the_inks_below_in_a_blending_obje
     let points = [30.0, 70.0].map(|at| FreeformPoint::new(Point::new(at, at), NONE));
     let mut freeform = GradientPaint::new(Gradient { kind: GradientKind::Freeform, ..ramp(NONE, NONE) });
     freeform.freeform = Some(Freeform { points: points.to_vec(), ..Default::default() });
+    // The points are drawn in place of the stops.
+    let unused_ink = GradientPaint { gradient: Gradient { kind: GradientKind::Freeform, ..spot_ramp("Ink") }, ..freeform.clone() };
+    // The second stop is at a lower offset than the first, so the ramp never reaches it.
+    let stops = [(0.8, NONE, 1.0), (0.2, CYAN, 0.5), (0.6, NONE, 1.0), (1.0, NONE, 1.0)];
+    let stops = stops.map(|(at, color, opacity)| GradientStop { opacity, ..GradientStop::new(at, color) });
+    let undrawn = paint(Gradient { stops: stops.to_vec(), dither: true, ..ramp(NONE, NONE) });
     let written = |own: &Paint, overprint: bool| {
         let mut n = square(20.0, 60.0, own.clone());
         n.appearance.fill_mut().unwrap().overprint = overprint;
         n.blend = BlendMode::Screen;
         let mut d = magenta(ColorMode::Cmyk);
+        d.swatches.push(Swatch { name: "Ink".into(), paint: Paint::solid(MAGENTA), global: true, spot: true });
         add(&mut d, n);
         export_with_report(&d, &options()).unwrap()
     };
+    let masks = |own: &Paint| text(&written(own, true)).matches("/S/Alpha").count();
+    assert_eq!(masks(&undrawn), masks(&kind(GradientKind::Linear)), "a stop that is not drawn needs no mask for its opacity");
+    // Opaque up to the middle and clear after it.
+    let stops = [(0.0, 1.0), (0.5, 1.0), (0.5, 0.0), (1.0, 0.0)];
+    let stops = stops.map(|(at, opacity)| GradientStop { opacity, ..GradientStop::new(at, NONE) });
+    let half = paint(Gradient { stops: stops.to_vec(), ..ramp(NONE, NONE) });
+    assert!(masks(&half) > masks(&kind(GradientKind::Linear)), "the clear half needs a mask");
     for (case, own) in [
         ("linear", kind(GradientKind::Linear)),
         ("radial", kind(GradientKind::Radial)),
         ("conic", kind(GradientKind::Conic)),
         ("diamond", kind(GradientKind::Diamond)),
         ("freeform", Paint::Gradient(Box::new(freeform))),
+        ("freeform with a spot ink in its unused stops", Paint::Gradient(Box::new(unused_ink))),
+        ("linear with a see-through stop that is not drawn", undrawn),
     ] {
         let r = written(&own, true);
         let pdf = text(&r);

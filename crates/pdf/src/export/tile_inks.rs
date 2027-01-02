@@ -18,7 +18,7 @@ use vectorcraft_doc::pattern::{
     TOUCHING_TILE_OBJECTS as TOUCHING, TileType, touching_tile_objects,
 };
 
-use super::covered_spots::{CoveredSpots, InkSet, SpotInks};
+use super::covered_spots::{CoveredSpots, InkSet, SpotInks, draws_as_clip};
 use super::nodes::opaque_paint;
 use super::paint::{may_move_object, may_move_tiles, tile_origin, writes_tiling};
 use super::{Affine, AppearanceItem, BlendMode, Color, Exporter, HashMap, Node, NodeKind, Paint, Rect, Vec2};
@@ -91,6 +91,17 @@ struct Painted {
     opaque: Option<OpaquePaint>,
     /// Whether the object can't be compared with others: where it shows, the tiles knock out.
     unknown: bool,
+    /// Whether the object can be thinner than one device pixel, which it still prints ([`Self::placed`]).
+    thin: bool,
+}
+
+impl Painted {
+    /// The box of the object moved by `shift`, enlarged by twice `touching` where it can be too thin to reach
+    /// over anything. It is enlarged once moved, as so little rounds away far from the origin.
+    fn placed(&self, shift: Vec2, touching: f64) -> Rect {
+        let around = if self.thin { 2.0 * touching } else { 0.0 };
+        (self.area + shift).inflate(around, around)
+    }
 }
 
 /// The part of pattern space that shows every way in which the tiles of `def`, drawn one by one with art in
@@ -272,7 +283,8 @@ impl Exporter<'_> {
     }
 
     /// Adds what `n` paints to `drawn`, in paint order. `None` when the art can't be compared by the boxes
-    /// of its objects, and past the limits. Fully transparent art keeps its boxes and adds no ink.
+    /// of its objects, and past the limits. Fully transparent art and a clipping path that paints nothing
+    /// ([`draws_as_clip`]) keep their boxes and add no ink.
     #[inline(never)]
     fn find_pieces(&mut self, n: &Node, (found, drawn): (&mut Found, &mut Vec<Piece>), level: usize, parent_prints: bool) -> Option<()> {
         found.visit(1)?;
@@ -308,7 +320,11 @@ impl Exporter<'_> {
                 if n.clipping_path().is_some_and(|c| c.clip_paint().stroke.is_some()) {
                     return None;
                 }
-                n.children_over_clipping_path().try_for_each(|c| self.find_pieces(c, (&mut *found, &mut *drawn), level + 1, prints))?;
+                let clip = n.clipping_path();
+                n.children_over_clipping_path().try_for_each(|c| {
+                    let drawn_there = !clip.is_some_and(|clip| Arc::ptr_eq(clip, c)) || draws_as_clip(c);
+                    self.find_pieces(c, (&mut *found, &mut *drawn), level + 1, prints && drawn_there)
+                })?;
             }
             // Two objects can meet anywhere in the warp, so only one alone, or no gradient, can be compared.
             NodeKind::Envelope { content, .. } if !painted => {
@@ -430,7 +446,8 @@ impl Exporter<'_> {
     }
 
     /// Object `n` of a tile without the members of its groups that miss `area` in every instance of the tile
-    /// moved by one of `shifts`. `None` when all of it does. Art whose box isn't known is kept.
+    /// moved by one of `shifts`. `None` when all of it does. Art whose box isn't known is kept, and so are
+    /// placed documents, whose art can paint past their frame.
     fn shown_in_tiles(&self, n: &Arc<Node>, shifts: &[Vec2], area: Rect, level: usize) -> Option<Arc<Node>> {
         if let NodeKind::Group { children, clip: false } = &n.kind
             && level < MAX_LEVELS
@@ -448,7 +465,7 @@ impl Exporter<'_> {
                 b.x0 < area.x1 && b.x1 > area.x0 && b.y0 < area.y1 && b.y1 > area.y0
             })
         };
-        let shows = self.brushed(n) || self.painted_box(n).is_none_or(reaches);
+        let shows = self.brushed(n) || self.places_document(n) || self.painted_box(n).is_none_or(reaches);
         shows.then(|| n.clone())
     }
 
@@ -488,7 +505,8 @@ impl Exporter<'_> {
         if area.is_none() && found.painted.iter().any(|p| p.unknown) {
             return TileInks::Mixed;
         }
-        let Some(reach) = found.painted.iter().map(|p| p.area).reduce(|a, b| a.union(b)) else { return TileInks::Apart };
+        let boxes = found.painted.iter().map(|p| p.placed(Vec2::ZERO, touching));
+        let Some(reach) = boxes.reduce(|a, b| a.union(b)) else { return TileInks::Apart };
         let region = area.unwrap_or_else(|| {
             let (width, height) = def.period();
             if place.in_cell() { Rect::new(0.0, 0.0, width, height) } else { compared_region(def, reach) }
@@ -518,14 +536,14 @@ impl Exporter<'_> {
         for o in offsets {
             let shift = def.instance_xf(o).translation() - corner;
             for p in &found.painted {
-                let area = (p.area + shift).intersect(region);
+                let area = p.placed(shift, touching).intersect(region);
                 if area.width() <= touching || area.height() <= touching {
                     continue;
                 }
                 if placed.len() == MAX_PAINTED {
                     return TileInks::Mixed;
                 }
-                placed.push(Painted { area, overprint: p.overprint, opaque: p.opaque.clone(), unknown: p.unknown });
+                placed.push(Painted { area, overprint: p.overprint, opaque: p.opaque.clone(), unknown: p.unknown, thin: false });
             }
         }
         overlap(&placed, touching)
@@ -544,14 +562,14 @@ impl Exporter<'_> {
         if level <= MAX_LEVELS && n.appearance.effects.is_empty() && self.classify_painted(n, found, level).is_some() {
             return Some(());
         }
-        if found.visited > MAX_VISITED || self.brushed(n) {
+        // The art of a placed document can paint past its frame.
+        if found.visited > MAX_VISITED || self.brushed(n) || self.places_document(n) {
             return None;
         }
         found.painted.truncate(before);
-        // Enlarge the box to account for thin strokes that print as one device pixel.
-        let thin = 2.0 * found.touching;
-        let area = self.painted_box(n)?.inflate(thin, thin);
-        found.add(Painted { area, overprint: false, opaque: None, unknown: true })
+        let area = self.painted_box(n)?;
+        // It can hold strokes too thin to have a box of their own.
+        found.add(Painted { area, overprint: false, opaque: None, unknown: true, thin: true })
     }
 
     /// [`Self::find_painted`] of visible object `n` without effects. `None` when it can't be classified and
@@ -594,7 +612,7 @@ impl Exporter<'_> {
                     return Some(());
                 };
                 let overprint = self.overprints(first.style.overprint_fill, &first.style.fill);
-                found.add(Painted { area, overprint, opaque: None, unknown: false })
+                found.add(Painted { area, overprint, opaque: None, unknown: false, thin: false })
             }
             _ => None,
         }
@@ -629,10 +647,8 @@ impl Exporter<'_> {
                 _ => OpaquePaint::Other,
             });
             // A stroke too thin to reach over anything still prints as a line of one device pixel.
-            let thin = 2.0 * found.touching;
-            let hairline = matches!(i, AppearanceItem::Stroke(st) if st.width <= thin);
-            let area = if hairline { area.inflate(thin, thin) } else { area };
-            found.add(Painted { area, overprint, opaque, unknown: false })?;
+            let thin = matches!(i, AppearanceItem::Stroke(st) if st.width <= 2.0 * found.touching);
+            found.add(Painted { area, overprint, opaque, unknown: false, thin })?;
         }
         Some(())
     }
@@ -803,6 +819,30 @@ mod tests {
         }
     }
 
+    /// The art of a placed document can paint past its frame, so it counts where the frame does not show too.
+    #[test]
+    fn a_placed_document_knocks_out_where_its_frame_does_not_show() {
+        let placed = vectorcraft_doc::PlacedDocument {
+            link: vectorcraft_doc::LinkInfo::new("/art/placed.vectorcraft"),
+            key: "placed-1".into(),
+            bounding: false,
+            page_box: vectorcraft_doc::placed_document::PageBox::Crop,
+            width: 3.0,
+            height: 10.0,
+            xf: Affine::translate((6.0, 0.0)),
+            placement: Default::default(),
+        };
+        let placed = Node::new(NodeId(0), NodeKind::PlacedDocument(Box::new(placed)));
+        let grouped = Node::group(NodeId(0), vec![Arc::new(bar(0.0, 5.0, cyan())), Arc::new(placed.clone())]);
+        for (case, art) in [("side by side", vec![bar(0.0, 5.0, cyan()), placed.clone()]), ("in a group", vec![grouped])] {
+            assert_eq!(AREAS.map(|area| drawn(&tiled(art.clone()), 1.0, area)), [(None, true); 2], "{case}");
+        }
+        let d = tiled(vec![placed]);
+        let settings = crate::PdfSettings::default();
+        let shown = Exporter::new(&d, &settings).shown_in_tiles(&d.patterns[0].art[0], &[Vec2::new(20.0, 20.0)], AREAS[0], 0);
+        assert!(shown.is_some(), "its art can show in the left half of the tile");
+    }
+
     /// Rounding puts the right edge of the first fill 3.7e-9 past the side of the see-through object that it
     /// touches, in the space of a pattern placed 1e8 pt away. The second fill shows 1 pt of that object.
     #[test]
@@ -883,5 +923,25 @@ mod tests {
         let shifts = [Vec2::new(20.0, 1e8)];
         let area = Rect::new(20.0, 1e8, 25.0, 1e8 + 10.0);
         assert!(ex.shown_in_tiles(stroke, &shifts, area, 0).is_some());
+    }
+
+    /// The box of a thin stroke in a tile far from the origin has no height, and what makes it thicker would round
+    /// away there.
+    #[test]
+    fn a_thin_stroke_in_a_far_tile_counts_where_it_shows() {
+        let down = Affine::translate((0.0, 1e8));
+        let moved = |mut n: Node| {
+            n.transform(down, false);
+            n
+        };
+        let line = shapes::line(craft_geom::Point::new(1.0, 5.0), craft_geom::Point::new(4.0, 5.0));
+        let hairline = || moved(Node::path(NodeId(0), line.clone(), Appearance::basic(Paint::None, magenta(), 1e-9)));
+        for (case, above, inks) in
+            [("opaque", hairline(), (Some(TileInks::Covered), false)), ("see-through", Node { opacity: 0.5, ..hairline() }, (None, true))]
+        {
+            let mut d = tiled(vec![moved(bar(0.0, 5.0, cyan())), above]);
+            d.patterns[0].tile = down.transform_rect_bbox(d.patterns[0].tile);
+            assert_eq!(drawn(&d, 1.0, Rect::new(20.0, 1e8, 25.0, 1e8 + 10.0)), inks, "{case}");
+        }
     }
 }
