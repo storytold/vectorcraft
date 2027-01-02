@@ -386,6 +386,31 @@ fn the_group_of_a_layer_is_refused_where_its_art_does_not_fit() {
     assert_eq!(node(&t, innermost).children().unwrap().len(), 1);
 }
 
+/// A compound path that holds a group becomes the path in that group where nothing deeper fits. A paste that puts this
+/// path off the drawing area is refused, and one that leaves it on the drawing area keeps it.
+#[test]
+fn art_merged_at_the_depth_limit_is_refused_off_the_drawing_area() {
+    let mut d = Document::new(400.0, 300.0);
+    let square = centered_square(&mut d, 30.0, "#ff0000");
+    let group = Node::group(d.alloc_id(), vec![square.into()]);
+    let compound = Node::new(d.alloc_id(), NodeKind::Compound { children: vec![group.into()], rule: Default::default() });
+    let layer = d.layers[0].id;
+    d.insert(Some(layer), usize::MAX, compound).unwrap();
+
+    let mut t = session();
+    t.load_clipboard(Clipboard::from_document(&d), &json!({}), "clipboard.importSvg").unwrap();
+    let innermost = deepest_isolated_group(&mut t);
+    let refused = t.execute("edit.paste", &json!({"dx": 20_000, "dy": 0})).unwrap_err();
+    assert_eq!(refused.to_string(), crate::OFF_DRAWING_AREA_ERR);
+    assert_eq!(node(&t, innermost).children().unwrap().len(), 1);
+
+    let pasted = t.execute("edit.paste", &json!({"dx": 10, "dy": 0})).unwrap();
+    let held = node(&t, innermost).children().unwrap().clone();
+    assert_eq!(held.len(), 2);
+    assert!(matches!(held[1].kind, NodeKind::Path { .. }));
+    assert_eq!(pasted["ids"], json!([held[1].id.0]));
+}
+
 /// An instance of symbol `i` of [`deep_symbols_document`].
 fn instance(d: &mut Document, i: usize) -> Node {
     Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: format!("s{i}"), xf: Default::default() })

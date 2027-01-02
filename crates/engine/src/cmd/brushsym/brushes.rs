@@ -8,7 +8,7 @@ use crate::cmd::params::check_option_keys;
 use crate::cmd::textwrap_results::{fit_made_wraps, note_dropped, pieces_keep, set_wrap_alone, warn_dropped, with_dropped};
 use crate::cmd::{is_reading_saved_step, stored_color_value, trimmed_param};
 use vectorcraft_doc::ClippingPathAt;
-use vectorcraft_doc::text::wrap_outline_units;
+use vectorcraft_doc::text::{same_attr, wrap_outline_units};
 
 // ---------- brushes ----------
 
@@ -210,10 +210,11 @@ fn check_fields(cmd: &str, ty: &str, params: &Value, more: &[&str]) -> Result<()
 }
 
 /// The parameter error of command `cmd` for a `name` in `params` that is none of `names`: `key` is the parameter that
-/// sets the name of the brush. In a saved step every name passes.
+/// sets the name of the brush. White space around a name is left aside, as a brush takes its name without it. In a
+/// saved step every name passes.
 fn check_name(cmd: &str, params: &Value, names: &[&str], key: &str) -> Result<()> {
     match params.get("name").filter(|name| !name.is_null() && !is_reading_saved_step()) {
-        Some(name) if !names.iter().any(|known| name.as_str() == Some(*known)) => {
+        Some(name) if !names.iter().any(|known| name.as_str().map(str::trim) == Some(known.trim())) => {
             Err(bad(cmd, format!("`params.name` does not set the name of a brush; use `{key}`")))
         }
         _ => Ok(()),
@@ -221,16 +222,19 @@ fn check_name(cmd: &str, params: &Value, names: &[&str], key: &str) -> Result<()
 }
 
 /// The parameter error of command `cmd` for a field of `params` that sets the art, frame, swatch or source of a tile
-/// that `params` also chooses ([`TILES`]), when the choice put another value in `made`, the definition. In a saved
-/// step every field passes.
-fn check_tile_fields(cmd: &str, params: &Value, made: &Value) -> Result<()> {
+/// that `params` also chooses ([`TILES`]), when it differs from what the choice gives: the value in `made`, the changed
+/// definition, and for the source of a corner that stays `original` the one in `before`, the definition without the
+/// change. Numbers are compared by value (`2` and `2.0` are the same). In a saved step every field passes.
+fn check_tile_fields(cmd: &str, params: &Value, before: &Value, made: &Value) -> Result<()> {
     if is_reading_saved_step() {
         return Ok(());
     }
-    for (tile, art) in TILES.into_iter().filter(|(tile, _)| params.get(tile).is_some()) {
-        let source = art.replace("_corner", "_source");
-        for field in [art.to_string(), format!("{art}_frame"), format!("{art}_swatch"), source] {
-            if params.get(&field).is_some_and(|value| *value != made[&field]) {
+    for (tile, art) in TILES {
+        let Some(choice) = params.get(tile) else { continue };
+        for field in [art.to_string(), format!("{art}_frame"), format!("{art}_swatch"), art.replace("_corner", "_source")] {
+            let kept = field.ends_with("_source") && choice == "original";
+            let chosen = if kept { &before[&field] } else { &made[&field] };
+            if params.get(&field).is_some_and(|value| !same_attr(&field, Some(value), Some(chosen))) {
                 return Err(bad(cmd, format!("`params.{field}` has no effect beside `params.{tile}`; give one of them")));
             }
         }
@@ -765,7 +769,7 @@ pub(super) fn brush_options(s: &mut Session, p: &Value) -> Result<Value> {
         let ty = lib[i].kind.type_id();
         let tile_fields = if ty == "pattern" { TILES.map(|(tile, _)| tile).to_vec() } else { vec![] };
         check_fields(C, ty, params, &tile_fields)?;
-        check_name(C, params, &[name.as_str(), str_param(p, "newName").unwrap_or(&name)], "newName")?;
+        check_name(C, params, &[name.as_str(), trimmed_param(p, "newName", C)?.unwrap_or(&name)], "newName")?;
         merge(&mut v, &with_key_color(params, C)?);
         if ty == "pattern" {
             // Resolve all Original choices against the brush before any tile can clear the art
@@ -828,7 +832,7 @@ pub(super) fn brush_options(s: &mut Session, p: &Value) -> Result<Value> {
                     }
                 }
             }
-            check_tile_fields(C, params, &v)?;
+            check_tile_fields(C, params, &original, &v)?;
         }
     }
     let new_name = trimmed_param(p, "newName", C)?.filter(|n| *n != name).map(str::to_string);

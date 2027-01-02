@@ -2456,7 +2456,7 @@ fn paste_clip(s: &mut Session, p: &Value, mode: PasteMode, clip: &Clipboard, cho
             }
             d.text_threads.extend(copied_threads(&clip.text_threads, &frames));
         }
-        limit_pasted(d, clip, placed.keys().copied().flatten(), &mut new_ids, &mut imported.warnings)?;
+        limit_pasted(d, clip, placed.keys().copied().flatten(), (&mut new_ids, &mut on_area), &mut imported.warnings)?;
         super::intertwine::check_placed(d, &new_ids, mode.label())?;
         let mut masks = TransformedMasks::default();
         for id in &new_ids {
@@ -2712,12 +2712,13 @@ fn move_pasted(node: &mut Node, xf: Affine, scaling: vectorcraft_doc::Scaling, f
 /// too deep below that is merged or left out, as Place does, with a warning in `notes`, and `ids`
 /// becomes what is left of the objects. A path whose pattern paint is left out stays, as Place keeps
 /// it. An error when no object is left, or only hidden ones of art that showed. A clipping path counts
-/// as an object when it paints, or when a group or layer around it paints its members.
+/// as an object when it paints, or when a group or layer around it paints its members. What is left is
+/// added to `on_area`, the objects that must not be off the drawing area.
 fn limit_pasted(
     d: &mut Document,
     clip: &Clipboard,
     parents: impl Iterator<Item = NodeId>,
-    ids: &mut Vec<NodeId>,
+    (ids, on_area): (&mut Vec<NodeId>, &mut Vec<NodeId>),
     notes: &mut Vec<String>,
 ) -> Result<()> {
     if !clip.foreign {
@@ -2757,6 +2758,7 @@ fn limit_pasted(
             let pasted: std::collections::HashSet<NodeId> = held.iter().map(|c| c.id).filter(|id| all.contains(id)).collect();
             ids.retain(|id| !pasted.contains(id));
             ids.extend(left.iter().map(|c| c.id));
+            on_area.extend(left.iter().map(|c| c.id));
         }
         *d.children_mut(Some(parent))? = children;
     }
