@@ -1644,7 +1644,7 @@ fn aspect_field(app: &mut VectorcraftApp, ui: &mut Ui, g: &GradientPaint, placed
         // A mirrored conic's negative aspect shows as its size; an edit keeps the mirror.
         let shape = g.geom.or(g.shape);
         let mirror = shape.map_or(1.0, |x| if x.is_mirrored() && kind == GradientKind::Conic { -1.0 } else { 1.0 });
-        let asp = shape.map_or(100.0, |x| (x.aspect.abs() * 1000.0).round() / 10.0);
+        let asp = shape.map_or(100.0, |x| x.aspect.abs() * 100.0);
         let presets = number_presets(&ASPECT_PRESETS, "%");
         let field = NumberField::new(tl!("Aspect Ratio"), Bind::given(Some(asp)))
             .unit("%")

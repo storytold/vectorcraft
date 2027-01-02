@@ -1135,6 +1135,58 @@ fn an_unfinished_point_or_angle_value_does_not_reach_a_new_target() {
     }
 }
 
+/// A value with two decimals typed in the Opacity or Spread of a freeform point, or in the Aspect Ratio, shows while the
+/// edit goes on, and Enter makes it one undo step.
+#[test]
+fn a_typed_value_with_two_decimals_does_not_end_the_edit() {
+    for label in ["Opacity", "Spread", "Aspect Ratio"] {
+        let aspect = label == "Aspect Ratio";
+        let mut app = app(if aspect { json!({"gradient": {"kind": "radial", "aspect": 50}}) } else { json!({"gradient": {}}) });
+        if !aspect {
+            app.run("paint.editGradient", json!({"kind": "freeform"})).unwrap();
+            app.run("paint.freeform.selectPoint", json!({"index": 0})).unwrap();
+            app.run("paint.freeform.setPoint", json!({"index": 0, "opacity": 0.5, "spread": 0.5})).unwrap();
+        }
+        let mut rig = Rig::new(app);
+        let value = |rig: &Rig| {
+            let paint = fill(&rig.app());
+            match label {
+                "Opacity" => f64::from(paint.freeform.unwrap().points[0].opacity),
+                "Spread" => f64::from(paint.freeform.unwrap().points[0].spread),
+                _ => paint.geom.unwrap().aspect,
+            }
+        };
+        let steps = |rig: &Rig| rig.app().session.active().unwrap().history.undo.len();
+        let depth = steps(&rig);
+        rig.type_unfinished(label, "33.33");
+        rig.fixture.idle(2);
+        assert!((value(&rig) - 0.3333).abs() < 1e-6, "{label} shows while it is typed");
+        assert!(rig.app().session.in_interaction(), "{label}: the edit goes on");
+        assert_eq!(steps(&rig), depth, "{label}: typing makes no undo step");
+        rig.fixture.key(Key::Enter, Modifiers::NONE).settle();
+        assert!((value(&rig) - 0.3333).abs() < 1e-6, "{label} stays");
+        assert_eq!(steps(&rig), depth + 1, "{label}: the edit is one undo step");
+    }
+}
+
+/// An Aspect Ratio typed with more decimals than the field shows stays an open edit, and Escape puts the old one back.
+#[test]
+fn a_typed_aspect_at_a_rounding_boundary_can_be_canceled() {
+    let mut rig = Rig::new(app(json!({"gradient": {"kind": "radial", "aspect": 50}})));
+    let aspect = |rig: &Rig| fill(&rig.app()).geom.unwrap().aspect;
+    let original = aspect(&rig);
+    let undo = rig.app().session.doc().unwrap().history.undo.len();
+
+    rig.type_unfinished("Aspect Ratio", "4.0005");
+    rig.fixture.idle(2);
+    assert!((aspect(&rig) - 0.040005).abs() < 1e-9, "the typed aspect previews");
+    assert!(rig.app().session.in_interaction(), "the preview stays open");
+
+    rig.fixture.key(Key::Escape, Modifiers::NONE).settle();
+    assert_eq!(aspect(&rig), original, "Escape restores the original aspect");
+    assert_eq!(rig.app().session.doc().unwrap().history.undo.len(), undo, "Escape records no undo step");
+}
+
 /// An unfinished Aspect Ratio or Repeats value belongs to the gradient it was typed for: after another object with the
 /// same value is selected, the field shows that object's value, and further typing starts a new value.
 #[test]
