@@ -1967,6 +1967,67 @@ fn pdf_warns_of_blends_that_the_inner_glow_of_a_placed_document_loses() {
     }
 }
 
+/// Art that replaces that of a placed file has its images in the document that places the file. One that
+/// covers the frame is an opaque background.
+#[test]
+fn an_image_of_the_document_is_the_background_of_a_placed_file() {
+    use vectorcraft_doc::{LinkInfo, PlacedDocument, placed_document};
+
+    let p = PlacedDocument {
+        link: LinkInfo::new("replaced.vectorcraft"),
+        key: "engine-replaced-placed".into(),
+        bounding: false,
+        page_box: Default::default(),
+        width: 60.0,
+        height: 80.0,
+        xf: Affine::IDENTITY,
+        placement: Default::default(),
+    };
+    let key = p.key.clone();
+    let blob = ImageBlob::new("application/json", vec![49]);
+    let mut source = Document::new(60.0, 80.0);
+    let corner = rect(&mut source, Rect::new(10.0, 10.0, 30.0, 30.0), Color::BLACK);
+    placed_document::prime(&p, blob.bytes.clone(), (source, corner, Rect::new(0.0, 0.0, 60.0, 80.0)));
+    let mut d = Document::new(200.0, 200.0);
+    d.images.insert(key.clone(), blob);
+    d.images.insert("pic".into(), ImageBlob::new("image/png", png(60, 80)));
+    let glow = Effect { id: "stylize.innerGlow".into(), params: json!({"mode": "multiply", "color": "#888888", "blur": 4}), visible: true };
+    let placed = with(Node::new(d.alloc_id(), NodeKind::PlacedDocument(Box::new(p))), glow);
+    add(&mut d, placed.clone());
+
+    let mut mounted = d.with_placed_art().into_owned();
+    assert!(crate::cmd::rasterfx::members_lose_blend(&mounted, &placed), "the art of the file does not cover its frame");
+    let image =
+        ImageObject { key: "pic".into(), width: 60, height: 80, xf: Affine::IDENTITY, link: None, placement: Default::default(), pixels: None };
+    let image = Node::new(mounted.alloc_id(), NodeKind::Image(Box::new(image)));
+    mounted.set_placed_art(&key, Arc::new(image));
+    assert!(!crate::cmd::rasterfx::members_lose_blend(&mounted, &placed), "the image covers the frame");
+}
+
+/// The opaque fill of a clipping path covers the art behind a group for the group's Inner Glow, but not
+/// where a blur of the clipping path softens it.
+#[test]
+fn an_inner_glow_over_the_blurred_fill_of_a_clipping_path_loses_its_blend_mode() {
+    for in_group in [false, true] {
+        for (blurred, mode, warned) in [(false, "multiply", false), (true, "multiply", true), (true, "normal", false)] {
+            let (mut d, mut clip) = over_blue_square(false);
+            clip.appearance = Appearance::basic(Paint::solid(Color::WHITE), Paint::None, 0.0).into();
+            if blurred {
+                clip.appearance.effects.push(blur());
+            }
+            clip.set_clipping_path(true);
+            let member = rect(&mut d, Rect::new(60.0, 60.0, 80.0, 80.0), Color::BLACK);
+            let mut group = Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(member)], clip: true });
+            if in_group {
+                group = Node::group(d.alloc_id(), vec![Arc::new(group)]);
+            }
+            let glow = Effect { id: "stylize.innerGlow".into(), params: json!({"mode": mode, "color": "#888888", "blur": 4}), visible: true };
+            let lost = crate::cmd::rasterfx::members_lose_blend(&d, &with(group, glow));
+            assert_eq!(lost, warned, "clipping path blurred {blurred}, {mode} glow, in a group {in_group}");
+        }
+    }
+}
+
 /// An effect of the object that changes its art draws all its fills and strokes in one image. Their
 /// blend modes are lost in it under an Inner Glow. Under a blur of the object they stay inside the
 /// object on the canvas too.

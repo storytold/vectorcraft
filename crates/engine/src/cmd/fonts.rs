@@ -659,6 +659,24 @@ pub(super) fn printed_art(
     walk.into_art()
 }
 
+/// Whether an export draws `n`, an object in the layers of the document and in no symbol, pattern or
+/// opacity mask, into an image that holds its members too. `imaged` tells whether the raster effects of an
+/// object, or those of its fills and strokes, make an image. The fills and strokes of a group or layer
+/// become art beside its members, so effects on those alone leave the members out.
+pub(super) fn image_holds_members(n: &Node, imaged: &dyn Fn(&Node) -> bool) -> bool {
+    use vectorcraft_render::effects::{has_geometry, has_pathfinder, paints};
+    if !imaged(n) {
+        return false;
+    }
+    let evaluated = || has_pathfinder(n) || has_geometry(&n.appearance.effects) || n.appearance.items.iter().any(paints);
+    if !matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) || !evaluated() {
+        return true;
+    }
+    let mut unpainted = n.clone();
+    unpainted.appearance.items.clear();
+    imaged(&unpainted)
+}
+
 /// Collects the images and objects that an export writes across all layers. `areas` gives the
 /// regions in document space, or `None` for the whole document. `hidden` selects which hidden
 /// objects to include. `makes_image` identifies objects drawn into images with their raster
@@ -1706,17 +1724,8 @@ impl<'a> Printed<'a> {
     /// so their effects leave the members out of the image. The art of symbols, patterns and opacity
     /// masks keeps such groups whole.
     fn members_drawn_as_image(&self, n: &Node) -> bool {
-        use vectorcraft_render::effects::{has_geometry, has_pathfinder, paints};
-        if !self.drawn_as_image(n) {
-            return false;
-        }
-        let evaluated = || has_pathfinder(n) || has_geometry(&n.appearance.effects) || n.appearance.items.iter().any(paints);
-        if self.makes_image.is_none() || !self.own || !matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) || !evaluated() {
-            return true;
-        }
-        let mut unpainted = n.clone();
-        unpainted.appearance.items.clear();
-        self.drawn_as_image(&unpainted)
+        let drawn = |n: &Node| self.drawn_as_image(n);
+        if self.makes_image.is_none() || !self.own { drawn(n) } else { image_holds_members(n, &drawn) }
     }
 
     /// Adds the fonts of `n` and its descendants that print, and the ids of those that don't fit

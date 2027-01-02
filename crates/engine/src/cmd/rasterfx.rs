@@ -6928,6 +6928,10 @@ mod tests {
         for name in ["S", taken] {
             doc.symbols.push(Symbol { dynamic: false, name: name.into(), art: Arc::new(turned.clone()) });
         }
+        // An instance names a symbol that the document lacks.
+        let missing = "\0live art 1:S";
+        let reference = instance_of(&mut doc, missing);
+        doc.insert(Some(doc.layers[0].id), 0, reference).unwrap();
         let mut report = super::FlattenReport::new(super::Which::All, &doc);
         report.symbols = super::StagedSymbols::of(&doc, &Default::default());
         let mut instance = instance_of(&mut doc, "S");
@@ -6939,8 +6943,10 @@ mod tests {
 
         report.symbols.drop_live_art(&mut doc);
         assert_eq!(doc.symbols.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["S", taken]);
-        let shown = &doc.layers[0].children().unwrap()[0].kind;
-        assert!(matches!(shown, NodeKind::SymbolInstance { symbol, .. } if symbol == "S"), "{shown:?}");
+        for (at, name) in ["S", missing].into_iter().enumerate() {
+            let shown = &doc.layers[0].children().unwrap()[at].kind;
+            assert!(matches!(shown, NodeKind::SymbolInstance { symbol, .. } if symbol == name), "{shown:?}");
+        }
     }
 
     /// The crop marks of a group stay where the canvas draws them when its member becomes an image, or is

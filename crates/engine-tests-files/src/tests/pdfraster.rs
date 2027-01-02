@@ -410,22 +410,41 @@ fn svg_and_print_name_a_symbols_reduced_image_only_where_it_is_written() {
     }
 }
 
+/// SVG Tiny has no opacity masks. A mask shows only in the image of a group around the masked object, also
+/// when the object is in a symbol. The image of the masked object itself, or of a fill of the group, leaves
+/// the mask out.
 #[test]
-fn svg_tiny_names_a_symbols_reduced_image_in_a_rasterized_groups_masked_member() {
-    let mut d = two_wide_artboards();
-    let mut strip = rect(&mut d, Rect::new(20.0, 20.0, 1220.0, 22.0), Color::WHITE);
-    strip.appearance.effects = moved_image();
-    let warning = format!("raster effects on object {}:", strip.id.0);
-    d.symbols.push(vectorcraft_doc::Symbol { name: "Strip".into(), art: Arc::new(strip), dynamic: false });
-    let instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Strip".into(), xf: Affine::IDENTITY });
-    let mask_art = Node::group(d.alloc_id(), vec![Arc::new(instance)]);
-    let mut member = rect(&mut d, Rect::new(20.0, 20.0, 120.0, 40.0), Color::BLACK);
-    member.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(mask_art, true)));
-    let group = Node::group(d.alloc_id(), vec![Arc::new(member)]);
-    add(&mut d, with(group, rasterize()));
+fn svg_tiny_names_a_symbols_reduced_image_only_in_a_mask_that_an_image_draws() {
+    for (rasterized, want) in [("group", 1), ("group around a symbol", 1), ("fill of the group", 0), ("masked object", 0), ("nothing", 0)] {
+        let mut d = two_wide_artboards();
+        let mut strip = rect(&mut d, Rect::new(20.0, 20.0, 1220.0, 22.0), Color::WHITE);
+        strip.appearance.effects = moved_image();
+        let warning = format!("raster effects on object {}:", strip.id.0);
+        d.symbols.push(vectorcraft_doc::Symbol { name: "Strip".into(), art: Arc::new(strip), dynamic: false });
+        let instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Strip".into(), xf: Affine::IDENTITY });
+        let mask_art = Node::group(d.alloc_id(), vec![Arc::new(instance)]);
+        let mut member = rect(&mut d, Rect::new(20.0, 20.0, 120.0, 40.0), Color::BLACK);
+        member.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(mask_art, true)));
+        if rasterized == "masked object" {
+            member.appearance.effects.push(rasterize());
+        }
+        if rasterized == "group around a symbol" {
+            d.symbols.push(vectorcraft_doc::Symbol { name: "Masked".into(), art: Arc::new(member), dynamic: false });
+            member = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Masked".into(), xf: Affine::IDENTITY });
+        }
+        let mut group = Node::group(d.alloc_id(), vec![Arc::new(member)]);
+        if rasterized == "fill of the group" {
+            group.appearance = Appearance::basic(Paint::solid(Color::WHITE), Paint::None, 0.0).into();
+            group.appearance.items[0].effects_mut().push(rasterize());
+        }
+        if rasterized.starts_with("group") {
+            group.appearance.effects.push(rasterize());
+        }
+        add(&mut d, group);
 
-    let (_, warnings) = crate::cmd::fileio::encode_with_warnings(&d, "svg", &json!({"artboard": 0, "profile": "tiny12"})).unwrap();
-    assert_eq!(warnings.iter().filter(|w| w.starts_with(&warning)).count(), 1, "{warnings:?}");
+        let (_, warnings) = crate::cmd::fileio::encode_with_warnings(&d, "svg", &json!({"artboard": 0, "profile": "tiny12"})).unwrap();
+        assert_eq!(warnings.iter().filter(|w| w.starts_with(&warning)).count(), want, "Rasterize on {rasterized}: {warnings:?}");
+    }
 }
 
 #[test]

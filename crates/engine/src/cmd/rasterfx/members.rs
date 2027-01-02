@@ -84,7 +84,8 @@ impl Members<'_> {
         let looks = if clip.visible {
             // The path paints its fill behind the members and its stroke over them.
             let paint = clip.clip_paint();
-            let opaque = |fill: &Node| fill.opacity >= 1.0 && !masked(fill) && fill.appearance.items.iter().any(covers);
+            let hard_edged = |fill: &Node| !soft_edges(&effects::raster_effects(&fill.appearance.effects));
+            let opaque = |fill: &Node| fill.opacity >= 1.0 && !masked(fill) && hard_edged(fill) && fill.appearance.items.iter().any(covers);
             let looks = Looks { glow: looks.glow && !paint.fill.as_ref().is_some_and(opaque), ..looks };
             let over = Looks { glow: false, ..looks };
             for (part, looks) in [(paint.background, looks), (paint.fill, looks), (paint.stroke, over)] {
@@ -110,7 +111,9 @@ impl Members<'_> {
             return looks.glow && !covered;
         }
         let Some(read) = p.art_read(Some(self.doc)).0 else { return false };
-        let covered = background(&read.doc, read.shown_art(), read.frame);
+        // Art that replaces the file's has its images in the document that mounted the file.
+        let images: &Document = if read.replaced_art().is_some() { self.doc } else { &read.doc };
+        let covered = background(images, read.shown_art(), read.frame);
         self.files.insert(p.key.clone(), covered);
         !covered && (looks.glow || p.art_in(n, Some(self.doc)).iter().any(|art| self.inside(art, looks)))
     }

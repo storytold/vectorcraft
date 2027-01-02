@@ -62,7 +62,9 @@ impl StagedSymbols {
         if found.moving.is_empty() {
             return found;
         }
-        let used: HashSet<usize> = d.symbols.iter().filter_map(|s| s.name.strip_prefix(LIVE)?.split(':').next()?.parse::<usize>().ok()).collect();
+        // An instance can name a symbol that the document lacks, and would show live art of that name.
+        let names = effects::reserved_symbol_names(d);
+        let used: HashSet<usize> = names.iter().filter_map(|name| name.strip_prefix(LIVE)?.split(':').next()?.parse::<usize>().ok()).collect();
         let free = (0..=used.len()).find(|i| !used.contains(i)).unwrap_or_default();
         found.prefix = format!("{LIVE}{free}:");
         let moving = |s: &Symbol| found.moving.contains(&s.name);

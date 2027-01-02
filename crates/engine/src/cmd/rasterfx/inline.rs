@@ -133,14 +133,16 @@ pub(super) fn staged_graphics(out: &mut Document, n: &mut Node, report: &mut Fla
             report.live_raster.placements = left;
             return Some(graphic.name.clone());
         }
-        let fallbacks = report.checkpoint().2;
+        let (_, lost, fallbacks) = report.checkpoint();
         let art = staged_symbol_art(out, text, symbol, &source, placement, report)?;
         let name = report.symbols.graphics.add(out, symbol, art);
         if report.mask_definitions.contains(symbol) {
             report.mask_definitions.insert(name.clone());
         }
         let placements = places.saturating_sub(report.live_raster.placements);
-        if report.checkpoint().2 == fallbacks {
+        // What was recorded counts with this type alone, so other type records its own.
+        let (_, lost_now, fallbacks_now) = report.checkpoint();
+        if (lost_now, fallbacks_now) == (lost, fallbacks) {
             report.symbols.graphics.made.insert(key, StagedGraphic { name: name.clone(), placements });
         }
         Some(name)
