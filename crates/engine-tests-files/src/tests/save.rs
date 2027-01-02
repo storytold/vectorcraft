@@ -52,7 +52,7 @@ fn a_save_and_an_export_refuse_the_path_of_a_folder() {
     let there = path(&d, "there.svg");
     let separator = std::path::MAIN_SEPARATOR;
     let written = [format!("{there}/"), format!("{there}{separator}"), path(&d, "missing/"), path(&d, "missing.svg/"), path(&d, "missing/.")];
-    // Whether the command writes the file at the path itself. The others add an artboard's name or an extension.
+    // Whether the path is the file's whole name. A template's extension is added to it.
     let commands = [
         ("document.save", json!({}), true),
         ("file.saveAs", json!({"format": "vectorcraft"}), true),
@@ -61,10 +61,11 @@ fn a_save_and_an_export_refuse_the_path_of_a_folder() {
         ("document.export", json!({"format": "pdf"}), true),
         ("document.exportForWeb", json!({"format": "png"}), true),
         ("file.saveAsTemplate", json!({}), false),
-        ("document.export", json!({"format": "png", "range": "1-2"}), false),
+        // Each file has an artboard's name after the path's.
+        ("document.export", json!({"format": "png", "range": "1-2"}), true),
     ];
-    for (command, options, at_the_path) in &commands {
-        for target in written.iter().chain(at_the_path.then_some(&there)) {
+    for (command, options, whole_name) in &commands {
+        for target in written.iter().chain(whole_name.then_some(&there)) {
             let mut params = options.clone();
             params["path"] = json!(target);
             let error = s.execute(command, &params).unwrap_err().to_string();

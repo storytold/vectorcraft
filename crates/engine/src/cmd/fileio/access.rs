@@ -1249,8 +1249,9 @@ pub(crate) fn refuse_folder_path(path: &str) -> Result<()> {
     Ok(())
 }
 
-/// An error when `path` is written as the path of a folder or a folder is there, for a writer outside the engine's
-/// commands. The commands refuse such a path themselves.
+/// An error when `path` is written as the path of a folder or a folder is there: for a writer that names its
+/// files after `path`, and for one outside the engine's commands. [`refuse_read_only`] asks the same about the
+/// file of a path that is written itself.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn refuse_folder(path: &str) -> Result<()> {
     refuse_folder_path(path)?;

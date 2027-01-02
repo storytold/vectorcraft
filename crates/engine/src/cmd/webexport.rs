@@ -1504,6 +1504,9 @@ fn export_document(s: &mut Session, p: &Value) -> Result<Value> {
     }
     super::fileio::portal_grants_only(path, targets.iter().map(String::as_str))?;
     super::fileio::check_replaceable(targets.iter().map(String::as_str))?;
+    // The images of slices are written beside the path.
+    #[cfg(not(target_arch = "wasm32"))]
+    super::fileio::refuse_folder(path)?;
     let replaced = super::fileio::replaced(s.replace_check.as_ref(), targets.iter().map(String::as_str));
     if !replaced.is_empty() {
         return Ok(super::fileio::replaces_reply(&replaced));

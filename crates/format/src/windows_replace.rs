@@ -121,6 +121,16 @@ fn unmark_gone(file: &Path) {
     }
 }
 
+/// Removes the second name `other` ([`second_name`]) after a replacement that failed, and its mark. The system
+/// can have moved it to a name with `~RF` in it
+/// (<https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-replacefilew>). The mark then
+/// stays, for the cleanup of a later process. Best effort.
+fn remove_second_name(other: &Path) {
+    if std::fs::remove_file(other).is_ok() {
+        unmark_gone(other);
+    }
+}
+
 /// [`keep_permissions`], with the place of the content apart from the error. `empty` says that nothing is
 /// written to `tmp` yet.
 fn take_over(target: &Path, tmp: &Path, empty: bool) -> Result<(), Stopped> {
@@ -142,15 +152,18 @@ fn take_over(target: &Path, tmp: &Path, empty: bool) -> Result<(), Stopped> {
     let written = std::fs::metadata(tmp).and_then(|m| m.modified());
     let other = second_name(target, empty)?;
     let moved = match replace_file(&other, tmp, None, &|| Ok(())) {
-        Ok(()) => move_back(&other, tmp),
+        Ok(()) => {
+            let moved = move_back(&other, tmp);
+            if empty {
+                unmark_gone(&other);
+            }
+            moved
+        }
         Err(error) => {
-            let _ = std::fs::remove_file(&other);
+            remove_second_name(&other);
             Err(error.into())
         }
     };
-    if empty {
-        unmark_gone(&other);
-    }
     moved?;
     if let Ok(written) = written {
         // A named stream that `ReplaceFileW` copies gives the file a later time, and the app knows the
@@ -581,6 +594,12 @@ mod tests {
             assert!(take_over(&path, &dir.join("missing.tmp"), empty).is_err());
             assert_eq!(names(&dir), ["doc.vectorcraft"], "{empty}");
         }
+        // A second name that the system moved keeps its mark.
+        let other = second_name(&path, true).unwrap();
+        let moved = other.with_extension("tmp~RF1a2b.TMP");
+        std::fs::rename(&other, &moved).unwrap();
+        remove_second_name(&other);
+        assert_eq!([&moved, &other.with_extension(UNFINISHED_MARK)].map(|file| file.exists()), [true, true]);
     }
 
     /// A file whose access control list denies writing is not replaced, and keeps its list.

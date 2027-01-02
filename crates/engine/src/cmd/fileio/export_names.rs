@@ -7,7 +7,8 @@ use super::{Encoded, EngineError, Result, Session, Value, json};
 /// `name` with each character that a file name does not take from a name in the drawing as `instead`. It
 /// keeps letters, digits and the characters in `others`. It keeps a combining mark (an accent, a vowel sign
 /// or a virama) that follows a letter, a digit or another kept mark, and a zero-width joiner or non-joiner
-/// with a letter or mark on each side. What it returns stays the same when it is given to it again.
+/// with a letter or mark on each side. A vowel sign that Unicode counts as alphabetic is a letter here, also
+/// at the start of a name. What it returns stays the same when it is given to it again.
 pub(crate) fn name_characters(name: &str, others: &str, instead: &str) -> String {
     use unicode_normalization::char::is_combining_mark;
     let mut kept = String::with_capacity(name.len());
@@ -181,6 +182,8 @@ pub(super) fn write_encoded(
                 // A path that leads to that file now is compared as that file until it is written.
                 super::own_file::may_replace(p)?;
             }
+            // No file is at the path itself when each has an artboard's name.
+            path.map_or(Ok(()), super::refuse_folder)?;
             distinct_write_targets(files.iter().map(|(p, _)| p.as_str()))?;
             portal_grants_only(path.unwrap_or(name), files.iter().map(|(p, _)| p.as_str()))?;
         }
@@ -486,6 +489,8 @@ mod tests {
         ("a\u{200C} b\u{200D}/c", "a--b--c"),
         // A mark without a letter before it.
         ("\u{301}a/\u{301}b", "-a--b"),
+        // A vowel sign that Unicode counts as alphabetic.
+        ("\u{93F}a/\u{93F}b", "\u{93F}a-\u{93F}b"),
         ("🖤\u{FE0F}\u{200D}🔥", "----"),
         ("a\\b:c\u{0}d\u{7F}e\u{202E}f", "a-b-c-d-e-f"),
     ];

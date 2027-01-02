@@ -116,23 +116,38 @@ fn folder_of(target: &Path) -> &Path {
 
 /// The files in `folder` that saves of a file named `stem` left there. The name can differ in case where
 /// the file system ignores case. `may_read` is asked before the folder, and then each file, is looked at.
-fn left_in(folder: &Path, stem: &str, may_read: &dyn Fn(&Path) -> bool) -> Vec<Left> {
+/// Also whether these are all of them: not where the folder has more than [`MAX_ENTRIES`], or where an entry
+/// can't be looked at.
+fn left_in(folder: &Path, stem: &str, may_read: &dyn Fn(&Path) -> bool) -> (Vec<Left>, bool) {
     if !may_read(folder) {
-        return Vec::new();
+        return (Vec::new(), false);
     }
-    let Ok(entries) = std::fs::read_dir(folder) else { return Vec::new() };
-    let left = entries.take(MAX_ENTRIES).flatten().filter_map(|entry| {
+    let Ok(mut entries) = std::fs::read_dir(folder) else { return (Vec::new(), false) };
+    let mut all = true;
+    let left = entries.by_ref().take(MAX_ENTRIES).filter_map(|entry| {
+        let Ok(entry) = entry else {
+            all = false;
+            return None;
+        };
         let name = entry.file_name().into_string().ok()?;
         let named = stem_in(&name)?;
         let (process, ext, disposable, legacy_unmarked) = parts(&name, named)?;
-        if !may_read(&entry.path()) || (named != stem && !same_with_stem(&entry.path(), &name, named, stem)) {
+        if !may_read(&entry.path()) {
+            all = false;
             return None;
         }
-        let about = entry.metadata().ok().filter(std::fs::Metadata::is_file)?;
+        if named != stem && !same_with_stem(&entry.path(), &name, named, stem) {
+            return None;
+        }
+        let Ok(about) = entry.metadata() else {
+            all = false;
+            return None;
+        };
         let save = save_in(&name)?.to_owned();
-        Some(Left { path: entry.path(), save, process, ext, disposable, legacy_unmarked, modified: about.modified().ok() })
+        about.is_file().then(|| Left { path: entry.path(), save, process, ext, disposable, legacy_unmarked, modified: about.modified().ok() })
     });
-    left.collect()
+    let left = left.collect();
+    (left, all && entries.next().is_none())
 }
 
 /// Whole or partial copies of the file at `path` that a save left when it was cut short, newest first:
@@ -144,13 +159,13 @@ pub fn copies_left_by_a_save(path: &Path, may_read: impl Fn(&Path) -> bool) -> V
     let target = file_there(path).unwrap_or_else(|_| path.to_path_buf());
     let Some(stem) = temp_stem(&target) else { return Vec::new() };
     let folder = folder_of(&target);
-    let mut left = left_in(folder, &stem, &may_read);
+    let (mut left, _) = left_in(folder, &stem, &may_read);
     let elsewhere = std::env::temp_dir();
     if elsewhere != folder {
         // It can be the same folder by another path (a relative one, a link).
         let beside: HashSet<_> = left.iter().filter_map(|l| std::fs::canonicalize(&l.path).ok()).collect();
         let is_listed = |l: &Left| std::fs::canonicalize(&l.path).is_ok_and(|file| beside.contains(&file));
-        left.extend(left_in(&elsewhere, &stem, &may_read).into_iter().filter(|l| !is_listed(l)));
+        left.extend(left_in(&elsewhere, &stem, &may_read).0.into_iter().filter(|l| !is_listed(l)));
     }
     let copied: HashSet<_> = left.iter().filter(|l| l.ext == Ext::Old).map(|l| l.save.clone()).collect();
     let is_marked = |l: &Left| {
@@ -173,8 +188,8 @@ pub fn copies_left_by_a_save(path: &Path, may_read: impl Fn(&Path) -> bool) -> V
 /// Removes this computer's `.tmp` files beside `path` that an `.unfinished` file marks as not whole, if the
 /// process has ended and neither an `.old` copy nor a `.keep` file, which marks content that an error named,
 /// exists. The names that `ReplaceFileW` left for the same mark go too, and then the mark. A mark whose
-/// process has ended also goes when it has no file. A file without the `.unfinished` mark, or with an empty
-/// one, can be the only whole copy and stays. A candidate must be more than an hour older than the saved file.
+/// process has ended also goes when it has no file and the whole folder could be looked at. A file without
+/// the `.unfinished` mark, or with an empty one, can be the only whole copy and stays. A candidate must be more than an hour older than the saved file.
 /// The first call for a file in this process looks at its folder. Nothing is removed unless `may_read`
 /// allows the file itself and the system's temporary folder, where the old content can be, and
 /// `may_write` is asked about each file. Best effort.
@@ -191,7 +206,7 @@ fn remove_unfinished_of(target: &Path, may_read: &dyn Fn(&Path) -> bool, may_wri
     let elsewhere = std::env::temp_dir();
     let Some(stem) = temp_stem(target).filter(|_| may_read(target) && may_read(&elsewhere)) else { return };
     let Some(before) = std::fs::metadata(target).and_then(|m| m.modified()).ok().and_then(|saved| saved.checked_sub(MIN_AGE)) else { return };
-    let left = left_in(folder_of(target), &stem, may_read);
+    let (left, all) = left_in(folder_of(target), &stem, may_read);
     // Only a name that is not there says that the file can go: one that can't be looked at does not.
     let is_there = |file: PathBuf| !matches!(std::fs::symlink_metadata(file), Err(e) if e.kind() == std::io::ErrorKind::NotFound);
     let is_kept = |l: &&Left| {
@@ -207,7 +222,10 @@ fn remove_unfinished_of(target: &Path, may_read: &dyn Fn(&Path) -> bool, may_wri
     for l in old.filter(|l| is_unfinished(l) && !is_kept(l) && may_write(&l.path)) {
         let _ = std::fs::remove_file(&l.path);
     }
-    // A mark stays as long as a file that it marks.
+    // A mark stays as long as a file that it marks, and where such a file may not have been seen.
+    if !all {
+        return;
+    }
     let marked: HashSet<_> = left.iter().filter(|l| is_content(l) && is_there(l.path.clone())).map(|l| l.save.as_str()).collect();
     let marks = left.iter().filter(|l| l.disposable && l.ext == Ext::Unfinished && !marked.contains(l.save.as_str()));
     for l in marks.filter(|l| !is_there(l.path.with_extension("tmp")) && !process_runs(l.process) && may_write(&l.path)) {
@@ -377,6 +395,25 @@ mod tests {
         remove_unfinished_of(&path, &|_| true, &|_| true);
         let names: HashSet<_> = std::fs::read_dir(&*dir).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
         assert_eq!(names, stay.into_iter().collect());
+    }
+
+    /// The file of a mark can be one that the cleanup may not look at.
+    #[test]
+    fn a_mark_stays_where_a_file_could_not_be_looked_at() {
+        let dir = vectorcraft_testkit::TempDir::new("mark-of-an-unseen-file");
+        let path = dir.join("doc.vectorcraft");
+        std::fs::write(&path, b"saved").unwrap();
+        let save = format!(".doc.vectorcraft.{}-1w{}", ended(), host_hash());
+        let (second, mark) = (dir.join(format!("{save}.tmp~RF7.TMP")), dir.join(format!("{save}.{UNFINISHED_MARK}")));
+        for file in [&second, &mark] {
+            std::fs::write(file, b"left").unwrap();
+        }
+        let there = || [&second, &mark].map(|file| file.exists());
+        remove_unfinished_of(&path, &|file| file != second, &|_| true);
+        assert_eq!(there(), [true, true]);
+        std::fs::remove_file(&second).unwrap();
+        remove_unfinished_of(&path, &|_| true, &|_| true);
+        assert_eq!(there(), [false, false]);
     }
 
     /// Whole content stays when nothing says that it is unfinished: the mark that an error's file got was

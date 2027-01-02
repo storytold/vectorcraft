@@ -1780,6 +1780,8 @@ impl SaveJob {
             }) {
                 return Err(refused);
             }
+            // No file is at the path itself when each has an artboard's name.
+            super::refuse_folder(path).map_err(|e| if self.redact_paths { super::access::naming_in_error(e, path) } else { e })?;
             super::export_names::distinct_write_targets(files.iter().map(|(p, _)| p.as_str()))?;
             super::export_names::portal_grants_only(path, files.iter().map(|(p, _)| p.as_str()))
                 .map_err(|e| if self.redact_paths { super::access::naming_in_error(e, path) } else { e })?;
