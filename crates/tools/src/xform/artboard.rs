@@ -133,6 +133,8 @@ pub struct ArtboardTool {
     /// The canvas sets this on the second click of a double-click, so that release does not fit
     /// a second artboard before [`PointerKind::DoubleClick`] arrives.
     suppress_fit: bool,
+    /// The canvas supplies the board under a name for the next press only.
+    name_press: Option<usize>,
 }
 
 impl Default for ArtboardTool {
@@ -151,6 +153,7 @@ impl Default for ArtboardTool {
             guides: vec![],
             draw: DrawSnap::default(),
             suppress_fit: false,
+            name_press: None,
         }
     }
 }
@@ -835,6 +838,12 @@ impl ArtboardTool {
     fn pointer_down(&mut self, cx: &ToolContext, p: Point, m: Mods) -> Vec<Action> {
         self.click_art = None;
         self.matched_art = None;
+        if let Some(i) = self.name_press.take() {
+            if let Some(board) = cx.doc.artboards.get(i).filter(|board| !board.locked) {
+                self.start_move_drag(cx, i, p, board.rect);
+            }
+            return vec![];
+        }
         if let Some(actions) = self.press_add_button(cx, p, m) {
             return actions;
         }
@@ -1269,7 +1278,8 @@ impl Tool for ArtboardTool {
             }
             "moveArt" => self.move_art = value.as_bool().unwrap_or(true),
             "scaleArt" => self.scale_art = value.as_bool().unwrap_or(false),
-            // Not one of the saved options: the canvas sets it for the release of a double-click.
+            // Transient hints from a name press or the release of a double-click.
+            "namePress" => self.name_press = value.as_u64().and_then(|i| usize::try_from(i).ok()),
             "suppressFitClick" => self.suppress_fit = value.as_bool().unwrap_or(false),
             _ => {}
         }
