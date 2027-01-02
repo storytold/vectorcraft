@@ -1719,16 +1719,18 @@ fn full_documents_for<'a>(d: &'a Document, base: LinkBase<'_>, art: super::super
 /// `d` for measuring its output: the placed documents that count in its size
 /// ([`vectorcraft_render::encode::measured_placed_keys`]) get their files back as
 /// [`full_documents`] gives them, looked for from `base`, and the files that only hidden art shows are
-/// not opened. A linked image has the same box with its preview.
+/// not opened. A linked image has the same box with its preview, so none is opened, also in those files.
 fn full_placed_documents<'a>(d: &'a Document, base: LinkBase<'_>) -> Cow<'a, Document> {
-    with_placed_files_of(d, d, &vectorcraft_render::encode::measured_placed_keys(d), base)
+    let keys = vectorcraft_render::encode::measured_placed_keys(d);
+    with_placed_files_of(d, d, &keys, base, super::super::links::OutputArt::Measured(&keys))
 }
 
 /// `d` with the files of `links` back, some of those that the objects of `part` hold
 /// ([`placed_links`]); `part` has some of the objects of `d`. Only the links in `part` are looked
 /// through, from `base`, as when `part` is exported.
 pub(crate) fn with_placed_files<'a>(d: &'a Document, part: &Document, links: &PlacedLinks, base: LinkBase<'_>) -> Cow<'a, Document> {
-    with_placed_files_of(d, part, &links.keys().cloned().collect(), base)
+    let keys = links.keys().cloned().collect();
+    with_placed_files_of(d, part, &keys, base, super::super::links::OutputArt::Placed(&keys))
 }
 
 /// The path, relative path and hash of the links to the file of each placed document, by its key, and
@@ -1753,12 +1755,17 @@ pub(crate) fn placed_links(part: &Document) -> PlacedLinks {
     links
 }
 
-/// `d` with the files of its placed documents of `keys` back, found through the links in `part`,
-/// which are looked for from `base`.
-fn with_placed_files_of<'a>(d: &'a Document, part: &Document, keys: &HashSet<String>, base: LinkBase<'_>) -> Cow<'a, Document> {
+/// `d` with the files of its placed documents of `keys` back, prepared as `art` says for those keys, and
+/// found through the links in `part`, which are looked for from `base`.
+fn with_placed_files_of<'a>(
+    d: &'a Document,
+    part: &Document,
+    keys: &HashSet<String>,
+    base: LinkBase<'_>,
+    art: super::super::links::OutputArt<'_>,
+) -> Cow<'a, Document> {
     let mut out = Cow::Borrowed(d);
     if !keys.is_empty() {
-        let art = super::super::links::OutputArt::Placed(keys);
         recover_placed(&mut out, part, part, base, &mut vec![], (None, PlacementPass::All), art);
     }
     out
@@ -2137,8 +2144,8 @@ fn load_placed_file(
             Cow::Owned(drawn) => drawn,
         };
     }
-    let needs_images =
-        opened.doc.images.values().any(|blob| {
+    let needs_images = art.reads_images()
+        && opened.doc.images.values().any(|blob| {
             blob.is_proxy() || (matches!(art, super::super::links::OutputArt::AllWithReadableLinks(_)) && !blob.plate_files().is_empty())
         });
     if !preview.is_proxy() && !needs_images && !opened.recovered_type_sizes {

@@ -6,10 +6,11 @@
 use serde_json::{Value, json};
 use vectorcraft_color::cms::{Lab, delta_e2000};
 use vectorcraft_color::{Color, Paint, Swatch};
+use vectorcraft_doc::NodeId;
 use vectorcraft_doc::swatches::color_name;
 
 use super::super::super::colorcmds::recolor_links;
-use super::super::super::menucmds::squash;
+use super::super::super::library::in_one_named_step;
 use super::super::super::swatchlib::{DOCUMENT_SWATCHES, library_swatches};
 use super::super::super::{bad, checked_ids_or_selection, color_value, index, switch_or, text_param};
 use super::super::arrange::whole_in;
@@ -110,7 +111,12 @@ pub(super) fn apply(s: &mut Session, p: &Value) -> Result<Value> {
     if used.is_empty() {
         return Ok(json!({ "changed": 0, "swatches": [], "added": [] }));
     }
-    let undo = s.doc()?.history.undo.len();
+    in_one_named_step(s, "Apply Nearest Swatch", |s| link_to(s, &library, &used, &ids, (fill, stroke)))
+}
+
+/// Gives the fills and strokes (`fill`, `stroke`) of the objects `ids` the closest of the swatches
+/// `used` of `library`, which join the document first when it is another library → the reply.
+fn link_to(s: &mut Session, library: &str, used: &[&Swatch], ids: &[NodeId], (fill, stroke): (bool, bool)) -> Result<Value> {
     // A library's swatches join the document's first, as Add to Swatches adds them, so spot and
     // global colours stay linked to theirs.
     let mut added = vec![];
@@ -156,7 +162,6 @@ pub(super) fn apply(s: &mut Session, p: &Value) -> Result<Value> {
         "ids": ids.iter().map(|i| i.0).collect::<Vec<_>>(), "fill": fill, "stroke": stroke, "includeImages": false, "includePatterns": false,
     });
     let r = recolor_links(s, &given, APPLY, "Apply Nearest Swatch", &|c| to(c).and_then(Paint::color).unwrap_or(c), &links)?;
-    squash(s, undo, "Apply Nearest Swatch");
     Ok(json!({ "changed": r["changed"], "swatches": names, "added": added }))
 }
 

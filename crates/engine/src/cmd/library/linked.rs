@@ -593,7 +593,9 @@ pub(super) fn use_linked(s: &mut Session, p: &Value) -> Result<Value> {
     s.note_journal("recorded", json!({ "path": path, "name": name }));
     // Whether the library may name the new file.
     let mut named = false;
+    let typing = crate::cmd::variablecmds::settle_typing(s);
     let placed = in_one_step(s, |s| {
+        typing?;
         let placed = s.execute("file.place", &json!({ "path": path, "link": true, "crop": "bounding", "at": [center.x, center.y] }))?;
         let id = placed["ids"][0].as_u64().map(NodeId).ok_or_else(|| bad(C, "the graphic was not placed"))?;
         // Named after the graphic, as its file's name has a code in it.

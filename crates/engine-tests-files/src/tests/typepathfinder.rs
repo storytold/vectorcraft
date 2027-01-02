@@ -6,8 +6,8 @@ use std::sync::Arc;
 use craft_geom::{Affine, Point, Rect, shapes};
 use serde_json::json;
 use vectorcraft_color::{Color, Paint};
-use vectorcraft_doc::{Appearance, CharStyle, Document, Effect, EnvelopeKind, ImageBlob, ImageObject, Node, NodeId, NodeKind, TextRun};
-use vectorcraft_render::{RenderOptions, Renderer};
+use vectorcraft_doc::{Appearance, CharStyle, Effect, EnvelopeKind, ImageBlob, ImageObject, Node, NodeId, NodeKind, TextRun};
+use vectorcraft_engine_test_support::pages::{differing, page};
 use vectorcraft_text::test_fonts::wedge_type;
 
 use crate::*;
@@ -16,22 +16,9 @@ const BLUE: [u8; 3] = [0, 0, 255];
 const RED: [u8; 3] = [255, 0, 0];
 const WHITE: [u8; 3] = [255; 3];
 
-/// The page of `doc`, 160 pt wide and high, on white at 2 pixels a point.
-fn page(doc: &Document) -> Vec<[u8; 3]> {
-    let opts = RenderOptions { background: Some([255; 4]), ..Default::default() };
-    let image = Renderer::new().render(doc, 320, 320, Affine::scale(2.0), &opts);
-    image.pixels.as_chunks::<4>().0.iter().map(|&[r, g, b, _]| [r, g, b]).collect()
-}
-
 /// The color of `page` at `(x, y)` in points.
 fn at(page: &[[u8; 3]], x: usize, y: usize) -> [u8; 3] {
     page[y * 2 * 320 + x * 2]
-}
-
-/// How many pixels differ clearly between two pages.
-fn differing(a: &[[u8; 3]], b: &[[u8; 3]]) -> usize {
-    assert_eq!(a.len(), b.len());
-    a.iter().zip(b).filter(|(a, b)| a.iter().zip(*b).any(|(x, y)| x.abs_diff(*y) > 96)).count()
 }
 
 /// A session with `node` alone on the page, selected. Its id is `NodeId(900)`.

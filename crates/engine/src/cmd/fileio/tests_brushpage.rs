@@ -336,6 +336,42 @@ fn measuring_an_export_opens_only_the_placed_files_it_shows() {
     assert_eq!(OUTPUT_LOADS.take(), [shown_key], "only the file of the visible layer is opened");
 }
 
+/// The pens and the check of a plot read a placed file without the images linked in it, and the size of a
+/// page does too. The pens are those of the file's own art. A PDF of that page reads the image.
+#[test]
+fn measuring_an_export_reads_no_image_linked_in_a_placed_file() {
+    use crate::cmd::links::OUTPUT_IMAGE_READS;
+
+    let dir = vectorcraft_testkit::TempDir::new("measures-nested-image");
+    let at = |name: &str| dir.join(name).to_string_lossy().into_owned();
+    let square = |s: &mut Session, page: u32| {
+        s.execute("file.new", &json!({"width": page, "height": page})).unwrap();
+        s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 30, "height": 30})).unwrap();
+    };
+    let (mut picture, mut inner, mut outer) = (Session::new(), Session::new(), Session::new());
+    // A saved file keeps only a preview of a linked image that is larger than a preview.
+    square(&mut picture, 2 * vectorcraft_doc::links::PROXY_SIZE);
+    picture.execute("document.export", &json!({"path": at("picture.png"), "format": "png"})).unwrap();
+    square(&mut inner, 60);
+    inner.execute("file.place", &json!({"path": at("picture.png"), "at": [30, 30]})).unwrap();
+    inner.execute("document.save", &json!({"path": at("inner.vectorcraft")})).unwrap();
+    outer.execute("file.new", &json!({"width": 60, "height": 60})).unwrap();
+    outer.execute("file.place", &json!({"path": at("inner.vectorcraft"), "at": [30, 30]})).unwrap();
+
+    let pens = |s: &Session, p: &Value| super::hpgl::automatic_pens(&s.doc().unwrap().doc, p, Default::default()).unwrap();
+    let plotted = pens(&inner, &json!({}));
+    assert!(!plotted.is_empty());
+    OUTPUT_IMAGE_READS.take();
+    for p in [json!({}), json!({"useArtboards": false})] {
+        assert_eq!(pens(&outer, &p), plotted, "{p}");
+        assert_eq!(super::hpgl::check(&outer.doc().unwrap().doc, &p, Default::default()), Ok(()), "{p}");
+    }
+    assert!(output_art_bounds(&outer.doc().unwrap().doc, "pdf", Default::default()).is_some());
+    assert_eq!(OUTPUT_IMAGE_READS.take(), 0, "images read to measure");
+    outer.execute("document.exportPdf", &json!({"useArtboards": false})).unwrap();
+    assert_ne!(OUTPUT_IMAGE_READS.take(), 0, "the PDF holds the image");
+}
+
 /// Objects measured together keep what each one has alone: an object clipped by a group keeps the
 /// whole group when a member of it is another asset, and a placed file in a hidden group is opened
 /// for its own asset when the group around that one is an asset too.

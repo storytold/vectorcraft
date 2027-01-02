@@ -3,6 +3,7 @@
 //! anywhere and the scheme's letter case don't matter.
 
 use std::borrow::Cow;
+use std::collections::TryReserveError;
 
 /// The raster image types SVG filters and SVG glyphs may hold: PNG, JPEG, GIF and WebP.
 const RASTER_TYPES: [&str; 5] = ["image/png", "image/jpeg", "image/jpg", "image/gif", "image/webp"];
@@ -40,12 +41,19 @@ pub fn without_breaks(v: &str) -> String {
 }
 
 /// URL `v` for a reader that ignores tabs and line breaks between characters, but not inside a percent
-/// escape: a copy without them ([`without_breaks`]) when an escape holds one.
-pub fn with_whole_escapes(v: &str) -> Cow<'_, str> {
+/// escape: a copy without them, as [`without_breaks`] makes it, when an escape holds one. Fails when there isn't the
+/// memory for the copy.
+pub fn with_whole_escapes(v: &str) -> Result<Cow<'_, str>, TryReserveError> {
     let is_break = |b: &u8| matches!(b, b'\t' | b'\n' | b'\r');
     let bytes = v.as_bytes();
     let is_split = |at: usize| bytes.get(at + 1..).is_some_and(|rest| rest.iter().take(2).any(is_break));
-    if v.match_indices('%').any(|(at, _)| is_split(at)) { without_breaks(v).into() } else { v.into() }
+    if !v.match_indices('%').any(|(at, _)| is_split(at)) {
+        return Ok(v.into());
+    }
+    let mut whole = String::new();
+    whole.try_reserve_exact(v.len())?;
+    whole.extend(v.split(['\t', '\n', '\r']));
+    Ok(whole.into())
 }
 
 #[cfg(test)]
@@ -65,7 +73,7 @@ mod tests {
             ("data:,%6", None),
             ("data:,%é\t", None),
         ] {
-            let read = with_whole_escapes(url);
+            let read = with_whole_escapes(url).unwrap();
             assert_eq!((matches!(read, Cow::Owned(_)), &*read), (whole.is_some(), whole.unwrap_or(url)), "{url:?}");
         }
     }

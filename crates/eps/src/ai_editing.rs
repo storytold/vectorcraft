@@ -556,7 +556,9 @@ fn export_held(source: &Document, o: &AiEditingOptions, max_objects: usize, keep
     let own_strokes = writer::with_own_strokes(source);
     let (source, own_strokes) = own_strokes.as_ref().map_or((source, None), |(doc, ids)| (doc, Some(ids)));
     let refused = Refused { own_strokes: own_strokes.cloned().unwrap_or_default(), ..Refused::default() };
-    let (out, fallback) = with_lobe_fallback(|| export_held_inner(source, o, max_objects, live, eps_page, &refused));
+    // Type keeps the effects of its fills and strokes in an art style, or is its outlines.
+    let write = || vectorcraft_effects::outlining_type_beside_rows(|| export_held_inner(source, o, max_objects, live, eps_page, &refused));
+    let (out, fallback) = with_lobe_fallback(write);
     let (mut out, _) = out?;
     if fallback {
         out.warnings.push(STROKE_OUTLINE_LOBES.into());

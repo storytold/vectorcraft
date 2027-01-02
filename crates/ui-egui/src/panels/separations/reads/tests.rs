@@ -18,7 +18,7 @@ const INK: &str = "Label Red";
 /// The row of [`INK`]'s plate.
 const PLATE: &str = "Label Red (spot)";
 /// How the scan of a file read in full ends.
-const READ: PlacedScan = PlacedScan { complete: true, found: 1, after: 0, limited: false };
+const READ: PlacedScan = PlacedScan { complete: true, found: Vec::new(), after: 0, limited: false };
 
 /// The panel as a window shows it: the finished reads are taken before the panel is drawn.
 fn frame(app: &mut VectorcraftApp, ui: &mut Ui) {
@@ -502,7 +502,7 @@ fn returning_to_a_document_retries_a_file_read_in_the_background() {
 fn unread_list(unread: &[(u64, PlacedScan)]) -> proof::PlacedPlates {
     let mut plates = proof::placed_plates(&Document::new(100.0, 50.0), proof::PlacedFiles::Held);
     plates.unread.extend(unread.iter().map(|(file, _)| file));
-    plates.unread_scans.extend(unread.iter().map(|(_, scan)| scan));
+    plates.unread_scans.extend(unread.iter().map(|(_, scan)| scan.clone()));
     plates
 }
 
@@ -519,7 +519,7 @@ fn read_to_end(reads: &mut PlateReads, revision: u64, scans: &[(u64, PlacedScan)
     let files = scans.iter().map(|(file, _)| *file).collect();
     reads.running.push(Reading { document: 1, revision, files, token: CancelToken::new(), brought });
     for (file, scan) in scans {
-        tx.send((*file, *scan, true)).unwrap();
+        tx.send((*file, scan.clone(), true)).unwrap();
     }
     drop(tx);
     reads.collect();
@@ -529,7 +529,7 @@ fn read_to_end(reads: &mut PlateReads, revision: u64, scans: &[(u64, PlacedScan)
 /// of the limit. One that is missing, or cut short with as many files before it, is not.
 #[test]
 fn an_edit_that_frees_the_nested_limit_has_the_files_cut_short_read_again() {
-    let part = |after| PlacedScan { complete: false, found: 1, after, limited: false };
+    let part = |after| PlacedScan { complete: false, found: vec![10], after, limited: false };
     let cut = |after| PlacedScan { limited: true, ..part(after) };
     let missing = |after| PlacedScan { after, ..PlacedScan::default() };
     let mut reads = PlateReads::default();
@@ -557,16 +557,22 @@ fn an_edit_that_frees_the_nested_limit_has_the_files_cut_short_read_again() {
 /// for again when its document returns, but not when its inks are still known or nothing of it was read.
 #[test]
 fn returning_to_a_document_retries_a_file_read_in_part_that_was_let_go() {
-    let part = |found| PlacedScan { found, ..PlacedScan::default() };
-    let missing = PlacedScan::default();
+    // 11, 12 and 13 are placed in the file 10.
+    let part = |found: &[u64]| PlacedScan { found: found.to_vec(), ..PlacedScan::default() };
+    let missing = || (20, PlacedScan::default());
     let mut reads = PlateReads::default();
-    assert_eq!(look(&mut reads, 1, &[(10, missing), (20, missing)], true), [10, 20]);
-    read_to_end(&mut reads, 1, &[(10, part(3)), (20, missing)]);
+    assert_eq!(look(&mut reads, 1, &[(10, part(&[])), missing()], true), [10, 20]);
+    read_to_end(&mut reads, 1, &[(10, part(&[10, 11, 12])), missing()]);
     let none: [u64; 0] = [];
-    assert_eq!(look(&mut reads, 1, &[(10, part(3)), (20, missing)], true), none, "its inks are known");
-    assert_eq!(look(&mut reads, 1, &[(10, part(1)), (20, missing)], false), none, "the document stayed in front");
-    assert_eq!(look(&mut reads, 1, &[(10, part(1)), (20, missing)], true), [10], "only the outer file is known");
-    read_to_end(&mut reads, 1, &[(10, part(2)), (20, missing)]);
-    assert_eq!(look(&mut reads, 1, &[(10, part(2)), (20, missing)], true), none, "a file in it is gone");
-    assert_eq!(look(&mut reads, 1, &[(10, missing), (20, missing)], true), [10]);
+    assert_eq!(look(&mut reads, 1, &[(10, part(&[12, 11, 10])), missing()], true), none, "its inks are known");
+    assert_eq!(look(&mut reads, 1, &[(10, part(&[10])), missing()], false), none, "the document stayed in front");
+    assert_eq!(look(&mut reads, 1, &[(10, part(&[10])), missing()], true), [10], "only the outer file is known");
+    read_to_end(&mut reads, 1, &[(10, part(&[10, 11])), missing()]);
+    assert_eq!(look(&mut reads, 1, &[(10, part(&[10, 11])), missing()], true), none, "a file in it is gone");
+    assert_eq!(look(&mut reads, 1, &[(10, part(&[10, 13])), missing()], true), [10], "another file is known in the place of 11");
+    read_to_end(&mut reads, 1, &[(10, part(&[10, 13])), missing()]);
+    assert_eq!(look(&mut reads, 1, &[(10, part(&[10, 11, 12])), missing()], true), [10], "more files are known, without 13");
+    read_to_end(&mut reads, 1, &[(10, part(&[10])), missing()]);
+    assert_eq!(look(&mut reads, 1, &[(10, part(&[10, 11])), missing()], true), none, "a file came and none went");
+    assert_eq!(look(&mut reads, 1, &[(10, part(&[])), missing()], true), [10]);
 }

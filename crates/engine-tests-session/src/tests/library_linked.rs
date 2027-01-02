@@ -105,6 +105,24 @@ fn a_linked_graphic_shows_the_librarys_edits_after_an_update() {
     assert_eq!(files(&dir).len(), 1);
 }
 
+/// Typing in progress is an undo step of its own before a graphic is placed linked.
+#[test]
+fn placing_linked_leaves_the_typing_its_own_step() {
+    let dir = TempDir::new("library-linked-typing");
+    let mut s = session(&dir);
+    run(&mut s, "library.create", json!({"name": "Brand"}));
+    let g = add(&mut s, "Logo", 20.0);
+    let before = s.doc().unwrap().history.undo.len();
+    s.begin_interaction("Typing").unwrap();
+    s.preview("artboard.rename", &json!({"index": 0, "name": "Typed"})).unwrap();
+    run(&mut s, "library.use", json!({"kind": "graphic", "item": g, "place": "linked"}));
+    assert_eq!(s.doc().unwrap().history.undo.len(), before + 2);
+    run(&mut s, "edit.undo", json!({}));
+    let d = s.doc().unwrap();
+    assert!(d.doc.layers[0].children().unwrap().is_empty(), "the graphic is taken back");
+    assert_eq!(d.doc.artboards[0].name, "Typed");
+}
+
 #[test]
 fn placing_linked_is_one_undo_step() {
     let dir = TempDir::new("library-linked-undo");

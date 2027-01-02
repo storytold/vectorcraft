@@ -762,7 +762,7 @@ struct Style {
     style_name: Option<String>,
     /// The font its record names, as the fonts the app has set it ([`DocFont::font`]).
     font: Option<Font>,
-    /// The record's name is longer than is read ([`DocFont::cut`]).
+    /// The font has the record's name cut short ([`DocFont::name_cut`]).
     font_name_cut: bool,
     size: f64,
     /// `None`: auto.
@@ -933,7 +933,10 @@ pub fn record_version(v: &str) -> Option<&str> {
 
 /// A font as type is set in it: family, style, the version it names and the PostScript name it
 /// keeps ([`super::text::document_font_kept`]).
-type Font = (String, String, Option<String>, Option<String>);
+type Font = super::text::KeptFont;
+
+/// [`DocFont::resolved`]'s answer, which the font records of one name and version share.
+type SharedFont = Arc<std::sync::OnceLock<(Font, bool)>>;
 
 /// A font of a text document's font list, as its record (a `CoolTypeFont`) names it.
 #[derive(Debug, Default)]
@@ -949,17 +952,28 @@ struct DocFont {
     /// ([`Texts::with_page_widths`]). They tell copies apart and can pick the only matching face
     /// of a given version when the search is complete. Every record of the font shares them.
     widths: Option<Arc<vectorcraft_pdf::FontWidths>>,
-    /// [`Self::font`]'s answer, found once for every run that names the record, and shared by the
+    /// [`Self::resolved`]'s answer, found once for every run that names the record, and shared by the
     /// records of the same name and version, which give the same answer.
-    font: Arc<std::sync::OnceLock<Font>>,
+    font: SharedFont,
 }
 
 impl DocFont {
-    /// Resolves the installed font by its full name and limits the fallback name that styles copy.
-    fn font(&self) -> &Font {
+    /// Resolves the installed font by its full name and limits the fallback name that styles copy. → the font,
+    /// and whether the fallback name gave it.
+    fn resolved(&self) -> &(Font, bool) {
         self.font.get_or_init(|| {
             super::text::document_font_with_fallback(&self.name, self.version.as_deref(), self.widths.as_deref(), super::ai::font_name(&self.name))
         })
+    }
+
+    /// The font that type in it is set in.
+    fn font(&self) -> &Font {
+        &self.resolved().0
+    }
+
+    /// Is the font that type in it is set in named by a name cut short? An installed font is found by the whole name.
+    fn name_cut(&self) -> bool {
+        self.cut && self.resolved().1
     }
 }
 
@@ -1421,7 +1435,7 @@ impl Texts {
         }
         let doc = names::numbered(read(&bytes)?);
         // Records of one name and version share their answer.
-        let mut answers: HashMap<(&str, Option<&str>), Arc<std::sync::OnceLock<Font>>> = HashMap::new();
+        let mut answers: HashMap<(&str, Option<&str>), SharedFont> = HashMap::new();
         let fonts = doc
             .get("0")?
             .get("1")?
@@ -1856,7 +1870,7 @@ impl Texts {
         Style {
             style_name,
             font: font.map(|f| f.font().clone()),
-            font_name_cut: font.is_some_and(|f| f.cut),
+            font_name_cut: font.is_some_and(DocFont::name_cut),
             size,
             leading: if on("4") { None } else { num("5").filter(|v| *v > 0.0 && *v < 1e5) },
             tracking: num("8").filter(|v| v.abs() < 1e5).unwrap_or(0.0),
@@ -3488,7 +3502,7 @@ impl Story {
         self.tabs_left_out.get()
     }
 
-    /// Is a run set in a font whose name is cut short ([`DocFont::cut`])?
+    /// Is a run set in a font whose name is cut short ([`DocFont::name_cut`])?
     pub(super) fn font_names_cut(&self) -> bool {
         self.runs.iter().any(|(_, s)| s.font_name_cut)
     }

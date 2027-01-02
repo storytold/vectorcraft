@@ -74,16 +74,27 @@ fn scan(root: &Path, files: &[PathBuf]) -> Result<BTreeMap<(&'static str, String
 }
 
 /// Every `.rs` file under `dir`, without test files and folders.
-fn sources(dir: &Path, out: &mut Vec<PathBuf>) {
+pub fn sources(dir: &Path, out: &mut Vec<PathBuf>) {
+    collect(dir, false, out);
+}
+
+/// [`sources`], with the test files and the folders `tests` and `benches`.
+pub fn sources_and_tests(dir: &Path, out: &mut Vec<PathBuf>) {
+    collect(dir, true, out);
+}
+
+fn collect(dir: &Path, with_tests: bool, out: &mut Vec<PathBuf>) {
     let Ok(entries) = std::fs::read_dir(dir) else { return };
     for entry in entries.flatten() {
         let path = entry.path();
         let name = entry.file_name().to_string_lossy().to_string();
         if path.is_dir() {
-            if !matches!(name.as_str(), "tests" | "benches" | "examples" | "target" | "fuzz") {
-                sources(&path, out);
+            let is_left_out =
+                matches!(name.as_str(), "examples" | "target" | "fuzz") || (!with_tests && matches!(name.as_str(), "tests" | "benches"));
+            if !is_left_out {
+                collect(&path, with_tests, out);
             }
-        } else if name.ends_with(".rs") && name != "tests.rs" && !name.starts_with("tests_") && !name.ends_with("_tests.rs") {
+        } else if name.ends_with(".rs") && (with_tests || (name != "tests.rs" && !name.starts_with("tests_") && !name.ends_with("_tests.rs"))) {
             out.push(path);
         }
     }

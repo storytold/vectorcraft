@@ -320,20 +320,24 @@ fn a_cmyk_tiff_kept_as_it_is_shares_its_files_buffer() {
 fn to_shared_copies_borrowed_bytes_and_buffers_with_excess_capacity() {
     use std::sync::Arc;
 
+    type Hold = fn(FileBytes<'_>) -> Arc<Vec<u8>>;
     let bytes = b"abc";
-    let shared = Arc::new(bytes.to_vec());
-    assert!(Arc::ptr_eq(&FileBytes::Shared(&shared).to_shared(), &shared));
+    let held: [Hold; 2] = [|file| file.to_shared(), |file| file.try_shared("a.pdf").unwrap()];
+    for hold in held {
+        let shared = Arc::new(bytes.to_vec());
+        assert!(Arc::ptr_eq(&hold(FileBytes::Shared(&shared)), &shared));
 
-    let mut roomy = Vec::with_capacity(4096);
-    roomy.extend_from_slice(bytes);
-    let roomy = Arc::new(roomy);
-    let compact = FileBytes::Shared(&roomy).to_shared();
-    assert_eq!(compact.as_slice(), bytes);
-    assert_eq!(compact.capacity(), compact.len());
+        let mut roomy = Vec::with_capacity(4096);
+        roomy.extend_from_slice(bytes);
+        let roomy = Arc::new(roomy);
+        let compact = hold(FileBytes::Shared(&roomy));
+        assert_eq!(compact.as_slice(), bytes);
+        assert_eq!(compact.capacity(), compact.len());
 
-    let borrowed = FileBytes::Borrowed(bytes).to_shared();
-    assert_eq!(borrowed.as_slice(), bytes);
-    assert_ne!(borrowed.as_ptr(), bytes.as_ptr());
+        let borrowed = hold(FileBytes::Borrowed(bytes));
+        assert_eq!(borrowed.as_slice(), bytes);
+        assert_ne!(borrowed.as_ptr(), bytes.as_ptr());
+    }
 }
 
 /// Placing a file read apart from the session, and pasting a bitmap another app copied, decode it again

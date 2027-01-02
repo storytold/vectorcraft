@@ -59,7 +59,7 @@ mod sized;
 #[cfg(test)]
 mod spots_tests;
 mod symbols;
-pub(super) use hidden::WrittenHidden;
+pub(super) use hidden::{WrittenHidden, retained_vector_art};
 pub(super) use lost::{LostImages, any_undecodable};
 pub(crate) use members::members_lose_blend;
 pub(super) use moved::MovedImages;
@@ -2052,6 +2052,96 @@ fn imaged(n: &Node, which: Which) -> bool {
     }
 }
 
+/// Does a PDF of `doc` hold an image in place of the art of `n`, without that of its members? See
+/// [`image_replaces`].
+pub(in crate::cmd) fn pdf_draws_image(doc: &Document, n: &Node) -> bool {
+    image_replaces(doc, n, Which::All)
+}
+
+/// Does an SVG of `doc`, which has filters (`filters`) or not (SVG Tiny 1.2), hold an image in place of the
+/// art of `n`, without that of its members? See [`image_replaces`].
+pub(in crate::cmd) fn svg_draws_image(doc: &Document, n: &Node, filters: bool) -> bool {
+    image_replaces(doc, n, Which::Pixel { cmyk: doc.color_mode == ColorMode::Cmyk, filters })
+}
+
+/// Do the raster effects that `which` turns into images leave no vector art of `n`, whose geometry effects are
+/// applied before them? Drop Shadow and Outer Glow keep the art above their images. An effect on a fill or
+/// stroke of type makes an image of that fill or stroke alone, so type is an image when its characters draw nothing
+/// with a paint of their own ([`members::draws_painted_characters`]), none of their glyphs is color art
+/// ([`members::draws_color_art`]), and each of its fills and strokes that draws is one. So it is when they become
+/// one image with the painted frame ([`staged_with_frame`]). The fills and strokes of other objects are apart from
+/// the members. A symbol instance is an image too when the effects on its fills and strokes make images of all the type
+/// in its art ([`row_images_hold_type`]). Hidden type gives the answer of the shown type that it is prepared as
+/// ([`hidden::prepared`]). The answer comes from the effects alone: where no image could be made, the art of `n` stays
+/// ([`LostImages::unmade`]).
+fn image_replaces(doc: &Document, n: &Node, which: Which) -> bool {
+    if changes_art(&n.appearance.effects) {
+        let mut unpainted = n.clone();
+        unpainted.appearance.items.clear();
+        if imaged(&unpainted, which) {
+            return true;
+        }
+    }
+    let t = match &n.kind {
+        NodeKind::Text(t) => t,
+        NodeKind::SymbolInstance { symbol, .. } => return row_images_hold_type(doc, n, symbol, which),
+        _ => return false,
+    };
+    if imaged(n, which) && staged_with_frame(doc, n, Mixing::Kept) {
+        return true;
+    }
+    let mut drawn = n.appearance.items.iter().filter(|i| effects::draws(i)).peekable();
+    drawn.peek().is_some()
+        && drawn.all(|i| item_is_image(i, which))
+        && !members::draws_painted_characters(doc, t)
+        && !members::draws_color_art(doc, t)
+}
+
+/// Do the raster effects in `effects` change the art they are on, and not only paint below it?
+fn changes_art(effects: &[Effect]) -> bool {
+    !effects::raster_effects(effects).iter().all(RasterFx::is_below)
+}
+
+/// Do the raster effects of fill or stroke `item` make an image of it that `which` takes? The item is on a path of its
+/// own by then.
+fn item_is_image(item: &AppearanceItem, which: Which) -> bool {
+    let look = Appearance { items: vec![item.clone()], ..Default::default() };
+    changes_art(item.effects()) && imaged(&Node::path(NodeId(0), PathData::default(), look), which)
+}
+
+/// Do the raster effects on the active fill and stroke of instance `n` of `symbol`, which the fills and strokes of its
+/// art take ([`effects::has_instance_row_raster`]), make images of every fill and stroke of the type in that art?
+/// `false` when the art holds no type, or an instance of another symbol. It is one answer for the whole instance: where
+/// some type in the art keeps a fill or stroke as vector art, all of its type counts as such.
+fn row_images_hold_type(doc: &Document, n: &Node, symbol: &str, which: Which) -> bool {
+    if !effects::has_instance_row_raster(n) {
+        return false;
+    }
+    let Some(symbol) = doc.symbol(symbol) else { return false };
+    let black = || Paint::solid(vectorcraft_color::Color::BLACK);
+    // The instance's own paint can be None: its effects draw with the paints of the art.
+    let fill_is_image = n.appearance.fill().is_some_and(|f| {
+        let fill = vectorcraft_doc::FillLayer { effects: f.effects.clone(), ..vectorcraft_doc::FillLayer::new(black()) };
+        f.visible && f.opacity > 0.0 && item_is_image(&AppearanceItem::Fill(fill), which)
+    });
+    let stroke_is_image = n.appearance.stroke().is_some_and(|s| {
+        let stroke = StrokeLayer { effects: s.effects.clone(), ..StrokeLayer::new(black(), 1.0) };
+        s.visible && s.opacity > 0.0 && item_is_image(&AppearanceItem::Stroke(stroke), which)
+    });
+    let is_image = |item: &AppearanceItem| if item.is_fill() { fill_is_image } else { stroke_is_image };
+    let (mut type_found, mut all) = (false, true);
+    vectorcraft_doc::symbol_overrides::instance_art(&symbol.art, n).walk(&mut |c| match &c.kind {
+        NodeKind::SymbolInstance { .. } => all = false,
+        NodeKind::Text(t) => {
+            type_found = true;
+            all &= c.appearance.items.iter().filter(|i| effects::draws(i)).all(is_image)
+                && t.runs.iter().all(|r| (r.style.fill.is_none() || fill_is_image) && (!r.style.has_stroke() || stroke_is_image));
+        }
+        _ => {}
+    });
+    type_found && all
+}
+
 /// A filter on one uniform RGB paint can express the source-color adjustment exactly.
 /// Other paints need the existing rendered-effect image to keep their source-model semantics.
 fn simple_rgb_shadow_source(n: &Node, fx: &[RasterFx]) -> bool {
@@ -2326,10 +2416,11 @@ fn walk(out: &mut Document, n: &Node, report: &mut FlattenReport) -> Option<Node
     if vectorcraft_doc::cancel::is_cancelled() {
         return None;
     }
-    let checkpoint = report.checkpoint();
+    let (checkpoint, unmade) = (report.checkpoint(), report.unmade_images());
     report.in_object(n, |report| {
         let result = hidden::prepared(out, n, |out, n| walk_inner(out, n, report));
         report.attribute_since(checkpoint, n);
+        report.attribute_unmade_since(unmade, n);
         result
     })
 }
@@ -2412,7 +2503,10 @@ fn walk_inner(out: &mut Document, n: &Node, report: &mut FlattenReport) -> Optio
         let make = |out: &mut Document, report: &mut FlattenReport| {
             raster_image_as(out, n, false, false, report.stored, None, Some(report)).map(|image| vec![image])
         };
-        let image = instance_images::shared(out, report, make)?.pop()?;
+        let Some(image) = instance_images::shared(out, report, make).and_then(|mut images| images.pop()) else {
+            report.record_unmade_image(n);
+            return None;
+        };
         report.record_lost(n, undecoded);
         report.record(out, n, &image);
         // An image with a blend mode of its own keeps it ([`replace_with_image`]).

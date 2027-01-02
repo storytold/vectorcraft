@@ -151,7 +151,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Embed Image",
             [],
             None,
-            "{ids?: [image or placed document ids] (default: the selected linked ones)} break the links (the Links panel's Break Link): images keep the linked files' pixels in the document; a placed document becomes an editable copy of its art, as placing its file without link gives (its symbols, patterns, swatches, graph designs and images joining the document; in a clipping path, clipped to its frame, by which the path keeps clipping). An image whose file can't be found and that shows the saved preview, or a placed document whose file can't be read or changed, stays linked: relink or update it first. An image placed from a DCS file can't be embedded, nor a placed document in an Intertwine group when its art holds what object.intertwine.make refuses (an error, and nothing changes). An image changed by Perspective Distort or Free Distort keeps its corners. Color Settings' policies now in force apply to the embedded pixels, as file.place applies them to an embedded image. The own fills and strokes of a group or layer around a placed document become paths among its members, so they do not paint the editable art; where they can't (such as under an effect that reshapes the members), the document stays linked, and the command fails when nothing else is embedded; one in a symbol, pattern or other stored art is embedded all the same, with a warning when the paint can't become paths there. One undo step → {embedded: [ids], missing: [ids], leftLive?: [placed documents that stay linked for the paint of a group around them], warnings?: [that some stay for that; spot swatch conflicts; an image that kept its own colors though a policy asked for a change, or that converted without black-point compensation, or what an image read from its file now leaves out of it; art of a placed document that nested too deep and was merged or left out; a stroke of an unevenly scaled placed document that was too complex to outline and took the mean scale; each linked file whose embedded CMYK profile can't be used, by its name]}",
+            "{ids?: [image or placed document ids] (default: the selected linked ones)} break the links (the Links panel's Break Link): images keep the linked files' pixels in the document; a placed document becomes an editable copy of its art, as placing its file without link gives (its symbols, patterns, swatches, graph designs and images joining the document; in a clipping path, clipped to its frame, by which the path keeps clipping). An image whose file can't be found and that shows the saved preview, or a placed document whose file can't be read or changed, stays linked: relink or update it first. An image placed from a DCS file can't be embedded, nor a placed document in an Intertwine group when its art holds what object.intertwine.make refuses (an error, and nothing changes). An image changed by Perspective Distort or Free Distort keeps its corners. Color Settings' policies now in force apply to the embedded pixels, as file.place applies them to an embedded image; an image with spot plates keeps its inks and its profile. The own fills and strokes of a group or layer around a placed document become paths among its members, so they do not paint the editable art; where they can't (such as under an effect that reshapes the members), the document stays linked, and the command fails when nothing else is embedded; one in a symbol, pattern or other stored art is embedded all the same, with a warning when the paint can't become paths there. One undo step → {embedded: [ids], missing: [ids], leftLive?: [placed documents that stay linked for the paint of a group around them], warnings?: [that some stay for that; spot swatch conflicts; an image that kept its own colors though a policy asked for a change, or that converted without black-point compensation, or what an image read from its file now leaves out of it; art of a placed document that nested too deep and was merged or left out; a stroke of an unevenly scaled placed document that was too complex to outline and took the mean scale; each linked file whose embedded CMYK profile can't be used, by its name]}",
             has_doc,
             embed
         ),
@@ -1498,6 +1498,11 @@ pub(super) enum OutputArt<'a> {
     Print(&'a RefCell<ProfileNotes>),
     /// All the art but the placed documents whose keys are not given.
     Placed(&'a std::collections::HashSet<String>),
+    /// [`Self::Placed`] for measuring the art: linked images keep their previews, which have the same
+    /// boxes, also in the files of the placed documents.
+    Measured(&'a std::collections::HashSet<String>),
+    /// The art in the files that [`Self::Measured`] reads.
+    InMeasured,
 }
 
 impl OutputArt<'_> {
@@ -1508,16 +1513,25 @@ impl OutputArt<'_> {
 
     pub(super) fn includes(self, n: &Node, mask: Option<&vectorcraft_doc::OpacityMask>, symbol_root: bool) -> bool {
         match self {
-            Self::All | Self::Editable { .. } | Self::AllWithReadableLinks(_) => true,
+            Self::All | Self::Editable { .. } | Self::AllWithReadableLinks(_) | Self::InMeasured => true,
             Self::Print(_) => mask.map_or(n.visible || symbol_root, |mask| !mask.disabled) && !n.is_template(),
-            Self::Placed(keys) => !matches!(&n.kind, NodeKind::PlacedDocument(p) if !keys.contains(&p.key)),
+            Self::Placed(keys) | Self::Measured(keys) => !matches!(&n.kind, NodeKind::PlacedDocument(p) if !keys.contains(&p.key)),
         }
     }
 
-    /// The art to prepare in the files that placed documents show. The keys of [`Self::Placed`] are
-    /// those of the document that places them, so all the art in the files counts.
+    /// The art to prepare in the files that placed documents show. The keys of [`Self::Placed`] and
+    /// [`Self::Measured`] are those of the document that places them, so all the art in the files counts.
     pub(super) fn in_placed_files(self) -> Self {
-        if matches!(self, Self::Placed(_)) { Self::All } else { self }
+        match self {
+            Self::Placed(_) => Self::All,
+            Self::Measured(_) => Self::InMeasured,
+            _ => self,
+        }
+    }
+
+    /// Does the output read the files of linked images?
+    pub(super) fn reads_images(self) -> bool {
+        !matches!(self, Self::Measured(_) | Self::InMeasured)
     }
 }
 
@@ -1701,6 +1715,9 @@ pub(super) fn output_linked_images_with_cache<'a>(
     search: OutputSearch,
     decoded: &mut OutputImageCache,
 ) -> (Cow<'a, Document>, Vec<String>) {
+    if !art.reads_images() {
+        return (Cow::Borrowed(d), vec![]);
+    }
     let mut keys = BTreeSet::new();
     // The images that `art` includes and that show their previews.
     let mut included = BTreeSet::new();
@@ -2313,6 +2330,12 @@ impl OutputImageCache {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many times this thread took the pixels of a linked image from its file for output.
+    pub(crate) static OUTPUT_IMAGE_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn read_output_image(
     key: &str,
     link: &LinkInfo,
@@ -2321,6 +2344,8 @@ fn read_output_image(
     check: OutputImageCheck,
     cache: &mut OutputImageCache,
 ) -> Option<RecoveredImage> {
+    #[cfg(test)]
+    OUTPUT_IMAGE_READS.set(OUTPUT_IMAGE_READS.get() + 1);
     let path = cache.svg_reads.as_ref().map(|_| file.path.clone());
     let recovered = recover_output_image(key, link, file, proxy, check, cache);
     if let Some(path) = path

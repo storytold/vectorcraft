@@ -1784,11 +1784,17 @@ impl<'a> FileBytes<'a> {
     {
         match self {
             Self::Shared(bytes) if has_excess_capacity(bytes) => {
-                let copy = self.kept().ok_or_else(|| no_memory_for(name))?;
+                let copy = self.try_shared(name)?;
                 Ok(FileBytes::Shared(compact.insert(copy)))
             }
             file => Ok(file),
         }
+    }
+
+    /// The bytes of the file `name` to keep after this read, as [`Self::to_shared`] gives them. An error when
+    /// there isn't the memory for a copy of them.
+    pub fn try_shared(self, name: &str) -> Result<Arc<Vec<u8>>> {
+        self.kept().ok_or_else(|| no_memory_for(name))
     }
 
     /// The file, for what holds all of it, as [`Self::to_shared`] gives it. `None` when there isn't the

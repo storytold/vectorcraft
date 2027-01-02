@@ -2143,16 +2143,46 @@ fn a_repeated_glyph_clip_warns_for_the_characters_of_both() {
     }
 }
 
-/// A glyph clip nested too deep to be kept warns of the character differences at once.
+/// A glyph clip nested too deep to be kept warns of the character differences at once. On the null device nothing is
+/// drawn in it, so it doesn't.
 #[test]
 fn a_glyph_clip_past_the_nesting_limit_warns() {
     let set = "/X /78-RKSJ-H [/Ryumin-Light] composefont 20 scalefont setfont 0 0 5 5 rectfill";
-    let r = super::tests::read(&format!(
-        "{set} gsave {} {{0 0 50 50 rectclip}} repeat 10 20 moveto <93fa> false charpath clip newpath 0 0 90 90 rectfill grestore",
-        vectorcraft_doc::clipnest::MAX_NEST
-    ));
     let deep = vectorcraft_doc::clipnest::deep_clips();
-    assert_eq!(super::tests::program_warnings(&r.warnings), [deep.as_str(), super::text::NEAR_CMAP], "{:?}", r.warnings);
+    for (device, warnings) in [("", vec![deep.as_str(), super::text::NEAR_CMAP]), ("nulldevice", vec![super::text::UNSHOWN_CMAP])] {
+        let r = super::tests::read(&format!(
+            "{set} gsave {device} {} {{0 0 50 50 rectclip}} repeat 10 20 moveto <93fa> false charpath clip newpath 0 0 90 90 rectfill grestore",
+            vectorcraft_doc::clipnest::MAX_NEST
+        ));
+        assert_eq!(super::tests::program_warnings(&r.warnings), warnings, "{device}: {:?}", r.warnings);
+    }
+}
+
+/// On the null device a clip nested too deep to be kept warns when the program reads the clip, whose bounds leave it
+/// out, and its character differences when it uses the path read. A clip that is no longer in force doesn't warn.
+#[test]
+fn a_clip_past_the_nesting_limit_on_the_null_device_warns_where_it_is_read() {
+    let set = "/X /78-RKSJ-H [/Ryumin-Light] composefont 20 scalefont setfont 0 0 5 5 rectfill";
+    let clip = "10 20 moveto <93fa> false charpath clip newpath";
+    let bounds = "clippath pathbbox pop pop pop pop newpath";
+    let deep = vectorcraft_doc::clipnest::deep_clips();
+    let (near, unshown) = (super::text::NEAR_CMAP, super::text::UNSHOWN_CMAP);
+    let cases: [(String, &[&str]); 7] = [
+        (format!("{clip} {bounds}"), &[&deep, unshown]),
+        (format!("{clip} clippath false upath pop newpath"), &[&deep, near]),
+        (format!("{clip} clipsave initclip cliprestore {bounds}"), &[&deep, unshown]),
+        (format!("{clip} gsave initclip grestore {bounds}"), &[&deep, unshown]),
+        (format!("{clip} initclip {bounds}"), &[unshown]),
+        (format!("clipsave {clip} cliprestore {bounds}"), &[unshown]),
+        (format!("gsave {clip} grestore {bounds}"), &[unshown]),
+    ];
+    for (body, warnings) in cases {
+        let r = super::tests::read(&format!(
+            "{set} gsave nulldevice {} {{0 0 50 50 rectclip}} repeat {body} grestore",
+            vectorcraft_doc::clipnest::MAX_NEST
+        ));
+        assert_eq!(super::tests::program_warnings(&r.warnings), warnings, "{body}: {:?}", r.warnings);
+    }
 }
 
 /// Discarded glyph clips warn about character differences once the clip tracking limit is exceeded.

@@ -432,7 +432,7 @@ fn written(m: &[u8], open: usize) -> Option<BTreeSet<String>> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::finish;
+    use super::super::{finish, places};
     use super::*;
 
     const SHAPE: &str = "crates/a/src/shape.rs";
@@ -468,10 +468,6 @@ mod tests {
             self.git(&["add", "-A"]);
             self.git(&["commit", "--quiet", "-m", "files"]);
         }
-    }
-
-    fn places(hits: &[Hit]) -> Vec<(&str, usize)> {
-        hits.iter().map(|h| (h.path.as_str(), h.line)).collect()
     }
 
     #[test]

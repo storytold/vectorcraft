@@ -563,6 +563,33 @@ fn settings_fields(app: &mut VectorcraftApp, ui: &mut Ui) {
     if let Some(row) = app.session.active().map(|d| AssignRow::of(&d.doc)) {
         assign_rows(app, ui, &row);
     }
+    profile_warnings(ui);
+}
+
+/// Notices about the installed color profiles and folders that could not be read: the first three,
+/// and how many more there are.
+fn profile_warnings(ui: &mut Ui) {
+    const SHOWN: usize = 3;
+    let warnings = cms::installed::warning_details();
+    for warning in warnings.iter().take(SHOWN) {
+        Notice::new(Tone::Warn, one_line(&warning.message(crate::i18n::msg))).announce(Politeness::Polite).show(ui);
+    }
+    if warnings.len() > SHOWN {
+        Notice::new(Tone::Warn, format!("… (+{})", warnings.len() - SHOWN)).announce(Politeness::Polite).show(ui);
+    }
+}
+
+/// The longest warning shown, in characters.
+const MAX_WARNING: usize = 500;
+
+/// `message`, which holds a file's path, cut to [`MAX_WARNING`] characters and with its control
+/// characters replaced.
+fn one_line(message: &str) -> String {
+    let mut shown: String = message.chars().take(MAX_WARNING).map(|c| if c.is_control() { '\u{fffd}' } else { c }).collect();
+    if message.chars().nth(MAX_WARNING).is_some() {
+        shown.push('…');
+    }
+    shown
 }
 
 /// Asks for an ICC profile file, off the UI thread; the answer loads it.
@@ -618,7 +645,9 @@ impl AssignRow {
             vectorcraft_doc::ColorMode::Cmyk => ("cmyk", ProfileKind::Cmyk, cmyk, st.cmyk),
         };
         let working = cms::canonical_name(&working).to_string();
-        let others = cms::profiles().into_iter().filter(|p| p.kind == kind && p.name != working).map(|p| p.name).collect();
+        let mut others: Vec<String> = cms::profiles().into_iter().filter(|p| p.kind == kind && p.name != working).map(|p| p.name).collect();
+        // The profile the document's own file carries is in no list of the app.
+        others.extend(assigned.clone().filter(|name| cms::document_profile_name(name).is_some()));
         AssignRow { key, mode: doc.color_mode, assigned, working, others }
     }
 
@@ -660,7 +689,7 @@ fn assign_rows(app: &mut VectorcraftApp, ui: &mut Ui, row: &AssignRow) {
             Radio::new(AssignChoice::Working).label(working.clone()).show(ui);
             Row::new().show(ui, |ui, _| {
                 Radio::new(AssignChoice::Profile).label(tl!("Profile:")).enabled(!row.others.is_empty()).show(ui);
-                let items = row.others.iter().map(|n| (n.clone(), n.clone())).collect();
+                let items = row.others.iter().map(|n| (n.clone(), profile_label(n))).collect();
                 listed = pick(ui, tl!("Profile:"), false, !row.others.is_empty(), shown.unwrap_or_default().to_string(), items);
             });
         });
@@ -670,6 +699,12 @@ fn assign_rows(app: &mut VectorcraftApp, ui: &mut Ui, row: &AssignRow) {
     if let Some(p) = listed.and_then(|n| row.params(AssignChoice::Profile, Some(&n))).or(radio) {
         act(app, "edit.assignProfile", p);
     }
+}
+
+/// The name of profile `name` as shown: one that a document's file carries shows its description and
+/// that it is the document's, without the digest in its name.
+pub(crate) fn profile_label(name: &str) -> String {
+    cms::document_profile_name(name).map_or_else(|| name.to_owned(), |own| crate::i18n::fmt(tl!("{name} (document profile)"), &[("name", own)]))
 }
 
 /// The name of color management policy `p` in the UI language.
@@ -808,6 +843,79 @@ mod tests {
         panel.app().run("view.separationsPreview", json!({"on": false})).unwrap();
         panel.frame();
         assert!(!panel.is_live(WARNING));
+    }
+
+    /// An installed CMYK profile is offered in the CMYK working space list and for a CMYK document, and in no RGB list.
+    #[test]
+    fn an_installed_cmyk_profile_is_offered_only_in_the_cmyk_lists() {
+        if !crate::testing::in_own_process("panels::separations::tests::an_installed_cmyk_profile_is_offered_only_in_the_cmyk_lists") {
+            return;
+        }
+        let name = "Installed Press";
+        let dir = vectorcraft_testkit::TempDir::new("separations-installed");
+        std::fs::write(dir.join("press.icc"), crate::testing::named_cmyk_profile(name)).unwrap();
+        cms::installed::use_folders(vec![dir.to_path_buf()]);
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.run("file.new", json!({})).unwrap();
+        let mut offered = |mode: &str| {
+            app.run("file.documentColorMode", json!({"mode": mode, "convert": false})).unwrap();
+            AssignRow::of(&app.session.active().unwrap().doc).others.iter().any(|n| n == name)
+        };
+        assert_eq!(["cmyk", "rgb"].map(&mut offered), [true, false], "Assign Profile");
+        let listed = |kind| profile_entries(kind, None).contains(&(name.to_owned(), name.to_owned()));
+        assert_eq!([ProfileKind::Cmyk, ProfileKind::Rgb].map(listed), [true, false], "the working spaces");
+    }
+
+    /// The profile a document's file carries is offered for that document alone, by its description.
+    #[test]
+    fn a_carried_profile_shows_its_description_in_its_own_document() {
+        let carried = format!("Studio RGB (document ICC {})", "a".repeat(64));
+        let plain = Document::new(100.0, 100.0);
+        let mut tagged = plain.clone();
+        for doc in [&plain, &tagged] {
+            assert!(!AssignRow::of(doc).others.contains(&carried));
+        }
+        tagged.color_mode = vectorcraft_doc::ColorMode::Rgb;
+        tagged.color_profiles.rgb = Some(carried.clone());
+        let row = AssignRow::of(&tagged);
+        assert_eq!((row.choice(), row.others.iter().filter(|n| **n == carried).count()), (AssignChoice::Profile, 1));
+        assert_eq!(profile_label(&carried), "Studio RGB (document profile)");
+        assert_eq!(profile_label(cms::DISPLAY_P3), cms::DISPLAY_P3);
+    }
+
+    /// What could not be read shows while it is so: three notices, and the number of the others.
+    #[test]
+    fn unreadable_profile_folders_show_as_notices_until_they_can_be_read() {
+        if !crate::testing::in_own_process("panels::separations::tests::unreadable_profile_folders_show_as_notices_until_they_can_be_read") {
+            return;
+        }
+        let dir = vectorcraft_testkit::TempDir::new("separations-warnings");
+        // A file in the place of a folder can't be listed.
+        let folders = ["a", "b", "c", "d", "e"].map(|name| dir.join(name));
+        for folder in &folders {
+            std::fs::write(folder, b"x").unwrap();
+        }
+        cms::installed::use_folders(folders.to_vec());
+        let messages = cms::installed::listing_and_warnings(true).1;
+        assert_eq!(messages.len(), 5, "{messages:?}");
+        let mut panel = Panel::new(VectorcraftApp::new(Session::new(), Default::default()), |_, ui| profile_warnings(ui));
+        let shown: Vec<bool> = messages.iter().map(|message| panel.shows(message)).collect();
+        assert_eq!(shown, [true, true, true, false, false], "{:?}", panel.names());
+        assert!(panel.shows("… (+2)"), "{:?}", panel.names());
+        assert!(panel.is_live(&messages[0]) && panel.is_live("… (+2)"), "a screen reader says them");
+
+        cms::installed::use_folders(vec![dir.to_path_buf()]);
+        assert_eq!(cms::installed::listing_and_warnings(true).1, Vec::<String>::new());
+        panel.frame();
+        assert!(!panel.shows(&messages[0]) && !panel.shows("… (+2)"), "{:?}", panel.names());
+    }
+
+    #[test]
+    fn a_long_warning_is_cut_between_characters() {
+        let whole = "é".repeat(MAX_WARNING);
+        assert_eq!(one_line(&whole), whole);
+        assert_eq!(one_line(&format!("{whole}é")), format!("{whole}…"));
+        assert_eq!(one_line("a\nb\u{7}"), "a\u{fffd}b\u{fffd}");
     }
 
     /// Ink Coverage is sampled again once a placed file is read whose ink another file brought already.

@@ -78,6 +78,8 @@ struct Taken {
     overprints: Overprints,
     /// The stroke trimming setting used to compute the report.
     trim_inner_stroke_lobes: bool,
+    /// The plug-ins that computed the report ([`vectorcraft_plugins::registry::revision`]).
+    plugins: u64,
 }
 
 impl Taken {
@@ -88,6 +90,7 @@ impl Taken {
             && self.options == set.options
             && self.overprints == set.overprints
             && self.trim_inner_stroke_lobes == trims_inner_lobes()
+            && self.plugins == vectorcraft_plugins::registry::revision()
     }
 }
 
@@ -130,9 +133,10 @@ pub(crate) struct FlattenerPreviewModel {
 }
 
 /// Inputs to the preview that can change between document edits.
-pub(crate) fn memo_inputs(app: &VectorcraftApp) -> (Settings, u64, PreviewView, bool) {
+pub(crate) fn memo_inputs(app: &VectorcraftApp) -> (Settings, u64, PreviewView, bool, u64) {
     let model = &app.flattener_preview;
-    (app.ui.flattener_preview.clone(), model.generation, model.view.clone(), trims_inner_lobes())
+    let plugins = vectorcraft_plugins::registry::revision();
+    (app.ui.flattener_preview.clone(), model.generation, model.view.clone(), trims_inner_lobes(), plugins)
 }
 
 impl Default for FlattenerPreviewModel {
@@ -176,6 +180,7 @@ pub fn refresh(app: &mut VectorcraftApp) -> Result<Value, String> {
         options: set.options.clone(),
         overprints: set.overprints,
         trim_inner_stroke_lobes: trims_inner_lobes(),
+        plugins: vectorcraft_plugins::registry::revision(),
     };
     let (o, report) = match with_trim_inner_lobes(taken.trim_inner_stroke_lobes, || app.session.flattener_report(&set.params())) {
         Ok(report) => report,
@@ -606,6 +611,31 @@ mod tests {
         assert!(registry::remove(id));
         assert_ne!(installed, before, "a plug-in was installed");
         assert_ne!(drawn(), installed, "the plug-in was removed");
+    }
+
+    /// What flattening does can depend on the plug-ins, so a snapshot is out of date once one is installed or removed,
+    /// until the next Refresh. The dock then draws the panel again.
+    #[test]
+    fn a_plugin_installed_or_removed_makes_the_snapshot_out_of_date() {
+        use vectorcraft_plugins::{registry, steady::steady_plugins, wat as tpl};
+
+        let _steady = steady_plugins();
+        let mut app = app();
+        refresh(&mut app).unwrap();
+        let current = |app: &VectorcraftApp| app.flattener_preview.shot.as_ref().expect("a snapshot").taken.is_current(app);
+        let before = memo_inputs(&app);
+        assert!(current(&app));
+        assert!(memo_inputs(&app) == before, "the same plug-ins keep the panel");
+        let id = "test.ui.flattener.snapshot";
+        let effect = tpl::module(&tpl::manifest(id, "effect", "{}"), tpl::ECHO, "", 1);
+        registry::install_bytes(&wat::parse_str(effect).unwrap()).unwrap();
+        let installed = current(&app);
+        let redrawn = memo_inputs(&app) != before;
+        refresh(&mut app).unwrap();
+        let refreshed = current(&app);
+        assert!(registry::remove(id));
+        assert_eq!((installed, redrawn, refreshed), (false, true, true), "the plug-in was installed");
+        assert!(!current(&app), "the plug-in was removed");
     }
 
     #[test]

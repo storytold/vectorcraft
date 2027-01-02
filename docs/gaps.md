@@ -1082,7 +1082,8 @@ macOS cursor delivery (#2292) is narrowed to a native host adapter using the exi
   Korean document fallback and also keeps its face in the interface stack, with the same
   content-addressed URL. Noto Sans Devanagari for Hindi, Noto Sans Gujarati for Gujarati,
   and Noto Sans Tamil for Tamil remain demand-loaded, for the interface and for document type
-  (`crates/text/web-fonts.txt`).
+  (`crates/text/web-fonts.txt`). The Bengali, Gurmukhi, Oriya, Telugu, Kannada, Malayalam, Symbols and
+  Symbols 2 faces of Noto Sans are demand-loaded in the same way.
   Hindi now has a catalog and the pinned egui fork shapes Devanagari. Indonesian already has a
   catalog (see [localization-parity.md](localization-parity.md)); it is not an absent language.
 - **Estimate:** 50–85 h plus human review (Brazilian Portuguese completed 2026-10-14).

@@ -242,11 +242,16 @@ impl FileCredit {
 
     /// [`FileCredit::keep`], giving the length, for a file of which something has yet to be shown.
     pub(crate) fn keep_for_now(self) -> FileLength {
-        let added = self.before.zip(CURRENT.get()).map(|(before, with)| with.less(before)).unwrap_or_default();
-        let id = self.id.clone();
+        let length = self.length();
         self.keep();
-        FILES.with_borrow_mut(|files| files.insert(id.clone(), Some(added)));
-        FileLength { id, added }
+        FILES.with_borrow_mut(|files| files.insert(length.id.clone(), Some(length.added)));
+        length
+    }
+
+    /// The length that the file adds, by which it can be taken back once the credit is kept.
+    pub(crate) fn length(&self) -> FileLength {
+        let added = self.before.zip(CURRENT.get()).map(|(before, with)| with.less(before)).unwrap_or_default();
+        FileLength { id: self.id.clone(), added }
     }
 }
 
@@ -257,6 +262,11 @@ pub(crate) struct FileLength {
 }
 
 impl FileLength {
+    /// The id of the file ([`add_file`]).
+    pub(crate) fn id(&self) -> &Arc<str> {
+        &self.id
+    }
+
     /// Counts the file, unless it is counted already.
     pub(crate) fn count(&self) {
         let (plain, unpacked, packed) = self.added;

@@ -119,6 +119,12 @@ impl Palette {
         })
     }
 
+    /// The names of the color swatches that aren't global.
+    pub fn local_colors(&self) -> impl Iterator<Item = &str> {
+        let swatches = self.swatches.iter().chain(self.groups.iter().flat_map(|(_, s)| s));
+        swatches.filter(|e| matches!(e.cell, Cell::Color { global: false, .. })).map(|e| e.name.as_str())
+    }
+
     /// The names the palette gives its color groups and swatches, except the name a swatch takes
     /// from its gradient or pattern.
     pub fn own_names(&self) -> impl Iterator<Item = &str> {

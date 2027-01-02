@@ -1618,7 +1618,7 @@ fn a_group_fill_of_closed_paths_blends_over_what_a_nested_pathfinder_effect_clos
         let points = [Point::new(x, 10.0), Point::new(x + 20.0, 10.0), Point::new(x + 20.0, 30.0)];
         Node::path(b.alloc(), PathData::new(vec![SubPath::polyline(&points, closed)]), gray())
     };
-    let lost = |member: &dyn Fn(&mut DocBuilder) -> Node| {
+    let lost_with = |member: &dyn Fn(&mut DocBuilder) -> Node, look: &dyn Fn(&mut Node)| {
         let mut doc = shaded(|b| {
             let (member, open) = (member(b), corner(b, 12.0, false));
             let mut group = Node::group(b.alloc(), vec![Arc::new(member), Arc::new(open)]);
@@ -1626,6 +1626,7 @@ fn a_group_fill_of_closed_paths_blends_over_what_a_nested_pathfinder_effect_clos
             group.appearance.items.retain(AppearanceItem::is_fill);
             group.appearance.fill_mut().unwrap().blend = BlendMode::Multiply;
             group.appearance.effects.push(effect("path.offsetPath", serde_json::json!({"offset": 1})));
+            look(&mut group);
             let clip = b.rect_node(Rect::new(0.0, 0.0, 40.0, 60.0), Color::rgb8(255, 255, 255));
             let plain = grey(b, "Plain");
             b.group(vec![clip, plain, group], true);
@@ -1633,6 +1634,7 @@ fn a_group_fill_of_closed_paths_blends_over_what_a_nested_pathfinder_effect_clos
         doc.setup.dont_fill_open_paths = true;
         export_lost(&doc, PsdOptions::default()).1
     };
+    let lost = |member: &dyn Fn(&mut DocBuilder) -> Node| lost_with(member, &|_| {});
     let joined = |b: &mut DocBuilder| {
         let paths = vec![Arc::new(corner(b, 10.0, false)), Arc::new(corner(b, 14.0, false))];
         let mut group = Node::group(b.alloc(), paths);
@@ -1642,6 +1644,26 @@ fn a_group_fill_of_closed_paths_blends_over_what_a_nested_pathfinder_effect_clos
     assert_eq!(lost(&joined), ["Shading"], "open paths that Add joins");
     assert_eq!(lost(&|b| corner(b, 10.0, true)), ["Shading"], "a closed path");
     assert!(lost(&|b| corner(b, 10.0, false)).is_empty(), "an open path that Offset Path closes");
+
+    // Outline Stroke on the group outlines each member at the width of the member's own stroke, and the
+    // group's stroke does not change that. Offset Path leaves something of a 10 pt outline, and nothing of
+    // a 1 pt one.
+    let stroke = |width: f64| Appearance::basic(Paint::None, Paint::solid(Color::BLACK), width).items;
+    let outlined = |member_width: f64, group_width: f64| {
+        let member = |b: &mut DocBuilder| {
+            let mut member = corner(b, 10.0, true);
+            member.appearance.items.extend(stroke(member_width));
+            member
+        };
+        let look = |group: &mut Node| {
+            group.appearance.items.extend(stroke(group_width));
+            group.appearance.effects =
+                vec![effect("path.outlineStroke", serde_json::json!({})), effect("path.offsetPath", serde_json::json!({"offset": -1}))];
+        };
+        lost_with(&member, &look)
+    };
+    assert_eq!(outlined(10.0, 1.0), ["Shading"], "the outline of a member's wide stroke");
+    assert!(outlined(1.0, 10.0).is_empty(), "the outline of a member's narrow stroke in a group with a wide one");
 }
 
 /// An inline graphic in Multiply past the end of its type's frame isn't drawn: no blending is

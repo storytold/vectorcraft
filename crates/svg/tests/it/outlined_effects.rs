@@ -657,6 +657,7 @@ fn a_changed_outlined_group_is_not_reopened() {
         ("another operator", &feathered, feathered.replace(r#"in2="fade" operator="in""#, r#"in2="fade" operator="out""#)),
         ("other mask units", &feathered, feathered.replace("<mask ", r#"<mask maskContentUnits="objectBoundingBox" "#)),
         ("a style on the silhouette", &glowing, glowing.replace("</defs>", "</defs><style>path[pointer-events] { fill: none }</style>")),
+        ("a rule for groups with a filter", &glowing, glowing.replace("</defs>", "</defs><style>g[filter] { opacity: 0 }</style>")),
         ("one filter linked by a character reference", &glowing, glowing.replace("</svg>", &format!("{shared}</svg>"))),
         ("a filter on the group", &glowing, glowing.replace("</defs>", BLUR).replace(&marked, &format!("<g filter=\"url(#more)\" {OUTLINED}="))),
     ] {
@@ -671,6 +672,24 @@ fn a_changed_outlined_group_is_not_reopened() {
                 assert_similar(&render_region(&back, back.artboards[0].rect, f64::from(SCALE)), &drawn(&file), 40.0, 0.02);
             }
         }
+    }
+}
+
+/// The filter of a changed Inner Glow in an SVG image is kept with the image it holds, as in the drawing.
+#[test]
+fn a_changed_outlined_filter_keeps_its_image_in_an_svg_image() {
+    /// A picture of one pixel.
+    const PIXEL: &str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==";
+    let glowing = export(&doc(square(StrokeAlign::Center, vec![glow(12.0, "edge", "normal")])), &ExportOptions::default());
+    let first = "<feComponentTransfer in=\"SourceAlpha\"";
+    let changed = glowing.replacen(first, &format!("<feImage href=\"{PIXEL}\" result=\"unused\"/>{first}"), 1);
+    assert_ne!(glowing, changed, "the filter starts otherwise: {glowing}");
+    for (what, source) in [("the drawing", changed.clone()), ("an SVG image", as_image(&changed))] {
+        let (back, warnings) = import_with_report(&source).unwrap();
+        assert!(!warnings.iter().any(|w| w.contains("filter")), "{what}: {warnings:?}");
+        let holds_pixel = |fx: &RasterFx| matches!(fx, RasterFx::Pixel(PixelFx::Svg(f)) if f.xml().contains(PIXEL));
+        assert!(live(&back).iter().any(holds_pixel), "{what}: {:?}", live(&back));
+        assert_similar(&render_region(&back, back.artboards[0].rect, f64::from(SCALE)), &drawn(&changed), 40.0, 0.02);
     }
 }
 
@@ -692,6 +711,24 @@ fn a_changed_symbol_keeps_the_outlined_effect_of_its_instance() {
             let (back, _) = import_with_report(file).unwrap();
             assert_eq!(has_live_effect(&back), reopens, "{}: {file}", effect.id);
             assert_similar(&render_region(&back, back.artboards[0].rect, f64::from(SCALE)), &drawn(file), 40.0, 0.02);
+        }
+    }
+}
+
+/// A comment in a style sheet does not keep an effect from reopening live, whatever it holds. An attribute selector
+/// beside it does.
+#[test]
+fn a_style_sheet_comment_does_not_keep_an_outlined_effect_from_reopening() {
+    for effect in [feather(12.0), glow(12.0, "edge", "normal")] {
+        let svg = export(&doc(square(StrokeAlign::Center, vec![effect.clone()])), &ExportOptions::default());
+        for (sheet, reopens) in [
+            ("/* [ */", true),
+            ("/* g[id] */ .other { fill: none }", true),
+            ("/* [ */ .other[id] { fill: none }", false),
+            (".other { fill: url(#a/*) } .other[id] { fill: none }", false),
+        ] {
+            let (back, _) = import_with_report(&svg.replace("</defs>", &format!("</defs><style>{sheet}</style>"))).unwrap();
+            assert_eq!(has_live_effect(&back), reopens, "{}: {sheet}", effect.id);
         }
     }
 }

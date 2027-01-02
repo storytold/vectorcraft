@@ -3531,7 +3531,7 @@ impl<'s, 'd> Drawn<'s, 'd> {
             }
             None => art_stage_maps(doc, &stage, n, &at)?,
         };
-        maps.retain(|m| m.determinant().is_finite() && m.determinant().abs() > 1e-12);
+        maps.retain(|m| crate::places_image(*m));
         Some(RasterStage { node: stage, maps })
     }
 

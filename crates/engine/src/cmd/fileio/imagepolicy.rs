@@ -412,7 +412,7 @@ impl ImagePolicies {
     }
 
     /// Whether every image comes in as its file has it.
-    pub(crate) fn keep_all(&self) -> bool {
+    pub fn keep_all(&self) -> bool {
         self.rgb == Policy::PreserveEmbedded && self.cmyk == Policy::PreserveEmbedded && !self.assigns_rgb()
     }
 

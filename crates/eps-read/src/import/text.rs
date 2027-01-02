@@ -97,19 +97,23 @@ pub fn document_font_kept(
     version: Option<&str>,
     widths: Option<&vectorcraft_pdf::FontWidths>,
 ) -> (String, String, Option<String>, Option<String>) {
-    document_font_with_fallback(name, version, widths, name)
+    document_font_with_fallback(name, version, widths, name).0
 }
 
-/// Resolves the full PostScript name and uses `fallback_name` when no installed face has it.
+/// The family, style, version and PostScript name of a font, as [`document_font_kept`] gives them.
+pub(super) type KeptFont = (String, String, Option<String>, Option<String>);
+
+/// Resolves the full PostScript name and uses `fallback_name` when no installed face has it. → the font, and
+/// whether `fallback_name` gave it.
 pub(super) fn document_font_with_fallback(
     name: &str,
     version: Option<&str>,
     widths: Option<&vectorcraft_pdf::FontWidths>,
     fallback_name: &str,
-) -> (String, String, Option<String>, Option<String>) {
+) -> (KeptFont, bool) {
     match named_font(name, version, widths) {
-        Some((family, style, version)) => (family, style, version, None),
-        None => fallback_font(fallback_name),
+        Some((family, style, version)) => ((family, style, version, None), false),
+        None => (fallback_font(fallback_name), true),
     }
 }
 
@@ -829,8 +833,8 @@ impl Interp<'_> {
     }
 
     /// The objects drawn since `start` (one show's glyphs) as one group named `text`, when they
-    /// are several under the same clips. A clip at the ends of the gradient some of them are painted
-    /// with goes around the group.
+    /// are several under the same clips and the group is within what the file may draw. A clip at the
+    /// ends of the gradient some of them are painted with goes around the group.
     fn group_glyphs(&mut self, start: usize, text: &str) {
         let here = self.out.chain(&self.g.clips);
         let ends = self.out.ends_clip();
@@ -845,11 +849,15 @@ impl Interp<'_> {
         if around.is_some() && !drawn.iter().all(|(_, n)| painted_with(n, &self.g.paint)) {
             return;
         }
+        let mut clips = self.g.clips.clone();
+        clips.extend(around);
+        // Glyphs that were drawn stay when the group around them would be past what the file may draw.
+        if !self.out.group_fits(&clips) {
+            return;
+        }
         let children: Vec<Arc<Node>> = self.out.drawn.drain(start..).map(|(_, n)| Arc::new(n)).collect();
         let mut group = Node::group(NodeId(0), children);
         group.name = Some(text.chars().take(64).collect());
-        let mut clips = self.g.clips.clone();
-        clips.extend(around);
         self.out.push(group, &clips);
     }
 
@@ -1371,9 +1379,13 @@ impl Interp<'_> {
         let (ascent, descent) = metrics.unwrap_or_default();
         let info = || FileFontInfo { family: family.clone(), style: style.clone(), postscript, ascent, descent, fs_type };
         let font = self.out.file_glyphs.font(&family, &style, info);
-        let left_out: HashSet<char> = glyphs.iter().filter(|g| !data.drawn(g.gid)).filter_map(|g| g.ch.filter(|c| !c.is_control())).collect();
+        let mut left_out: HashSet<char> = glyphs.iter().filter(|g| !data.drawn(g.gid)).filter_map(|g| g.ch.filter(|c| !c.is_control())).collect();
+        // The font would draw a composed letter that it has in place of the letter and marks of a cluster left out.
+        let composed = composed_left_out(glyphs, &left_out, &file, |c| self.out.file_glyphs.has(font, c));
+        let mixed = composed.is_none();
+        left_out.extend(composed.into_iter().flatten());
         let both = file.iter().any(|g| left_out.contains(&g.ch));
-        if both || mixed_file_clusters(glyphs, &left_out) || !self.out.file_glyphs.fits(font, &file) {
+        if both || mixed || !self.out.file_glyphs.fits(font, &file) {
             self.unalloc(held);
             return Ok(KeptGlyphs::Outlines);
         }
@@ -3771,17 +3783,30 @@ impl Plain {
 
 /// Layout puts a whole grapheme cluster in the fallback font if the file's font lacks part of it.
 /// When a character has both kinds of glyph, the caller already chooses outlines.
-fn mixed_file_clusters(glyphs: &[Plain], left_out: &HashSet<char>) -> bool {
+///
+/// Returns the letters to leave out of the font as well, so that it never draws a cluster whose characters are all
+/// `left_out` with composed letters ([`vectorcraft_text::letters_to_leave_out`]). `None` when a cluster has only some
+/// characters left out, or when the font, which has the characters of `file` and those that `kept` tells, draws one.
+fn composed_left_out(glyphs: &[Plain], left_out: &HashSet<char>, file: &[FileGlyph], kept: impl Fn(char) -> bool) -> Option<HashSet<char>> {
+    let mut composed = HashSet::new();
     if left_out.is_empty() {
-        return false;
+        return Some(composed);
     }
+    let drawn: HashSet<char> = file.iter().map(|g| g.ch).collect();
     let text: String = glyphs.iter().filter_map(|g| g.ch.filter(|c| !c.is_control())).collect();
     let mut start = 0;
-    vectorcraft_text::edit::cluster_starts(&text).skip(1).chain([text.len()]).any(|end| {
+    for end in vectorcraft_text::edit::cluster_starts(&text).skip(1).chain([text.len()]) {
         let cluster = &text[start..end];
         start = end;
-        cluster.chars().any(|c| left_out.contains(&c)) && cluster.chars().any(|c| !left_out.contains(&c))
-    })
+        if !cluster.chars().any(|c| left_out.contains(&c)) {
+            continue;
+        }
+        if cluster.chars().any(|c| !left_out.contains(&c)) {
+            return None;
+        }
+        composed.extend(vectorcraft_text::letters_to_leave_out(cluster, left_out, |c| drawn.contains(&c) || kept(c))?);
+    }
+    Some(composed)
 }
 
 /// The glyph index `CharStrings` gives glyph name `name` in Type 42 font `f`.

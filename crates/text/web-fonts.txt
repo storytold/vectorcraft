@@ -4,8 +4,9 @@
 #   background = fetched after the app starts (fonts users pick by name)
 #   demand     = fetched only when it is needed: the interface language, the interface's own text or
 #                the type of a document needs one of the face's scripts (Hindi, Gujarati, Lao,
-#                Hebrew, Tamil, and Chinese in either script; the Chinese face is 16.4 MB), or type is
-#                set in the face's family
+#                Hebrew, Tamil, Bengali, Punjabi, Odia, Telugu, Kannada, Malayalam, symbols, and
+#                Chinese in either script; the Chinese face is 16.4 MB, the others at most 1.2 MB),
+#                or type is set in the face's family
 #   background+interface = loaded in the background for documents and available to the interface
 # Read by build.rs (the WEB_FONTS table) and `cargo xtask web-fonts` (copies the files, a Trunk hook).
 startup | Noto Sans Arabic | Regular
@@ -17,4 +18,12 @@ demand | Noto Sans Gujarati | Regular
 demand | Noto Sans Lao | Regular
 demand | Noto Sans Hebrew | Regular
 demand | Noto Sans Tamil | Regular
+demand | Noto Sans Bengali | Regular
+demand | Noto Sans Gurmukhi | Regular
+demand | Noto Sans Oriya | Regular
+demand | Noto Sans Telugu | Regular
+demand | Noto Sans Kannada | Regular
+demand | Noto Sans Malayalam | Regular
+demand | Noto Sans Symbols | Regular
+demand | Noto Sans Symbols 2 | Regular
 demand | Noto Sans CJK SC | Regular

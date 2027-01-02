@@ -62,6 +62,8 @@ commands:
                   and on a params text that cannot be read
   catalog-rows    check the language catalogs for the rows that tests need: fail on a string in a list such as
                   UI_STRINGS that a catalog has no row for (xtask/src/test_lint/catalog_rows.rs)
+                  and on a row whose English text is in no string of the code any more, with the closest
+                  texts that have no row (xtask/src/test_lint/catalog_texts.rs)
   icons           check the icons of the command buttons a toolbar can hold, the panels, the effects and the option
                   buttons: fail on a button without one, on an icon that is missing, unused or shared, and on a
                   drawing in assets/icons that is too small or larger than its box (xtask/src/test_lint/icons.rs)
@@ -76,7 +78,7 @@ commands:
   wasm            cargo clippy --target wasm32-unknown-unknown for the wasm-safe crates, the web app and its plug-in worker;
                   a lint warning in a workspace crate fails it
   test            the workspace tests (cargo nextest when installed, else cargo test), then the doctests
-  ci              fmt --check, clippy -D warnings, test, doctests, no-bundled-fonts, no-bundled-fonts-tests, font-folder-tests, pdf-deps, assets, brands, grant-sites, cursors (warnings only), test-lint, command-params, catalog-rows, icons, script-tests, ui-commands --check, layers, wasm (stops at first failure)
+  ci              fmt --check, clippy -D warnings, test, doctests, no-bundled-fonts, no-bundled-fonts-tests, font-folder-tests, pdf-deps, assets, brands, grant-sites, cursors (warnings only), test-lint, command-params, catalog-rows, icons, script-tests, ui-commands --check, layers, shards, wasm (stops at first failure)
   ci group <group> [build | tests | clean]
                   build and run the tests and the doctests of one group of xtask/src/gate_groups.rs,
                   as ci.yml's job for it does, with the features `cargo test --workspace` gives them;
@@ -107,7 +109,8 @@ commands:
                   no-bundled-fonts-tests and font-folder-tests
   shards          list the crates each shard and each group tests; fails when a member is in no
                   shard or group or in two, or builds with other features there than in the whole
-                  workspace, and when ci.yml does not run every group
+                  workspace, when a package does for the desktop app alone, and when ci.yml does not
+                  run every group (ci runs it too)
   corpus [--download | --affinity | --scripts]
                   show where test corpora live; --download fetches PngSuite into corpus/pngsuite,
                   --affinity the pinned public Affinity documents into corpus/affinity, --scripts
@@ -192,7 +195,7 @@ fn main() -> ExitCode {
         Some("grant-sites") => grant_sites::run(&root()),
         Some("test-lint") => test_lint::run(&root(), &rest),
         Some("command-params") => test_lint::command_reads::run(&root()),
-        Some("catalog-rows") => test_lint::catalog_rows::run(&root()),
+        Some("catalog-rows") => cmd_catalog_rows(),
         Some("icons") => test_lint::icons::run(&root()),
         Some("script-tests") => cmd_script_tests(),
         Some("i18n-report") => cmd_i18n_report(),
@@ -202,7 +205,7 @@ fn main() -> ExitCode {
         Some("wasm") => cmd_wasm(),
         Some("test") => cmd_test().and_then(|()| cmd_doctests()),
         Some("ci") => ci_subcommand(&rest),
-        Some("shards") => shards::run(Some(shards::WINDOWS_TARGET)).and_then(|_| gate_groups::run()),
+        Some("shards") => cmd_shards(),
         Some("corpus") => cmd_corpus_args(&rest),
         Some("reader-growth") => reader_growth::run(&rest),
         Some("scripts") => script_corpus::scripts(&rest),
@@ -390,6 +393,12 @@ pub fn metadata() -> Result<serde_json::Value, String> {
         return Err(format!("cargo metadata failed:\n{}", String::from_utf8_lossy(&out.stderr)));
     }
     serde_json::from_slice(&out.stdout).map_err(|e| format!("cargo metadata: bad JSON: {e}"))
+}
+
+/// `cargo xtask shards`: lists the shards and the groups of the tests after their checks. Each job that
+/// builds tests runs the same checks before it builds.
+fn cmd_shards() -> Result<(), String> {
+    shards::run(Some(shards::WINDOWS_TARGET)).and_then(|_| gate_groups::run())
 }
 
 fn cmd_layers() -> Result<(), String> {
@@ -1204,14 +1213,22 @@ fn ci_steps() -> Vec<Step> {
         ("cursors", Box::new(|| cursors::run(&root()))),
         ("test-lint", Box::new(|| test_lint::run(&root(), &[]))),
         ("command-params", Box::new(|| test_lint::command_reads::run(&root()))),
-        ("catalog-rows", Box::new(|| test_lint::catalog_rows::run(&root()))),
+        ("catalog-rows", Box::new(cmd_catalog_rows)),
         ("icons", Box::new(|| test_lint::icons::run(&root()))),
         ("script-tests", Box::new(cmd_script_tests)),
         ("i18n-report", Box::new(cmd_ci_i18n_report)),
         ("ui-commands", Box::new(|| ui_commands::run(&root(), true))),
         ("layers", Box::new(cmd_layers)),
+        ("shards", Box::new(cmd_shards)),
         ("wasm", Box::new(cmd_wasm)),
     ]
+}
+
+/// `cargo xtask catalog-rows`: both checks of the language catalogs, with the errors of each.
+fn cmd_catalog_rows() -> Result<(), String> {
+    let checks = [test_lint::catalog_rows::run(&root()), test_lint::catalog_texts::run(&root())];
+    let errors: Vec<String> = checks.into_iter().filter_map(Result::err).collect();
+    if errors.is_empty() { Ok(()) } else { Err(errors.join("\n")) }
 }
 
 const NO_PYTHON: &str = "the scripts in .github/scripts need Python 3.10 or newer as `python3` or `python`";

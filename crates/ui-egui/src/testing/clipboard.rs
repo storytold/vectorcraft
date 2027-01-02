@@ -40,6 +40,8 @@ pub struct Board {
     pub refuse: bool,
     /// `has` finds text only, as the Linux clipboard's does.
     pub text_only_has: bool,
+    /// The list of formats can't be read: it comes back empty.
+    pub unlisted: bool,
     /// How many times `has` was asked.
     pub has_calls: usize,
     /// The types of each read, in order.
@@ -245,7 +247,8 @@ impl ClipboardBackend for Fake {
     }
 
     fn formats(&mut self) -> Vec<String> {
-        self.board().flavours.iter().map(|f| f.mime.to_string()).collect()
+        let b = self.board();
+        if b.unlisted { vec![] } else { b.flavours.iter().map(|f| f.mime.to_string()).collect() }
     }
 }
 

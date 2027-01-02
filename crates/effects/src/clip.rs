@@ -11,6 +11,7 @@ use vectorcraft_doc::node::{ClipHooks, ClipPaint};
 use vectorcraft_doc::{Appearance, AppearanceItem, Document, FillLayer, InlineBounds, Node, NodeKind, StrokeLayer};
 use vectorcraft_three_d::{spend_boolean_work, spend_union_work};
 
+use crate::type_paths::{CHECKS, direction};
 use crate::warp_pieces::mask_dims;
 
 /// The most combinations that the path operations refuse for one clipping path before the members
@@ -2472,8 +2473,53 @@ fn unite(shapes: &[(BezPath, FillRule)]) -> BezPath {
     // those whose union takes more steps than are left for 3D geometry.
     match united {
         Some(Ok(united)) => united.to_bezpath(),
-        _ => shapes.iter().flat_map(|(bp, _)| bp.elements().iter().copied()).collect(),
+        _ => side_by_side(shapes),
     }
+}
+
+/// `shapes` as the subpaths of one path to fill non-zero, all wound the same way, so that where two shapes overlap
+/// they don't cancel out. A shape that can wind both ways around what it covers ([`direction`]), such as one that
+/// crosses itself, is resolved first. When it can't be resolved, all the shapes stay as they are. An even-odd shape
+/// of several subpaths is resolved too, and is filled non-zero as it is when it can't be. Subpaths that cover nothing
+/// ([`is_flat`]) are left out.
+fn side_by_side(shapes: &[(BezPath, FillRule)]) -> BezPath {
+    let mut checks = CHECKS;
+    let wound = |(bp, rule): &(BezPath, FillRule)| {
+        let drawn = PathData::from_bezpath(bp);
+        let mut path = PathData::new(drawn.subpaths.iter().filter(|s| !is_flat(s)).map(craft_geom::SubPath::closed_for_fill).collect());
+        if path.subpaths.is_empty() {
+            return Some(BezPath::new());
+        }
+        // Measured at the origin: far from it, the areas of small contours are lost to rounding.
+        let corner = craft_geom::Shape::bounding_box(bp).origin().to_vec2();
+        let near = craft_geom::Affine::translate(-corner) * path.to_bezpath();
+        let mut forward = direction(near.elements(), &mut checks);
+        if (forward.is_none() || (*rule == FillRule::EvenOdd && path.subpaths.len() > 1))
+            && spend_union_work(&[&path])
+            && let Ok(resolved) = craft_pathops::try_normalize(&path, *rule)
+        {
+            // The holes of a resolved shape run against its outlines, which have the larger area.
+            forward = Some(resolved.subpaths.iter().map(craft_geom::SubPath::signed_area).sum::<f64>() >= 0.0);
+            path = resolved;
+        }
+        if !forward? {
+            path.reverse();
+        }
+        Some(path.to_bezpath())
+    };
+    match shapes.iter().map(wound).collect::<Option<Vec<BezPath>>>() {
+        Some(wound) => wound.into_iter().flatten().collect(),
+        None => shapes.iter().flat_map(|(bp, _)| bp.elements().iter().copied()).collect(),
+    }
+}
+
+/// Do all the points and handles of `subpath` lie on one line, so that it covers nothing?
+fn is_flat(subpath: &craft_geom::SubPath) -> bool {
+    let Some(from) = subpath.anchors.first().map(|a| a.p) else { return true };
+    let segments = (0..subpath.segment_count()).map(|i| subpath.segment(i));
+    let steps: Vec<craft_geom::Vec2> = segments.flat_map(|c| [c.p1, c.p2, c.p3]).map(|p| p - from).collect();
+    let farthest = steps.iter().copied().max_by(|a, b| a.hypot2().total_cmp(&b.hypot2())).unwrap_or_default();
+    steps.iter().all(|step| farthest.cross(*step).abs() <= farthest.hypot2() * 1e-12)
 }
 
 /// What every one of `regions` covers, each under its own fill rule, as a path and the rule it is
@@ -2537,18 +2583,104 @@ mod tests {
 
     use super::*;
 
+    /// Shapes that are not united still cover what any of them covers, in whichever direction each runs, and the
+    /// hole of one stays open.
+    #[test]
+    fn shapes_side_by_side_do_not_cancel_out() {
+        let square = |x0: f64, x1: f64| shapes::rectangle(Rect::new(x0, 0.0, x1, x1 - x0));
+        let ring = || {
+            let mut hole = shapes::rectangle(Rect::new(10.0, 10.0, 30.0, 30.0));
+            hole.reverse();
+            let mut ring = square(0.0, 40.0);
+            ring.subpaths.extend(hole.subpaths);
+            ring
+        };
+        let reversed = |mut path: PathData| {
+            path.reverse();
+            path
+        };
+        let other = || square(35.0, 75.0);
+        for (what, paths) in [
+            ("both forward", [ring(), other()]),
+            ("the second backward", [ring(), reversed(other())]),
+            ("the first backward", [reversed(ring()), other()]),
+            ("both backward", [reversed(ring()), reversed(other())]),
+        ] {
+            let all = side_by_side(&paths.map(|path| (path.to_bezpath(), FillRule::NonZero)));
+            let covers = |x: f64| craft_geom::Shape::winding(&all, craft_geom::Point::new(x, 20.0)) != 0;
+            let found = [5.0, 20.0, 37.0, 60.0, 90.0].map(covers);
+            assert_eq!(found, [true, false, true, true, false], "{what}: {all:?}");
+        }
+        // One shape with a small part forward, over the other shape, and a large part backward beside it.
+        let mut parts = square(0.0, 40.0);
+        parts.subpaths.extend(reversed(square(100.0, 200.0)).subpaths);
+        let all = side_by_side(&[parts, other()].map(|path| (path.to_bezpath(), FillRule::NonZero)));
+        let covers = |x: f64| craft_geom::Shape::winding(&all, craft_geom::Point::new(x, 20.0)) != 0;
+        assert_eq!([20.0, 37.0, 60.0, 90.0, 150.0].map(covers), [true, true, true, false, true], "{all:?}");
+        // One that is too complex to resolve, over another that runs the same way: both stay as they are.
+        let mut grid = bars(true);
+        grid.subpaths.extend(bars(false).subpaths);
+        let mut grid = reversed(grid);
+        grid.subpaths.extend(square(600.0, 640.0).subpaths);
+        assert!(craft_pathops::try_normalize(&grid, FillRule::NonZero).is_err());
+        let all = side_by_side(&[grid, reversed(square(0.0, 40.0))].map(|path| (path.to_bezpath(), FillRule::NonZero)));
+        // The first point is on one bar, the second between the bars.
+        let covers = |x: f64, y: f64| craft_geom::Shape::winding(&all, craft_geom::Point::new(x, y)) != 0;
+        assert_eq!([covers(0.3, 0.1), covers(0.3, 0.3), covers(620.0, 20.0)], [true; 3]);
+    }
+
+    /// A shape that crosses itself winds both ways, and an even-odd one can have a hole that runs the same way as its
+    /// outline. Both are resolved before they are put beside another shape. Without steps left for that, they stay as
+    /// they are, and shapes that wind one way still don't cancel out.
+    #[test]
+    fn a_shape_side_by_side_that_winds_both_ways_is_resolved() {
+        let covers = |shapes: &[(&str, FillRule)], at: [(f64, f64); 4], steps: u64| {
+            let shapes: Vec<_> = shapes.iter().map(|(d, rule)| (BezPath::from_svg(d).unwrap(), *rule)).collect();
+            let all = vectorcraft_three_d::within_geometry_work(steps, || side_by_side(&shapes));
+            at.map(|at| craft_geom::Shape::winding(&all, at.into()) != 0)
+        };
+        let crossed = ("M0 0 L40 40 L0 40 L20 0 Z", FillRule::NonZero);
+        let (small, small_back) = (("M8 3 H12 V7 H8 Z", FillRule::NonZero), ("M8 3 V7 H12 V3 Z", FillRule::NonZero));
+        // On both shapes, on each lobe of the crossed one, and beside them.
+        let at = [(10.0, 5.0), (15.0, 5.0), (20.0, 30.0), (5.0, 20.0)];
+        assert_eq!(covers(&[crossed, small], at, u64::MAX), [true, true, true, false]);
+        assert_eq!(covers(&[crossed, small_back], at, u64::MAX), [true, true, true, false]);
+        assert_eq!(covers(&[crossed, small_back], at, 0), [true, true, true, false]);
+
+        let frame = ("M0 0 H40 V40 H0 Z M10 10 H30 V30 H10 Z", FillRule::EvenOdd);
+        let beside_back = ("M35 0 V40 H60 V0 Z", FillRule::NonZero);
+        // On the frame, in its hole, on both shapes, and on the other one.
+        let at = [(5.0, 20.0), (20.0, 20.0), (37.0, 20.0), (50.0, 20.0)];
+        assert_eq!(covers(&[frame, beside_back], at, u64::MAX), [true, false, true, true]);
+        assert_eq!(covers(&[frame, beside_back], at, 0), [true; 4]);
+
+        // A line covers nothing, and the two squares beside it run opposite ways.
+        let square = ("M0 0 H40 V40 H0 Z", FillRule::NonZero);
+        for line in ["M0 90 H40", "M0 50 L40 90", "M0 50 L40 90 L20 70 Z"] {
+            assert_eq!(covers(&[(line, FillRule::NonZero), square, beside_back], at, 0), [true; 4], "{line}");
+        }
+
+        // A small square far from the origin in a larger one, and a long, thin strip.
+        let tiny = ("M3000000 3000000 H3000000.01 V3000000.01 H3000000 Z", FillRule::NonZero);
+        let around = ("M2999999 2999999 H3000001 V3000001 H2999999 Z", FillRule::NonZero);
+        assert_eq!(covers(&[tiny, around], [(3000000.005, 3000000.005); 4], 0), [true; 4]);
+        let strip = ("M0 0 H2000000 V0.001 H0 Z", FillRule::NonZero);
+        assert_eq!(covers(&[strip, small], [(50.0, 0.0005); 4], 0), [true; 4]);
+    }
+
+    /// 1,100 bars `across` or down: 4,840,000 pairs of the edges of both cross.
+    fn bars(across: bool) -> PathData {
+        let bar = |i: u32| {
+            let at = f64::from(i) * 0.5;
+            shapes::rectangle(if across { Rect::new(0.0, at, 550.0, at + 0.25) } else { Rect::new(at, 0.0, at + 0.25, 550.0) }).subpaths
+        };
+        PathData::new((0..1100).flat_map(bar).collect())
+    }
+
     /// The refusal of the two halves counts like that of all the regions, and once none are left the
     /// halves are not tried.
     #[test]
     fn each_refused_overlap_takes_one_from_the_limit() {
-        // 1,100 bars across and 1,100 down: 4,840,000 pairs of their edges cross.
-        let bars = |across: bool| {
-            let bar = |i: u32| {
-                let at = f64::from(i) * 0.5;
-                shapes::rectangle(if across { Rect::new(0.0, at, 550.0, at + 0.25) } else { Rect::new(at, 0.0, at + 0.25, 550.0) }).subpaths
-            };
-            PathData::new((0..1100).flat_map(bar).collect())
-        };
         let (across, down) = (bars(true), bars(false));
         let regions = [(&across, FillRule::NonZero), (&down, FillRule::NonZero)];
         for (limit, left, found) in [(3, 1, true), (2, 0, true), (1, 0, false)] {

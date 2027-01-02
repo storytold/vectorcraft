@@ -357,6 +357,63 @@ fn a_character_or_cluster_with_drawable_and_undrawable_glyphs_is_drawn_as_outlin
     }
 }
 
+/// A letter and its mark that show in the fallback font stay there when the file draws their composed letter later: that
+/// one is outlines, as the font kept from the file would draw it in their place.
+#[test]
+fn a_composed_letter_does_not_replace_a_letter_and_mark_in_the_fallback_font() {
+    let font = font_of(&strings(&with_varc(3)), &[1, 3, 3, 1]);
+    let font = font.replace("/g1", "/B").replace("/g2", "/e").replace("/g3", "/uni0301").replace("/g4", "/eacute");
+    let shown = "10 20 moveto <010203> show 10 90 moveto <04> show";
+    let r = super::tests::read(&format!("{font} /Plain42 findfont 50 scalefont setfont {shown}"));
+    let nodes = super::tests::all(&r.document);
+    let paths = nodes.iter().filter(|n| matches!(n.kind, vectorcraft_doc::NodeKind::Path { .. })).count();
+    assert_eq!(paths, 1, "{:?}", r.warnings);
+    let texts: Vec<_> = nodes.iter().filter_map(|n| if let vectorcraft_doc::NodeKind::Text(t) = &n.kind { Some(t) } else { None }).collect();
+    let [text] = texts.as_slice() else { panic!("one text object: {texts:?}") };
+    assert_eq!(text.plain_text(), "Be\u{301}");
+    let db = vectorcraft_text::FontDb::global();
+    let glyphs = vectorcraft_text::layout(db, text).glyphs;
+    let in_file_font: Vec<_> = glyphs.iter().map(|g| db.is_file_font(g.font_id)).collect();
+    assert!(matches!(in_file_font.as_slice(), [true, rest @ ..] if !rest.is_empty() && !rest.contains(&true)), "{in_file_font:?}");
+    // One string with both is outlines whole, and so is the letter with its mark after the composed letter. A letter and
+    // a mark of different clusters have no composed letter.
+    let font = font_of(&strings(&with_varc(3)), &[1, 3, 3, 1, 3]);
+    let font = font.replace("/g1", "/B").replace("/g2", "/e").replace("/g3", "/uni0301").replace("/g4", "/eacute").replace("/g5", "/a");
+    for (shown, texts) in [
+        ("<01020304> show", vec![]),
+        ("<04> show 10 90 moveto <010203> show", vec!["é"]),
+        ("<0102> show 10 90 moveto <010503> show 10 160 moveto <04> show", vec!["Be", "Ba\u{301}", "é"]),
+    ] {
+        let r = super::tests::read(&format!("{font} /Plain42 findfont 50 scalefont setfont 10 20 moveto {shown}"));
+        let nodes = super::tests::all(&r.document);
+        let outlined = nodes.iter().any(|n| matches!(n.kind, vectorcraft_doc::NodeKind::Path { .. }));
+        let plain = nodes.iter().filter_map(|n| if let vectorcraft_doc::NodeKind::Text(t) = &n.kind { Some(t.plain_text()) } else { None });
+        assert_eq!((plain.collect::<Vec<_>>(), outlined), (texts.iter().map(|t| t.to_string()).collect(), texts.len() < 2), "{shown}");
+    }
+}
+
+/// A letter with two marks stays in the fallback font beside the file's glyph of their composed letter when the file's
+/// font lacks the letter with one mark, without which it can't draw them composed. A string that draws that one later is
+/// outlines.
+#[test]
+fn a_composed_letter_out_of_reach_leaves_a_letter_and_its_marks_in_the_fallback_font() {
+    let font = font_of(&strings(&with_varc(3)), &[1, 3, 3, 3, 1, 1]).replace("/g1", "/B").replace("/g2", "/e").replace("/g3", "/uni0323");
+    let font = font.replace("/g4", "/uni0302").replace("/g5", "/uni1EC7").replace("/g6", "/uni1EB9");
+    let db = vectorcraft_text::FontDb::global();
+    for (shown, paths) in [("<0102030405> show", 0), ("<0102030405> show 10 90 moveto <06> show", 1)] {
+        let r = super::tests::read(&format!("{font} /Plain42 findfont 50 scalefont setfont 10 20 moveto {shown}"));
+        let nodes = super::tests::all(&r.document);
+        let outlined = nodes.iter().filter(|n| matches!(n.kind, vectorcraft_doc::NodeKind::Path { .. })).count();
+        assert_eq!(outlined, paths, "{shown}: {:?}", r.warnings);
+        let texts: Vec<_> = nodes.iter().filter_map(|n| if let vectorcraft_doc::NodeKind::Text(t) = &n.kind { Some(t) } else { None }).collect();
+        let [text] = texts.as_slice() else { panic!("{shown}: one text object: {texts:?}") };
+        assert_eq!(text.plain_text(), "Be\u{323}\u{302}\u{1EC7}", "{shown}");
+        let in_file_font: Vec<_> = vectorcraft_text::layout(db, text).glyphs.iter().map(|g| db.is_file_font(g.font_id)).collect();
+        let [true, cluster @ .., true] = in_file_font.as_slice() else { panic!("{shown}: {in_file_font:?}") };
+        assert!(!cluster.is_empty() && !cluster.contains(&true), "{shown}: {in_file_font:?}");
+    }
+}
+
 #[test]
 fn a_string_with_only_drawable_spaces_leaves_the_files_font_free_to_keep_later_glyphs() {
     let font = font_of(&strings(&with_varc(3)), &[2, 3, 1]).replace("/g1", "/space").replace("/g2", "/B").replace("/g3", "/uni0042");

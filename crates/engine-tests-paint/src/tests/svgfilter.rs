@@ -948,6 +948,24 @@ fn a_default_applied_with_a_full_history_is_still_one_step() {
     assert!(s.doc().unwrap().doc.node(a).unwrap().appearance.effects.is_empty());
 }
 
+/// Over the memory budget too, applying a default is one edit to the history, which keeps its
+/// fewest steps and not one less.
+#[test]
+fn a_default_applied_over_the_memory_budget_keeps_the_fewest_steps() {
+    let mut s = session();
+    let a = rect(&mut s, 0.0);
+    for i in 1..History::MIN_STEPS {
+        rect(&mut s, 20.0 * i as f64);
+    }
+    s.active_mut().unwrap().history.byte_budget = 0;
+    assert_eq!(steps(&s), History::MIN_STEPS);
+    run(&mut s, "svgFilter.apply", json!({"name": "Invert", "ids": [a.0]}));
+    assert_eq!(steps(&s), History::MIN_STEPS);
+    assert_eq!(s.doc().unwrap().history.byte_budget, 0, "the budget applies again");
+    run(&mut s, "edit.undo", json!({}));
+    assert!(names(&mut s).is_empty(), "the copy is undone with the effect");
+}
+
 /// Edit SVG Filter on a default saves the edited copy in the document under the default's name;
 /// the document's filter then stands in the default's place, and deleting it lists the default again.
 #[test]

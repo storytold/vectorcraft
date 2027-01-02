@@ -2760,6 +2760,43 @@ fn layers_with_art_on_a_locked_artboard_stay() {
     assert_eq!(out, vec![json!(1)]);
 }
 
+/// A guide on a locked artboard keeps its layer from `remove()` and `removeAll()` only when it is in
+/// a group or compound path, which counts with the bounds of its guides.
+#[test]
+fn layers_with_a_nested_guide_on_a_locked_artboard_stay() {
+    let (mut s, _, _) = doc();
+    for (name, nest) in [("Loose", None), ("Group", Some("object.group")), ("Compound", Some("object.compoundPath.make"))] {
+        let layer = s.execute("layer.new", &json!({"name": name, "top": true})).unwrap()["id"].clone();
+        for sublayer in [false, true] {
+            if sublayer {
+                s.execute("layer.newSublayer", &json!({"parent": layer})).unwrap();
+            }
+            let paths = [200.0, 250.0].map(|x| rect(&mut s, x, 200.0, 30.0, 30.0).0);
+            s.execute("select.set", &json!({"ids": paths})).unwrap();
+            if let Some(command) = nest {
+                s.execute(command, &json!({})).unwrap();
+            }
+            assert_eq!(s.execute("view.guides.make", &json!({})).unwrap()["count"], json!(2), "{name}");
+        }
+    }
+    s.execute("artboard.setProps", &json!({"index": 0, "locked": true})).unwrap();
+    s.execute("select.none", &json!({})).unwrap();
+    let steps = undo_steps(&s);
+    for name in ["Group", "Compound"] {
+        for call in ["remove()", "layers.removeAll()"] {
+            let e = failure(&mut s, &format!("app.activeDocument.layers.getByName('{name}').{call};"));
+            assert!(e.contains("cannot delete objects on a locked artboard"), "{name}.{call}: {e}");
+        }
+    }
+    assert_eq!(undo_steps(&s), steps);
+    let out = log(
+        &mut s,
+        "var d = app.activeDocument, l = d.layers.getByName('Loose'); l.layers.removeAll(); vc.log(l.layers.length);\
+         l.remove(); vc.log([d.layers.length, d.layers[0].name, d.layers[0].layers.length, d.layers[1].name, d.layers[1].layers.length]);",
+    );
+    assert_eq!(out, vec![json!(0), json!([3, "Compound", 1, "Group", 1])]);
+}
+
 /// The `removeAll()` of a layer's or group's collections, and of `groupItems` and
 /// `compoundPathItems`, refuses art on a locked artboard as the document's `pageItems.removeAll()`
 /// does, and deletes nothing.

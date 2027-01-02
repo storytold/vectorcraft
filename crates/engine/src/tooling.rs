@@ -3051,6 +3051,13 @@ impl Session {
         self.place_queue_loads
     }
 
+    /// How many times `tool.setOption` ([`Self::set_tool_option_cmd`]) set options of the active tool, also to the
+    /// values that they had: a frontend that puts options back later compares it to tell whether something else set
+    /// them since.
+    pub fn tool_option_sets(&self) -> u64 {
+        self.tool_option_sets
+    }
+
     /// The automation roots the place cursor's files are placed under: those in force when it
     /// was loaded. A frontend that places them itself ([`UiRequest::Place`]) reads them within
     /// these roots ([`crate::file_access::confine`]).
@@ -3399,6 +3406,9 @@ impl Session {
                         || serde_json::from_value::<DimensionOptions>(serde_json::json!({(key): value})).is_ok_and(|style| style.validate().is_ok())
                 });
             }
+        }
+        if active {
+            self.tool_option_sets = self.tool_option_sets.wrapping_add(1);
         }
         let result = self.set_tool_options(Some(id), &values);
         if id == "dimension" && self.prefs.dimension_options_per_document {

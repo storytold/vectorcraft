@@ -2677,11 +2677,94 @@ fn art_an_entity_hides_in_one_place_only_stays_visible_in_the_other() {
         ("<defs id=\"assets\"><g id=\"mark\">&u;</g></defs>", vec![]),
         ("<symbol id=\"mark\">&u;</symbol>", vec![unused.to_string()]),
         ("<symbol id=\"mark\">&u;</symbol><a href=\"#mark\"/>", vec![unused.to_string()]),
+        ("<symbol id=\"mark\">&u;</symbol><defs><use href=\"#mark\"/></defs>", vec![]),
+        ("<pattern id=\"mark\" width=\"9\" height=\"9\">&u;</pattern><defs><rect id=\"r\" fill=\"url(#mark)\"/></defs>", vec![]),
     ] {
         let defined = svg.replace("</g>&u;", &format!("</g>{defs}"));
         assert_ne!(defined, svg);
         let (d, w) = vectorcraft_svg::import_with_report(&defined).unwrap();
         assert_eq!((outline(&d).join("\n"), w), ("Layer Layer 1\n  Path (hidden)\n  Path".to_string(), warnings), "{defs}");
+    }
+    // A definition counts when another one that is drawn links to it.
+    let both = r##"<symbol id="mark">&u;</symbol><defs><symbol id="both"><use href="#mark"/></symbol></defs><use href="#both"/>"##;
+    let (_, w) = vectorcraft_svg::import_with_report(&svg.replace("</g>&u;", &format!("</g>{both}"))).unwrap();
+    assert_eq!(w, ["hidden art was left out: an XML entity shows it elsewhere too"]);
+}
+
+/// A pattern that a drawn one takes its content from counts as drawn by its `xml:id` as by its `id`, also when a
+/// style sheet names the drawn one, and so does a symbol that a `<use>` shows. A link draws nothing of an element
+/// of another namespace or of a pattern whose id a later one has too. The red art of the entity is drawn where it
+/// counts as shown.
+#[test]
+fn art_an_entity_shows_through_an_xml_id_counts_as_shown() {
+    let shared = "hidden art was left out: an XML entity shows it elsewhere too";
+    let patterns = r##"<pattern id="inner" width="9" height="9">&u;</pattern><pattern id="outer" href="#inner"/>"##;
+    let by_attribute = format!(r#"{patterns}<rect width="50" height="50" fill="url(#outer)"/>"#);
+    let by_rule = format!(r#"<style>.p{{fill:url(#outer)}}</style>{patterns}<rect class="p" width="50" height="50"/>"#);
+    let by_use = r##"<symbol id="mark">&u;</symbol><use href="#mark"/>"##.to_string();
+    let foreign = r#"<defs><x:set xmlns:x="urn:x" id="mark">&u;</x:set></defs><rect width="50" height="50" fill="url(#mark)"/>"#.to_string();
+    let twice = by_attribute.replace("<rect", r#"<pattern id="inner" width="9" height="9"><circle r="4"/></pattern><rect"#);
+    for (shown, want) in [(by_attribute, true), (by_rule, true), (by_use, true), (foreign, false), (twice, false)] {
+        for shown in [shown.replace(" id=", " xml:id="), shown] {
+            let body = beside_art(&format!("<style>g g{{display:none}}</style><g>&u;</g>{shown}"));
+            let svg = format!(r#"<!DOCTYPE svg [<!ENTITY u "<g><rect width='9' height='9' fill='red'/></g>">]>{body}"#);
+            assert_eq!(resvg_render(&svg, 200, 100).pixel(4, 4) == [255, 0, 0, 255], want, "{shown}");
+            let (_, w) = vectorcraft_svg::import_with_report(&svg).unwrap();
+            assert_eq!(w.iter().filter(|w| *w == shared).count(), usize::from(want), "{shown}: {w:?}");
+        }
+    }
+}
+
+/// A drawn pattern inherits paint and markers from the elements around it, so the art of an entity in what those name
+/// stays visible. A mask on an element around the pattern is not inherited, a gradient draws nothing with the paint
+/// around it, and what a `<use>` shows inherits from the `<use>`: there the art is drawn nowhere else, and the copy
+/// in the hidden group imports hidden.
+#[test]
+fn art_an_entity_shows_through_inherited_paint_counts_as_shown() {
+    let shared = "hidden art was left out: an XML entity shows it elsewhere too";
+    let inner = r#"<defs><pattern id="inner" width="9" height="9">&u;</pattern></defs>"#;
+    let outer = r#"<pattern id="outer" width="20" height="20"><path d="M0 0H20V20"/></pattern>"#;
+    let drawn = r#"<rect width="50" height="50" fill="url(#outer)"/>"#;
+    let marker = r#"<marker id="tip">&u;</marker>"#;
+    let mask = r#"<mask id="cut">&u;</mask>"#;
+    let gradient = r##"<linearGradient id="outer"><stop stop-color="#f00"/><stop offset="1" stop-color="#00f"/></linearGradient>"##;
+    for (shown, want) in [
+        (format!(r#"{inner}<defs fill="url(#inner)">{outer}</defs>{drawn}"#), true),
+        (format!(r#"{inner}<defs><g style="stroke:url(#inner)"><g>{outer}</g></g></defs>{drawn}"#), true),
+        (format!(r#"{marker}<defs style="marker:url(#tip)">{outer}</defs>{drawn}"#), true),
+        (
+            format!(r#"<style>.p{{fill:url(#outer)}}</style>{inner}<defs fill="url(#inner)">{outer}</defs><rect class="p" width="50" height="50"/>"#),
+            true,
+        ),
+        // The pattern that is inherited inherits from the elements around it in turn.
+        (
+            format!(
+                r#"{inner}<defs fill="url(#inner)"><pattern id="middle" width="9" height="9"><path d="M0 0H9V9"/></pattern></defs><defs fill="url(#middle)">{outer}</defs>{drawn}"#
+            ),
+            true,
+        ),
+        (format!(r#"{inner}<defs fill="url(#inner)">{outer}</defs>"#), false),
+        (format!(r#"{mask}<defs mask="url(#cut)">{outer}</defs>{drawn}"#), false),
+        (format!(r#"{inner}<defs fill="url(#inner)">{gradient}</defs>{drawn}"#), false),
+        (format!(r##"{inner}<defs fill="url(#inner)"><path id="art" d="M0 0H20V20"/></defs><use href="#art"/>"##), false),
+    ] {
+        let body = beside_art(&format!("<style>g g{{display:none}}</style><g>&u;</g>{shown}"));
+        let svg = format!(r#"<!DOCTYPE svg [<!ENTITY u "<g><rect width='9' height='9'/></g>">]>{body}"#);
+        let (d, w) = vectorcraft_svg::import_with_report(&svg).unwrap();
+        let left_out = w.iter().filter(|w| *w == shared).count();
+        let hidden = outline(&d).iter().filter(|l| l.ends_with(" (hidden)")).count();
+        assert_eq!((left_out, hidden), if want { (1, 0) } else { (0, 1) }, "{shown}: {w:?}");
+    }
+}
+
+/// A hidden group of an entity that holds nothing to draw is left out without a warning.
+#[test]
+fn an_empty_group_an_entity_hides_in_one_place_gives_no_warning() {
+    let body = "<style>g g{display:none}</style><g>&u;</g>&u;";
+    for (held, count) in [("<g/>", 0), ("<g><g><desc>note</desc></g></g>", 0), ("<g><line x2='9'/></g>", 1)] {
+        let svg = format!(r#"<!DOCTYPE svg [<!ENTITY u "{held}">]>{}"#, beside_art(body));
+        let (_, w) = vectorcraft_svg::import_with_report(&svg).unwrap();
+        assert_eq!(w, vec!["hidden art was left out: an XML entity shows it elsewhere too"; count], "{held}");
     }
 }
 

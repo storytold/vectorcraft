@@ -1502,6 +1502,58 @@ fn an_edit_renders_only_its_part_of_the_canvas() {
     assert!(canvas(&app, delta).is_some_and(|(pos, _)| pos.is_none()), "a new view renders all of it");
 }
 
+/// An idle canvas whose proof device could not be read while it drew wakes up to look for it again.
+#[test]
+fn an_idle_canvas_looks_again_for_a_proof_device_that_failed() {
+    if !crate::testing::in_own_process("canvas::tests::an_idle_canvas_looks_again_for_a_proof_device_that_failed") {
+        return;
+    }
+    keeping_color_settings(an_idle_canvas_with_a_failing_proof_device);
+}
+
+fn an_idle_canvas_with_a_failing_proof_device() {
+    use std::time::Duration;
+    use vectorcraft_color::cms;
+    const INTERVAL: Duration = Duration::from_secs(5);
+    let dir = vectorcraft_testkit::TempDir::new("canvas-proof-device");
+    let name = "Canvas Press";
+    let path = dir.join("press.icc");
+    std::fs::write(&path, crate::testing::named_cmyk_profile(name)).unwrap();
+    cms::installed::use_folders(vec![dir.to_path_buf()]);
+    assert!(cms::profile(name).is_some_and(|p| p.system));
+
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 80, "height": 80})).unwrap();
+    app.canvas.worker_started = true; // every frame on this thread
+    let ctx = crate::testing::ui_context();
+    let mut time = 0.0;
+    let mut wait = |app: &mut VectorcraftApp| {
+        time += 1.0;
+        let screen_rect = Some(egui::Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0)));
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect, time: Some(time), ..Default::default() }, |ui| show(app, ui));
+        out.textures_delta.clear();
+        out.viewport_output[&egui::ViewportId::ROOT].repaint_delay
+    };
+    for _ in 0..3 {
+        wait(&mut app);
+    }
+    assert!(wait(&mut app) > INTERVAL, "nothing is waited for");
+    std::fs::remove_file(path).unwrap();
+    let mut view = vectorcraft_render::proof::view();
+    view.setup.target = cms::ProofTarget::Cmyk(name.into());
+    view.proof_colors = true;
+    vectorcraft_render::proof::set_view(view);
+    // What sets the proof view in the app counts up the documents' revisions, so that they are drawn again.
+    app.session.active_mut().unwrap().revision += 1;
+    assert_eq!(cms::installed::retry_after(), None, "the device was not read yet");
+    let delay = wait(&mut app);
+    assert!(cms::installed::retry_after().is_some(), "drawing found that it is gone");
+    assert!(delay <= INTERVAL, "{delay:?}");
+    vectorcraft_render::proof::set_view(Default::default());
+    assert_eq!(cms::installed::retry_after(), None, "no proof needs it now");
+}
+
 /// An edit over art that a part of the canvas would draw with other pixels than the whole canvas
 /// does ([`vectorcraft_render::FrameStats::view_sized`]) renders all of it, on this thread too,
 /// and shows what a fresh renderer draws: a blur cropped to the view, which the frame shown drew,

@@ -278,10 +278,7 @@ pub(crate) fn import_finding(
     let own = opts.file.map(files::identity);
     let with_art = chunks::reading_file(svg, own.clone(), || {
         with_linked_files(opts, |opts| {
-            let attempt = |before: linked_uses::Before, joined: &str| {
-                let shown = before.shown;
-                import_after(before, joined, opts, max_nodes, wanted, sizing).ok().map(|imported| (imported, shown))
-            };
+            let attempt = |before: linked_uses::Before, joined: &str| import_after(before, joined, opts, max_nodes, wanted, sizing).ok();
             linked_uses::imported(svg, opts, max_nodes, attempt).ok_or(())
         })
     });
@@ -290,17 +287,33 @@ pub(crate) fn import_finding(
     }
     // The files whose art doesn't come in add no chunks.
     chunks::reading_file(svg, own, || {
-        with_linked_files(opts, |opts| {
-            import_after(linked_uses::Before::of(svg, opts), svg, opts, max_nodes, wanted, sizing).map(|imported| (imported, 0))
-        })
+        with_linked_files(opts, |opts| import_after(linked_uses::Before::of(svg, opts), svg, opts, max_nodes, wanted, sizing))
     })
 }
 
-/// [`chunks::with_room_of_files`] for `import`, which reads the linked files with the options it is given, and
-/// gives how many elements of other files its result shows. A second result stands only when each linked file read
-/// before could be read again, it shows no fewer of those elements and has no more placeholders than the first,
-/// and there was the memory for the images and filters that the first has, none of them nested too deep.
-fn with_linked_files<E>(opts: &ImportOptions, import: impl Fn(&ImportOptions) -> Result<(Imported, usize), E>) -> Result<Imported, E> {
+/// What one import made, with what tells whether a second one has lost something of it ([`with_linked_files`]).
+struct Made {
+    imported: Imported,
+    /// How many elements of other files it shows.
+    shown: usize,
+    /// How many times each image came in ([`files::Files::came_in`]).
+    images: HashMap<u64, usize>,
+}
+
+impl Made {
+    /// Does `second` show fewer elements of other files, more placeholders or an image fewer times?
+    fn has_more_than(&self, second: &Self) -> bool {
+        second.shown < self.shown
+            || second.imported.placeholders.len() > self.imported.placeholders.len()
+            || self.images.iter().any(|(image, count)| second.images.get(image).is_none_or(|second| second < count))
+    }
+}
+
+/// [`chunks::with_room_of_files`] for `import`, which reads the linked files with the options it is given. A second
+/// result stands only when each linked file read before could be read again, it shows no fewer elements of other
+/// files, has every image and no more placeholders than the first, and there was the memory for the images and
+/// filters that the first has, none of them nested too deep.
+fn with_linked_files<E>(opts: &ImportOptions, import: impl Fn(&ImportOptions) -> Result<Made, E>) -> Result<Imported, E> {
     let (known, is_gone) = (Mutex::new(HashSet::new()), AtomicBool::new(false));
     let read = |path: &str| {
         let file = opts.read.and_then(|read| read(path));
@@ -318,13 +331,11 @@ fn with_linked_files<E>(opts: &ImportOptions, import: impl Fn(&ImportOptions) ->
     let noting: ReadFile = &read;
     let opts = ImportOptions { folder: opts.folder, file: opts.file, read: opts.read.map(|_| noting) };
     let losses = [files::NO_MEMORY.to_string(), files::too_deep(), filter_budget::Past::Memory.warning()];
-    let has_lost = |(first, shown): &(Imported, usize), (second, still_shown): &(Imported, usize)| {
-        is_gone.load(Ordering::Relaxed)
-            || still_shown < shown
-            || second.placeholders.len() > first.placeholders.len()
-            || losses.iter().any(|note| second.warnings.contains(note) && !first.warnings.contains(note))
+    let has_lost = |first: &Made, second: &Made| {
+        let is_new = |note: &String| second.imported.warnings.contains(note) && !first.imported.warnings.contains(note);
+        is_gone.load(Ordering::Relaxed) || first.has_more_than(second) || losses.iter().any(is_new)
     };
-    chunks::with_room_of_files(|| import(&opts), has_lost).map(|(imported, _)| imported)
+    chunks::with_room_of_files(|| import(&opts), has_lost).map(|made| made.imported)
 }
 
 /// [`import_finding`] of SVG text `svg`, whose links to art in other files aren't read: `before` is what
@@ -336,7 +347,7 @@ fn import_after(
     max_nodes: usize,
     wanted: &HashSet<String>,
     sizing: ImportSizing,
-) -> Result<Imported, SvgError> {
+) -> Result<Made, SvgError> {
     // Before anything reads the tree: the XML reader, usvg, and what is made of its tree, all by
     // recursion.
     let too_deep = || SvgError::TooDeep(depth::MAX_ELEMENT_DEPTH);
@@ -647,7 +658,8 @@ fn import_after(
     let placeholders = placeholders(&im.doc, std::mem::take(&mut im.files.placeholders));
     // Every import test checks this for the warnings it gets.
     debug_assert!(im.warnings.iter().all(|w| note_kind::loses(w).is_some()), "a warning without a row in note_kind.rs: {:?}", im.warnings);
-    Ok(Imported { document: im.doc, warnings: im.warnings, found: im.found, placeholders })
+    let images = im.files.came_in();
+    Ok(Made { imported: Imported { document: im.doc, warnings: im.warnings, found: im.found, placeholders }, shown: before.shown, images })
 }
 
 /// The placeholders `doc` shows, of those `made` (each one's warning and the path its link keeps).

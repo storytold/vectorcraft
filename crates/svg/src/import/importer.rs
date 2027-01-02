@@ -12,9 +12,10 @@ use crate::export::KnockoutMark;
 use crate::{SvgError, chunks};
 use craft_svg::tree::usvg;
 use kurbo::BezPath;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use vectorcraft_color::GradientSpread;
 use vectorcraft_doc::SymbolBoxes;
+use vectorcraft_effects::svg_filter::MAX_OUTSET;
 
 /// How many clip paths deep (`<clipPath clip-path>`) an object's clip is read.
 const MAX_CLIP_NEST: usize = 16;
@@ -140,6 +141,139 @@ fn fits_region(painted: Rect, region: usvg::NonZeroRect, ts: Affine) -> bool {
         let p = to_user * Point::new(x, y);
         p.x >= r.x0 - eps && p.x <= r.x1 + eps && p.y >= r.y0 - eps && p.y <= r.y1 + eps
     })
+}
+
+/// Does a filter of group `g`, whose user space `ts` maps to the document, move a copy of the art to where its
+/// region shows it and an SVG Filters effect doesn't: more than [`MAX_OUTSET`] points past the art?
+fn moves_past_reach(g: &usvg::Group, ts: Affine) -> bool {
+    let b = g.stroke_bounding_box();
+    let mut object = Rect::new(b.left().into(), b.top().into(), b.right().into(), b.bottom().into());
+    for f in g.filters() {
+        let Some(shown) = copies_shown(f, object) else { return false };
+        let (from, to) = (ts.transform_rect_bbox(object), ts.transform_rect_bbox(shown));
+        if [from.x0 - to.x0, from.y0 - to.y0, to.x1 - from.x1, to.y1 - from.y1].into_iter().any(|reach| reach > MAX_OUTSET) {
+            return true;
+        }
+        object = shown;
+    }
+    false
+}
+
+/// Is the result of a primitive of kind `kind` clear, as its alpha is never above 0? `clear` tells it of an input.
+fn clears(kind: &usvg::filter::Kind, clear: impl Fn(&usvg::filter::Input) -> bool) -> bool {
+    use usvg::filter::{ColorMatrixKind, CompositeOperator, Kind, TransferFunction};
+    // The most that values from 0 to 1 add up to, each times its factor, with `added`.
+    let most = |factors: &[f32], added: f32| factors.iter().map(|f| f.max(0.0)).sum::<f32>() + added;
+    match kind {
+        Kind::ColorMatrix(c) => {
+            let ColorMatrixKind::Matrix(m) = c.kind() else { return false };
+            matches!(m.get(15..20), Some([factors @ .., added]) if most(factors, *added) <= 0.0)
+        }
+        Kind::ComponentTransfer(c) => match c.func_a() {
+            TransferFunction::Identity => clear(c.input()),
+            TransferFunction::Table(values) | TransferFunction::Discrete(values) => !values.is_empty() && values.iter().all(|v| *v <= 0.0),
+            TransferFunction::Linear { slope, intercept } => most(&[*slope], *intercept) <= 0.0,
+            // An alpha of 1 gives `amplitude + offset`. One of 0 gives `offset`, or no bound with an exponent below 0.
+            TransferFunction::Gamma { amplitude, exponent, offset } => {
+                amplitude + offset <= 0.0 && if *exponent > 0.0 { *offset <= 0.0 } else { *amplitude <= 0.0 }
+            }
+        },
+        Kind::Composite(c) => match c.operator() {
+            CompositeOperator::In => clear(c.input1()) || clear(c.input2()),
+            CompositeOperator::Out => clear(c.input1()),
+            CompositeOperator::Atop => clear(c.input2()),
+            CompositeOperator::Over | CompositeOperator::Xor => clear(c.input1()) && clear(c.input2()),
+            CompositeOperator::Arithmetic { k1, k2, k3, k4 } => most(&[k1, k2, k3], k4) <= 0.0,
+        },
+        Kind::Blend(b) => clear(b.input1()) && clear(b.input2()),
+        Kind::Merge(m) => m.inputs().iter().all(clear),
+        Kind::Flood(f) => f.opacity().get() == 0.0,
+        Kind::Offset(o) => clear(o.input()),
+        Kind::DropShadow(d) => clear(d.input()),
+        Kind::GaussianBlur(b) => clear(b.input()),
+        Kind::Morphology(m) => clear(m.input()),
+        Kind::Tile(t) => clear(t.input()),
+        _ => false,
+    }
+}
+
+/// The box around the copies of `art` that an `feTile` paints in `area` when it repeats `cell`, the part of its input
+/// that `art` is in. `None` when `area` shows none.
+fn tiled(art: Rect, cell: Rect, area: Rect) -> Option<Rect> {
+    if !art.overlaps(cell) {
+        return None;
+    }
+    let art = art.intersect(cell);
+    // From where to where the copies go along one axis, `step` apart.
+    let span = |from: f64, to: f64, step: f64, start: f64, end: f64| {
+        // usvg holds the sides in single precision. A copy that only touches the area isn't in it.
+        let slack = (1e-6 * (1.0 + step + start.abs() + end.abs())).min(step / 4.0);
+        if step <= 0.0 {
+            return None;
+        }
+        let first = ((start + slack - to) / step).floor() + 1.0;
+        let last = ((end - slack - from) / step).ceil() - 1.0;
+        (first <= last).then(|| ((from + first * step).max(start), (to + last * step).min(end)))
+    };
+    let (x0, x1) = span(art.x0, art.x1, cell.width(), area.x0, area.x1)?;
+    let (y0, y1) = span(art.y0, art.y1, cell.height(), area.y0, area.y1)?;
+    Some(Rect::new(x0, y0, x1, y1))
+}
+
+/// The box around the copies of `object` in the result of filter `f`, in its user space, as its primitives move,
+/// repeat and cut them. Blurs and other spreads of a copy, and paint that doesn't come from the object, don't count.
+/// `None` when the result has no copy.
+fn copies_shown(f: &usvg::filter::Filter, object: Rect) -> Option<Rect> {
+    use usvg::filter::{CompositeOperator, Input, Kind};
+    let region = region_rect(f.rect());
+    let both = |a: Option<Rect>, b: Option<Rect>| a.zip(b).map(|(a, b)| a.union(b)).or(a).or(b);
+    // The copies in each result, the area it is cut to and whether it is known to be clear.
+    let mut results: HashMap<&str, (Option<Rect>, Rect, bool)> = HashMap::new();
+    let mut last = Some(object);
+    for p in f.primitives() {
+        let side = region.intersect(region_rect(p.rect()));
+        let cut = |b: Rect| b.overlaps(side).then(|| b.intersect(side));
+        let read = |input: &Input| match input {
+            Input::Reference(name) => results.get(name.as_str()).and_then(|(copies, ..)| *copies),
+            _ => Some(object),
+        };
+        let area = |input: &Input| match input {
+            Input::Reference(name) => results.get(name.as_str()).map_or(region, |(_, area, _)| *area),
+            _ => region,
+        };
+        let clear = clears(p.kind(), |input| matches!(input, Input::Reference(name) if results.get(name.as_str()).is_some_and(|(.., clear)| *clear)));
+        let moved = |input: &Input, dx: f32, dy: f32| read(input).and_then(|b| cut(b + Vec2::new(dx.into(), dy.into())));
+        let made = match p.kind() {
+            _ if clear => None,
+            Kind::Offset(o) => moved(o.input(), o.dx(), o.dy()),
+            Kind::DropShadow(d) if d.opacity().get() == 0.0 => read(d.input()),
+            Kind::DropShadow(d) => both(read(d.input()), moved(d.input(), d.dx(), d.dy())),
+            Kind::Composite(c) => match (read(c.input1()), read(c.input2())) {
+                (Some(a), Some(b)) if c.operator() == CompositeOperator::In => a.overlaps(b).then(|| a.intersect(b)),
+                (a, b) => both(a, b),
+            },
+            Kind::Blend(b) => both(read(b.input1()), read(b.input2())),
+            Kind::DisplacementMap(d) => read(d.input1()),
+            Kind::Merge(m) => m.inputs().iter().map(read).fold(None, both),
+            Kind::ColorMatrix(c) => read(c.input()),
+            Kind::ComponentTransfer(c) => read(c.input()),
+            Kind::ConvolveMatrix(c) => read(c.input()),
+            Kind::DiffuseLighting(l) => read(l.input()),
+            Kind::SpecularLighting(l) => read(l.input()),
+            Kind::GaussianBlur(b) => read(b.input()),
+            Kind::Morphology(m) => read(m.input()),
+            Kind::Tile(t) => read(t.input()).and_then(|art| tiled(art, area(t.input()), side)),
+            Kind::Flood(_) | Kind::Image(_) | Kind::Turbulence(_) => None,
+        };
+        last = made.and_then(cut);
+        // The renderer gives an offset of another result the area of that one, which an `feTile` then repeats.
+        let held = match p.kind() {
+            Kind::Offset(o) if matches!(o.input(), Input::Reference(_)) => area(o.input()),
+            _ => side,
+        };
+        results.insert(p.result(), (last, held, clear));
+    }
+    last
 }
 
 /// Bounds for a check against a clip path or the region of a filter or mask. With `include_descendants`, the paint
@@ -714,7 +848,7 @@ impl Importer {
         let converted_nodes = self.converted_nodes;
         // The real import reads the pixels ([`Self::read_blob`]).
         self.discovering = true;
-        let filter_budget = std::mem::take(&mut self.filter_budget);
+        let filter_budget = self.filter_budget.start_over();
         convert(self);
         // Only the filter observations survive this pass. Restore allocation, assets and naming
         // so the real import charges each object once and retains its original finding order.
@@ -723,7 +857,7 @@ impl Importer {
         self.uneven = uneven_stroke::Uneven::default();
         self.converted_nodes = converted_nodes;
         self.discovering = false;
-        self.filter_budget = filter_budget;
+        self.filter_budget.go_back_to(filter_budget);
         self.patterns.clear();
         self.symbols.clear();
         self.symbol_names.clear();
@@ -1126,6 +1260,9 @@ impl Importer {
             self.warn(format!("filter {} on {} {APPROXIMATED_FILTER}", filter_names(filters), filtered_label(g, label)));
         } else {
             self.keep_filter_images(filters);
+            if moves_past_reach(g, ts) {
+                self.warn(format!("filter {} on {} {APPROXIMATED_FILTER}", filter_names(filters), filtered_label(g, label)));
+            }
         }
         effects
     }
@@ -1180,9 +1317,10 @@ impl Importer {
     /// The art of group `g` (whose user space `ts` maps to the document) and the effects still to go on it,
     /// from its `children` and the effects its filters became. Each filter runs on what the region of the one
     /// before it leaves, so where live effects paint outside a region, they go on a group of the
-    /// art in a clip group. [`Self::filter_regions`] cuts to the last region. The regions past
-    /// [`MAX_STEP_CUTS`] cut nothing, with a warning that names the art by `label`. `None` only past the
-    /// object limit.
+    /// art in a clip group. [`Self::filter_regions`] cuts to the last region. An Inner Glow on a clip group follows
+    /// the outline of the art in it, so after an effect that painted a silhouette of its own there the glow becomes
+    /// an SVG Filters effect. A glow that can't, and the regions past [`MAX_STEP_CUTS`], which cut nothing, give a
+    /// warning that names the art by `label`. `None` only past the object limit.
     fn filter_steps(
         &mut self,
         g: &usvg::Group,
@@ -1199,9 +1337,23 @@ impl Importer {
         let mut art = Node::new(NodeId(0), NodeKind::Group { children, clip: false });
         let mut painted = region_painted_bounds(&art, &self.doc.symbol_boxes(), glow_grow, true);
         let mut cuts = 0;
+        // Whether an effect in the clip group painted a silhouette of its own.
+        let mut reshaped = false;
+        let mut approximated = false;
+        let paints = |n: &Node| vectorcraft_effects::paints_silhouette(false, &vectorcraft_effects::raster_effects(&n.appearance.effects));
         for (at, (step, f)) in steps.into_iter().zip(filters).enumerate() {
-            if let Some(effect) = step {
+            if let Some(mut effect) = step {
                 painted = painted.map(|b| effects_painted_bounds(std::slice::from_ref(&effect), b, glow_grow));
+                if reshaped && effect.id == "stylize.innerGlow" && !paints(&art) {
+                    // The art of an alpha mask is made white, which the colors in a kept filter can't be.
+                    let can_keep = self.in_mask != Some(usvg::MaskType::Alpha);
+                    let take = |held| self.filter_budget.take(held);
+                    let keep = || fx::kept_later(f, ts, &self.filter_metadata, &self.filter_sources, fx::Art::of(g), take);
+                    match can_keep.then(keep).flatten() {
+                        Some(kept) => effect = kept,
+                        None => approximated = true,
+                    }
+                }
                 art.appearance.effects.push(effect);
             }
             let last = at + 1 == filters.len();
@@ -1213,6 +1365,7 @@ impl Importer {
                 continue;
             }
             art.id = self.alloc_id()?;
+            reshaped |= paints(&art);
             let cut = Arc::new(self.cut_to_region(art, f.rect(), ts)?);
             art = Node::new(NodeId(0), NodeKind::Group { children: vec![cut], clip: false });
             // The clip group can measure as the whole region, including empty space.
@@ -1221,7 +1374,7 @@ impl Importer {
                 .and_then(|(before, after)| before.overlaps(after).then(|| before.intersect(after)));
             self.filter_wrappers.insert(g as *const usvg::Group as usize);
         }
-        if cuts > MAX_STEP_CUTS {
+        if approximated || cuts > MAX_STEP_CUTS {
             self.warn(format!("filter {} on {} {APPROXIMATED_FILTER}", filter_names(filters), filtered_label(g, label)));
         }
         let effects = std::mem::take(&mut art.appearance.effects);

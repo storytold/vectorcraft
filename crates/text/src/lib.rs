@@ -55,6 +55,7 @@ pub use context_alternates::{
     ContextAlternate, ContextAlternates, FeatureChange, alternate_changes, alternates_in_context, glyph_drawn_at, is_alternate_feature,
     shaped_features,
 };
+pub use coverage::letters_to_leave_out;
 #[cfg(target_arch = "wasm32")]
 pub use craft_fonts::SERVED_FONTS;
 pub use craft_fonts::{
@@ -402,6 +403,11 @@ impl PositionedGlyph {
         let mut art = (**self.colour.as_ref()?).clone();
         art.transform(to_doc * self.xf, true);
         Some(art)
+    }
+    /// Does the glyph have colour art ([`Self::colour`]) that draws something? False for art that is empty,
+    /// transparent or clipped away, and for a colour bitmap.
+    pub fn draws_colour_art(&self) -> bool {
+        self.colour.as_ref().is_some_and(|art| ColourContent::Art(art.clone()).draws())
     }
 }
 

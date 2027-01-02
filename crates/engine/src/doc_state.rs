@@ -299,6 +299,12 @@ pub struct DocState {
     /// Advances when Undo, Redo or a canceled undo group restores an older document snapshot. The same node ID can name different objects
     /// across that boundary.
     pub history_restores: u64,
+    /// Advances when Exit Symbol Editing Mode or Discard Empty Type takes back a step, which frees the node IDs that the
+    /// step made ([`DocState::steps_undone`]).
+    pub(crate) steps_taken_back: u64,
+    /// For steps counted by [`DocState::steps_undone`], the count with the step and the next node ID that it restored. Both
+    /// rise from entry to entry: an entry goes when a later step restores the same or a lower ID.
+    restored_next_ids: Vec<(u64, u64)>,
     /// The node IDs freed each time leaving symbol editing with no change took back the step that
     /// entered it: what that step made had one of these, which new nodes can take.
     pub(crate) symbol_entries_taken_back: Vec<std::ops::Range<u64>>,
@@ -919,9 +925,38 @@ impl DocState {
         self.interaction.as_ref().map_or(&self.doc, |it| &it.doc)
     }
 
+    /// How often steps of this document were undone, redone or taken back: [`history_restores`](Self::history_restores),
+    /// and the steps that Exit Symbol Editing Mode and Discard Empty Type took back. A node ID that was read under
+    /// another count can name another object now ([`Self::names_same_object`]). Previews and canceled interactions do not
+    /// count.
+    pub fn steps_undone(&self) -> u64 {
+        self.history_restores.saturating_add(self.steps_taken_back)
+    }
+
+    /// Whether `id`, which named an object when [`Self::steps_undone`] gave `steps_undone`, can name only that object since
+    /// then. It is false once an undone step had freed the ID, also when Redo gave the object back.
+    pub fn names_same_object(&self, id: NodeId, steps_undone: u64) -> bool {
+        let later = self.restored_next_ids.partition_point(|(count, _)| *count <= steps_undone);
+        self.restored_next_ids.get(later).is_none_or(|(_, next_id)| id.0 < *next_id)
+    }
+
+    /// Keeps the next node ID of the document that the step just counted restored.
+    fn note_restored_next_id(&mut self) {
+        let next_id = self.doc.peek_next_id();
+        while self.restored_next_ids.pop_if(|(_, restored)| *restored >= next_id).is_some() {}
+        self.restored_next_ids.push((self.steps_undone(), next_id));
+    }
+
     pub(crate) fn note_history_restore(&mut self, previous_next_id: u64) {
         self.history_restores += 1;
+        self.note_restored_next_id();
         self.take_freed_svg_source_targets(previous_next_id);
+    }
+
+    /// Counts a step that Exit Symbol Editing Mode or Discard Empty Type took back, once the document is the one before it.
+    pub(crate) fn note_step_taken_back(&mut self) {
+        self.steps_taken_back += 1;
+        self.note_restored_next_id();
     }
 
     /// Take stamps for ordinary IDs freed by restoring an earlier document. Later entries of the Action
@@ -1021,6 +1056,8 @@ impl DocState {
             exports_remembered: 0,
             export_folder_remembered: 0,
             history_restores: 0,
+            steps_taken_back: 0,
+            restored_next_ids: Vec::new(),
             symbol_entries_taken_back: Vec::new(),
             svg_source_targets: Default::default(),
             canceled_interactions: Vec::new(),

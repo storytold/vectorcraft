@@ -17,7 +17,7 @@ use crate::canvas::rulers::unit_kind;
 const MOVES: [&str; 4] = ["object.move", "edit.duplicate", "path.moveAnchors", "artboard.move"];
 
 /// The commands with the same `dx` and `dy` that do not run without both.
-const MOVES_WITH_BOTH: [&str; 5] = ["path.moveHandles", "text.reshapeArea", "text.reshapePath", "object.mesh.movePoints", "object.slice.move"];
+const MOVES_WITH_BOTH: [&str; 4] = ["text.reshapeArea", "text.reshapePath", "object.mesh.movePoints", "object.slice.move"];
 
 /// The most decimals that an angle and a percentage show.
 const DECIMALS: usize = 2;
@@ -111,6 +111,7 @@ impl Change {
             // An entry does not say what it moved. This is the distance of art, which differs from that of ruler guides
             // while Constrain Angle is set.
             "object.nudge" => vectorcraft_engine::cmd::nudge_distance(session, params).ok().map(|(art, _)| Change::Move(art)),
+            "path.moveHandles" => vectorcraft_engine::cmd::handle_move_distance(params).ok().map(Change::Move),
             "object.rotate" if given("absolute").is_none_or(|absolute| absolute == false) => number("angle", 0.0).map(Change::Rotate),
             "object.scale" => {
                 let sx = params.get("sx")?.as_f64()?;
@@ -361,6 +362,9 @@ mod tests {
             ("object.move", json!({ "dx": 3, "dy": "2" })),
             ("object.nudge", json!({ "dx": "1", "dy": 1 })),
             ("object.nudge", json!({ "dx": 1, "big": "true" })),
+            ("path.moveHandles", json!({ "dx": 1e9, "dy": 0 })),
+            ("path.moveHandles", json!({ "dx": 0, "dy": -2e9 })),
+            ("path.moveHandles", json!({ "dx": "3", "dy": 2 })),
             ("object.scale", json!({ "sx": 150, "sy": "80" })),
             ("object.scale", json!({ "sx": 0 })),
             ("object.scale", json!({ "sx": 150, "sy": 0 })),

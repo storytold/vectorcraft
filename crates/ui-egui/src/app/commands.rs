@@ -1051,10 +1051,8 @@ impl VectorcraftApp {
     fn show_trace_notes(&mut self, reply: &Value) {
         let notes = io::notes_of(reply);
         let left = self.trace_runs.notes_status.take();
-        let Some(first) = notes.first() else {
-            io::clear_notes_left(self, left);
-            return;
-        };
+        io::clear_notes_left(self, left);
+        let Some(first) = notes.first() else { return };
         let status = match reply["paths"].as_u64() {
             Some(0) => first.clone(),
             _ => crate::trace_runs::traced_with_notes(notes.len(), first),

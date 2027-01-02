@@ -4,7 +4,7 @@
 
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -12,7 +12,7 @@ use craft_geom::{FillRule, PathData, Shape as _};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use vectorcraft_color::cms;
-use vectorcraft_doc::{Appearance, AppearanceItem, Document, Effect, Node, NodeKind, open_fills};
+use vectorcraft_doc::{Appearance, AppearanceItem, Document, Effect, Node, NodeId, NodeKind, open_fills};
 use vectorcraft_flatten::gradient_inks::{MIXES_SHIFTED, SPOTS_TO_PROCESS};
 use vectorcraft_pdf::{
     APP, ActiveProfiles, Overprint, PdfError, PdfOptions, PdfPreset, PdfSettings, Standard, THUMBNAIL_SIZE, Thumbnail, default_preset_name,
@@ -950,15 +950,22 @@ fn painted_along(paint: &Appearance, closed: bool, n: &Node, m: &Measure) -> Dra
         NodeKind::Path { .. } | NodeKind::Compound { .. } => painted_along_path(paint, closed, n, m),
         _ if bounded_by_frame(n) || (joined && shows_framed_type(n)) => return Drawn::Unknown,
         // The members make one area.
-        NodeKind::Group { .. } | NodeKind::Layer { .. } => {
-            let members = n.editing_children().iter().filter(|c| c.visible);
-            members.fold(None, |acc, c| craft_geom::union_opt(acc, c.geometric_bounds_with(symbols))).map(grown)
-        }
+        NodeKind::Group { .. } | NodeKind::Layer { .. } => visible_members_box(n, symbols).map(grown),
         NodeKind::Text(_) => n.geometric_bounds_with(symbols).map(grown),
         _ if vectorcraft_doc::live::is_live(n) => n.geometric_bounds_with(symbols).map(grown),
         _ => None,
     };
     m.drawn(bounds)
+}
+
+/// The box of the members of `n`, a group or layer that doesn't clip, and of the groups and layers in it.
+/// Hidden objects, guides and template layers add nothing at any depth.
+fn visible_members_box(n: &Node, symbols: &vectorcraft_doc::SymbolBoxes) -> Option<craft_geom::Rect> {
+    let shown = n.editing_children().iter().filter(|c| c.visible && !c.is_guide() && !c.is_template());
+    shown.fold(None, |acc, c| {
+        let holds = matches!(c.kind, NodeKind::Group { clip: false, .. } | NodeKind::Layer { clip: false, .. });
+        craft_geom::union_opt(acc, if holds { visible_members_box(c, symbols) } else { c.geometric_bounds_with(symbols) })
+    })
 }
 
 /// What `paint` draws along the outline used for clipping in PDF export, and past [`MAX_MEASURED_ART`]
@@ -1306,19 +1313,20 @@ pub(super) fn editor_data(
 }
 
 /// [`encode_carrying`] modified at `modified` (Unix seconds) when given, instead of the time of
-/// writing. Reports cuts in drawn brush strokes and checks the bleed when `bleed_check` is true.
+/// writing. Reports cuts in drawn brush strokes. With `export`, for a PDF and not the pages of a `.ai`
+/// file, it also checks the bleed and reports type written as outlines.
 fn encode_carrying_at(
     cmd: &str,
     doc: &Document,
     p: &Value,
     modified: Option<i64>,
-    bleed_check: bool,
+    export: bool,
     native: impl Fn(&mut Vec<Note>) -> Result<Option<Vec<u8>>> + Sync,
     private: impl Fn(&Document) -> Result<Option<(vectorcraft_pdf::PrivateData, Vec<String>)>> + Sync,
 ) -> Result<(Vec<u8>, Vec<Note>)> {
     // The whole writer runs on a deep thread where `doc` needs one, and is refused before anything is written where none
     // can be started: its flattening, the page preparation included, never falls back to the caller's stack.
-    crate::cmd::rasterfx::on_deep_stack_refusing(doc, || encode_carrying_at_here(cmd, doc, p, modified, bleed_check, &native, &private))
+    crate::cmd::rasterfx::on_deep_stack_refusing(doc, || encode_carrying_at_here(cmd, doc, p, modified, export, &native, &private))
         .map_err(EngineError::Other)?
 }
 
@@ -1328,7 +1336,7 @@ fn encode_carrying_at_here<N, P>(
     doc: &Document,
     p: &Value,
     modified: Option<i64>,
-    bleed_check: bool,
+    export: bool,
     native: &N,
     private: &P,
 ) -> Result<(Vec<u8>, Vec<Note>)>
@@ -1345,7 +1353,7 @@ where
     // Measured before the pages' background colors join the art. Only art that prints counts:
     // createLayers writes non-printing layers with /PrintState /OFF where it can ([`NonPrinting`]).
     let set = &opts.settings;
-    let (short, neighbours) = if bleed_check {
+    let (short, neighbours) = if export {
         let layers = NonPrinting::of(doc, &opts).map_err(|e| pdf_error(cmd, e))?;
         check_bleed(doc, page_bleed(&set.bleed, doc), opts.artboards.as_deref(), layers, true)
     } else {
@@ -1447,7 +1455,7 @@ where
             prepared.or(flat).or_else(|| moved.map(|m| m.doc))
         },
     );
-    let (r, flattened, flat_notes, fallback) = written?;
+    let (r, flattened, flat_notes, fallback, unmade) = written?;
     // The warning's check flattens again and stops early when cancelled.
     vectorcraft_doc::cancel::check()?;
     // An image the flattener draws into a raster on the pages is not one the PDF writer checks.
@@ -1477,6 +1485,12 @@ where
     notes.extend(live_instance_warning(flat_notes.live_text && !set.advanced.outline_text, flat_notes.live_strokes).map(Note::loss));
     if !set.advanced.outline_text {
         notes.extend(flat_notes.clipping_text_warning().map(Note::loss));
+        // The editing data of an AI file keeps the type live.
+        if export {
+            let draws_image =
+                |n: &Node| flat_notes.without_regions.contains(&n.id) || (!unmade.contains(&n.id) && crate::cmd::rasterfx::pdf_draws_image(&art, n));
+            notes.extend(super::export::outlined_type_warning(&art, &shown, hidden, &draws_image).map(Note::loss));
+        }
     }
     // The flattener, the editing data and the PDF pages can report the same loss.
     let fallback = fallback.then(|| STROKE_OUTLINE_LOBES.to_string());
@@ -1509,12 +1523,15 @@ where
     Ok((r.bytes, notes))
 }
 
+/// What [`write_pages`] gives.
+type WrittenPages = (vectorcraft_pdf::ExportReport, Option<FlattenOptions>, OutputNotes, bool, HashSet<NodeId>);
+
 /// The PDF pages `opts` export of `doc`, the art they draw ([`pdf_art`]), over `regions`: its
 /// transparency flattened when the file needs that ([`moved_images`], [`flatten_for`]), then its raster
 /// effects drawn and the pages written, with the links of the objects as they are before flattening. →
 /// the written file, the flattener's options when it flattened, what the flattening reports ([`OutputNotes`]),
-/// and whether the flattening drew a complex stroke without trimming it. `hidden` names the hidden
-/// objects the pages hold.
+/// whether the flattening drew a complex stroke without trimming it, and the objects that the pages hold as
+/// their own art because no image could be made in its place. `hidden` names the hidden objects the pages hold.
 fn write_pages(
     cmd: &str,
     doc: &Document,
@@ -1522,7 +1539,7 @@ fn write_pages(
     p: &Value,
     regions: &[craft_geom::Rect],
     hidden: super::export::HiddenArtwork,
-) -> Result<(vectorcraft_pdf::ExportReport, Option<FlattenOptions>, OutputNotes, bool)> {
+) -> Result<WrittenPages> {
     // The pages are drawn without template sublayers; the editing data keeps them.
     let doc = &*doc.without_template_sublayers();
     // The transparency flattener can extend an opaque image and its clip past the source art.
@@ -1554,7 +1571,7 @@ fn write_pages(
     if let Some(moved) = moved {
         r.warnings.extend(moved.pdf_warnings(doc, regions, hidden, &opts).map_err(|e| pdf_error(cmd, e))?);
     }
-    Ok((r, flattened, flat_notes, fallback))
+    Ok((r, flattened, flat_notes, fallback, lost.unmade))
 }
 
 /// `doc` with the Rasterize images that Transform effects move in their places, for a file with the

@@ -55,6 +55,39 @@ fn a_hosted_plug_in_dialog_applies_a_saved_parameter_preset() {
     remove(&mut h, id);
 }
 
+/// The color that the row `tint` of the open dialog was given, with its hex code, and null for a row that holds a hex code.
+fn given_tint(app: &VectorcraftApp) -> Value {
+    use craft::ui::patterns::form_dialogs::{FieldValue, HostedParamDialog};
+    let dialog = top(app).unwrap();
+    app.dialogs().unwrap().with(|host| match host.get_mut_by_id::<HostedParamDialog>(dialog).unwrap().fields().get("__tintGiven") {
+        Some(FieldValue::Json(given)) => given.clone(),
+        other => panic!("the color that the row was given: {other:?}"),
+    })
+}
+
+/// A preset with the values that the dialog opened on is the current one. Chosen after another field was edited, it puts
+/// its hex code in the place of the color object that the dialog opened with.
+#[test]
+fn a_preset_chosen_after_an_edit_replaces_the_color_object_of_the_dialog() {
+    let id = "test.ui.fields.preset_object";
+    let _guard = LayoutFixtureGuard::new(id);
+    let red = json!({"model": "rgb", "r": 1.0, "g": 0.0, "b": 0.0});
+    let params = json!({"tint": {"type": "color", "default": red}, "flip": {"type": "bool", "default": false}});
+    let manifest = json!({"id": id, "name": "Tint Test", "version": "1", "kind": "filter", "params": params}).to_string();
+    let mut h = installed_harness(&manifest);
+    let values = Map::from_iter([("tint".to_owned(), json!("#ff0000")), ("flip".to_owned(), json!(false))]);
+    h.state_mut().ui.plugin_presets.entry(format!("plugin/{id}")).or_default().insert("Red".into(), values);
+    h.state_mut().run("plugin.dialog", json!({"id": id})).unwrap();
+    h.run_steps(2);
+    assert_eq!(fields(h.state())["preset"], "Red");
+    assert_eq!(given_tint(h.state())["hex"], "#ff0000", "the dialog holds the color object");
+    set(&mut h, "flip", json!(true)).unwrap();
+    set(&mut h, "preset", json!("Red")).unwrap();
+    assert_eq!(fields(h.state())["flip"], false);
+    assert_eq!(given_tint(h.state()), Value::Null, "the row holds the hex code of the preset");
+    assert_eq!(fields(h.state())["preset"], "Red");
+}
+
 /// A saved preset whose values the current manifest rejects is not applied, and the row menu in the open Preset list
 /// still renames and deletes it.
 #[test]
@@ -93,33 +126,46 @@ fn an_incompatible_parameter_preset_is_renamed_and_deleted_from_the_preset_list(
 
 /// New… keeps a color as the hex the dialog shows, not in the numbers of the RGB space active then, and the Preset field
 /// names the new preset, also when the picked color was finer than the 8 bits a channel that were saved. A CMYK color
-/// that nobody edited is saved with its inks.
+/// that nobody edited is saved with its inks, and the dialog keeps an RGB color object that nobody edited, also when
+/// another preset already holds the same values.
 #[test]
 fn a_new_parameter_preset_keeps_its_color_as_hex_and_is_the_current_one() {
     use crate::tests::panel_harness::Panel;
     let id = "test.ui.fields.preset_color";
     let _guard = LayoutFixtureGuard::new(id);
     let ink = json!({"model": "cmyk", "c": 0.0, "m": 1.0, "y": 0.5, "k": 0.25});
-    let params = json!({"tint": {"type": "color", "default": "#000000"}, "ink": {"type": "color", "default": ink}});
+    let red = json!({"model": "rgb", "r": 1.0, "g": 0.0, "b": 0.0});
+    let params = json!({"tint": {"type": "color", "default": red}, "ink": {"type": "color", "default": ink}});
     let manifest = json!({"id": id, "name": "Tint Test", "version": "1", "kind": "filter", "params": params}).to_string();
-    let mut app = VectorcraftApp::new(Session::new(), Default::default());
-    app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
-    let wasm = wat::parse_str(tpl::module(&manifest, tpl::ECHO, "", 1)).unwrap();
-    app.run("plugin.install", json!({"dataBase64": vectorcraft_format::base64_encode(&wasm)})).unwrap();
-    let mut panel = Panel::new(app, crate::tests::picks::dialogs);
-    panel.room(egui::vec2(900.0, 800.0));
-    panel.app().run("plugin.dialog", json!({"id": id})).unwrap();
-    panel.frame();
-    super::tests_export::set(&mut panel.app(), "tint", json!([0.5037, 0.2, 0.0]));
-    panel.click("New…");
-    panel.key(egui::Key::A, egui::Modifiers::COMMAND);
-    panel.type_text("Rust");
-    panel.key(egui::Key::Enter, egui::Modifiers::NONE);
-    panel.frame();
-    let app = panel.app();
-    let saved = Map::from_iter([("tint".to_owned(), json!("#803300")), ("ink".to_owned(), ink)]);
-    assert_eq!(app.ui.plugin_presets.get(&format!("plugin/{id}")).and_then(|presets| presets.get("Rust")), Some(&saved));
-    assert_eq!(fields(&app)["preset"], "Rust", "the new preset is the current one");
+    for (picked, hex, same) in [(Some([0.5037, 0.2, 0.0]), "#803300", false), (None, "#ff0000", false), (None, "#ff0000", true)] {
+        let case = format!("{hex}, another preset with the same values: {same}");
+        let saved = Map::from_iter([("tint".to_owned(), json!(hex)), ("ink".to_owned(), ink.clone())]);
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        if same {
+            app.ui.plugin_presets.entry(format!("plugin/{id}")).or_default().insert("Earlier".into(), saved.clone());
+        }
+        app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
+        let wasm = wat::parse_str(tpl::module(&manifest, tpl::ECHO, "", 1)).unwrap();
+        app.run("plugin.install", json!({"dataBase64": vectorcraft_format::base64_encode(&wasm)})).unwrap();
+        let mut panel = Panel::new(app, crate::tests::picks::dialogs);
+        panel.room(egui::vec2(900.0, 800.0));
+        panel.app().run("plugin.dialog", json!({"id": id})).unwrap();
+        panel.frame();
+        let opened = given_tint(&panel.app());
+        assert_eq!(opened["hex"], "#ff0000", "the dialog holds the color object");
+        if let Some(color) = picked {
+            super::tests_export::set(&mut panel.app(), "tint", json!(color));
+        }
+        panel.click("New…");
+        panel.key(egui::Key::A, egui::Modifiers::COMMAND);
+        panel.type_text("Rust");
+        panel.key(egui::Key::Enter, egui::Modifiers::NONE);
+        panel.frame();
+        let app = panel.app();
+        assert_eq!(app.ui.plugin_presets.get(&format!("plugin/{id}")).and_then(|presets| presets.get("Rust")), Some(&saved), "{case}");
+        assert_eq!(fields(&app)["preset"], "Rust", "the new preset is the current one: {case}");
+        assert_eq!(given_tint(&app), if picked.is_some() { Value::Null } else { opened }, "{case}");
+    }
 }
 
 #[test]

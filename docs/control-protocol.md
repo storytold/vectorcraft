@@ -397,15 +397,19 @@ object's effects, their fills and strokes with their effects for an edit of a fi
 `ui.dialog.confirm` compares that with the confirmed drawing, which is the drawing without a preview in progress. When
 they differ, or an object is gone, it fails with "The effects of the artwork changed while this dialog was open. Reopen
 this dialog to continue.": the dialog stays open, changes nothing and records no undo step, and it previews nothing
-while they differ. Only the state at OK counts: a change that was taken back before OK refuses nothing, and neither
+while they differ. Both also apply once `undo`, `symbol.exitEditing` or `text.discardEmpty` took back the step that made
+one of the objects while the dialog was open, also after a `redo`, as the object's id can name another object then. The
+same goes for a dialog that opened on an object that only a preview had drawn. Otherwise only the
+state at OK counts: an edit that `undo` or another edit put back before OK refuses nothing, and neither
 does a change to what the edit does not read. A command that runs inside the dialog's preview leaves the confirmed
 drawing as it was, so it does not refuse OK, and OK drops what that command did; `undo` and `redo` cancel the preview
 and change the confirmed drawing. Choosing an effect that the list already has returns `{"pending": "effectExists"}` and
 opens a question, which `ui.inspect` lists with key null and the field `choice` (`proceed` for Edit, `alternate` for Add
 New): `ui.dialog.confirm` opens the applied effect's dialog, `ui.dialog.set {field: "choice", value: "alternate"}` then
-confirm opens a fresh one that adds another, `ui.dialog.cancel` drops it. When what the question read has changed,
-`ui.dialog.confirm` of Edit fails with the same sentence and opens no dialog: the question stays open for Add New or
-`ui.dialog.cancel`. A confirm that gives its own `choice` is checked on that answer, not on the one the question holds.
+confirm opens a fresh one that adds another, `ui.dialog.cancel` drops it. When what the question read differs from the
+confirmed drawing, or the step that made one of the objects was taken back since the question opened, also after a
+`redo`, `ui.dialog.confirm` of Edit fails with the same sentence and opens no dialog: the question stays open for Add
+New or `ui.dialog.cancel`. An edit that `undo` put back before the answer refuses nothing. A confirm that gives its own `choice` is checked on that answer, not on the one the question holds.
 After the drawing was reverted, or while another drawing is active, `ui.dialog.confirm` of either
 answer fails with that reason and the question stays open. Pressing Edit or Add New then closes the question and shows
 the reason in the status bar.

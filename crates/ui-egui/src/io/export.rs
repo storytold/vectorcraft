@@ -2193,6 +2193,13 @@ impl OutputBatch {
         Self { own_file: before_files(app, paths), ..Self::engine_files() }
     }
 
+    /// Notes that a person agreed in the save panel to replace the file at `path`, before [`Self::check_own_file`] takes
+    /// the files: `version`, the one of the document's file that was there then ([`super::own_file::own_version_at`]), may
+    /// be replaced, a later one not.
+    pub(crate) fn approve_picked(&mut self, path: &str, version: fileio::OwnFile) {
+        self.own_file.approve_version(path, Some(version));
+    }
+
     /// A batch whose files replace the ones at their paths through `stream`.
     pub(crate) fn streaming(stream: SharedStreamFn) -> Self {
         Self { stream: Some(stream), ..Self::default() }

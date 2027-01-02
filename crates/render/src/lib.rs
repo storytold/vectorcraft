@@ -240,8 +240,9 @@ pub struct Renderer {
     snapped_clips: FrameCache<frame::ArtInView, SnappedClipEntry>,
     /// The regions of all that art paints, for the raster effects around it, kept as `snapped_clips`
     /// keeps its own, by the bits of the raster effects resolution, by the view items that the frame
-    /// leaves out and by whether it draws dashed lines as solid lines (see [`Self::painted_region`]).
-    painted_clips: FrameCache<(frame::ArtInView, u64, view_items::ViewItems, bool), SnappedClipEntry>,
+    /// leaves out, by whether it draws dashed lines as solid lines and by whether it draws Rasterize
+    /// images over the limits in bands (see [`Self::painted_region`]).
+    painted_clips: FrameCache<(frame::ArtInView, u64, view_items::ViewItems, bool, bool), SnappedClipEntry>,
     /// The view and edge smoothing that the last raster of an object with raster effects drew its
     /// type with, where they differ from those that the object is drawn with or a Rasterize effect of
     /// the object made it (see [`Self::keep_letters_grid`]). The object is held weakly so its address cannot be reused.

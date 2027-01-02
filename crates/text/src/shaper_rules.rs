@@ -26,6 +26,9 @@ impl ShaperRules {
     /// Each composition and decomposition that the shaper makes in some font.
     pub const ANY_FONT: Self = Self { splits_indic: true, joins_yya: true, hebrew_forms: true };
 
+    /// The rules for a font without layout tables.
+    pub const WITHOUT_TABLES: Self = Self { splits_indic: false, joins_yya: true, hebrew_forms: true };
+
     /// The rules `face` shapes the grapheme cluster `cluster` with.
     pub fn of(face: &FontFace, cluster: &str) -> Self {
         if !cluster.chars().any(|c| script_with_rules(c).is_some()) {

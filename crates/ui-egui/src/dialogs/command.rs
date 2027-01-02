@@ -157,7 +157,7 @@ pub(crate) fn open(app: &mut VectorcraftApp, command: &str, label: &str, params:
 
 /// Opens Type on a Path Options with the values queried from the selection.
 pub(crate) fn open_path_options(app: &mut VectorcraftApp, label: &str, params: Map<String, Value>) -> Result<Value, String> {
-    let spacing = params.get("spacing").and_then(Value::as_f64).filter(|v| !(-1000.0..=1000.0).contains(v));
+    let spacing = params.get("spacing").and_then(Value::as_f64).filter(|v| !PATH_SPACING.contains(v));
     open_with_spacing(app, "type.pathOptions", label, params, spacing)
 }
 
@@ -917,6 +917,8 @@ const STEP_COUNTS: &[&str] = &[
     "copies",
     "count",
     "fixedSegments",
+    "gridUnits",
+    "gutterUnits",
     "hyphenLimit",
     "instances",
     "points",
@@ -974,7 +976,8 @@ fn row(command: &str, key: &str, value: &Value, setting: Setting) -> Option<Para
     Some(match value {
         Value::Bool(on) => Param::new(key, label, ParamKind::bool(*on)),
         Value::Number(n) => {
-            if let (Some(most), Some(count)) = (most_rows(command, key), n.as_i64()) {
+            // A caller can give a count as 2.0.
+            if let (Some(most), Some(count)) = (most_rows(command, key), form::whole_number(value)) {
                 return Some(Param::new(key, label, ParamKind::int(Some(1), Some(most), count)));
             }
             let whole = n.is_i64() || n.is_u64();
@@ -1164,6 +1167,9 @@ fn most_rows(command: &str, key: &str) -> Option<i64> {
     }
 }
 
+/// The spacings (points) that `type.pathOptions` takes.
+const PATH_SPACING: std::ops::RangeInclusive<f64> = -1000.0..=1000.0;
+
 /// The range (points) of a distance parameter of the commands this dialog edits, where the
 /// command has one: the field refuses a distance typed outside it.
 pub(crate) fn length_range(command: &str, key: &str) -> Option<std::ops::RangeInclusive<f64>> {
@@ -1171,6 +1177,7 @@ pub(crate) fn length_range(command: &str, key: &str) -> Option<std::ops::RangeIn
         (crate::addons::pathtools::CENTERLINE, "tolerance") => Some(0.01..=10.0),
         (crate::addons::pathtools::CENTERLINE, "minimumBranchLength") => Some(0.0..=1_000_000.0),
         ("object.textWrap.options", "offset") => Some(vectorcraft_engine::TEXT_WRAP_OFFSET_RANGE),
+        ("type.pathOptions", "spacing") => Some(PATH_SPACING),
         ("text.areaOptions", "width" | "height") => Some(1.0..=100_000.0),
         ("text.areaOptions", "gutter" | "rowGutter" | "inset" | "firstBaselineMin") => Some(0.0..=10_000.0),
         // The largest is the size of an infinite canvas. The command refuses a graph that reaches past
@@ -1260,6 +1267,10 @@ fn choices(command: &str, key: &str) -> Option<form::Choices> {
         ("object.rasterize", "background") => Some(RASTERIZE_BACKGROUNDS),
         ("object.mesh.create", "appearance") => Some(MESH_APPEARANCES),
         ("object.repeat.options", "gridType") => Some(REPEAT_GRID_TYPES),
+        ("guide.grid", "area") => Some(GUIDE_GRID_AREAS),
+        ("guide.grid", "scope") => Some(GUIDE_GRID_SCOPES),
+        ("guide.grid", "alignColumns") => Some(GUIDE_GRID_COLUMN_ALIGNS),
+        ("guide.grid", "alignRows") => Some(GUIDE_GRID_ROW_ALIGNS),
         (crate::menus::smart_guides::ANGLES, "angles") => Some(crate::menus::smart_guides::ANGLE_SETS),
         (crate::menus::snapping_presets::COMMAND, "preset") => Some(crate::menus::snapping_presets::CHOICES),
         _ => None,
@@ -1286,6 +1297,13 @@ const REPEAT_GRID_TYPES: form::Choices = &[
     ("Hex by Column", "hexByColumn"),
     ("Hex by Row", "hexByRow"),
 ];
+
+/// Guide Grid › Place On, Guides Cross, Align Columns and Align Rows: the values `guide.grid` takes, labeled as its own
+/// dialog labels them (`vectorcraft_ui_dialogs::guide_grid`).
+const GUIDE_GRID_AREAS: form::Choices = &[("Artboard", "artboard"), ("Selection", "selection")];
+const GUIDE_GRID_SCOPES: form::Choices = &[("Artboard", "artboard"), ("Canvas", "canvas")];
+const GUIDE_GRID_COLUMN_ALIGNS: form::Choices = &[("Left", "left"), ("Center", "center"), ("Right", "right")];
+const GUIDE_GRID_ROW_ALIGNS: form::Choices = &[("Top", "top"), ("Center", "center"), ("Bottom", "bottom")];
 
 /// Object › Rasterize › Color Model: the values `object.rasterize` takes, the document's own
 /// colour model first (#5660).
@@ -1701,6 +1719,74 @@ mod tests {
             let most = most_rows("text.areaOptions", key).expect("a limit");
             assert!(s.execute("text.areaOptions", &json!({ key: most + 1 })).is_err(), "{key}");
             s.execute("text.areaOptions", &json!({ key: most })).unwrap();
+        }
+    }
+
+    /// A count that the caller gives as 2.0 opens in a whole-number row with the limit of its command.
+    #[test]
+    fn a_count_given_as_a_decimal_keeps_its_whole_number_row() {
+        let app = VectorcraftApp::new(Session::new(), Default::default());
+        for (command, key) in [("text.areaOptions", "rows"), ("text.areaOptions", "columns"), ("object.repeat.options", "cols")] {
+            let limit = most_rows(command, key).expect("a limit");
+            for value in [json!(2), json!(2.0)] {
+                let kind = row(command, key, &value, Setting::of(&app)).expect("a row").kind;
+                let whole = matches!(kind, ParamKind::Int { min: Some(1), max, default: 2, .. } if max == Some(limit));
+                assert!(whole, "{command} {key} {value}: {kind:?}");
+            }
+            let part = row(command, key, &json!(2.5), Setting::of(&app)).expect("a row").kind;
+            assert!(!matches!(part, ParamKind::Int { .. }), "{command} {key}: 2.5 is no count");
+        }
+    }
+
+    /// The Spacing field of Type on a Path Options takes the distances that its command takes.
+    #[test]
+    fn path_spacing_keeps_to_the_commands_range() {
+        let mut app = windowed();
+        app.run("file.new", json!({"width": 400, "height": 400})).unwrap();
+        let path = app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 60, "height": 20})).unwrap();
+        let text = app.run("text.createInPath", json!({"path": path["id"], "mode": "onPath", "text": "Along"})).unwrap();
+        app.run("select.set", json!({"ids": [text["id"]]})).unwrap();
+        let spacings = [(1000.0, true), (1001.0, false), (-1000.0, true), (-1001.0, false)];
+        for (spacing, taken) in spacings {
+            let run = app.session.execute("type.pathOptions", &json!({"spacing": spacing}));
+            assert_eq!(run.is_ok(), taken, "the command, {spacing}: {run:?}");
+        }
+        app.run("ui.paramDialog", json!({"command": "type.pathOptions", "params": {"spacing": 0, "effect": "skew"}})).unwrap();
+        let (ctx, dialog) = (app.ui_ctx.clone().unwrap(), id_of(&app));
+        for (spacing, taken) in spacings {
+            let set = app.dialogs().unwrap().with(|h| h.set_json_field(&ctx, dialog, "spacing", json!(spacing)));
+            assert_eq!(set.is_ok(), taken, "the field, {spacing}: {set:?}");
+        }
+    }
+
+    /// A recorded Guide Grid step offers the values that the command takes, and edits its units as whole numbers.
+    #[test]
+    fn a_guide_grid_step_offers_the_commands_choices() {
+        let app = VectorcraftApp::new(Session::new(), Default::default());
+        let params =
+            json!({"area": "selection", "scope": "canvas", "alignColumns": "center", "alignRows": "bottom", "gridUnits": 58, "gutterUnits": 2.0});
+        let Value::Object(params) = params else { panic!("an object") };
+        let rows = step_rows("guide.grid", &params, Setting::of(&app));
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 400, "height": 400})).unwrap();
+        s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 200, "height": 200})).unwrap();
+        for (key, offered) in [
+            ("area", &["artboard", "selection"][..]),
+            ("scope", &["artboard", "canvas"]),
+            ("alignColumns", &["left", "center", "right"]),
+            ("alignRows", &["top", "center", "bottom"]),
+        ] {
+            let kind = &rows.iter().find(|row| row.key == key).expect("a row").kind;
+            let ParamKind::Choice { options, .. } = kind else { panic!("{key} has no choices: {kind:?}") };
+            assert_eq!(options.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>(), offered, "{key}");
+            for id in offered {
+                let grid = json!({"columns": 2, "columnWidth": 50, "rows": 2, "rowHeight": 50, key: id});
+                s.execute("guide.grid", &grid).unwrap_or_else(|e| panic!("the command takes {key} {id}: {e}"));
+            }
+        }
+        for key in ["gridUnits", "gutterUnits"] {
+            let kind = &rows.iter().find(|row| row.key == key).expect("a row").kind;
+            assert!(matches!(kind, ParamKind::Int { .. }), "{key}: {kind:?}");
         }
     }
 

@@ -154,6 +154,8 @@
 //!   100 ns steps, which Windows rounds down ([`clock_step`]).
 //! - `deep-stack`: a test that nests its input 200 levels deep or more on the stack its thread
 //!   happens to have ([`deep_stack`]).
+//! - `app-table`: a table in which more than two rows have room for a whole app, which takes a large
+//!   part of the stack of the test's thread ([`app_table`]).
 //! - `link-time`: a comparison of two whole documents that each link a file the test has just
 //!   written: a link read within 2 s of the write keeps no file time ([`link_time`]).
 //! - `path-word`: an assertion that looks for a word in a status or an error, when the path of the
@@ -433,6 +435,8 @@
 //!
 //! These rules find code that the compiler or Clippy refuses in a build that is not made before a push:
 //! - `complex-type`: a type that Clippy's `type_complexity` refuses ([`complex_type`]).
+//! - `untyped-empty`: a list compared in a test with an empty one, when the compiler cannot tell what the empty one
+//!   holds ([`untyped_empty`]).
 //! - `fixed-chunks`: `chunks_exact(4)`, which Clippy's `chunks_exact_to_as_chunks` refuses
 //!   ([`fixed_chunks`]).
 //! - `plain-appearance`: an `Appearance` assigned to the `appearance` of a node, which holds a `Shared` one
@@ -501,6 +505,7 @@ use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
+mod app_table;
 mod asserted;
 mod bare_decoder;
 mod bare_refusal;
@@ -510,6 +515,7 @@ mod build_folder;
 mod builtin_workspace;
 mod cache_key;
 pub mod catalog_rows;
+pub mod catalog_texts;
 mod clamped_param;
 mod cleared_cache;
 mod clip_by_place;
@@ -648,6 +654,7 @@ mod unseeded_random;
 mod unseen_move;
 mod unsettled;
 mod untargeted_field;
+mod untyped_empty;
 mod unwalked_chunk;
 mod value_skip;
 mod whole_file;
@@ -726,6 +733,7 @@ pub enum Rule {
     StampRace,
     ClockStep,
     DeepStack,
+    AppTable,
     LinkTime,
     PathWord,
     SharedFolder,
@@ -835,6 +843,7 @@ pub enum Rule {
     UnmarkedClipPaint,
     LostSymbolSize,
     ComplexType,
+    UntypedEmpty,
     FixedChunks,
     PlainAppearance,
     TestOnlyFn,
@@ -883,6 +892,7 @@ impl Rule {
         Rule::StampRace,
         Rule::ClockStep,
         Rule::DeepStack,
+        Rule::AppTable,
         Rule::LinkTime,
         Rule::PathWord,
         Rule::SharedFolder,
@@ -992,6 +1002,7 @@ impl Rule {
         Rule::UnmarkedClipPaint,
         Rule::LostSymbolSize,
         Rule::ComplexType,
+        Rule::UntypedEmpty,
         Rule::FixedChunks,
         Rule::PlainAppearance,
         Rule::TestOnlyFn,
@@ -1040,6 +1051,7 @@ impl Rule {
             Rule::StampRace => "stamp-race",
             Rule::ClockStep => "clock-step",
             Rule::DeepStack => "deep-stack",
+            Rule::AppTable => "app-table",
             Rule::LinkTime => "link-time",
             Rule::PathWord => "path-word",
             Rule::SharedFolder => "shared-folder",
@@ -1149,6 +1161,7 @@ impl Rule {
             Rule::UnmarkedClipPaint => "unmarked-clip-paint",
             Rule::LostSymbolSize => "lost-symbol-size",
             Rule::ComplexType => "complex-type",
+            Rule::UntypedEmpty => "untyped-empty",
             Rule::FixedChunks => "fixed-chunks",
             Rule::PlainAppearance => "plain-appearance",
             Rule::TestOnlyFn => "test-only-fn",
@@ -1215,6 +1228,9 @@ impl Rule {
             }
             Rule::DeepStack => {
                 "run the walk on a thread with an explicit `stack_size`: the runner sets a test thread's stack, and frames are larger on Windows"
+            }
+            Rule::AppTable => {
+                "put a function in each row (`type Make = fn() -> VectorcraftApp;`) and call it in the loop: a debug build keeps room for the app of every row on the stack of the test's thread"
             }
             Rule::LinkTime => {
                 "give each file an old modification time (`set_modified`) before the test links it: a link read within 2 s of the write keeps no time"
@@ -1529,6 +1545,9 @@ impl Rule {
             Rule::ComplexType => {
                 "give a part of the type a name, with a `type` alias or a struct: Clippy fails the build on a type this complex (`type_complexity`)"
             }
+            Rule::UntypedEmpty => {
+                "write what the empty list holds, such as `[0; 0]` for numbers, `[\"\"; 0]` for texts or `Vec::<usize>::new()`: the items of the other list compare with more than one type, so the tests do not compile (`type annotations needed`)"
+            }
             Rule::FixedChunks => {
                 "take the chunks as arrays, and the rest of the slice from `.1` of `as_chunks` where the code reads `remainder()`: Clippy fails the build on a fixed size (`chunks_exact_to_as_chunks`)"
             }
@@ -1624,6 +1643,12 @@ impl Hit {
     }
 }
 
+/// The file and the line of each hit.
+#[cfg(test)]
+fn places(hits: &[Hit]) -> Vec<(&str, usize)> {
+    hits.iter().map(|hit| (hit.path.as_str(), hit.line)).collect()
+}
+
 /// What the rules need beyond the file: asserting helper names by crate, the variables CI sets, the
 /// `cfg` predicates each file's module inherits from the `mod` declarations above it, by module the
 /// titles of the collapsible sections with whether each starts open, the parameters that commands and
@@ -1695,6 +1720,8 @@ fn route_gate_changed(
 /// the test starts to need the outcome.
 /// An `unlisted-param` or `missing-param` hit also counts if an import gave the name of a function that runs
 /// commands to one that needs them to succeed, or if the parameters of the command are others.
+/// An `untyped-empty` hit also counts if a change of the imports made the items a type of the standard library or
+/// the `Value` of `serde_json`.
 fn counts_unchanged(hit: &Hit) -> bool {
     matches!(
         hit.rule,
@@ -1747,6 +1774,7 @@ fn counts_unchanged(hit: &Hit) -> bool {
             | Rule::ShortLimit
             | Rule::UnlistedParam
             | Rule::MissingParam
+            | Rule::UntypedEmpty
     )
 }
 
@@ -1826,6 +1854,7 @@ pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
             Ctx { helpers, ci_env, module_cfgs, alternate_modules, sections, params, threads, messages, short_crates, manifests, limits, lints_off };
         let mut hits: Vec<Hit> = parallel::map(&sources, |(p, s)| lint_file(p, s, &ctx)).into_iter().flatten().collect();
         hits.extend(test_only_fn::all(&sources, &ctx.module_cfgs, &ctx.lints_off));
+        hits.extend(app_table::all(&sources));
         hits.extend(dev_dependency::all(&sources, &ctx.module_cfgs, &read_work));
         hits.extend(unloaded);
         hits.extend(stale_path::all(root, &repo)?);
@@ -1841,12 +1870,16 @@ pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
         let mut found = hits_since(root, &base, &files, ci_env, &lints_off)?;
         // These also read files that the change does not have.
         found.counted.extend(test_only_fn::since(root, &base, &files, &lints_off)?);
+        found.counted.extend(app_table::since(root, &base, &files)?);
+        found.counted.extend(untyped_empty::since(root, &base, &files)?);
         found.counted.extend(dev_dependency::since(root, &base, &files)?);
         found.counted.extend(missing_field::since(root, &base)?);
         found.counted.extend(stale_path::since(root, &base, &repo)?);
         found.counted.extend(removed_message::since(root, &base, &files)?);
         found.counted.extend(unloaded);
         found.counted.sort();
+        // `untyped-empty` gives a hit on a changed line twice when `serde_json` is new in the crate.
+        found.counted.dedup();
         finish(&found.counted, found.older, found.files, &base)
     };
     let mut problems = tree_problems(root, &repo, &files);
@@ -2493,25 +2526,34 @@ fn cat_file(root: &Path, batch: &str, rev: &str, paths: &[&str]) -> Option<Vec<u
 }
 
 fn resolve_base(root: &Path, explicit: Option<String>) -> Result<String, String> {
+    find_base(root, explicit)?
+        .ok_or_else(|| "test-lint: no upstream/main or origin/main to compare with; pass --base <rev> or set TEST_LINT_BASE".into())
+}
+
+/// The commit that the change is compared with: `explicit`, `TEST_LINT_BASE`, the first parent on GitHub
+/// Actions, or else [`base_on_main`].
+fn find_base(root: &Path, explicit: Option<String>) -> Result<Option<String>, String> {
     if let Some(rev) = explicit.or_else(|| std::env::var("TEST_LINT_BASE").ok().filter(|v| !v.is_empty())) {
         return git(root, &["rev-parse", "--verify", "--quiet", &format!("{rev}^{{commit}}")])
+            .map(Some)
             .map_err(|_| format!("test-lint: base `{rev}` is not a commit"));
     }
     if std::env::var_os("GITHUB_ACTIONS").is_some() {
         if let Ok(parent) = git(root, &["rev-parse", "--verify", "--quiet", "HEAD^1^{commit}"]) {
-            return Ok(parent);
+            return Ok(Some(parent));
         }
         let head = git(root, &["rev-parse", "HEAD"])?;
         git(root, &["fetch", "--no-tags", "--quiet", "--depth=2", "origin", &head])?;
         return git(root, &["rev-parse", "--verify", "--quiet", "HEAD^1^{commit}"])
+            .map(Some)
             .map_err(|_| "test-lint: HEAD has no parent to compare with (set TEST_LINT_BASE)".into());
     }
-    for main in ["upstream/main", "origin/main"] {
-        if let Ok(base) = git(root, &["merge-base", "HEAD", main]) {
-            return Ok(base);
-        }
-    }
-    Err("test-lint: no upstream/main or origin/main to compare with; pass --base <rev> or set TEST_LINT_BASE".into())
+    Ok(base_on_main(root))
+}
+
+/// The commit where the work left main, or `None` when the clone has no `upstream/main` and no `origin/main`.
+fn base_on_main(root: &Path) -> Option<String> {
+    ["upstream/main", "origin/main"].into_iter().find_map(|main| git(root, &["merge-base", "HEAD", main]).ok())
 }
 
 /// The patch from `base` to the work tree of the Rust files, without lines around the changed ones.
@@ -4586,6 +4628,7 @@ pub fn lint_file(path: &str, src: &str, ctx: &Ctx) -> Vec<Hit> {
     hits.extend(unmarked_paint::hits(&file, inherited_cfgs));
     hits.extend(symbol_size::hits(&file, inherited_cfgs));
     hits.extend(complex_type::hits(&file, &ctx.lints_off));
+    hits.extend(untyped_empty::hits(&file, &ctx.manifests));
     hits.extend(fixed_chunks::hits(&file));
     hits.extend(name_clash::hits(&file));
     hits.extend(plain_appearance::hits(&file));
@@ -23628,6 +23671,29 @@ mod tests {
         for expected in [".cargo/config.toml: `[env]` has no line", &format!("{reader}: 1 calls of"), &format!("{tests}:4: ")] {
             assert!(problems.contains(expected), "{expected} is not in {problems}");
         }
+    }
+
+    /// A commit that is named comes before main, and `upstream` comes before `origin`.
+    #[test]
+    fn a_clone_without_main_has_no_base() {
+        let repo = TempRepo::new("no-main");
+        git(&repo, &["init", "--quiet"]).unwrap();
+        let author = ["-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false"];
+        let commit = |message: &str| {
+            git(&repo, &[&author[..], &["commit", "--quiet", "--allow-empty", "-m", message]].concat()).unwrap();
+            git(&repo, &["rev-parse", "HEAD"]).unwrap()
+        };
+        let first = commit("first");
+        assert_eq!(base_on_main(&repo), None);
+        git(&repo, &["update-ref", "refs/remotes/origin/main", "HEAD"]).unwrap();
+        let second = commit("second");
+        assert_eq!(base_on_main(&repo).as_ref(), Some(&first));
+        git(&repo, &["update-ref", "refs/remotes/upstream/main", "HEAD"]).unwrap();
+        assert_eq!(base_on_main(&repo), Some(second));
+
+        assert_eq!(find_base(&repo, Some("HEAD^".into())), Ok(Some(first)));
+        let error = find_base(&repo, Some("gone".into())).unwrap_err();
+        assert!(error.contains("`gone`"), "{error}");
     }
 
     #[test]

@@ -57,6 +57,7 @@ use craft::ui::sections::{DialogRole, FooterButton};
 use egui::Ui;
 use serde_json::{Map, Value, json};
 use vectorcraft_color::Color;
+use vectorcraft_color::cms::{self, Cms};
 use vectorcraft_engine::cmd::plugin::InstallApproval;
 use vectorcraft_plugins::manifest::color_value;
 use vectorcraft_plugins::{Budget, ContextMenu, Kind, Manifest, ParamSpec, Plugin, permissions, registry};
@@ -360,9 +361,24 @@ pub type SavedPresets = BTreeMap<String, BTreeMap<String, Map<String, Value>>>;
 struct PresetTarget {
     key: String,
     manifest: Manifest,
+    /// The color profiles that the dialog's presets were last listed under ([`Self::show`]).
+    profiles: Arc<Cms>,
+    /// The values that the dialog held when its presets were last listed.
+    fields: DialogFields,
 }
 
 impl PresetTarget {
+    /// The presets under `key` for the parameters of `manifest`, not listed in a dialog yet.
+    fn new(key: String, manifest: Manifest) -> Self {
+        Self { key, manifest, profiles: cms::active(), fields: DialogFields::default() }
+    }
+
+    /// Whether `dialog` holds other values than when its presets were last listed, or other color profiles are active: a
+    /// preset can hold the same colors as the dialog then, or no longer.
+    fn outdated(&self, dialog: &HostedParamDialog) -> bool {
+        !Arc::ptr_eq(&cms::active(), &self.profiles) || *dialog.fields() != self.fields
+    }
+
     /// `values` as the manifest takes them, without the file parameters: a preset holds no chosen file and leaves the
     /// dialog's file rows as they are.
     fn resolved(&self, values: &Map<String, Value>) -> Result<Map<String, Value>, String> {
@@ -392,7 +408,12 @@ impl PresetTarget {
         Ok(resolved)
     }
 
-    fn show(&self, saved: &SavedPresets, params: &[Param], dialog: &mut HostedParamDialog) {
+    /// Lists the presets of `saved` in `dialog`, whose rows are `params`, compared with the values that it holds now. The
+    /// dialog applies the first values under a name, so those are always the preset's own. The preset that is the same as
+    /// the dialog's values has these as a second entry, which only makes it the current one. They come first for the
+    /// preset `created`, which was just saved from the dialog's values: applying it then edits none of them.
+    fn show(&mut self, saved: &SavedPresets, params: &[Param], dialog: &mut HostedParamDialog, created: Option<&str>) {
+        (self.profiles, self.fields) = (cms::active(), dialog.fields().clone());
         // Without a parameter that is not a file, a preset would hold nothing.
         // The hosted control exposes its picker under "preset", also a valid legacy parameter name.
         if self.manifest.params.iter().all(|(key, _)| self.is_file(key)) || params.iter().any(|param| param.key == "preset") {
@@ -405,7 +426,13 @@ impl PresetTarget {
             match self.preset_values(value) {
                 Ok(resolved) => {
                     rows.push(row);
-                    values.push((name.clone(), dialog_fields(params, &resolved)));
+                    let preset = dialog_fields(params, &resolved);
+                    let held = with_held_objects(params, preset.clone(), dialog.fields());
+                    let mut entries = if held == preset { vec![preset] } else { vec![preset, held] };
+                    if created == Some(name.as_str()) {
+                        entries.reverse();
+                    }
+                    values.extend(entries.into_iter().map(|entry| (name.clone(), entry)));
                 }
                 Err(error) => rows.push(row.dimmed(true).tooltip(error)),
             };
@@ -707,19 +734,59 @@ fn given_key(key: &str) -> String {
 }
 
 /// What the dialog's `rows` hold for the parameters `values`. A color row holds the display color of a hex code. A color
-/// that is not exactly that one, such as a CMYK color, goes along under [`given_key`] with its hex code; for the others
-/// the key is null. The opening values, each preset and the values of Reset all have the key.
+/// object, whose numbers are another display color once the document has another profile, and text that is not exactly
+/// that color go along under [`given_key`] with the hex code; for the others the key is null. The opening values, each
+/// preset and the values of Reset all have the key.
 fn dialog_fields(rows: &[Param], values: &Map<String, Value>) -> DialogFields {
     let mut fields = form::fields_in(ColorForm::DisplayText, rows, values);
     for row in rows.iter().filter(|row| matches!(row.kind, ParamKind::Color { .. })) {
         let hex = fields.color(&row.key).map(|shown| ColorForm::DisplayText.stored(shown));
-        let given = match (hex, values.get(&row.key).and_then(color_value)) {
-            (Some(hex), Some(color)) if color_value(&hex) != Some(color) => json!({"color": color, "hex": hex}),
+        let value = values.get(&row.key);
+        let given = match (hex, value.and_then(color_value)) {
+            (Some(hex), Some(color)) => {
+                let exact = value.is_some_and(Value::is_string) && color_value(&hex).as_ref() == Some(&color);
+                if exact { Value::Null } else { json!({"color": color, "hex": hex}) }
+            }
             _ => Value::Null,
         };
         fields.set(given_key(&row.key), FieldValue::Json(given));
     }
     fields
+}
+
+/// The defaults of `manifest` ([`Manifest::defaults`]), with each color that it declares as a hex code as that text, which
+/// is the same color in every document.
+fn declared_defaults(manifest: &Manifest) -> Map<String, Value> {
+    let mut values = manifest.defaults();
+    for (key, param) in &manifest.params {
+        if let ParamSpec::Color { default } = &param.spec
+            && default.is_string()
+        {
+            values.insert(key.clone(), default.clone());
+        }
+    }
+    values
+}
+
+/// `preset`, the values of a preset, or the same values with the color objects that the dialog holds in `held` when the
+/// dialog holds all of them under the profiles active now: a preset holds hex codes, and the dialog shows a preset as the
+/// current one when it holds the same values. A preset that changes any field keeps its hex codes.
+fn with_held_objects(rows: &[Param], preset: DialogFields, held: &DialogFields) -> DialogFields {
+    let mut matched = preset.clone();
+    for row in rows.iter().filter(|row| matches!(row.kind, ParamKind::Color { .. })) {
+        let key = given_key(&row.key);
+        let hex = preset.color(&row.key).map(|shown| ColorForm::DisplayText.stored(shown));
+        let as_text = matches!(preset.get(&key), Some(FieldValue::Json(Value::Null)));
+        if as_text
+            && let (Some(hex), Some(FieldValue::Json(given))) = (hex, held.get(&key))
+            && given.get("color").and_then(color_value).is_some_and(|color| color_value(&hex) == Some(color))
+            && given.get("hex") == Some(&hex)
+        {
+            let given = given.clone();
+            matched.set(key, FieldValue::Json(given));
+        }
+    }
+    if matched.iter().all(|(key, value)| held.get(key) == Some(value)) { matched } else { preset }
 }
 
 /// The parameters for the dialog's values `fields` ([`dialog_fields`]). A color row writes its hex code, or the color that
@@ -756,10 +823,10 @@ fn open_hosted(
     // A refused run leaves the dialog open, with the files chosen in it.
     let held = look.command.is_some() || with_files;
     let scope = if look.command.is_some() { "command" } else { key };
-    let presets = PresetTarget { key: format!("{scope}/{instance}"), manifest: m.clone() };
-    let defaults = (key == TOOL_KIND).then(|| dialog_fields(&all, &m.defaults()));
+    let mut presets = PresetTarget::new(format!("{scope}/{instance}"), m.clone());
+    let defaults = (key == TOOL_KIND).then(|| dialog_fields(&all, &declared_defaults(&m)));
     let mut dialog = HostedParamDialog::new(&ctx, key, fields, build(key, m, look, defaults, canvas)).instance(instance.to_string());
-    presets.show(&app.ui.plugin_presets, &all, &mut dialog);
+    presets.show(&app.ui.plugin_presets, &all, &mut dialog, None);
     let dialog = if held { dialog.held_ok() } else { dialog };
     let id = dialogs.with(|host| host.open(dialog));
     Ok((id, all, presets))
@@ -1001,7 +1068,7 @@ pub fn open(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
     if m.params.is_empty() || given.is_some() {
         return run(app, &plugin, json!({"id": id, "params": given.cloned().unwrap_or(Value::Null)}));
     }
-    let values = remembered(app, id).map(|(_, params)| params).unwrap_or_else(|| m.defaults());
+    let values = remembered(app, id).map(|(_, params)| params).unwrap_or_else(|| declared_defaults(m));
     open_filter(app, &plugin, m.clone(), None, m.name.trim_end_matches('…').to_string(), values)?;
     Ok(Value::Null)
 }
@@ -1092,7 +1159,7 @@ pub fn try_open_command(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option
     }
     let doc = app.session.active().map(|st| st.uid).filter(|_| !c.params.is_empty())?;
     let ids = p.get("ids").filter(|_| !selection_dialog).cloned();
-    let defaults = m.defaults();
+    let defaults = declared_defaults(&m);
     let run = FilterTarget { command: Some(id.to_string()), ids, doc };
     Some(open_filter(app, &plugin, m, Some(run), c.shown_label().to_string(), defaults))
 }
@@ -1146,7 +1213,8 @@ fn open_generate(app: &mut VectorcraftApp, plugin: &Plugin, edit: Option<EditTar
         note: false,
         ok: None,
     };
-    let rows = vectorcraft_plugins::generate::resolve_over(plugin, values, &Value::Null).map_err(|error| error.to_string())?;
+    let mut rows = vectorcraft_plugins::generate::resolve_over(plugin, values, &Value::Null).map_err(|error| error.to_string())?;
+    rows.extend(declared_defaults(m).into_iter().filter(|(key, _)| values.get(key).is_none_or(Value::is_null)));
     let (id, params, presets) = open_hosted(app, GENERATE_KIND, plugin.id(), m.clone(), rows, look)?;
     let kind = Opened::Generate { plugin: plugin.id().to_string(), serial: plugin.serial(), edit, params };
     app.plugin_dialog = Some(PluginDialog { id, kind, presets });
@@ -1155,6 +1223,22 @@ fn open_generate(app: &mut VectorcraftApp, plugin: &Plugin, edit: Option<EditTar
 
 /// The dialog key of a tool's parameters.
 pub const TOOL_KIND: &str = "pluginTool";
+
+/// The values that the dialog of a tool opens on: its `options`, or the defaults of `manifest` without them. A color that
+/// equals the default is the hex code that the manifest declares for it. The options are resolved colors, so that is also
+/// so for a color that was set to the same numbers.
+fn tool_dialog_values(manifest: &Manifest, options: Option<&Map<String, Value>>) -> Map<String, Value> {
+    let Some(mut values) = options.cloned() else { return declared_defaults(manifest) };
+    for (key, param) in &manifest.params {
+        if let ParamSpec::Color { default } = &param.spec
+            && default.is_string()
+            && values.get(key) == Some(&param.spec.default_value())
+        {
+            values.insert(key.clone(), default.clone());
+        }
+    }
+    values
+}
 
 /// Opens the dialog of `tool`, a plug-in's tool, with the parameters it has now. OK keeps them for
 /// its next gesture and for when it is chosen again. Reset puts the plug-in's defaults in the fields.
@@ -1171,7 +1255,8 @@ pub(crate) fn open_tool(app: &mut VectorcraftApp, tool: &str) -> Result<Value, S
         note: false,
         ok: None,
     };
-    let values = app.session.tool_options_of(tool).get(PARAMS).and_then(Value::as_object).cloned().unwrap_or_else(|| m.defaults());
+    let options = app.session.tool_options_of(tool);
+    let values = tool_dialog_values(m, options.get(PARAMS).and_then(Value::as_object));
     let (id, params, presets) = open_hosted(app, TOOL_KIND, plugin.id(), m.clone(), values, look)?;
     let kind = Opened::Tool { plugin: plugin.id().to_string(), serial: plugin.serial(), tool: tool.to_string(), params };
     app.plugin_dialog = Some(PluginDialog { id, kind, presets });
@@ -1239,7 +1324,7 @@ pub fn open_export(app: &mut VectorcraftApp, plugin: &Plugin, export: Value) {
         ok: Some(tl!("Export")),
     };
     let document = app.session.active().map(|st| (st.uid, st.reverts));
-    match open_hosted(app, EXPORT_KIND, plugin.id(), m.clone(), m.defaults(), look) {
+    match open_hosted(app, EXPORT_KIND, plugin.id(), m.clone(), declared_defaults(m), look) {
         Ok((id, params, presets)) => {
             app.plugin_dialog = Some(PluginDialog {
                 id,
@@ -1275,7 +1360,7 @@ fn open_import_with(app: &mut VectorcraftApp, plugin: &Plugin, open: Value, byte
         note: false,
         ok: Some(tl!("Open")),
     };
-    match open_hosted(app, IMPORT_KIND, plugin.id(), m.clone(), m.defaults(), look) {
+    match open_hosted(app, IMPORT_KIND, plugin.id(), m.clone(), declared_defaults(m), look) {
         Ok((id, params, presets)) => {
             app.plugin_dialog = Some(PluginDialog { id, kind: Opened::Import { plugin: plugin.id().to_string(), open, bytes, params }, presets })
         }
@@ -1407,13 +1492,14 @@ fn pump_dialog(app: &mut VectorcraftApp, ctx: &egui::Context) {
     let params = Arc::clone(open.kind.params());
     let live = dialogs.with(|host| {
         let d = host.get_mut_by_id::<HostedParamDialog>(id)?;
-        Some((d.take_help_link(), d.is_previewing(), dialog_values(&params, d.fields()), d.take_preset_events(), d.take_actions()))
+        let outdated = open.presets.outdated(d);
+        Some((d.take_help_link(), d.is_previewing(), dialog_values(&params, d.fields()), d.take_preset_events(), d.take_actions(), outdated))
     });
-    if let Some((help, on, values, events, actions)) = live {
+    if let Some((help, on, values, events, actions, outdated)) = live {
         if let Some(link) = help {
             form::open_help(app, &link);
         }
-        let refresh_presets = !events.is_empty();
+        let refresh_presets = !events.is_empty() || outdated;
         let mut created = None;
         for event in events {
             let name = match &event {
@@ -1438,12 +1524,15 @@ fn pump_dialog(app: &mut VectorcraftApp, ctx: &egui::Context) {
         }
         if refresh_presets {
             dialogs.with(|host| {
-                if let Some(dialog) = host.get_mut_by_id::<HostedParamDialog>(id) {
-                    open.presets.show(&app.ui.plugin_presets, &params, dialog);
-                }
                 // A saved color has 8 bits a channel, so the dialog takes the new preset's values to show its name.
                 if let Some(name) = created {
+                    if let Some(dialog) = host.get_mut_by_id::<HostedParamDialog>(id) {
+                        open.presets.show(&app.ui.plugin_presets, &params, dialog, Some(&name));
+                    }
                     let _ = host.set_json_field(ctx, id, "preset", json!(name));
+                }
+                if let Some(dialog) = host.get_mut_by_id::<HostedParamDialog>(id) {
+                    open.presets.show(&app.ui.plugin_presets, &params, dialog, None);
                 }
             });
         }
@@ -1704,7 +1793,7 @@ mod parameter_presets_tests {
             }}"#,
         )
         .unwrap();
-        let target = PresetTarget { key: "plugin/test.preset".to_owned(), manifest };
+        let target = PresetTarget::new("plugin/test.preset".to_owned(), manifest);
         let values = json!({"amount": 20, "removed": true}).as_object().unwrap().clone();
         assert_eq!(Value::Object(target.resolved(&values).unwrap()), json!({"amount": 10.0, "mode": "current"}));
         let values = json!({"mode": "removed"}).as_object().unwrap().clone();
@@ -1718,7 +1807,7 @@ mod parameter_presets_tests {
         let manifest = Manifest::parse(
             br#"{"id":"test.preset","name":"Preset","kind":"filter","params":{"amount":{"type":"number","min":0,"max":10,"default":1}}}"#,
         );
-        let target = PresetTarget { key: "plugin/test.preset".to_owned(), manifest: manifest.unwrap() };
+        let target = PresetTarget::new("plugin/test.preset".to_owned(), manifest.unwrap());
         let raw = json!({"ui": {"plugin_presets": {"plugin/test.preset": {"Fine": {"amount": 3}}}}});
         let mut settings: crate::settings::AppSettings = serde_json::from_value(raw).unwrap();
         target.edit(&mut settings.ui.plugin_presets, NamedPresetEvent::Delete("Fine".to_owned()), &Map::new()).unwrap();
@@ -1743,8 +1832,6 @@ mod parameter_presets_tests {
     /// plug-in declares, or as the color object that it was. An edited one is written as hex.
     #[test]
     fn an_unedited_color_is_written_as_it_is_declared_or_given() {
-        use vectorcraft_color::cms;
-
         let manifest = Manifest::parse(
             br##"{"id":"test.colors","name":"Colors","kind":"filter","params":{
                 "tint":{"type":"color","default":"#2a7b9d"},
@@ -1754,7 +1841,7 @@ mod parameter_presets_tests {
         .unwrap();
         let settings = cms::ColorSettings { rgb: cms::DISPLAY_P3.into(), ..Default::default() };
         cms::with_active(Arc::new(cms::Cms::new(&settings).unwrap()), || {
-            let mut values = manifest.defaults();
+            let mut values = declared_defaults(&manifest);
             let rows = form::plugin_params(&manifest, &values);
             let opening = dialog_fields(&rows, &values);
             let declared = json!({"tint": "#2a7b9d", "ink": {"model": "cmyk", "c": 0.0, "m": 1.0, "y": 0.5, "k": 0.25}});
@@ -1767,6 +1854,122 @@ mod parameter_presets_tests {
             assert_eq!(dialog_values(&rows, &fields)["tint"], given);
             fields.set("tint", FieldValue::Color([0.2, 0.4, 0.6]));
             assert_eq!(dialog_values(&rows, &fields)["tint"], "#336699");
+        });
+    }
+
+    /// A color object that nobody edits is written as it was given when the document gets another RGB profile while the
+    /// dialog is open, also when its numbers were those of its hex code as the dialog opened. A default that the plug-in
+    /// declares as hex text stays that text. A preset with the same colors is the current one as the dialog opens, and under
+    /// the new profile it is another color, which choosing it writes.
+    #[test]
+    fn an_unedited_rgb_object_is_kept_under_a_new_rgb_profile() {
+        let manifest = Manifest::parse(
+            br##"{"id":"test.colors","name":"Colors","kind":"filter","params":{
+                "tint":{"type":"color","default":"#2a7b9d"},
+                "line":{"type":"color","default":"#00ff00"}
+            }}"##,
+        )
+        .unwrap();
+        let in_space = |rgb: &str| Arc::new(cms::Cms::new(&cms::ColorSettings { rgb: rgb.into(), ..Default::default() }).unwrap());
+        let given = json!({"model": "rgb", "r": 1.0, "g": 0.0, "b": 0.0});
+        let preset = |rows: &[Param], tint: &str, held: &DialogFields| {
+            let saved = json!({"tint": tint, "line": "#00ff00"});
+            with_held_objects(rows, dialog_fields(rows, saved.as_object().unwrap()), held)
+        };
+        let (rows, mut fields) = cms::with_active(in_space(cms::SRGB), || {
+            let mut values = declared_defaults(&manifest);
+            values.insert("tint".into(), given.clone());
+            let rows = form::plugin_params(&manifest, &values);
+            let fields = dialog_fields(&rows, &values);
+            assert_eq!(preset(&rows, "#ff0000", &fields), fields);
+            assert_ne!(preset(&rows, "#fe0000", &fields), fields);
+            (rows, fields)
+        });
+        assert_eq!(fields.color("tint"), Some([1.0, 0.0, 0.0]));
+        cms::with_active(in_space(cms::DISPLAY_P3), || {
+            assert_eq!(Value::Object(dialog_values(&rows, &fields)), json!({"tint": given, "line": "#00ff00"}));
+            assert_eq!(dialog_values(&rows, &preset(&rows, "#ff0000", &fields))["tint"], "#ff0000");
+            fields.set("tint", FieldValue::Color([0.2, 0.4, 0.6]));
+            assert_eq!(dialog_values(&rows, &fields)["tint"], "#336699");
+        });
+    }
+
+    /// A chosen preset that changes another field writes its hex code under a new profile, also when the dialog held a
+    /// color object that was the same color as it opened, and also when the preset had the opening values and the other
+    /// field was edited before it was chosen, earlier or in the same request.
+    #[test]
+    fn an_applied_preset_keeps_its_hex_when_another_field_changes() {
+        let manifest = Manifest::parse(
+            br##"{"id":"test.preset.tint","name":"Tint","kind":"filter","params":{
+                "tint":{"type":"color","default":"#ff0000"},
+                "flip":{"type":"bool","default":false}
+            }}"##,
+        )
+        .unwrap();
+        let in_space = |rgb: &str| Arc::new(cms::Cms::new(&cms::ColorSettings { rgb: rgb.into(), ..Default::default() }).unwrap());
+        let opening = json!({"tint": {"model":"rgb","r":1.0,"g":0.0,"b":0.0}, "flip": false});
+        let rows = form::plugin_params(&manifest, opening.as_object().unwrap());
+        let ctx = egui::Context::default();
+        for (edited_before, in_one_request) in [(false, false), (true, false), (true, true)] {
+            let preset = json!({"tint": "#ff0000", "flip": !edited_before});
+            let mut target = PresetTarget::new("test.preset.tint".into(), manifest.clone());
+            let dialog = cms::with_active(in_space(cms::SRGB), || {
+                let fields = dialog_fields(&rows, opening.as_object().unwrap());
+                let form_rows = rows.clone();
+                let mut dialog = HostedParamDialog::new(&ctx, "testPresetTint", fields, move |fields| {
+                    ParamDialog::new("testPresetTint", "Tint", Cow::Owned(form_rows.clone())).values(Bind::bound(fields))
+                });
+                let saved = SavedPresets::from([(target.key.clone(), BTreeMap::from([("Flip".into(), preset.as_object().unwrap().clone())]))]);
+                target.show(&saved, &rows, &mut dialog, None);
+                assert!(!target.outdated(&dialog), "listed for the values that the dialog holds");
+                let current = |dialog: &HostedParamDialog| dialog.json_fields().unwrap()["preset"].clone();
+                assert_eq!(current(&dialog), if edited_before { json!("Flip") } else { Value::Null }, "the preset with the opening values");
+                let mut request = vec![("preset".to_owned(), json!("Flip"))];
+                if in_one_request {
+                    request.insert(0, ("flip".to_owned(), json!(true)));
+                } else if edited_before {
+                    dialog.set_json_fields(&ctx, &[("flip".into(), json!(true))]).unwrap();
+                    assert!(target.outdated(&dialog), "a changed value");
+                    target.show(&saved, &rows, &mut dialog, None);
+                }
+                dialog.set_json_fields(&ctx, &request).unwrap();
+                assert_eq!(current(&dialog), "Flip", "the chosen preset");
+                dialog
+            });
+            cms::with_active(in_space(cms::DISPLAY_P3), || {
+                assert!(target.outdated(&dialog), "other profiles");
+                assert_eq!(
+                    Value::Object(dialog_values(&rows, dialog.fields())),
+                    preset,
+                    "edited before: {edited_before}, in one request: {in_one_request}"
+                );
+            });
+        }
+    }
+
+    /// A tool's color that is the plug-in's default is written as the hex code that the plug-in declares, and another color
+    /// object as it is.
+    #[test]
+    fn untouched_tool_hex_defaults_survive_a_working_profile_change() {
+        let manifest = Manifest::parse(
+            br##"{"id":"test.tool.tint","name":"Tint","kind":"tool","api":8,"permissions":["ui.tool"],"toolGroup":"rectangle","params":{
+                "tint":{"type":"color","default":"#336699"},
+                "accent":{"type":"color","default":"#000000"}
+            }}"##,
+        )
+        .unwrap();
+        let in_space = |rgb: &str| Arc::new(cms::Cms::new(&cms::ColorSettings { rgb: rgb.into(), ..Default::default() }).unwrap());
+        let accent = json!({"model":"rgb","r":1.0,"g":0.0,"b":0.0});
+        let (rows, fields) = cms::with_active(in_space(cms::SRGB), || {
+            let mut options = manifest.defaults();
+            options.insert("accent".into(), accent.clone());
+            let values = tool_dialog_values(&manifest, Some(&options));
+            let rows = form::plugin_params(&manifest, &values);
+            let fields = dialog_fields(&rows, &values);
+            (rows, fields)
+        });
+        cms::with_active(in_space(cms::DISPLAY_P3), || {
+            assert_eq!(Value::Object(dialog_values(&rows, &fields)), json!({"tint": "#336699", "accent": accent}));
         });
     }
 }

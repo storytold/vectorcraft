@@ -262,7 +262,8 @@ fn length(caption: &str, value: Option<f64>, lengths: LengthUnits) -> NumberFiel
 
 /// A member of `fields` with the number field `field` builds under a scrubbable side label. The row may run the member
 /// more than once to measure it, so each run builds the field anew. A committed or scrubbed value goes to
-/// `apply` with its phase and the open gesture, so a scrub is one live edit; an emptied field changes nothing.
+/// `apply` with its phase and the open gesture, so a scrub is one live edit. An emptied field puts back what its edit
+/// began with.
 fn number(
     app: &mut VectorcraftApp,
     ui: &mut Ui,
@@ -286,11 +287,7 @@ fn number(
             app.status(message);
         }
         if let Some(response) = response {
-            shape_number_edits(app, ui.ctx(), fields, key, &response, |app, value, phase, gesture| {
-                if let Some(value) = *value {
-                    apply(app, value, phase, gesture);
-                }
-            });
+            shape_number_edits(app, ui.ctx(), fields, key, &response, &mut apply);
         }
     });
 }
@@ -302,19 +299,29 @@ struct ShapeNumberGesture {
     displayed_arc_mode: Option<String>,
     tool: String,
     target: Option<(u64, u64, Vec<vectorcraft_doc::NodeId>)>,
+    /// The value the field had; `None` for a blank field and for shapes with different values.
+    start: Option<f64>,
     opening: Map<String, Value>,
-    latest: Value,
+    /// The tool's options as the field last wrote them ([`written_options`]), and `None` once another change has taken
+    /// them over.
+    latest: Option<(u64, Value)>,
 }
 
 fn shape_target(app: &VectorcraftApp) -> Option<(u64, u64, Vec<vectorcraft_doc::NodeId>)> {
     app.session.active().map(|st| (st.uid, st.reverts, st.selection.objects.clone()))
 }
 
-/// Restores the tool options in field order. The radius writes the array with symmetry on, and the array writes the scalar.
-fn restore_tool_options(app: &mut VectorcraftApp, snapshot: &ShapeNumberGesture, keys: &[&str]) {
+/// The values that `options` has for `keys`.
+fn options_at(options: &Value, keys: &[&str]) -> Map<String, Value> {
+    keys.iter().filter_map(|key| options.get(*key).cloned().map(|value| ((*key).to_owned(), value))).collect()
+}
+
+/// Restores the active tool's `options` in field order. The radius writes the array with symmetry on, and the array writes
+/// the scalar.
+fn restore_tool_options(app: &mut VectorcraftApp, options: &Map<String, Value>, keys: &[&str]) {
     for key in keys {
-        if let Some(value) = snapshot.opening.get(*key)
-            && let Err(error) = app.run("tool.setOption", json!({"tool": snapshot.tool, "key": key, "value": value}))
+        if let Some(value) = options.get(*key)
+            && let Err(error) = app.run("tool.setOption", json!({"key": key, "value": value}))
         {
             app.status(error);
             break;
@@ -322,15 +329,33 @@ fn restore_tool_options(app: &mut VectorcraftApp, snapshot: &ShapeNumberGesture,
     }
 }
 
-/// Tracks the gesture's starting shape and restores the field's complete tool option group on cancel.
-/// Tool options are outside the document preview snapshot.
+/// The active tool's options, with how many times `tool.setOption` has set them: a later set to the same values counts
+/// as another change too.
+fn written_options(app: &VectorcraftApp) -> (u64, Value) {
+    (app.session.tool_option_sets(), app.session.tool_options())
+}
+
+/// Whether the tool and the selected shape are still as the gesture of `snapshot` left them, and nothing else has set the
+/// tool's options since.
+fn holds_gesture(app: &VectorcraftApp, snapshot: &ShapeNumberGesture) -> bool {
+    snapshot.tool == app.session.tool_id() && snapshot.target == shape_target(app) && snapshot.latest == Some(written_options(app))
+}
+
+/// Whether `event` takes the field back to the value that the gesture of `snapshot` began with. An emptied field proposes
+/// that value until Enter or Escape.
+fn returns_to_start(snapshot: &ShapeNumberGesture, event: &EditEvent<Option<f64>>) -> bool {
+    matches!(event, EditEvent::Update { id, value, .. } if *id == snapshot.id && (value.is_none() || *value == snapshot.start))
+}
+
+/// Tracks the gesture's starting shape and restores the field's complete tool option group on cancel and when the field
+/// is emptied. Tool options are outside the document preview snapshot.
 fn shape_number_edits(
     app: &mut VectorcraftApp,
     ctx: &egui::Context,
     fields: &ShapeFields,
     field: &'static str,
     response: &EditResponse<Option<f64>>,
-    mut apply: impl FnMut(&mut VectorcraftApp, &Option<f64>, Live, Option<&ShapeNumberGesture>),
+    mut apply: impl FnMut(&mut VectorcraftApp, f64, Live, Option<&ShapeNumberGesture>),
 ) {
     if response.events.is_empty() {
         return;
@@ -353,42 +378,54 @@ fn shape_number_edits(
     let mut held = ctx.data(|data| data.get_temp::<ShapeNumberGesture>(key));
     for event in response.events.iter() {
         if fields.sets_tool
-            && let EditEvent::Begin { id, .. } = event
+            && let EditEvent::Begin { id, before, .. } = event
         {
-            let latest = app.session.tool_options();
+            let (sets, latest) = written_options(app);
             held = Some(ShapeNumberGesture {
                 id: *id,
                 displayed_arc_mode: fields.values["arcMode"].as_str().map(str::to_owned),
                 tool: app.session.tool_id().to_owned(),
                 target: shape_target(app),
-                opening: keys.iter().filter_map(|key| latest.get(*key).cloned().map(|value| ((*key).to_owned(), value))).collect(),
-                latest,
+                start: before.same().copied().flatten(),
+                opening: options_at(&latest, keys),
+                latest: Some((sets, latest)),
             });
         }
+        // Another edit has made the value of a settled gesture an undo step, so the tool keeps it too.
+        let settled = event.id().is_some_and(|id| app.settled_previews.contains(&id));
+        let returns = held.as_ref().is_some_and(|snapshot| returns_to_start(snapshot, event));
         let restore = match event {
             EditEvent::Cancel { id, before, reason, .. } if held.as_ref().is_some_and(|snapshot| snapshot.id == *id) => {
-                held.take().filter(|snapshot| {
-                    before.is_some()
-                        && !reason.document_moved()
-                        && *reason != CancelReason::Removed
-                        && snapshot.tool == app.session.tool_id()
-                        && snapshot.target == shape_target(app)
-                        && snapshot.latest == app.session.tool_options()
-                })
+                let restores = !settled && before.is_some() && !reason.document_moved() && *reason != CancelReason::Removed;
+                held.take().filter(|snapshot| restores && holds_gesture(app, snapshot))
+            }
+            EditEvent::Update { .. } if returns => held.clone().filter(|snapshot| !settled && holds_gesture(app, snapshot)),
+            EditEvent::Commit { id, after: None, .. } => {
+                held.clone().filter(|snapshot| !settled && snapshot.id == *id && holds_gesture(app, snapshot))
             }
             _ => None,
         };
+        // A return to the starting value that restores nothing leaves the options to the change that was made outside the
+        // field: what the preview of that value writes to them is put back.
+        let previews = matches!(event, EditEvent::Update { value: Some(_), .. });
+        let writes = restore.is_some() || (previews && !returns);
+        let options = match restore {
+            Some(snapshot) => Some(snapshot.opening),
+            None => (previews && returns && !settled).then(|| options_at(&app.session.tool_options(), keys)),
+        };
         let gesture = held.as_ref().filter(|snapshot| event.id() == Some(snapshot.id));
-        if !edits::discard_unowned_cancel(app, event) {
-            edits::apply_event(app, event, &EditPath::Preview, &mut |app, value, phase| apply(app, value, phase, gesture));
+        if !matches!(event, EditEvent::Cancel { .. }) {
+            edits::apply_number_event(app, event, &mut |app, value, phase| apply(app, value, phase, gesture));
+        } else if !edits::discard_unowned_cancel(app, event) {
+            edits::apply_event(app, event, &EditPath::Preview, &mut |_, _, _| {});
         }
-        if let Some(snapshot) = restore {
-            restore_tool_options(app, &snapshot, keys);
+        if let Some(options) = options {
+            restore_tool_options(app, &options, keys);
         }
         match event {
             EditEvent::Update { id, .. } => {
                 if let Some(snapshot) = held.as_mut().filter(|snapshot| snapshot.id == *id) {
-                    snapshot.latest = app.session.tool_options();
+                    snapshot.latest = writes.then(|| written_options(app));
                 }
             }
             EditEvent::Commit { id, .. } if held.as_ref().is_some_and(|snapshot| snapshot.id == *id) => held = None,
@@ -677,9 +714,55 @@ fn icon_for_shape(id: &str, tools: ToolIcons) -> &'static str {
 #[cfg(test)]
 mod tests {
     use craft::behavior::IconId;
+    use craft::ui::contract::Role;
     use craft::ui::primitives::has_icon;
+    use egui::{Key, Modifiers, vec2};
+    use serde_json::json;
 
     use super::{ToolIcons, icon_for_shape};
+    use crate::VectorcraftApp;
+    use crate::tests::panel_harness::Panel;
+
+    /// Another edit keeps a count typed for the Star tool's selected star as an undo step. Clearing the field after that
+    /// and leaving it with Enter or Escape changes neither the star nor the tool's options.
+    #[test]
+    fn a_blank_shape_field_keeps_what_another_edit_settled() {
+        for end in [Key::Enter, Key::Escape] {
+            clear_a_settled_count(end);
+        }
+    }
+
+    /// Types a count, settles it, clears the field and presses `end`.
+    fn clear_a_settled_count(end: Key) {
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        app.run("file.new", json!({"width": 600, "height": 400})).unwrap();
+        app.run("tool.select", json!({"tool": "star"})).unwrap();
+        let star = json!({"cx": 100, "cy": 100, "radius1": 50, "radius2": 25, "points": 5});
+        let id = app.run("shape.star", star).unwrap()["id"].clone();
+        app.run("select.set", json!({ "ids": [id] })).unwrap();
+        let state = |panel: &Panel| {
+            let app = panel.app();
+            let st = app.session.active().unwrap();
+            (app.session.tool_options_of("star"), st.doc.node(st.selection.objects[0]).unwrap().clone(), st.history.undo.len())
+        };
+
+        let mut panel = Panel::new(app, crate::toolbar::control_bar_options);
+        panel.room(vec2(2200.0, 200.0));
+        panel.frame();
+        let before = state(&panel);
+        panel.click_role("Points", Role::SPIN_BUTTON);
+        panel.key(Key::A, Modifiers::COMMAND);
+        panel.type_text("7");
+        crate::edits::settle_other_preview(&mut panel.app(), None);
+        let settled = state(&panel);
+        assert_eq!(settled.2, before.2 + 1, "{end:?}: the typed count is a step");
+        assert!(settled.0 != before.0, "{end:?}: the tool has the typed count");
+        panel.key(Key::A, Modifiers::COMMAND);
+        panel.key(Key::Backspace, Modifiers::NONE);
+        panel.key(end, Modifiers::NONE);
+        panel.frame();
+        assert!(state(&panel) == settled, "{end:?}: the cleared field changes nothing more");
+    }
 
     /// The Control bar's shape buttons look their icons up by tool id; an id that names no tool
     /// would show the placeholder instead of the toolbar's icon. In each Tool Icons set they show

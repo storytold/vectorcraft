@@ -96,7 +96,8 @@ fn space_let_go_while_the_canvas_is_away_ends_the_momentary_hand() {
 }
 
 /// The pointer is a closed hand from the press of a drag that pans to its release, with the Hand tool, with Space held
-/// and with the middle button. Before and after, the Hand is open and another tool has its own cursor.
+/// and with the middle button, in the frame of each event and in the one after it. Before and after, the Hand is open
+/// and another tool has its own cursor.
 #[test]
 fn the_hand_is_closed_while_a_drag_pans() {
     use craft::behavior::{Cursor, PaintedCursor};
@@ -112,17 +113,21 @@ fn the_hand_is_closed_while_a_drag_pans() {
         let view = app.canvas_view().unwrap();
         let (start, end) = (view.to_screen(Point::new(150.0, 100.0)), view.to_screen(Point::new(250.0, 200.0)));
         let press = |pos, pressed| egui::Event::PointerButton { pos, button, pressed, modifiers: Default::default() };
+        // The cursor in the frame of `events` and in the frame after it.
         let mut shown = |events: Vec<egui::Event>| {
-            frame(&mut app, &ctx, events);
-            frame(&mut app, &ctx, vec![]);
-            craft::ui::runtime::cursor::current(&ctx)
+            [events, vec![]].map(|events| {
+                frame(&mut app, &ctx, events);
+                craft::ui::runtime::cursor::current(&ctx)
+            })
         };
         shown(vec![egui::Event::PointerMoved(start)]);
-        let before = shown(if space { vec![space_key(true)] } else { vec![] });
+        let [_, before] = shown(if space { vec![space_key(true)] } else { vec![] });
         assert_eq!(before == open, button == Primary, "{case}: {before:?} before the press");
-        assert_eq!(shown(vec![press(start, true)]), closed, "{case}: pressed");
-        assert_eq!(shown(vec![egui::Event::PointerMoved(end)]), closed, "{case}: dragged");
-        assert_eq!(shown(vec![press(end, false)]), before, "{case}: released");
+        assert_eq!(shown(vec![press(start, true)]), [closed.clone(), closed.clone()], "{case}: pressed");
+        assert_eq!(shown(vec![egui::Event::PointerMoved(end)]), [closed.clone(), closed.clone()], "{case}: dragged");
+        let [released, after] = shown(vec![press(end, false)]);
+        assert_ne!(released, closed, "{case}: the hand opens in the frame of the release");
+        assert_eq!(after, before, "{case}: released");
         assert_ne!(app.canvas_view().unwrap().center, view.center, "{case}: the drag pans");
     }
 }
@@ -397,6 +402,18 @@ fn a_finger_has_one_brush_tip() {
     assert!(shows_tip(&ctx), "the mouse again");
 }
 
+/// One [`frame`] → whether the canvas painted a closed line of `radius` round `at`, within a point.
+fn paints_ring(app: &mut VectorcraftApp, ctx: &egui::Context, events: Vec<egui::Event>, (at, radius): (egui::Pos2, f32)) -> bool {
+    let raw =
+        egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0))), events, ..Default::default() };
+    let mut out = ctx.run_ui(raw, |ui| crate::canvas::show(app, ui));
+    out.textures_delta.clear();
+    crate::tests_labels::flat_painted_shapes(&out.shapes).iter().any(|shape| {
+        let egui::Shape::Path(path) = shape else { return false };
+        path.points.len() > 8 && path.points.iter().all(|p| (p.distance(at) - radius).abs() < 1.0)
+    })
+}
+
 /// Under a finger the circle of a brush is the canvas's alone too, and the tool's own pointer has none round it.
 #[test]
 fn a_finger_has_one_brush_circle() {
@@ -406,13 +423,17 @@ fn a_finger_has_one_brush_circle() {
     app.select_tool("symbolSizer");
     let ctx = crate::testing::ui_context();
     frame(&mut app, &ctx, vec![]);
-    let at = app.canvas_view().unwrap().to_screen(Point::new(200.0, 150.0));
+    let view = app.canvas_view().unwrap();
+    let at = view.to_screen(Point::new(200.0, 150.0));
+    let info = app.view_info();
+    let brush = app.session.tool_pointer_circle(info).expect("the brush has a circle");
+    let radius = view.to_screen(Point::new(200.0 + brush.radius, 150.0)).distance(at);
     let circled = || matches!(craft::ui::runtime::cursor::current(&ctx), Some(Cursor::Painted(PaintedCursor::Ringed { .. })));
-    frame(&mut app, &ctx, vec![egui::Event::PointerMoved(at)]);
     frame(&mut app, &ctx, vec![egui::Event::PointerMoved(at + egui::vec2(1.0, 0.0))]);
+    assert!(!paints_ring(&mut app, &ctx, vec![egui::Event::PointerMoved(at)], (at, radius)), "a mouse: no circle on the canvas");
     assert!(circled(), "a mouse");
     let touch = egui::Event::Touch { device_id: egui::TouchDeviceId(1), id: egui::TouchId(1), phase: egui::TouchPhase::Start, pos: at, force: None };
-    frame(&mut app, &ctx, vec![touch, egui::Event::PointerMoved(at)]);
+    assert!(paints_ring(&mut app, &ctx, vec![touch, egui::Event::PointerMoved(at)], (at, radius)), "a finger: the canvas paints it");
     assert!(!circled(), "a finger: {:?}", craft::ui::runtime::cursor::current(&ctx));
     let info = app.view_info();
     assert!(!tip_on_canvas(&mut app, info, Point::new(200.0, 150.0)).is_empty(), "the canvas has it");

@@ -58,7 +58,7 @@ mod libraries;
 #[cfg(test)]
 use actions::{deletable, delete, mergeable, new_swatch, selected_group};
 pub(crate) use actions::{menu_rows, menu_states, popup_menu_rows, run};
-pub(crate) use dnd::{DragStart, HeldRows, follow, follow_drag};
+pub(crate) use dnd::{DragStart, HeldRows, follow_drag, holds_grabbed};
 use index::{IndexCache, SwatchIndex};
 pub(crate) use libraries::{
     DOCUMENT_SWATCHES, SwatchLibraries, USER_SLOT, colour_libraries, library_entries, limit_key, limit_name, load_library, open_library,

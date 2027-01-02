@@ -196,19 +196,22 @@ impl OwnTarget {
     /// put at `path` meanwhile is not agreed to.
     pub(super) fn approve(&mut self, path: &str) {
         let own = self.file_at(path);
-        let reached = self.reached_at(path);
-        if own.is_none() && reached.is_none() {
+        if own.is_none() && self.reached_at(path).is_none() {
             return;
         }
-        let now = OwnFile::now_with_contents(own.as_ref().map_or(path, OwnFile::path));
+        self.approve_version(path, OwnFile::now_with_contents(own.as_ref().map_or(path, OwnFile::path)));
+    }
+
+    /// [`Self::approve`] of `version`, the one that was at `path` when the person agreed.
+    pub(super) fn approve_version(&mut self, path: &str, version: Option<OwnFile>) {
         // When no file is there any more, one that comes later is still compared with the version from before.
-        if let Some(at) = reached
-            && let Some(now) = &now
+        if let Some(at) = self.reached_at(path)
+            && let Some(version) = &version
         {
-            self.reached[at] = (path.to_string(), now.clone());
+            self.reached[at] = (path.to_string(), version.clone());
         }
-        if own.is_some() {
-            self.approved = now;
+        if self.file_at(path).is_some() {
+            self.approved = version;
         }
     }
 
@@ -289,6 +292,12 @@ pub(super) fn for_export(app: &mut VectorcraftApp, uid: Option<u64>, path: &str,
     Ok(target)
 }
 
+/// The version that is at `path` now, when `path` leads to the own file of an open document.
+pub(crate) fn own_version_at(app: &VectorcraftApp, path: &str) -> Option<OwnFile> {
+    let own = app.session.documents().iter().filter_map(|st| st.own_file()).find(|own| own.is_at(path))?;
+    OwnFile::now_with_contents(own.path())
+}
+
 /// Notes the versions at `files`, which the person just agreed to replace, of those that are the own file of an
 /// open document. A file agreed to before keeps the version it had then.
 pub(crate) fn note_approved(app: &mut VectorcraftApp, files: &[String]) {
@@ -300,10 +309,15 @@ pub(crate) fn note_approved(app: &mut VectorcraftApp, files: &[String]) {
 }
 
 /// Whether an export to `path` can write `file`: the one at `path` or, when it writes `several` files, one beside
-/// it whose name starts as `path` does.
+/// it whose name starts as `path` does. A hard or symbolic link to `file` with such a name counts too. Names in other
+/// letter cases are equal here, since they can name one file.
 fn export_writes(path: &str, several: bool, file: &str) -> bool {
-    let stem = std::path::Path::new(path).with_extension("");
-    file == path || fileio::same_file(file, path) || several && file.starts_with(&*stem.to_string_lossy())
+    if file == path || fileio::same_file(file, path) {
+        return true;
+    }
+    let stem = std::path::Path::new(path).with_extension("").to_string_lossy().to_lowercase();
+    let named = |file: &str| file.to_lowercase().starts_with(&stem);
+    several && (named(file) || OwnFile::now(file).is_some_and(|own| own.links_beside([path]).iter().any(|link| named(link))))
 }
 
 /// Whether an export of document `uid` to `path`, or to `several` files named after it, can write the document's own
@@ -434,6 +448,26 @@ mod tests {
             let refused = |path: &str| matches!(target.for_file(path).check(path), Err(vectorcraft_engine::EngineError::ChangedOnDisk));
             assert_eq!((refused(&link), refused(&other)), (automated, false), "automated: {automated}");
         }
+    }
+
+    /// An export of several files can write the document's file through a hard link that has the name of one of them.
+    /// The letter case of the link's name does not matter. A link with another name and an export of one file leave it
+    /// alone.
+    #[test]
+    fn an_export_of_several_files_can_write_the_document_through_a_link_beside_it() {
+        let folder = vectorcraft_testkit::TempDir::new("own-target-companion");
+        let at = |name: &str| folder.join(name).to_string_lossy().into_owned();
+        let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), crate::Services::default()));
+        app.run("file.new", json!({"width": 50, "height": 50})).unwrap();
+        app.run("document.save", json!({"path": at("own.svg")})).unwrap();
+        let uid = app.session.active().unwrap().uid;
+        let replaces = |app: &VectorcraftApp, several| export_may_replace(app, uid, &at("sheet.png"), several);
+        assert!(!replaces(&app, true), "no link");
+        std::fs::hard_link(at("own.svg"), at("other.png")).unwrap();
+        assert!(!replaces(&app, true), "a link that no file of the export is named as");
+        std::fs::hard_link(at("own.svg"), at("Sheet-2.png")).unwrap();
+        assert!(replaces(&app, true), "a link named as a file of the export");
+        assert!(!replaces(&app, false), "an export of one file");
     }
 
     /// The wait for a document's writes starts the queued save of another document, which asks something and
@@ -630,6 +664,68 @@ mod tests {
         std::fs::write(&own, "a later version").unwrap();
         note_approved(&mut app, &[other]);
         assert!(refused(&mut app), "a version after the answer");
+    }
+
+    /// An automated Save for Web opens a save panel, and the person agrees there to replace the document's file, which
+    /// another program changed: the image replaces that version. The path named without a panel is refused.
+    #[test]
+    fn a_web_image_replaces_the_changed_file_that_the_save_panel_asked_about() {
+        for picked in [true, false] {
+            let folder = vectorcraft_testkit::TempDir::new("own-file-web-panel");
+            let own = folder.join("own.gif").to_string_lossy().into_owned();
+            let services = crate::Services {
+                exists: Some(std::sync::Arc::new(|p| std::path::Path::new(p).exists())),
+                write: Some(Box::new(|p: &str, b: &[u8]| std::fs::write(p, b).map_err(|e| e.to_string()))),
+                ..crate::Services::default()
+            };
+            let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), services));
+            let picker = crate::tests_picks::scripted(&mut app);
+            app.session.execute("file.new", &json!({"width": 20, "height": 20})).unwrap();
+            app.session.execute("document.save", &json!({"path": own, "format": "svg"})).unwrap();
+            std::fs::write(&own, "another program's version").unwrap();
+            let mut params = json!({"format": "gif"});
+            if !picked {
+                params["path"] = json!(own);
+            }
+            let asked = crate::file_asks::as_automated(&mut app, true, |app| app.run("file.saveForWeb", params));
+            if picked {
+                assert_eq!(asked, Ok(json!({"pending": "fileDialog"})));
+                picker.answer_saved(&own, None);
+                let ctx = app.ui_ctx.clone().unwrap();
+                crate::tests_picks::poll(&mut app, &ctx);
+                assert!(std::fs::read(&own).unwrap().starts_with(b"GIF89a"), "{}", app.ui.status);
+            } else {
+                assert!(asked.is_err_and(|e| e.contains(vectorcraft_engine::CHANGED_ON_DISK)));
+                assert_eq!(std::fs::read(&own).unwrap(), b"another program's version");
+            }
+        }
+    }
+
+    /// The save panel's answer counts for the version that was there then: a batch takes that one and no later one.
+    #[test]
+    fn a_batch_replaces_the_version_picked_in_the_save_panel_and_no_later_one() {
+        use super::super::export::OutputBatch;
+        let folder = vectorcraft_testkit::TempDir::new("own-file-batch-panel");
+        let own = folder.join("own.svg").to_string_lossy().into_owned();
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.session.execute("file.new", &json!({"width": 50, "height": 50})).unwrap();
+        app.session.execute("document.save", &json!({"path": own})).unwrap();
+        std::fs::write(&own, "another program's version").unwrap();
+        let mut batch = crate::file_asks::as_automated(&mut app, true, |app| OutputBatch::before_encoding(app, std::slice::from_ref(&own)));
+        let refused = |batch: &mut OutputBatch| {
+            batch.check_own_file(std::iter::once(own.as_str())).is_err_and(|e| e.contains(vectorcraft_engine::CHANGED_ON_DISK))
+        };
+        assert!(refused(&mut batch), "nobody agreed");
+        let other = folder.join("other.svg").to_string_lossy().into_owned();
+        std::fs::write(&other, "no document's file").unwrap();
+        assert!(own_version_at(&app, &other).is_none(), "another file");
+        let picked = own_version_at(&app, &own).expect("the document's file");
+        batch.approve_picked(&own, picked.clone());
+        assert!(!refused(&mut batch), "the approved version");
+        std::fs::write(&own, "a later version").unwrap();
+        assert!(refused(&mut batch), "a version after the answer");
+        batch.approve_picked(&own, picked);
+        assert!(refused(&mut batch), "a version written between the answer and the batch");
     }
 
     /// A save that compared the document's file replaces the version it compared and the one that the app wrote last, and

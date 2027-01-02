@@ -116,7 +116,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Join",
             ["Object", "Path"],
             Some("Cmd+J"),
-            "{ids?: [path, ...] (default: the selected paths; a compound path ID expands to its open member paths), subpaths?: [usize, usize] (needs ids: which subpaths to join, two of one path or one of each of two paths; one index twice closes that subpath of one path; default: every open subpath of each path), ends?: [\"first\"|\"last\", \"first\"|\"last\"] (which end of each path to join, for exactly two open paths/subpaths; default without ids: direct-selected ends if any, else the nearest pair; default with ids: the nearest pair), drawing?: bool (default false; with two ids and subpaths, true refits current gradient swatches already fitted to the path that is kept), to?: \"corner\"|\"smooth\" (the joined anchor: corner retracts both handles, smooth pulls handles in line with the neighbours, or with its curves where both neighbours are at one point, across them where the path turns straight back)} join up to 20,000 open paths/subpaths at once into one (the first keeps its id, selected; when one of the others is the clipping path of a group or layer, or is in it, that one is kept instead; paths of different clipping paths, neither inside the other, are an error), or close a single open path; a joined path of three or more anchors whose own two ends lie on one another is closed too, with one anchor there, unless ends is given or, without ids, ends of both but not all four are direct-selected; the ends of a blend key that the blend turns along its spine are joined where the canvas shows them; without ids and ends, direct-selected anchors lying on one another along a path merge into one anchor instead",
+            "{ids?: [path, ...] (default: the selected paths; a compound path ID expands to its open member paths), subpaths?: [usize, usize] (needs ids: which subpaths to join, two of one path or one of each of two paths; one index twice closes that subpath of one path; default: every open subpath of each path), ends?: [\"first\"|\"last\", \"first\"|\"last\"] (which end of each path to join, for exactly two open paths/subpaths; default without ids: direct-selected ends if any, else the nearest pair; default with ids: the nearest pair), drawing?: bool (default false; with two ids and subpaths, true refits current gradient swatches already fitted to the path that is kept), to?: \"corner\"|\"smooth\" (the joined anchor: corner retracts both handles, smooth pulls handles in line with the neighbours, or with its curves where both neighbours are at one point, across them where the path turns straight back)} join up to 20,000 open paths/subpaths at once into one (the first keeps its id, selected; when one of the others is the clipping path of a group or layer, or is in it, and the first is not in that clipping path, that one is kept instead; paths of different clipping paths, neither inside the other, are an error), or close a single open path; a joined path of three or more anchors whose own two ends lie on one another is closed too, with one anchor there, unless ends is given or, without ids, ends of both but not all four are direct-selected; the ends of a blend key that the blend turns along its spine are joined where the canvas shows them; without ids and ends, direct-selected anchors lying on one another along a path merge into one anchor instead",
             has_selected_path,
             join
         ),
@@ -1871,6 +1871,13 @@ pub(crate) fn check_handle_move(s: &Session, p: &Value) -> Result<()> {
     handle_move(s, p).map(|_| ())
 }
 
+/// How far `path.moveHandles` moves with its params `p`. An error for a distance that the command refuses.
+pub fn handle_move_distance(p: &Value) -> Result<Vec2> {
+    const C: &str = "path.moveHandles";
+    let d = Vec2::new(f64_req(p, "dx", C)?, f64_req(p, "dy", C)?);
+    if d.x.abs() < 1e9 && d.y.abs() < 1e9 { Ok(d) } else { Err(bad(C, "dx and dy must be finite")) }
+}
+
 /// Reads the params of `path.moveHandles`.
 fn handle_move(s: &Session, p: &Value) -> Result<HandleMove> {
     const C: &str = "path.moveHandles";
@@ -1881,10 +1888,7 @@ fn handle_move(s: &Session, p: &Value) -> Result<HandleMove> {
     if list.is_empty() {
         return Err(bad(C, "`handles` is empty"));
     }
-    let d = Vec2::new(f64_req(p, "dx", C)?, f64_req(p, "dy", C)?);
-    if !(d.x.abs() < 1e9 && d.y.abs() < 1e9) {
-        return Err(bad(C, "dx and dy must be finite"));
-    }
+    let d = handle_move_distance(p)?;
     let independent = switch_or(p, "independent", false, C)?;
     let drawn = switch_or(p, "drawn", false, C)?;
     if s.script_running() {

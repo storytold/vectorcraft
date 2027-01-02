@@ -6,6 +6,7 @@
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ops::Range;
+use std::rc::Rc;
 
 use kurbo::BezPath;
 use vectorcraft_doc::swatches::walk_with_masks;
@@ -659,8 +660,15 @@ fn fill_symbol_type(
 
 /// Clears instance fill and stroke overrides for type named by `fills` ([`ai::Structure::type_fills`])
 /// when any run overprints its fill, in the layers of `doc` and in the art `beside` them. Preserves other
-/// override fields, removes overrides that become empty, and records the omission in `notes`.
-pub(super) fn leave_out_overprinted_fills(doc: &mut Document, beside: Vec<&mut Node>, fills: &ai::TypeFills, notes: &mut Vec<String>) {
+/// override fields, removes overrides that become empty, and records the omission in `notes`. The type of a slot
+/// (`slots`) can be in a group with its painted frame, which the override then names.
+pub(super) fn leave_out_overprinted_fills(
+    doc: &mut Document,
+    beside: Vec<&mut Node>,
+    fills: &ai::TypeFills,
+    slots: &FilledSlots,
+    notes: &mut Vec<String>,
+) {
     /// Clears fill and stroke on overrides that `dropped` identifies by instance ID and part path,
     /// removing those that become empty. Visits descendants and opacity masks in `n`.
     fn drop_changes(n: &mut Node, dropped: &HashMap<NodeId, HashSet<&[u32]>>) {
@@ -690,6 +698,12 @@ pub(super) fn leave_out_overprinted_fills(doc: &mut Document, beside: Vec<&mut N
     for s in &doc.symbols {
         symbols.entry(&s.name).or_insert(&s.art);
     }
+    // The objects that slots hold, each with the slot's type.
+    let mut framed: HashMap<NodeId, Rc<HashSet<NodeId>>> = HashMap::new();
+    for slot in slots.values() {
+        let text = Rc::new(slot.text.iter().copied().collect());
+        framed.extend(slot.objects.iter().map(|id| (*id, Rc::clone(&text))));
+    }
     let mut dropped: HashMap<NodeId, HashSet<&[u32]>> = HashMap::new();
     for art in doc.layers.iter().map(|layer| &**layer).chain(beside.iter().map(|art| &**art)) {
         walk_with_masks(art, &mut |n| {
@@ -697,7 +711,14 @@ pub(super) fn leave_out_overprinted_fills(doc: &mut Document, beside: Vec<&mut N
                 && let Some(filled) = fills.get(&n.id)
                 && let Some(art) = symbols.get(symbol.as_str())
             {
-                let overprints = |n: &Node| matches!(&n.kind, NodeKind::Text(t) if t.runs.iter().any(|r| r.style.overprint_fill));
+                let type_overprints = |n: &Node| matches!(&n.kind, NodeKind::Text(t) if t.runs.iter().any(|r| r.style.overprint_fill));
+                let overprints = |n: &Node| {
+                    let mut over = type_overprints(n);
+                    if !over && let Some(slot) = framed.get(&n.id) {
+                        n.walk(&mut |n| over |= type_overprints(n) && slot.contains(&n.id));
+                    }
+                    over
+                };
                 let over: HashSet<&[u32]> = filled.iter().map(Vec::as_slice).filter(|at| part(art, at).is_some_and(overprints)).collect();
                 if !over.is_empty() {
                     dropped.insert(n.id, over);
@@ -1522,7 +1543,7 @@ mod tests {
             }
             let mut notes = vec![];
             let fills = HashMap::from([(id, HashSet::from([vec![0]]))]);
-            leave_out_overprinted_fills(&mut doc, beside.iter_mut().collect(), &fills, &mut notes);
+            leave_out_overprinted_fills(&mut doc, beside.iter_mut().collect(), &fills, &HashMap::new(), &mut notes);
             let mut left = None;
             walk_with_masks(beside.first().unwrap_or(&doc.layers[0]), &mut |n| {
                 if n.id == id {
@@ -1533,6 +1554,34 @@ mod tests {
                 if overprints { (vec![changes[1].clone(), opacity], vec![ai::INSTANCE_CHANGES_LEFT_OUT]) } else { (changes.to_vec(), vec![]) };
             assert_eq!(left, Some(kept), "{overprints} {masked} {aside}");
             assert_eq!(notes, noted, "{overprints} {masked} {aside}");
+        }
+    }
+
+    /// Overprinting type in a group with its painted frame takes the instance's fill of that group off too, where the
+    /// group took a slot's place. Any other group with such type keeps the fill.
+    #[test]
+    fn a_fill_for_framed_type_that_overprints_is_left_out() {
+        use vectorcraft_doc::SymbolOverride;
+        for of_slot in [true, false] {
+            let mut doc = Document::new(100.0, 100.0);
+            let mut text = TextObject::point(craft_geom::Point::ORIGIN, "Sale", Default::default());
+            text.runs[0].style.overprint_fill = true;
+            let text = Node::new(doc.alloc_id(), NodeKind::Text(Box::new(text)));
+            let frame = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 4.0, 4.0)), Appearance::default());
+            let slot = Filled { text: vec![text.id], objects: vec![] };
+            let framed = Node::group(doc.alloc_id(), vec![Arc::new(frame), Arc::new(text)]);
+            let slots = if of_slot { HashMap::from([(NodeId(900), Filled { objects: vec![framed.id], ..slot })]) } else { HashMap::new() };
+            let art = Arc::new(Node::group(doc.alloc_id(), vec![Arc::new(framed)]));
+            doc.symbols.push(Symbol { name: "Label".into(), art, dynamic: true });
+            let red = vectorcraft_color::Paint::solid(vectorcraft_color::Color::rgb(1.0, 0.0, 0.0));
+            let change = SymbolOverride { path: vec![0], fill: Some(red), ..SymbolOverride::default() };
+            let mut placed = Node::clone(&instance(&mut doc, "Label", Affine::IDENTITY));
+            placed.extras_mut().symbol_overrides = vec![change.clone()];
+            let fills = HashMap::from([(placed.id, HashSet::from([vec![0]]))]);
+            let mut notes = vec![];
+            leave_out_overprinted_fills(&mut doc, vec![&mut placed], &fills, &slots, &mut notes);
+            let want = if of_slot { (vec![], vec![ai::INSTANCE_CHANGES_LEFT_OUT]) } else { (vec![change], vec![]) };
+            assert_eq!((placed.extras().symbol_overrides.clone(), notes.iter().map(String::as_str).collect()), want, "{of_slot}");
         }
     }
 

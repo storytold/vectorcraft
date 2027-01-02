@@ -655,8 +655,8 @@ fn a_hidden_tab_reopens_without_a_deleted_toolbar() {
 }
 
 /// Loading a layout closes the panels of a toolbar that is gone. A group torn off the Tools panel stays, since the
-/// plug-in whose tool leads it loads later: after a workspace switch it stays while plug-ins load, and closes once they
-/// have loaded without its tool.
+/// plug-in whose tool leads it loads later: after the start and after a workspace switch it stays while plug-ins load, and
+/// closes once they have loaded without its tool.
 #[test]
 fn fitting_a_layout_closes_gone_toolbars_and_waits_for_plugin_tools() {
     let [bar, bar_strip, plugin_strip] = ["toolbar:99", "strip:99:pen", "strip:tools:plugin.test.ui.docking.absent"].map(str::to_owned);
@@ -674,23 +674,29 @@ fn fitting_a_layout_closes_gone_toolbars_and_waits_for_plugin_tools() {
     };
     let open = |h: &Harness| panels.map(|panel| h.layout().contains(panel));
 
-    let mut h = opened();
-    h.app.ui = std::mem::take(&mut h.app.ui).sanitized();
-    assert_eq!(open(&h), [false, false, true], "loaded");
-
-    let mut h = opened();
-    assert_eq!(open(&h), [true, true, true]);
-    reconcile_switched_with(&mut h.app, true);
-    assert_eq!(open(&h), [false, false, true], "switched while plug-ins load");
-    // No plug-in loads in this session, so the next frame finds them loaded.
-    let ctx = h.ctx.clone();
-    h.app.tick(&ctx);
-    assert_eq!(open(&h), [false, false, false], "the plug-ins have loaded");
-    let mut expected = Harness::new();
-    crate::toolbar::announce_closed_strips(&mut expected.app, 1);
-    assert_eq!(h.app.ui.status, expected.app.ui.status);
-    let hidden = inspect(&h.app, &h.ctx)["hidden"].clone();
-    assert_eq!(panels.map(|panel| hidden.as_array().unwrap().contains(&json!(panel))), [false; 3], "{hidden}");
+    type Fit = fn(&mut VectorcraftApp);
+    let loaded: Fit = |app| {
+        app.ui = std::mem::take(&mut app.ui).sanitized();
+        crate::prefs_dialog::restore(app);
+    };
+    let switched: Fit = |app| {
+        reconcile_switched_with(app, true);
+    };
+    for (what, fit) in [("loaded at the start", loaded), ("switched while plug-ins load", switched)] {
+        let mut h = opened();
+        assert_eq!(open(&h), [true, true, true]);
+        fit(&mut h.app);
+        assert_eq!(open(&h), [false, false, true], "{what}");
+        // No plug-in loads in this session, so the next frame finds them loaded.
+        let ctx = h.ctx.clone();
+        h.app.tick(&ctx);
+        assert_eq!(open(&h), [false, false, false], "{what}: the plug-ins have loaded");
+        let mut expected = Harness::new();
+        crate::toolbar::announce_closed_strips(&mut expected.app, 1);
+        assert_eq!(h.app.ui.status, expected.app.ui.status, "{what}");
+        let hidden = inspect(&h.app, &h.ctx)["hidden"].clone();
+        assert_eq!(panels.map(|panel| hidden.as_array().unwrap().contains(&json!(panel))), [false; 3], "{what}: {hidden}");
+    }
 
     let mut h = opened();
     assert_eq!(reconcile_switched_with(&mut h.app, false), 2);

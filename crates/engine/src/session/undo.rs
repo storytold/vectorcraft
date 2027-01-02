@@ -1001,15 +1001,19 @@ impl Session {
         let preview_item = interaction.as_ref().and_then(|it| it.active_appearance_item.clone());
         let caps_lock = interaction.as_ref().and_then(|it| it.caps_lock);
         let canceled_paint = interaction.and_then(|it| it.canceled_paint(tool_paints, new_art_basic));
-        st.selection = selection;
-        st.selections = st.selections.wrapping_add(1);
+        let selected = std::mem::replace(&mut st.selection, selection);
         st.restore_isolation(scope.isolation, &undone, scope.isolation_changes);
         cmd::globaledit::follow_history(st);
         st.drop_stale_variables_highlight();
         deselect_hidden(&menu, &st.doc, &mut st.selection);
         st.history.recost_last(&st.doc);
         st.history.restore_symbol_edit_return(scope.symbol_edit_return);
-        if !Arc::ptr_eq(&undone, &st.doc) {
+        let restored = !Arc::ptr_eq(&undone, &st.doc);
+        // A scope that changed neither the document nor the selection set no selection.
+        if restored || st.selection != selected {
+            st.selections = st.selections.wrapping_add(1);
+        }
+        if restored {
             st.note_history_restore(undone.peek_next_id());
         }
         st.revision += 1;

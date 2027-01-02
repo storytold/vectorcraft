@@ -527,6 +527,8 @@ pub struct Session {
     pub(crate) place_queue_roots: Option<std::sync::Arc<file_access::AutomationRoots>>,
     /// How many times the place cursor has been loaded ([`Session::place_queue_loads`]).
     pub(crate) place_queue_loads: u64,
+    /// How many times `tool.setOption` set options of the active tool ([`Session::tool_option_sets`]).
+    pub(crate) tool_option_sets: u64,
     /// While [`Session::import_image_read`] runs `clipboard.importImage`: the image read for it,
     /// which the command loads instead of reading `dataBase64`; `None` otherwise.
     pub(crate) image_hand_off: Option<cmd::clipboard::ImageRead>,

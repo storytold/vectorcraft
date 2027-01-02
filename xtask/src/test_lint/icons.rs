@@ -670,7 +670,6 @@ impl App<'_> {
         let needs = self.texts(EDITOR, "NEEDS_A_PARAM", None)?;
         let opened = self.dialogs_of_variables()?;
         let (codes, specs) = command_specs::specs(sources);
-        let tests: Vec<Vec<Span>> = codes.iter().map(|code| test_regions(&code.path, &code.m, &tests_in(&code.m))).collect();
         let lines: Vec<Lines> = codes.iter().map(|code| Lines::new(&code.src)).collect();
         for spec in &specs {
             let (id, code) = (spec.id.as_str(), &codes[spec.code]);
@@ -680,7 +679,7 @@ impl App<'_> {
                     && !opened.contains(id)
                     && (spec.query || needs.contains(id) || params_doc::names_a_required_field(&spec.text)));
             let listed = !left_out.contains(id) && !interface.contains_key(id) && (!needs_a_value || picks.contains(id));
-            if listed && !in_regions(&tests[spec.code], spec.at) {
+            if listed && code.ships(spec.at) {
                 let at = format!("{}:{}", code.path, code.used_at.unwrap_or_else(|| lines[spec.code].of(spec.at)));
                 held.entry(id.to_owned()).or_insert(Held { at, alone: None });
             }

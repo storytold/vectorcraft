@@ -23,6 +23,94 @@ fn ok(args: &[&str]) -> String {
     String::from_utf8(out.stdout).unwrap()
 }
 
+/// `convert` and `thumbnail` read a document through the profile it names when that is installed in the home folder (on
+/// Windows the system folder), and leave the saved Color Settings alone.
+#[test]
+fn convert_and_thumbnail_use_an_installed_profile() {
+    use vectorcraft_color::cms;
+    let home = tempfile::tempdir().unwrap();
+    let profiles = home.path().join(if cfg!(windows) {
+        r"System32\spool\drivers\color"
+    } else if cfg!(target_os = "macos") {
+        "Library/ColorSync/Profiles"
+    } else {
+        ".local/share/icc"
+    });
+    std::fs::create_dir_all(&profiles).unwrap();
+    // A built-in profile's file under another name of the same length.
+    let name = "VC Test P3";
+    let utf16 = |s: &str| s.encode_utf16().flat_map(u16::to_be_bytes).collect::<Vec<u8>>();
+    let (from, to) = (utf16(cms::DISPLAY_P3), utf16(name));
+    assert_eq!(from.len(), to.len());
+    let mut bytes = cms::icc_bytes(cms::DISPLAY_P3).unwrap().to_vec();
+    let at = bytes.windows(from.len()).position(|w| w == from).unwrap();
+    bytes[at..at + to.len()].copy_from_slice(&to);
+    let profile = profiles.join("test.icc");
+
+    let [input, output, image] = ["input.vectorcraft", "output.vectorcraft", "thumbnail.png"].map(|file| home.path().join(file));
+    let mut session = vectorcraft_testkit::fixtures::session_with(20.0, 20.0);
+    let art = vectorcraft_testkit::fixtures::rect(&mut session, 4.0, 4.0, 12.0, 12.0);
+    session.execute("paint.setFill", &serde_json::json!({"ids": [art.0], "color": "#994d33"})).unwrap();
+    let mut doc = (*session.doc().unwrap().doc).clone();
+    doc.color_profiles.rgb = Some(name.into());
+    std::fs::write(&input, vectorcraft_format::save_file(&doc)).unwrap();
+    let preferences = home.path().join("preferences");
+    std::fs::create_dir_all(&preferences).unwrap();
+    let settings = preferences.join("Color Settings.json");
+    let saved = serde_json::to_vec(&cms::ColorSettings { rgb_policy: cms::Policy::Off, ..Default::default() }).unwrap();
+    std::fs::write(&settings, &saved).unwrap();
+    let run = |command: &str, to: &std::path::Path| {
+        let out = Command::new(crate::bin())
+            .args([std::ffi::OsStr::new(command), input.as_os_str(), to.as_os_str()])
+            .env("HOME", home.path())
+            .env("SystemRoot", home.path())
+            .env("VECTORCRAFT_CONFIG_DIR", &preferences)
+            .env_remove("VECTORCRAFT_NO_PREFS")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{command}: {}", String::from_utf8_lossy(&out.stderr));
+        std::fs::read(to).unwrap()
+    };
+    // The profile in the converted file, and the thumbnail's pixels.
+    let converted = |content: Option<&[u8]>| {
+        match content {
+            Some(content) => std::fs::write(&profile, content).unwrap(),
+            None => std::fs::remove_file(&profile).unwrap(),
+        }
+        let native = vectorcraft_format::load_file(&run("convert", &output)).unwrap();
+        (native.profiles.get(name).cloned(), vectorcraft_doc::ImageBlob::png(run("thumbnail", &image)).rgba().unwrap().2)
+    };
+    let (embedded, shown) = converted(Some(&bytes));
+    assert!(embedded.as_ref() == Some(&bytes), "the installed file is embedded");
+    let (damaged, gone) = (converted(Some(b"invalid")), converted(None));
+    assert_eq!((&damaged.0, &gone.0), (&None, &None), "a profile that can't be read is not embedded");
+    assert!(shown != gone.1, "the thumbnail shows the colors through the installed profile");
+    assert!(damaged.1 == gone.1, "a damaged profile and a missing one fall back to the same colors");
+    assert_eq!(std::fs::read(&settings).unwrap(), saved);
+}
+
+/// `run` says on stderr that the saved Color Settings name a profile that is not available, and goes on.
+#[test]
+fn run_warns_about_saved_color_settings_it_cannot_use() {
+    use vectorcraft_color::cms::ColorSettings;
+    let home = tempfile::tempdir().unwrap();
+    let name = "VC Test Missing Press";
+    let run = |settings: &ColorSettings| {
+        std::fs::write(home.path().join("Color Settings.json"), serde_json::to_vec(settings).unwrap()).unwrap();
+        let out = Command::new(crate::bin())
+            .args(["run", "--cmd", "file.new"])
+            .env("VECTORCRAFT_CONFIG_DIR", home.path())
+            .env_remove("VECTORCRAFT_NO_PREFS")
+            .output()
+            .unwrap();
+        let errors = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert!(out.status.success(), "{errors}");
+        errors.contains(name)
+    };
+    assert!(run(&ColorSettings { cmyk: name.into(), ..Default::default() }));
+    assert!(!run(&ColorSettings::default()));
+}
+
 /// `run` a new `width`×`height` document with a rectangle and export it to `out`.
 fn make(out: &str, width: u32, height: u32) {
     ok(&[

@@ -246,12 +246,33 @@ fn paints_itself(n: &Node) -> bool {
 fn unpainted(n: &Node) -> bool {
     let characters = match &n.kind {
         NodeKind::Path { .. } | NodeKind::Compound { .. } => false,
-        NodeKind::Text(t) => {
-            t.type_path_paint.is_some() || t.runs.iter().any(|r| !r.style.fill.is_none() || (!r.style.stroke.is_none() && r.style.stroke_width > 0.0))
-        }
+        NodeKind::Text(t) => t.type_path_paint.is_some() || paints_characters(t),
         _ => return false,
     };
     !characters && n.appearance.effects.is_empty() && !n.appearance.items.iter().any(effects::draws)
+}
+
+/// Do characters of `t` have a fill or a stroke of their own?
+fn paints_characters(t: &TextObject) -> bool {
+    t.runs.iter().any(has_paint)
+}
+
+/// Do the characters of `run` have a fill or a stroke of their own?
+fn has_paint(run: &TextRun) -> bool {
+    !run.style.fill.is_none() || run.style.has_stroke()
+}
+
+/// Does type `t` of `doc` draw something with the fill or stroke of its characters? Spaces, tabs and line breaks
+/// draw only an underline, a strikethrough or a tab leader, and characters that do not fit draw nothing.
+pub(super) fn draws_painted_characters(doc: &Document, t: &TextObject) -> bool {
+    // Checked first: finding the runs that draw lays out the type.
+    paints_characters(t) && vectorcraft_engine_art::type_layout::drawn_runs(doc, t).into_iter().any(|run| t.runs.get(run).is_some_and(has_paint))
+}
+
+/// Does type `t` of `doc` have color glyphs whose vector art draws something? They draw in their own colors whether
+/// or not their characters have a paint. A glyph that is a bitmap does not count.
+pub(super) fn draws_color_art(doc: &Document, t: &TextObject) -> bool {
+    vectorcraft_text::laid_out(&doc.inline_resolved(t)).glyphs.iter().any(|g| g.draws_colour_art())
 }
 
 fn masked(n: &Node) -> bool {

@@ -310,6 +310,35 @@ fn releasing_the_slices_of_hidden_and_locked_objects_leaves_them_unselected() {
     assert_eq!(s.doc().unwrap().selection.objects, vec![NodeId(shown)]);
 }
 
+/// A template layer, or a layer in one, released alone is targeted with its art selected, without
+/// the art of template sublayers in it. Released with another object, its art is not selected.
+#[test]
+fn releasing_a_template_layers_slice_selects_its_art_only_when_it_is_released_alone() {
+    let mut s = session();
+    let other = rect(&mut s, 10.0, 10.0, 20.0, 20.0);
+    let layer = |s: &mut Session, id: &str, p: Value| run(s, id, p)["id"].as_u64().unwrap();
+    let template = layer(&mut s, "layer.new", json!({}));
+    let a = rect(&mut s, 50.0, 10.0, 20.0, 20.0);
+    let plain = layer(&mut s, "layer.newSublayer", json!({"parent": template}));
+    let b = rect(&mut s, 90.0, 10.0, 20.0, 20.0);
+    let nested = layer(&mut s, "layer.newSublayer", json!({"parent": template}));
+    let c = rect(&mut s, 130.0, 10.0, 20.0, 20.0);
+    run(&mut s, "layer.setProps", json!({"ids": [template, nested], "template": true, "locked": false}));
+    for (ids, target, art) in [
+        (vec![template], Some(template), vec![a, b]),
+        (vec![plain], Some(plain), vec![b]),
+        (vec![nested], Some(nested), vec![c]),
+        (vec![template, other], None, vec![other]),
+    ] {
+        assert_eq!(run(&mut s, "object.slice.make", json!({"ids": ids}))["ids"], json!(ids));
+        run(&mut s, "object.slice.select", json!({"slices": ids}));
+        assert_eq!(run(&mut s, "object.slice.release", json!({}))["ids"], json!(ids));
+        let sel = &s.doc().unwrap().selection;
+        let art: Vec<NodeId> = art.into_iter().map(NodeId).collect();
+        assert_eq!((sel.target, &sel.objects), (target.map(NodeId), &art), "{ids:?}");
+    }
+}
+
 /// Combine Slices leaves the slice of a hidden layer alone, and needs two slices with an area.
 #[test]
 fn combining_keeps_a_hidden_layers_slice() {

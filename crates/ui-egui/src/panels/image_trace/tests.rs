@@ -258,11 +258,12 @@ fn a_settled_panel_runs_one_pass_a_frame_and_asks_for_no_other() {
             panel.frame();
         }
         let before = panel.ctx().cumulative_pass_nr();
-        for _ in 0..6 {
+        let asked = [(); 6].map(|()| {
             panel.frame();
-        }
+            panel.next_frame_asked()
+        });
         assert_eq!(panel.ctx().cumulative_pass_nr() - before, 6, "a panel {width} wide runs one pass a frame");
-        assert!(!panel.next_frame_asked(), "a panel {width} wide asks for no frame");
+        assert_eq!(asked, [false; 6], "no frame of a panel {width} wide asks for another");
     }
 }
 

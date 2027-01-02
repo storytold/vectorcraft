@@ -1914,7 +1914,9 @@ fn the_single_lines_box_sets_the_preference() {
 fn the_single_lines_box_shows_without_a_3d_object_first() {
     use crate::tests::panel_harness::Panel;
 
+    type Make = fn() -> VectorcraftApp;
     const BOX: &str = "Trace Strokes as Single Lines";
+    let no_document = || VectorcraftApp::new(Session::new(), Services::default());
     let unselected = || {
         let mut app = app();
         app.run("select.none", json!({})).unwrap();
@@ -1928,11 +1930,10 @@ fn the_single_lines_box_shows_without_a_3d_object_first() {
         app.run("select.set", json!({ "ids": [plain, solid] })).unwrap();
         app
     };
-    let no_document = VectorcraftApp::new(Session::new(), Services::default());
-    for (case, app, expands) in
-        [("no document", no_document, false), ("no selection", unselected(), false), ("no effect", app(), false), ("mixed", plain_first(), true)]
-    {
-        let mut panel = Panel::new(app, show);
+    let cases: [(&str, Make, bool); 4] =
+        [("no document", no_document, false), ("no selection", unselected, false), ("no effect", app, false), ("mixed", plain_first, true)];
+    for (case, make, expands) in cases {
+        let mut panel = Panel::new(make(), show);
         assert_eq!(panel.enabled("Expand as Wireframes"), expands, "{case}");
         panel.click(BOX);
         panel.frame();
@@ -1963,7 +1964,8 @@ fn refuses(panel: &mut crate::tests::panel_harness::Panel, picker: craft::ui::di
 const EFFECT_CHANGED: &str = "The 3D effect changed while the Color Picker was open. Open it again to continue.";
 
 /// The light's Color Picker records one undo step for a changed color. Cancel and OK on the opening color record none.
-/// OK refuses a changed effect, including a same-type replacement that differs only in depth.
+/// OK refuses a changed effect, including a same-type replacement that differs only in depth, and takes one whose change
+/// was undone.
 #[test]
 fn the_lights_color_swatch_sets_the_single_lights_color_in_one_undo_step() {
     let mut app = app();
@@ -1996,6 +1998,13 @@ fn the_lights_color_swatch_sets_the_single_lights_color_in_one_undo_step() {
     panel.app().run("effect.setParams", json!({"index": 0, "item": null, "params": {"lightColor": "#abcdef"}})).unwrap();
     refuses(&mut panel, picker, EFFECT_CHANGED);
     assert_eq!(setting(&panel, "lightColor").0, json!("#abcdef"), "a color set under the open picker stays");
+
+    let history = undo_len(&panel.app());
+    let picker = press_well(&mut panel, "Color");
+    panel.app().run("effect.setParams", json!({"index": 0, "item": null, "params": {"lightColor": "#000000"}})).unwrap();
+    panel.app().run("edit.undo", json!({})).unwrap();
+    close_picker(&mut panel, picker, "#ff8040", true);
+    assert_eq!(setting(&panel, "lightColor"), (json!("#ff8040"), history + 1), "OK after the change was undone");
 }
 
 /// In a list of lights the picker colors the light selected when it opened and leaves the others. A list that changed
@@ -2087,6 +2096,36 @@ fn the_lights_color_picker_reaches_lists_that_differ_only_in_colors() {
     assert_eq!(stored(&panel, ids[2]), lights("#112233", "#445566", 70.0));
     assert_eq!(undo_len(&panel.app()), history + 1);
     assert_eq!(well(&panel).as_deref(), Some("#00ff00"), "the object the pick leaves out does not show as mixed");
+}
+
+/// The light's Color Picker, of a single light and of a light in a list, leaves an object alone that took the id of the one
+/// it opened for, which an undo had removed, also when the new object has an equal effect.
+#[test]
+fn the_lights_color_picker_leaves_an_object_that_took_a_freed_id_alone() {
+    for lights in [json!({"lightColor": "#112233"}), json!({"lights": [{"color": "#112233"}, {"color": "#445566"}]})] {
+        let solid = |app: &mut crate::VectorcraftApp| {
+            let id = app.run("shape.rectangle", json!({"x": 250, "y": 250, "width": 80, "height": 80})).unwrap()["id"].as_u64().unwrap();
+            app.run("select.set", json!({"ids": [id]})).unwrap();
+            app.run("effect.apply", json!({"effect": "threeD.extrude", "item": null, "params": lights})).unwrap();
+            id
+        };
+        let mut app = app();
+        let id = solid(&mut app);
+        let mut panel = with_dialogs(app, "lighting");
+        let picker = press_well(&mut panel, "Color");
+        let before = {
+            let mut app = panel.app();
+            // The effect, then the rectangle.
+            for _ in 0..2 {
+                app.session.execute("edit.undo", &json!({})).unwrap();
+            }
+            assert!(app.session.active().unwrap().doc.node(vectorcraft_doc::NodeId(id)).is_none(), "{lights}: the undo removed the rectangle");
+            assert_eq!(solid(&mut app), id, "{lights}: the new rectangle has the freed id");
+            effect(&app)
+        };
+        refuses(&mut panel, picker, EFFECT_CHANGED);
+        assert_eq!(effect(&panel.app()), before, "{lights}");
+    }
 }
 
 /// Lists that write the same settings in another form (`20` and `20.0`, a default left out or written) all take the

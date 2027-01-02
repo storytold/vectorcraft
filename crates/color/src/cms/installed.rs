@@ -14,8 +14,8 @@
 //! unless it is a file whose profile a setting has already used. The
 //! next reading tries unreadable files again. If a listed profile fails to load for a setting, a
 //! later use of its name reads the folders again once the listing is 5 seconds old. This continues
-//! until the profile loads or [`use_folders`] resets the listing, even if a reading leaves the
-//! profile out. [`rescan`] reparses every bounded file, including unchanged invalid files; it does
+//! even if a reading leaves the profile out. A background pane renews its wait as it is drawn.
+//! [`rescan`] reparses every bounded file, including unchanged invalid files; it does
 //! not replace pinned bytes. Frame boundaries retry failed devices before reusing cached pixels.
 
 use std::collections::{HashMap, HashSet, hash_map::Entry};
@@ -134,8 +134,13 @@ struct State {
     warnings: Vec<ScanWarning>,
     /// The listed profiles [`load_kind`] could not read since the last reading, with the error.
     failed: HashMap<String, CmsError>,
+    /// The names whose last load failed. The next load that succeeds changes
+    /// [`super::profiles_generation`].
+    load_failed: HashSet<String>,
     /// Names whose load failed and can trigger another reading, even if they are no longer listed.
     retry_names: HashSet<String>,
+    /// Missing pane assignments and the reading in which a pane last asked for each one.
+    pane_waits: HashMap<(String, ProfileKind), u64>,
     /// The current interactive proof device, cleared when proofing is disabled.
     proof_target: Option<(String, ProfileKind)>,
     document_targets: [Option<String>; 2],
@@ -171,12 +176,13 @@ impl State {
         Instant::now()
     }
 
+    /// Whether the active document is assigned the profile `name`, or the proof simulates it.
+    fn is_active_target(&self, name: &str) -> bool {
+        self.document_targets.iter().flatten().any(|target| target == name) || self.proof_target.as_ref().is_some_and(|(target, _)| target == name)
+    }
+
     fn retry_active_profile(&mut self, name: &str) {
-        if self.folders.is_empty()
-            || self.pinned(name).is_some()
-            || (!self.document_targets.iter().flatten().any(|target| target == name)
-                && !self.proof_target.as_ref().is_some_and(|(target, _)| target == name))
-        {
+        if self.folders.is_empty() || self.pinned(name).is_some() || !self.is_active_target(name) {
             return;
         }
         // A repair can leave the metadata of an invalid file or a wrong-model device unchanged.
@@ -196,13 +202,33 @@ impl State {
     }
 
     fn retire_unused_retry(&mut self, name: &str) {
-        if !self.document_targets.iter().flatten().any(|target| target == name)
-            && !self.proof_target.as_ref().is_some_and(|(target, _)| target == name)
-        {
+        if !self.is_active_target(name) {
             self.retry_names.remove(name);
             self.retry_paths.remove(name);
             self.failed.remove(name);
         }
+    }
+
+    /// The profiles that are waited for and not in use yet, with the color model each one has to have:
+    /// document and pane assignments, the proof device, and other names whose load failed.
+    fn unresolved(&self) -> Vec<(String, Option<ProfileKind>)> {
+        let [rgb, cmyk] = &self.document_targets;
+        let assigned = [(rgb, ProfileKind::Rgb), (cmyk, ProfileKind::Cmyk)];
+        let mut found: Vec<_> = assigned.into_iter().filter_map(|(name, kind)| Some((name.clone()?, Some(kind)))).collect();
+        let proof = self.proof_target.iter().filter(|(name, _)| self.retry_names.contains(name));
+        found.extend(proof.map(|(name, kind)| (name.clone(), Some(*kind))));
+        found.extend(self.waiting_panes().map(|(name, kind)| (name.clone(), Some(*kind))));
+        let others: Vec<_> = self.retry_names.iter().filter(|name| !found.iter().any(|(known, _)| known == *name)).cloned().collect();
+        found.extend(others.into_iter().map(|name| (name, None)));
+        found.retain(|(name, _)| self.pinned(name).is_none());
+        found
+    }
+
+    /// The profiles that a pane drawn since the last reading could not use, with the color model each
+    /// one has to have.
+    fn waiting_panes(&self) -> impl Iterator<Item = &(String, ProfileKind)> {
+        let readings = self.readings;
+        self.pane_waits.iter().filter(move |&(_, &reading)| reading == readings).map(|(profile, _)| profile)
     }
 
     fn listing_is_stale(&self) -> bool {
@@ -235,9 +261,13 @@ pub fn disable_for_process() {
     let _discovery = DISCOVERY_IO.write().unwrap_or_else(|e| e.into_inner());
     let mut st = state();
     if !st.discovery_disabled {
+        // Without folders nothing was listed, so no conversion changes.
+        let listed = !st.folders.is_empty();
         st.stop_discovery();
         st.publish_document_retry();
-        super::installed_changed();
+        if listed {
+            super::installed_changed();
+        }
     }
 }
 
@@ -308,7 +338,7 @@ pub fn folders() -> Vec<PathBuf> {
 /// The installed profiles sorted by name, reading the folders again when the listing is older than
 /// a few seconds.
 pub fn list() -> Arc<Vec<Installed>> {
-    listing(false)
+    listing_details_with_retry().0
 }
 
 /// The installed profiles, reading the folders now.
@@ -322,8 +352,27 @@ fn listing(now: bool) -> Arc<Vec<Installed>> {
 
 /// The installed profiles and [`warnings`] of one reading: [`rescan`] when `now`, else [`list`].
 pub fn listing_and_warnings(now: bool) -> (Arc<Vec<Installed>>, Vec<String>) {
-    let (profiles, warnings) = listing_details(now);
+    let (profiles, warnings) = if now { listing_details(true) } else { listing_details_with_retry() };
     (profiles, warning_messages(&warnings))
+}
+
+/// [`listing_details`] when the listing is old. A listed profile whose last load failed is tried once
+/// more after each reading, so that [`super::profiles_generation`] changes once it can be read.
+fn listing_details_with_retry() -> (Arc<Vec<Installed>>, Vec<ScanWarning>) {
+    let listing = listing_details(false);
+    let failed: Vec<String> = {
+        let st = state();
+        let untried = |name: &&String| !st.failed.contains_key(*name) && listing.0.iter().any(|p| p.name == **name);
+        st.load_failed.iter().filter(untried).cloned().collect()
+    };
+    for name in failed {
+        // This attempt is not a use: a name nothing waited for stays that way when it fails again.
+        let unused = not_waited_for([name.as_str()]);
+        if matches!(candidate_using(&name, None, false), Some(Err(_))) {
+            release_refused(&unused);
+        }
+    }
+    listing
 }
 
 fn listing_details(now: bool) -> (Arc<Vec<Installed>>, Vec<ScanWarning>) {
@@ -346,7 +395,10 @@ fn listing_details(now: bool) -> (Arc<Vec<Installed>>, Vec<ScanWarning>) {
         if st.folder_generation != snapshot.folder_generation || st.epoch != snapshot.epoch {
             continue;
         }
-        let changed = now || st.listed != snapshot.listed || st.seen != snapshot.seen || !st.failed.is_empty();
+        // A file whose size or time changed while its name and color model stayed changes no color: a
+        // profile in use keeps the bytes first read. A failed load counts once it succeeds
+        // ([`candidate_using`]).
+        let changed = now || st.listed != snapshot.listed;
         *st = snapshot;
         st.epoch = st.epoch.wrapping_add(1);
         st.publish_document_retry();
@@ -372,21 +424,25 @@ pub fn warning_details() -> Vec<ScanWarning> {
 /// Retry failed devices at a frame boundary, before looking up cached artwork or pixels.
 /// Fresh errors do no I/O. Successful profiles remain pinned until `use_folders`.
 pub fn refresh_failed() {
-    let names: HashSet<String> = {
+    let unresolved = {
         let st = state();
         if !st.listing_is_stale() {
             return;
         }
-        st.retry_names.iter().chain(st.document_targets.iter().flatten()).filter(|name| st.pinned(name).is_none()).cloned().collect()
+        st.unresolved()
     };
-    if names.is_empty() {
+    if unresolved.is_empty() {
         return;
     }
-    for name in names {
+    // Whatever the lookups below find, the next check is due after another interval.
+    listing_details(false);
+    for (name, expected) in unresolved {
         // Recovery may belong to a rejected request or a different color model. A consumer
         // must accept the candidate before its bytes become pinned.
-        let expected = state().proof_target.as_ref().filter(|(target, _)| *target == name).map(|(_, kind)| *kind);
-        let _ = candidate_kind(&name, expected);
+        let unused = not_waited_for([name.as_str()]);
+        if matches!(candidate_kind(&name, expected), Some(Err(_))) {
+            release_refused(&unused);
+        }
     }
     let _ = super::installed();
 }
@@ -428,7 +484,8 @@ pub(super) fn track_document_assignments(requested: [Option<&str>; 2]) {
 /// When a canvas should next check for recovery while it would otherwise be idle.
 pub fn retry_after() -> Option<Duration> {
     let st = state();
-    if st.folders.is_empty() || !st.retry_names.iter().chain(st.document_targets.iter().flatten()).any(|name| st.pinned(name).is_none()) {
+    let mut pending = st.retry_names.iter().chain(st.document_targets.iter().flatten()).chain(st.waiting_panes().map(|(name, _)| name));
+    if st.folders.is_empty() || !pending.any(|name| st.pinned(name).is_none()) {
         return None;
     }
     Some(st.read_at.map_or(FRESH, |last| FRESH.saturating_sub(st.now().saturating_duration_since(last))))
@@ -459,7 +516,15 @@ fn read_using(
         identity_warning: false,
     };
     let mut seen = HashMap::new();
-    let retry_paths: HashSet<_> = st.retry_paths.values().flatten().collect();
+    let mut retry_paths: HashSet<PathBuf> = st.retry_paths.values().flatten().cloned().collect();
+    let panes: Vec<&str> = st.waiting_panes().map(|(name, _)| name.as_str()).filter(|name| st.pinned(name).is_none()).collect();
+    if !panes.is_empty() {
+        retry_paths.extend(st.seen.iter().filter(|(_, seen)| seen.profile.is_none()).map(|(path, _)| path.clone()));
+    }
+    for entry in st.listed.iter().filter(|entry| panes.contains(&entry.name.as_str())) {
+        retry_paths.insert(entry.path.clone());
+        retry_paths.extend(st.alias_sources.get(&entry.path).cloned());
+    }
     // Group paths by file identity so aliases share their admission slot.
     // A missing value records a file already counted, whose first path could not be read.
     // A successful read, including a parse with no usable profile, applies to all aliases.
@@ -547,8 +612,11 @@ fn read_using(
         warnings.push(ScanWarning::FileLimit);
     }
     st.warnings = warnings;
+    // Keep this reading's requests so a pane can renew a wait even if the profile drops out of the
+    // listing. They no longer schedule a retry until renewed.
+    st.pane_waits.retain(|_, reading| *reading == st.readings);
     st.readings += 1;
-    // Invalidate cached conversions after a load error.
+    // The next load of each name that failed reads its file again.
     st.failed.clear();
     let kept: Vec<Installed> = st.loaded.iter().map(|(entry, _)| entry.clone()).collect();
     let mut listed = Vec::new();
@@ -843,7 +911,7 @@ fn load(name: &str) -> Option<Result<Arc<IccProfile>, CmsError>> {
 /// [`use_folders`]: `None` when none is listed under that name, an error when its file can't be
 /// read or no longer holds a profile of the listed kind. A cached error is given again without
 /// reading the file until the next reading. A lookup that previously failed or is absent from the
-/// listing refreshes it after [`FRESH`]. Clearing a cached error changes
+/// listing refreshes it after [`FRESH`]. A load that succeeds after one that failed changes
 /// [`super::profiles_generation`] so that conversions made without the profile are made again.
 pub(super) fn load_kind(name: &str, expected: Option<ProfileKind>) -> Option<Result<Arc<IccProfile>, CmsError>> {
     loop {
@@ -894,6 +962,43 @@ pub(super) fn try_commit(candidates: &[Candidate]) -> bool {
     true
 }
 
+/// Those of `names` that no drawing or conversion waits for.
+pub(super) fn not_waited_for<'a>(names: impl IntoIterator<Item = &'a str>) -> Vec<&'a str> {
+    let st = state();
+    names.into_iter().filter(|name| !st.retry_names.contains(*name)).collect()
+}
+
+/// Renew the waits for assignments a pane could not resolve while drawing.
+pub(super) fn wait_for_failed(name: &str, kind: ProfileKind) {
+    let mut st = state();
+    if st.folders.is_empty() || st.pinned(name).is_some() {
+        return;
+    }
+    let readings = st.readings;
+    let profile = (name.to_owned(), kind);
+    let known = st.load_failed.contains(name)
+        || st.pane_waits.contains_key(&profile)
+        || st.listed.iter().any(|entry| entry.name == name && entry.kind != kind);
+    if known && st.pane_waits.insert(profile, readings) != Some(readings) {
+        st.epoch = st.epoch.wrapping_add(1);
+    }
+}
+
+/// Stop looking again for `names`, which a refused request asked for, except those the active
+/// document is assigned and the proof device.
+pub(super) fn release_refused(names: &[&str]) {
+    let mut st = state();
+    for name in names {
+        if st.is_active_target(name) {
+            continue;
+        }
+        st.retry_paths.remove(*name);
+        if st.retry_names.remove(*name) {
+            st.epoch = st.epoch.wrapping_add(1);
+        }
+    }
+}
+
 pub(super) fn candidate(name: &str) -> Option<Result<Candidate, CmsError>> {
     candidate_kind(name, None)
 }
@@ -916,6 +1021,7 @@ pub(super) fn refresh_for<'a>(profiles: impl IntoIterator<Item = (&'a str, Optio
             && profiles.into_iter().any(|(name, expected)| {
                 st.pinned(name).is_none()
                     && (st.retry_names.contains(name)
+                        || st.failed.contains_key(name)
                         || st.listed.iter().find(|entry| entry.name == name).is_none_or(|entry| expected.is_some_and(|kind| entry.kind != kind)))
             })
     };
@@ -985,11 +1091,14 @@ fn candidate_using(name: &str, expected: Option<ProfileKind>, refresh: bool) -> 
         if st.folder_generation != folder_generation || st.epoch != epoch {
             continue;
         }
+        let recovered = read.is_ok() && st.load_failed.remove(name);
         if read.is_ok() {
             st.retry_names.remove(name);
             st.retry_paths.remove(name);
+            st.pane_waits.retain(|(name, kind), _| name != &entry.name || *kind != entry.kind);
         }
         if let Err(e) = &read {
+            st.load_failed.insert(name.to_string());
             st.retry_names.insert(name.to_string());
             st.failed.insert(name.to_string(), e.clone());
             // A failed alias load can leave an invalid parse cached under a different path.
@@ -1000,6 +1109,10 @@ fn candidate_using(name: &str, expected: Option<ProfileKind>, refresh: bool) -> 
             }
         }
         st.epoch = st.epoch.wrapping_add(1);
+        drop(st);
+        if recovered {
+            super::installed_changed();
+        }
         return Some(read.map(|profile| Candidate { entry, folder_generation, readings, profile }));
     }
 }
@@ -2699,6 +2812,139 @@ mod tests {
         drop(owner);
         assert!(cms::profile(&info.name).is_none());
         assert!(cms::register_document_icc(b"invalid", name).is_err());
+    }
+
+    /// Readings that list the same profiles leave the generation alone while a file fails to load. It
+    /// changes once when the file loads again, and when a profile is added.
+    #[test]
+    fn a_failing_profile_changes_the_generation_only_when_it_loads_again() {
+        if !in_own_process("a_failing_profile_changes_the_generation_only_when_it_loads_again") {
+            return;
+        }
+        let f = Folders::new("generation");
+        let (name, path) = ("Test Generation CMYK", f.dir.join("press.icc"));
+        let bytes = described(cms::GENERIC_CMYK, name);
+        std::fs::write(&path, &bytes).unwrap();
+        use_folders(vec![f.dir.clone()]);
+        assert_eq!(names(&list()), [(name, ProfileKind::Cmyk)]);
+        let generation = cms::profiles_generation();
+        for round in 0..2 {
+            std::fs::remove_file(&path).unwrap();
+            assert!(matches!(load(name), Some(Err(_))), "round {round}");
+            std::fs::write(&path, &bytes).unwrap();
+            set_listing_age(FRESH);
+            assert_eq!(names(&listing_details(false).0), [(name, ProfileKind::Cmyk)]);
+            assert_eq!(cms::profiles_generation(), generation, "round {round}: the same listing");
+        }
+        assert_eq!(names(&list()), [(name, ProfileKind::Cmyk)]);
+        let recovered = cms::profiles_generation();
+        assert!(recovered > generation, "the listing tries the failed file again");
+        assert!(matches!(load(name), Some(Ok(_))));
+        set_listing_age(FRESH);
+        list();
+        assert_eq!(cms::profiles_generation(), recovered);
+
+        std::fs::write(f.dir.join("second.icc"), described(cms::DISPLAY_P3, "Test Generation RGB")).unwrap();
+        set_listing_age(FRESH);
+        assert_eq!(list().len(), 2);
+        assert!(cms::profiles_generation() > recovered, "a new profile");
+    }
+
+    /// A document profile that is installed with the other color model is looked for again after each
+    /// interval, and not at every frame.
+    #[test]
+    fn a_wrong_model_assignment_waits_for_the_next_interval() {
+        if !in_own_process("a_wrong_model_assignment_waits_for_the_next_interval") {
+            return;
+        }
+        let f = Folders::new("wrong-model-wait");
+        let name = "Test Wrong Model RGB";
+        std::fs::write(f.dir.join("screen.icc"), described(cms::DISPLAY_P3, name)).unwrap();
+        use_folders(vec![f.dir.clone()]);
+        list();
+        cms::use_document_profiles(None, Some(name));
+        for _ in 0..2 {
+            set_listing_age(FRESH);
+            assert_eq!(retry_after(), Some(Duration::ZERO), "a check is due");
+            refresh_failed();
+            assert_eq!(retry_after(), Some(FRESH));
+        }
+        cms::use_document_profiles(None, None);
+        assert_eq!(retry_after(), None);
+    }
+
+    /// A refused choice leaves no retry of its own. A drawn pane waits for its assigned color model
+    /// and stops renewing that wait when hidden.
+    #[test]
+    fn a_refused_profile_is_waited_for_only_by_its_document() {
+        if !in_own_process("a_refused_profile_is_waited_for_only_by_its_document") {
+            return;
+        }
+        let f = Folders::new("refused-wait");
+        let (name, path) = ("Test Refused RGB", f.dir.join("screen.icc"));
+        let bytes = described(cms::DISPLAY_P3, name);
+        std::fs::write(&path, &bytes).unwrap();
+        use_folders(vec![f.dir.clone()]);
+        assert_eq!(list().len(), 1);
+        set_listing_age(Duration::ZERO);
+        std::fs::remove_file(&path).unwrap();
+        assert!(cms::validate_profile(name, ProfileKind::Rgb).is_err());
+        assert!(cms::check_profile(name, ProfileKind::Rgb).is_err());
+        assert!(cms::validate_profiles(&[(cms::DEVICE_CMYK, ProfileKind::Cmyk), (name, ProfileKind::Rgb)]).is_err());
+        cms::for_document(Some("Never Listed RGB"), None);
+        assert_eq!(retry_after(), None, "nothing uses the refused profile");
+
+        cms::for_document(Some(name), None);
+        assert!(retry_after().is_some(), "a document that is not in front needs it");
+        assert!(cms::validate_profile(name, ProfileKind::Rgb).is_err());
+        assert!(retry_after().is_some(), "the refused choice leaves the document waiting");
+
+        set_listing_age(FRESH);
+        refresh_failed();
+        assert_eq!(retry_after(), None, "the pane is no longer drawn");
+        let readings = state().readings;
+        set_listing_age(FRESH);
+        refresh_failed();
+        assert_eq!(state().readings, readings, "a hidden pane schedules no further reading");
+
+        cms::use_document_profiles(Some(name), None);
+        assert!(cms::validate_profile(name, ProfileKind::Rgb).is_err());
+        assert!(retry_after().is_some(), "the document in front needs it");
+        cms::use_document_profiles(None, None);
+        assert_eq!(retry_after(), None);
+        assert!(cms::validate_profile(name, ProfileKind::Rgb).is_err());
+        assert_eq!(retry_after(), None, "no document is left that needs it");
+
+        cms::for_document(Some(name), None);
+        assert!(retry_after().is_some(), "a drawn pane renews the wait even after the profile drops out of the listing");
+        std::fs::write(&path, described(cms::GENERIC_CMYK, name)).unwrap();
+        set_listing_age(FRESH);
+        refresh_failed();
+        assert_eq!(names(&listing_details(false).0), [(name, ProfileKind::Cmyk)]);
+        assert_ne!(cms::for_document(Some(name), None).settings().rgb, name);
+        assert!(retry_after().is_some(), "a same-named CMYK profile leaves the pane waiting for RGB");
+
+        std::fs::write(&path, &bytes).unwrap();
+        set_listing_age(FRESH);
+        refresh_failed();
+        assert_eq!(names(&listing_details(false).0), [(name, ProfileKind::Rgb)]);
+        assert_eq!(cms::for_document(Some(name), None).settings().rgb, name);
+        assert_eq!(retry_after(), None, "the matching profile ends the pane's wait");
+    }
+
+    /// A built-in name is found without reading the folders.
+    #[test]
+    fn a_built_in_name_reads_no_folder() {
+        if !in_own_process("a_built_in_name_reads_no_folder") {
+            return;
+        }
+        let f = Folders::new("no-reading");
+        std::fs::write(f.dir.join("screen.icc"), described(cms::DISPLAY_P3, "Test No Reading RGB")).unwrap();
+        use_folders(vec![f.dir.clone()]);
+        assert!(cms::profile(cms::SRGB).is_some_and(|p| p.builtin && !p.system));
+        assert_eq!(state().readings, 0);
+        assert!(cms::profile("Test No Reading RGB").is_some_and(|p| p.system && p.kind == ProfileKind::Rgb));
+        assert_eq!(state().readings, 1);
     }
 
     #[test]

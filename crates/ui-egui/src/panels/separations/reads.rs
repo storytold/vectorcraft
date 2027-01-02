@@ -59,8 +59,8 @@ struct PlateLookup {
 struct Asked {
     /// Whether it has been seen as read in full.
     read: bool,
-    /// The most files, of it and those placed in it, that have been seen as read.
-    found: usize,
+    /// The files, of it and those placed in it, that have been seen as read.
+    found: HashSet<u64>,
     /// When its read left files out because of the limit on nested files: the revision of the document
     /// read, and how many nested files came before it there.
     cut: Option<(u64, usize)>,
@@ -161,7 +161,7 @@ impl PlateReads {
                     Ok((file, scan, changed)) => {
                         if let Some(asked) = self.asked.get_mut(&reading.document).and_then(|asked| asked.get_mut(&file)) {
                             asked.read |= scan.complete;
-                            asked.found = asked.found.max(scan.found);
+                            asked.found.extend(scan.found);
                             asked.cut = scan.limited.then_some((reading.revision, scan.after));
                         }
                         brought |= changed;
@@ -193,15 +193,16 @@ impl PlateReads {
 
     /// Forgets the unread files of `plates`, the list of `document`, that reading again can bring more of,
     /// so that [`Self::ask`] asks for them again: those that the limit on nested files cut short, once an
-    /// edit leaves them more of it, and, when the document returns to the front, those of which more had
-    /// been read than is known now.
+    /// edit leaves them more of it, and, when the document returns to the front, those of which a file had
+    /// been read that is not known now.
     fn forget_readable(&mut self, document: u64, revision: u64, plates: &proof::PlacedPlates, shown_again: bool) {
         let Some(asked) = self.asked.get_mut(&document) else { return };
         for (file, scan) in plates.unread.iter().zip(&plates.unread_scans) {
             let Some(known) = asked.get_mut(file) else { continue };
             let freed = known.cut.is_some_and(|(read_at, after)| read_at != revision && scan.after < after);
-            let lost = shown_again && scan.found < known.found;
-            known.found = known.found.max(scan.found);
+            let found: HashSet<u64> = scan.found.iter().copied().collect();
+            let lost = shown_again && !known.found.is_subset(&found);
+            known.found.extend(found);
             if freed || lost {
                 asked.remove(file);
             }

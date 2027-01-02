@@ -5499,7 +5499,7 @@ fn paired_members(n: &Node) -> Vec<usize> {
 /// Is the first member of `n`, a group that does not clip, art the group keeps to be made again: the
 /// original shapes of a Shaper group, or the hidden source image of an Image Trace object, whose view
 /// is for the screen only?
-fn keeps_source(n: &Node) -> bool {
+pub(crate) fn keeps_source(n: &Node) -> bool {
     match &n.kind {
         NodeKind::Group { children, clip: false } => {
             let image = |c: &Arc<Node>| !c.visible && matches!(c.kind, NodeKind::Image(_));
@@ -5568,12 +5568,42 @@ fn member_gives_shape(n: &Node, in_live: bool) -> bool {
 /// Can type `t` draw a shape from its characters, an underline or strikethrough, a ruby reading,
 /// a list marker, or the paint of its frame or path?
 fn text_gives_shape(t: &TextObject) -> bool {
+    has_letter_shapes(t, true) || t.type_path_appearance().is_some()
+}
+
+/// Can type `t` draw a shape from its characters, a ruby reading, a list marker, or with `bars` an
+/// underline or strikethrough? Vertical type and type on a path draw neither of those two. The paint
+/// of its frame or path does not count.
+pub(crate) fn has_letter_shapes(t: &TextObject, bars: bool) -> bool {
+    let bars = bars && !t.vertical && !matches!(t.kind, crate::TextKind::OnPath { .. });
     // Only ordinary, nonbreaking, and ideographic spaces, line feeds, and carriage returns are blank.
     // Tabs can draw leaders, and a font can draw other whitespace characters.
-    let draws = |c: char| !matches!(c, ' ' | '\n' | '\r' | '\u{00a0}' | '\u{3000}');
+    let draws = |c: char| !matches!(c, ' ' | '\n' | '\r' | '\u{00a0}' | '\u{3000}') && !never_draws(c);
     let marked = !t.ruby.is_empty() || std::iter::once(&t.para).chain(&t.paras).any(|p| p.list.is_some());
-    let shows_spaces = |r: &crate::TextRun| marked || r.style.underline || r.style.strikethrough;
-    t.runs.iter().any(|r| r.text.chars().any(draws) || (!r.text.is_empty() && shows_spaces(r))) || t.type_path_appearance().is_some()
+    // A bar under characters without width has no length.
+    let barred = |r: &crate::TextRun| bars && (r.style.underline || r.style.strikethrough) && !r.text.chars().all(never_draws);
+    t.runs.iter().any(|r| r.text.chars().any(draws) || (!r.text.is_empty() && marked) || barred(r))
+}
+
+/// Is `c` a format control that is drawn with no width and no glyph, such as a zero-width space or a byte order
+/// mark? These are the characters of `vectorcraft_text::is_format_control` without the soft hyphen, which shows a
+/// hyphen where a line breaks after it.
+pub fn never_draws(c: char) -> bool {
+    matches!(
+        c,
+        '\u{034F}'
+            | '\u{061C}'
+            | '\u{17B4}'..='\u{17B5}'
+            | '\u{180B}'..='\u{180F}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{206F}'
+            | '\u{FE00}'..='\u{FE0F}'
+            | '\u{FEFF}'
+            | '\u{1BCA0}'..='\u{1BCA3}'
+            | '\u{1D173}'..='\u{1D17A}'
+            | '\u{E0000}'..='\u{E0FFF}'
+    )
 }
 
 /// The modes of the members of compound shape `n`. The first one that gives a shape starts the area,
@@ -24859,6 +24889,10 @@ mod tests {
         if let NodeKind::Text(t) = &mut ruby.kind {
             t.ruby.push(crate::RubySpan::new(0, 1, "Hi"));
         }
+        let mut vertical = text("  ", true);
+        if let NodeKind::Text(t) = &mut vertical.kind {
+            t.vertical = true;
+        }
         // The first member of a Shaper group holds its original shapes, which are not drawn.
         let shaper = |drawn: Node| {
             let mut n = group_of(vec![group_of(vec![square()]), drawn]);
@@ -24884,6 +24918,7 @@ mod tests {
             ("type with only spaces", text(" \n ", false), Add),
             ("type with only an Ogham space mark", text("\u{1680}", false), Intersect),
             ("type with underlined spaces", text("  ", true), Intersect),
+            ("vertical type with underlined spaces", vertical, Add),
             ("type", text("Hi", false), Intersect),
         ] {
             let shape = compound_shape_of(vec![(member, Intersect), (filled_square(20.0, 20.0, 40.0), Intersect)], Color::BLACK);
