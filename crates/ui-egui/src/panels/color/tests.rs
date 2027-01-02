@@ -96,6 +96,46 @@ fn a_gradient_stop_and_a_freeform_point_keep_the_panels_model_in_a_cmyk_document
     assert_eq!(g.freeform.map(|f| f.points[0].color), Some(orange));
 }
 
+/// A pick for the selected freeform point changes that point in each selected gradient, as one undo step. Selected art
+/// without the point, a solid color or a gradient with fewer points, stays as it is.
+#[test]
+fn a_pick_for_a_freeform_point_leaves_selected_art_without_the_point_as_it_is() {
+    let mut app = app();
+    app.run("paint.toggleActive", json!({"fill": true})).unwrap();
+    let with_points = |count: usize| {
+        let points: Vec<_> = (0..count).map(|i| json!({"at": [20 + 10 * i, 120], "color": "#808080"})).collect();
+        json!({"gradient": {"kind": "freeform", "freeform": {"points": points}}})
+    };
+    let mut ids = vec![];
+    for (i, paint) in [with_points(3), with_points(2), with_points(3), json!({"color": "#204060"})].into_iter().enumerate() {
+        let id = app.run("shape.rectangle", json!({"x": 10 + 45 * i, "y": 100, "width": 40, "height": 40})).unwrap()["id"].as_u64().unwrap();
+        app.run("paint.setFill", paint).unwrap();
+        ids.push(id);
+    }
+    app.run("select.set", json!({"ids": ids})).unwrap();
+    app.run("paint.freeform.selectPoint", json!({"index": 2})).unwrap();
+    let fills = |app: &VectorcraftApp| {
+        let doc = &app.session.active().unwrap().doc;
+        ids.iter().map(|id| doc.node(vectorcraft_doc::NodeId(*id)).unwrap().appearance.fill_paint()).collect::<Vec<_>>()
+    };
+    let steps = |app: &VectorcraftApp| app.session.active().unwrap().history.undo.len();
+    let (before, undo) = (fills(&app), steps(&app));
+    for (phase, color) in [(Live::Dragging, Color::rgb8(255, 0, 0)), (Live::Released, Color::rgb8(0, 0, 255))] {
+        let target = target_now(&app);
+        assert!(matches!(target, Target::Point { index: 2, .. }), "the selected point is the target");
+        apply(&mut app, &target, color, phase, false);
+        let mut want = before.clone();
+        for i in [0, 2] {
+            let Paint::Gradient(g) = &mut want[i] else { panic!("object {i} has a gradient") };
+            let mut freeform = g.freeform.clone().unwrap();
+            freeform.points[2].color = color;
+            g.set_freeform(freeform);
+        }
+        assert_eq!(fills(&app), want, "{}", color.to_hex());
+    }
+    assert_eq!(steps(&app), undo + 1, "the drag is one step");
+}
+
 /// With nothing selected, a freeform gradient fill is the default for new art: the panel edits its stops, since it
 /// lies on no object.
 #[test]

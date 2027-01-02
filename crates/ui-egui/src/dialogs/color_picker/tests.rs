@@ -106,6 +106,117 @@ fn gradient_picker_edits_selected_stop_and_keeps_gradient() {
     }
 }
 
+/// The picker recolors the selected stop in each selected gradient, also where a move left that stop at another index than
+/// in the gradient shown. A selected solid fill keeps its color.
+#[test]
+fn a_gradient_picker_recolors_the_selected_stop_of_each_selected_gradient() {
+    let (mut app, ctx) = app();
+    let mut ids = vec![app.session.active().unwrap().selection.objects[0]];
+    for x in [70, 130] {
+        app.run("shape.rectangle", json!({"x": x, "y": 10, "width": 50, "height": 50})).unwrap();
+        ids.push(app.session.active().unwrap().selection.objects[0]);
+    }
+    app.run("paint.setFill", json!({"color": "#8030c0"})).unwrap();
+    for (id, third) in [(ids[0], 0.6), (ids[1], 0.9)] {
+        let stops = json!([
+            {"offset": 0, "color": "#ffffff"},
+            {"offset": 0.4, "color": "#808080"},
+            {"offset": third, "color": "#404040"},
+            {"offset": 1, "color": "#000000"},
+        ]);
+        app.run("paint.setFill", json!({"ids": [id.0], "gradient": {"stops": stops}})).unwrap();
+    }
+    app.run("select.set", json!({"ids": ids.iter().map(|id| id.0).collect::<Vec<_>>()})).unwrap();
+    app.run("paint.editGradient", json!({"stroke": false, "stop": {"index": 1, "offset": 0.7, "matching": true}})).unwrap();
+    app.run("gradient.selectStop", json!({"index": 2})).unwrap();
+    let fills = |app: &VectorcraftApp| -> Vec<Vec<String>> {
+        let doc = &app.session.active().unwrap().doc;
+        let hexes = |paint: Paint| match paint {
+            Paint::Gradient(g) => g.gradient.stops.iter().map(|stop| stop.color.to_hex()).collect(),
+            other => vec![other.color().expect("a solid fill").to_hex()],
+        };
+        ids.iter().map(|id| hexes(doc.node(*id).unwrap().appearance.fill_paint())).collect()
+    };
+    let with_moved = |hex: &str| {
+        let second = ["#ffffff", hex, "#404040", "#000000"].map(String::from).to_vec();
+        vec![["#ffffff", "#404040", hex, "#000000"].map(String::from).to_vec(), second, vec!["#8030c0".to_string()]]
+    };
+    assert_eq!(fills(&app), with_moved("#808080"), "the moved stop passed its neighbor in the first gradient alone");
+
+    let steps = undo_len(&app);
+    for (confirm, after, more) in [(false, "#808080", 0), (true, "#00ff00", 1)] {
+        app.run("ui.colorPicker", json!({"stroke": false})).unwrap();
+        frame(&mut app, &ctx);
+        set_hex(&mut app, &ctx, "#00ff00");
+        assert_eq!(fills(&app), with_moved("#00ff00"), "the preview");
+        if confirm {
+            ok(&mut app, &ctx)
+        } else {
+            cancel(&mut app, &ctx)
+        }
+        assert_eq!((fills(&app), undo_len(&app)), (with_moved(after), steps + more), "OK: {confirm}");
+    }
+}
+
+/// The picker rejects a moved partner and preserves a moved stop that it does not recolor.
+#[test]
+fn a_gradient_picker_tracks_the_partner_in_the_second_gradient() {
+    for (moved, offset, refuses) in [(1, 0.75_f32, true), (2, 0.95, false)] {
+        let (mut app, ctx) = app();
+        let first = app.session.doc().unwrap().selection.objects[0].0;
+        let second = app.run("shape.rectangle", json!({"x": 70, "y": 10, "width": 50, "height": 50})).unwrap()["id"].as_u64().unwrap();
+        for (id, neighbor) in [(first, 0.6), (second, 0.9)] {
+            app.run("paint.setFill", json!({"ids": [id], "gradient": {"stops": paired_picker_stops(neighbor)}})).unwrap();
+        }
+        app.run("select.set", json!({"ids": [first, second]})).unwrap();
+        move_picker_pair(&mut app);
+        let ramps = |app: &VectorcraftApp| {
+            let doc = &app.session.doc().unwrap().doc;
+            [first, second].map(|id| picker_ramp(doc.node(NodeId(id)).unwrap().appearance.fill_paint()))
+        };
+        let [a, b] = ramps(&app);
+        assert_eq!((a[2].offset, b[1].offset, b[2].offset), (0.7, 0.7, 0.9));
+        app.run("ui.colorPicker", json!({"stroke": false})).unwrap();
+        frame(&mut app, &ctx);
+        let target = app.color_dialogs.pickers.last().unwrap().target.clone();
+        app.run("paint.editGradient", json!({"ids": [second], "stroke": false, "stop": {"index": moved, "offset": offset}})).unwrap();
+        let mut expected = ramps(&app);
+        assert_eq!(expected[1][moved].offset, offset);
+        assert_eq!(expected[1][moved].color, b[moved].color, "the move keeps the stop at its index");
+        assert_eq!(target.paint_row_problem(&app).is_some(), refuses);
+        let steps = undo_len(&app);
+        set_hex(&mut app, &ctx, "#008000");
+        ok(&mut app, &ctx);
+        if !refuses {
+            let color = Color::from_hex("#008000").unwrap();
+            expected[0][2].set_color(color, None);
+            expected[1][1].set_color(color, None);
+        }
+        assert_eq!(ramps(&app), expected);
+        assert_eq!(undo_len(&app), steps + usize::from(!refuses));
+    }
+}
+
+/// The two test ramps differ at the neighbor that a matched move can pass.
+fn paired_picker_stops(neighbor: f64) -> Value {
+    json!([
+        {"offset": 0, "color": "#ffffff"}, {"offset": 0.4, "color": "#808080"},
+        {"offset": neighbor, "color": "#404040"}, {"offset": 1, "color": "#000000"},
+    ])
+}
+
+/// Move the selected pair's second stops, then select the moved stop at its new index in the first ramp.
+fn move_picker_pair(app: &mut VectorcraftApp) {
+    app.run("paint.editGradient", json!({"stroke": false, "stop": {"index": 1, "offset": 0.7, "matching": true}})).unwrap();
+    app.run("gradient.selectStop", json!({"index": 2})).unwrap();
+}
+
+/// Read a test gradient's stops.
+fn picker_ramp(paint: Paint) -> Vec<GradientStop> {
+    let Paint::Gradient(g) = paint else { panic!("expected a gradient, got {paint:?}") };
+    g.gradient.stops
+}
+
 #[test]
 fn a_gradient_picker_on_whole_type_keeps_each_runs_other_stops() {
     let (mut app, ctx) = app();
@@ -426,6 +537,50 @@ fn picker_of_new_freeform_points_rejects_changed_selection_with_the_same_first_o
     let uid = app.session.proxy_source_id(false).unwrap().0;
     assert_eq!(uid, NodeId(square), "the displayed gradient still belongs to the first object");
     assert!(target.paint_row_problem(&app).is_some(), "the picker refuses a changed set of gradient targets");
+}
+
+/// The picker writes to the gradients that were selected when it opened. When others are selected behind the same first
+/// object, it previews and writes nothing. When the same ones are selected again, in any order behind the first one, it
+/// recolors the stop of each.
+#[test]
+fn a_gradient_picker_leaves_gradients_selected_later_unchanged() {
+    for (opened, later, recolored) in [
+        (vec![0, 1], vec![0, 2], vec![]),
+        (vec![0, 1], vec![0], vec![]),
+        (vec![0, 1], vec![0, 1, 2], vec![]),
+        (vec![0, 1], vec![0, 1], vec![0, 1]),
+        (vec![0, 1, 2], vec![0, 2, 1], vec![0, 1, 2]),
+    ] {
+        let (mut app, ctx) = app();
+        let ids = [10, 60, 110].map(|x| {
+            let id = app.run("shape.rectangle", json!({"x": x, "y": 70, "width": 40, "height": 40})).unwrap()["id"].as_u64().unwrap();
+            let stops = json!([{"offset": 0, "color": "#ffffff"}, {"offset": 1, "color": "#000000"}]);
+            app.run("paint.setFill", json!({"gradient": {"kind": "linear", "stops": stops}})).unwrap();
+            id
+        });
+        let select = |app: &mut VectorcraftApp, at: &[usize]| {
+            app.run("select.set", json!({"ids": at.iter().map(|i| ids[*i]).collect::<Vec<_>>()})).unwrap();
+        };
+        let green = |app: &VectorcraftApp| -> Vec<usize> {
+            let doc = &app.session.doc().unwrap().doc;
+            let first_stop = |id: u64| match doc.node(NodeId(id)).unwrap().appearance.fill_paint() {
+                Paint::Gradient(g) => g.gradient.stops[0].color.to_hex(),
+                other => panic!("expected a gradient, got {other:?}"),
+            };
+            (0..ids.len()).filter(|i| first_stop(ids[*i]) == "#008000").collect()
+        };
+        select(&mut app, &opened);
+        app.run("ui.colorPicker", json!({"stroke": false})).unwrap();
+        frame(&mut app, &ctx);
+        select(&mut app, &later);
+        assert_eq!(app.session.proxy_source_id(false), Some((NodeId(ids[0]), None)), "the same gradient shows: {later:?}");
+        let steps = undo_len(&app);
+        set_hex(&mut app, &ctx, "#008000");
+        assert_eq!(green(&app), recolored, "the preview: {later:?}");
+        ok(&mut app, &ctx);
+        assert_eq!(green(&app), recolored, "OK: {later:?}");
+        assert_eq!(undo_len(&app) - steps, usize::from(!recolored.is_empty()), "undo steps: {later:?}");
+    }
 }
 
 /// Recolors a white and black freeform default for the fill or stroke through the picker and checks that its first stop
@@ -1160,36 +1315,47 @@ fn export_as_raster_options_draw_colors_for_the_chosen_format_and_drawing() {
     assert_eq!(drawn(&mut panel), [false, true], "the background keeps the inks of the drawing that opened Export As");
 }
 
+/// Flag the stop that the picker recolors in a snapshot.
+fn flag_stop(stops: &[StopLook], index: usize) -> Vec<StopLook> {
+    let mut stops = stops.to_vec();
+    if let Some(stop) = stops.get_mut(index) {
+        stop.recolors = true;
+    }
+    stops
+}
+
+/// The picker recognizes a change of stop by its flag, offset and paint.
 #[test]
 fn a_gradient_stop_is_told_from_another_at_its_index() {
     let red = Color::from_hex("#ff0000").unwrap();
     let blue = Color::from_hex("#0000ff").unwrap();
     let green = Color::from_hex("#00ff00").unwrap();
-    let opaque = |offset, color| -> StopLook { (offset, (color, 1.0, None, 1.0, None)) };
+    let look = |offset, color, opacity, swatch, tint| StopLook { offset, paint: (color, opacity, swatch, tint, None), recolors: false };
+    let opaque = |offset, color| look(offset, color, 1.0, None, 1.0);
+    let replaced = |then: &[StopLook], now: &[StopLook], index| stop_replaced(&flag_stop(then, index), &flag_stop(now, index));
     let then = [opaque(0.0, red), opaque(1.0, blue)];
-    assert!(stop_replaced(&then, &[opaque(0.0, blue), opaque(1.0, red)], 0), "the gradient was reversed");
-    assert!(stop_replaced(&then, &[opaque(0.0, blue), opaque(1.0, green)], 0), "reversed after a preview");
-    assert!(!stop_replaced(&then, &[opaque(0.0, blue), opaque(1.0, blue)], 0), "previewing another stop's color");
-    assert!(!stop_replaced(&then, &[opaque(0.0, red), opaque(1.0, green)], 0), "another stop was recolored");
-    assert!(!stop_replaced(&then, &then[..1], 0), "a later stop was removed");
-    assert!(stop_replaced(&then, &then[..1], 1), "the stop was removed");
-    assert!(
-        stop_replaced(&then, &[opaque(0.0, green), then[0].clone(), then[1].clone()], 0),
-        "a stop was inserted before the first at the same offset"
-    );
+    assert!(replaced(&then, &[opaque(0.0, blue), opaque(1.0, red)], 0), "the gradient was reversed");
+    assert!(replaced(&then, &[opaque(0.0, blue), opaque(1.0, green)], 0), "reversed after a preview");
+    assert!(!replaced(&then, &[opaque(0.0, blue), opaque(1.0, blue)], 0), "previewing another stop's color");
+    assert!(!replaced(&then, &[opaque(0.0, red), opaque(1.0, green)], 0), "another stop was recolored");
+    assert!(!replaced(&then, &then[..1], 0), "a later stop was removed");
+    assert!(replaced(&then, &then[..1], 1), "the stop was removed");
+    assert!(replaced(&then, &[opaque(0.0, green), then[0].clone(), then[1].clone()], 0), "a stop was inserted at the same offset");
     let shared = [opaque(0.0, red), opaque(0.0, red), opaque(1.0, blue)];
-    assert!(stop_replaced(&shared, &shared[1..], 0), "the first stop at a shared offset was removed");
-    assert!(!stop_replaced(&[], &[], 0), "neither snapshot has the stop");
-    let transparent = |offset| (offset, (red, 0.0, None, 1.0, None));
+    assert!(replaced(&shared, &shared[1..], 0), "the first stop at a shared offset was removed");
+    assert!(!stop_replaced(&[], &[]), "neither snapshot has the stop");
+    assert!(stop_replaced(&flag_stop(&then, 0), &flag_stop(&then, 1)), "the flag moves to another stop");
+    assert!(stop_replaced(&then, &flag_stop(&then, 0)), "only one list has a flagged stop");
+    let transparent = |offset| look(offset, red, 0.0, None, 1.0);
     let fade = [opaque(0.0, red), transparent(1.0)];
-    assert!(stop_replaced(&fade, &[transparent(0.0), opaque(1.0, red)], 0), "the fade was reversed");
-    let linked = |offset, name: &str, tint| (offset, (red, 1.0, Some(name.to_owned()), tint, None));
+    assert!(replaced(&fade, &[transparent(0.0), opaque(1.0, red)], 0), "the fade was reversed");
+    let linked = |offset, name: &str, tint| look(offset, red, 1.0, Some(name.to_owned()), tint);
     assert!(
-        stop_replaced(&[linked(0.0, "A", 1.0), linked(1.0, "B", 1.0)], &[linked(0.0, "B", 1.0), linked(1.0, "A", 1.0)], 0),
+        replaced(&[linked(0.0, "A", 1.0), linked(1.0, "B", 1.0)], &[linked(0.0, "B", 1.0), linked(1.0, "A", 1.0)], 0),
         "the swatch links were reversed"
     );
     assert!(
-        stop_replaced(&[linked(0.0, "A", 0.25), linked(1.0, "A", 0.75)], &[linked(0.0, "A", 0.75), linked(1.0, "A", 0.25)], 0),
+        replaced(&[linked(0.0, "A", 0.25), linked(1.0, "A", 0.75)], &[linked(0.0, "A", 0.75), linked(1.0, "A", 0.25)], 0),
         "the tints were reversed without changing the colors"
     );
 }
@@ -1308,6 +1474,36 @@ fn a_freeform_point_picker_on_whole_type_keeps_its_owner_after_selecting_charact
     assert!(target.paint_row_problem(&app).is_none());
 }
 
+/// A color picked for a freeform point of whole type goes to the runs whose gradient has the point. A run whose gradient
+/// has fewer points keeps its fill.
+#[test]
+fn a_freeform_point_picker_on_whole_type_leaves_out_a_run_without_the_point() {
+    let (mut app, ctx) = app();
+    let id = app.run("text.create", json!({"x": 20, "y": 100, "text": "AABB"})).unwrap()["id"].as_u64().unwrap();
+    app.run("paint.setFill", json!({"ids": [id], "gradient": {"kind": "freeform"}})).unwrap();
+    app.select_tool("type");
+    app.session.set_tool_option("textSelection", &json!({"editing": id, "anchor": 2, "caret": 4}));
+    app.run("paint.freeform.deletePoint", json!({"stroke": false, "index": 0})).unwrap();
+    app.select_tool("selection");
+    app.run("select.set", json!({"ids": [id]})).unwrap();
+    let fills = |app: &VectorcraftApp| {
+        let vectorcraft_doc::NodeKind::Text(text) = &app.session.doc().unwrap().doc.node(NodeId(id)).unwrap().kind else { panic!("text fixture") };
+        text.runs.iter().map(|run| run.style.fill.clone()).collect::<Vec<_>>()
+    };
+    let before = fills(&app);
+    assert_eq!(before.len(), 2, "two runs with different gradients");
+    let index = app.session.proxy_freeform(false).unwrap().0.points.len() - 1;
+    app.run("paint.freeform.selectPoint", json!({"index": index})).unwrap();
+    app.run("ui.colorPicker", json!({"stroke": false})).unwrap();
+    frame(&mut app, &ctx);
+    set_hex(&mut app, &ctx, "#008000");
+    ok(&mut app, &ctx);
+    let after = fills(&app);
+    let Paint::Gradient(g) = &after[0] else { panic!("the first run keeps a gradient") };
+    assert_eq!(g.freeform.as_ref().unwrap().points[index].color.to_hex(), "#008000");
+    assert_eq!(after[1..], before[1..], "the run without the point");
+}
+
 #[test]
 fn a_gradient_picker_checks_every_selected_run_after_a_preview_merge() {
     let (mut app, ctx) = app();
@@ -1407,24 +1603,49 @@ fn a_gradient_picker_does_not_recolor_a_reversed_gradient() {
 }
 
 /// A picker does not recolor the freeform point or stop that takes its index when the one it opened on is deleted, on
-/// selected characters and on a whole object.
+/// selected characters, on a whole object, and on the second of two selected objects alone.
 #[test]
 fn a_gradient_picker_does_not_recolor_what_took_its_index() {
     let stops = json!([{"offset": 0, "color": "#ff0000"}, {"offset": 0.5, "color": "#0000ff"}, {"offset": 1, "color": "#ffff00"}]);
     let fewer = json!([{"offset": 0, "color": "#ff0000"}, {"offset": 1, "color": "#ffff00"}]);
-    for (characters, kind) in [(true, "freeform"), (false, "freeform"), (true, "linear"), (false, "linear")] {
-        let case = format!("characters {characters}, {kind}");
+    let cases = [
+        ("characters", "freeform"),
+        ("object", "freeform"),
+        ("characters", "linear"),
+        ("object", "linear"),
+        ("second", "linear"),
+        ("type", "linear"),
+    ];
+    for (on, kind) in cases {
+        let case = format!("{on}, {kind}");
         let (mut app, ctx) = app();
-        if characters {
-            let id = app.run("text.create", json!({"x": 20, "y": 100, "text": "AABB"})).unwrap()["id"].as_u64().unwrap();
-            app.select_tool("type");
-            app.session.set_tool_option("textSelection", &json!({"editing": id, "anchor": 0, "caret": 2}));
+        let type_at =
+            |app: &mut VectorcraftApp, x: f64| app.run("text.create", json!({"x": x, "y": 100, "text": "AABB"})).unwrap()["id"].as_u64().unwrap();
+        let mut second = None;
+        match on {
+            "characters" => {
+                let id = type_at(&mut app, 20.0);
+                app.select_tool("type");
+                app.session.set_tool_option("textSelection", &json!({"editing": id, "anchor": 0, "caret": 2}));
+            }
+            "second" | "type" => {
+                let ids = [20.0, 120.0].map(|x| match on {
+                    "type" => type_at(&mut app, x),
+                    _ => app.run("shape.rectangle", json!({"x": x, "y": 70, "width": 40, "height": 40})).unwrap()["id"].as_u64().unwrap(),
+                });
+                app.run("select.set", json!({"ids": ids})).unwrap();
+                second = Some(ids[1]);
+            }
+            _ => {}
         }
         app.run("paint.setFill", json!({"gradient": {"kind": kind, "stops": stops.clone()}})).unwrap();
-        let (select, delete, params) = match kind {
+        let (select, delete, mut params) = match kind {
             "freeform" => ("paint.freeform.selectPoint", "paint.freeform.deletePoint", json!({"index": 1, "stroke": false})),
             _ => ("gradient.selectStop", "paint.editGradient", json!({"stops": fewer.clone(), "stroke": false})),
         };
+        if let Some(id) = second {
+            params["ids"] = json!([id]);
+        }
         let open = |app: &mut VectorcraftApp| {
             app.run(select, json!({"index": 1})).unwrap();
             app.run("ui.colorPicker", json!({"stroke": false})).unwrap();
@@ -1469,6 +1690,26 @@ fn a_gradient_picker_opened_on_type_keeps_its_gradient_when_characters_are_selec
 }
 
 #[test]
+fn a_gradient_picker_opened_on_type_recolors_all_of_it_after_characters_are_selected() {
+    let (mut app, ctx) = app();
+    let id = app.run("text.create", json!({"x": 20, "y": 100, "text": "AABB"})).unwrap()["id"].as_u64().unwrap();
+    app.run("paint.setFill", json!({"ids": [id], "gradient": {"kind": "linear"}})).unwrap();
+    app.run("ui.colorPicker", json!({"stroke": false})).unwrap();
+    frame(&mut app, &ctx);
+    app.select_tool("type");
+    app.session.set_tool_option("textSelection", &json!({"editing": id, "anchor": 0, "caret": 2}));
+    set_hex(&mut app, &ctx, "#008000");
+    ok(&mut app, &ctx);
+    let vectorcraft_doc::NodeKind::Text(text) = &app.session.doc().unwrap().doc.node(NodeId(id)).unwrap().kind else { panic!("text fixture") };
+    let first_stop = |paint: &Paint| match paint {
+        Paint::Gradient(g) => g.gradient.stops[0].color.to_hex(),
+        other => panic!("expected a gradient, got {other:?}"),
+    };
+    let runs: Vec<_> = text.runs.iter().map(|run| (run.text.clone(), first_stop(&run.style.fill))).collect();
+    assert_eq!(runs, [("AABB".to_string(), "#008000".to_string())]);
+}
+
+#[test]
 fn a_gradient_picker_recolors_the_frame_with_solid_or_gradient_characters() {
     for (kind, paint) in [
         ("solid", json!({"color": "#8030c0"})),
@@ -1506,6 +1747,56 @@ fn a_gradient_picker_recolors_the_frame_with_solid_or_gradient_characters() {
     }
 }
 
+/// With an active frame row, the picker counts in the gradient on the tool's bar.
+#[test]
+fn a_frame_picker_recolors_the_partner_in_the_active_row() {
+    let (mut app, ctx) = app();
+    let mut create = |kind, neighbor| {
+        let object = area_type(&mut app);
+        app.run("select.typePath", object.clone()).unwrap();
+        app.run("paint.editGradient", json!({"kind": kind, "stroke": false, "stops": paired_picker_stops(neighbor)})).unwrap();
+        object["ids"][0].as_u64().unwrap()
+    };
+    let first = create("linear", 0.6);
+    let second = create("linear", 0.9);
+    app.run("select.typePath", json!({"ids": [first, second]})).unwrap();
+    move_picker_pair(&mut app);
+    let contour = area_type(&mut app);
+    app.run("select.typePath", contour.clone()).unwrap();
+    app.run("paint.editGradient", json!({"kind": "contour", "stroke": false, "stops": paired_picker_stops(0.9)})).unwrap();
+    let contour = contour["ids"][0].as_u64().unwrap();
+    app.run("select.typePath", json!({"ids": [contour, first, second]})).unwrap();
+    app.select_tool("gradient");
+    app.run("appearance.setActiveItem", json!({"index": 0})).unwrap();
+    app.run("gradient.selectStop", json!({"index": 2})).unwrap();
+    let ramps = |app: &VectorcraftApp| {
+        let doc = &app.session.doc().unwrap().doc;
+        [first, second].map(|id| {
+            let vectorcraft_doc::NodeKind::Text(t) = &doc.node(NodeId(id)).unwrap().kind else { panic!("expected a text frame") };
+            picker_ramp(t.type_path_appearance().unwrap().fill_paint())
+        })
+    };
+    let mut expected = ramps(&app);
+    assert_eq!((expected[0][2].offset, expected[1][1].offset), (0.7, 0.7));
+    app.run("ui.colorPicker", json!({"stroke": false})).unwrap();
+    frame(&mut app, &ctx);
+    let target = app.color_dialogs.pickers.last().unwrap().target.clone();
+    assert!(matches!(target, Target::GradientStop { owner: Some((id, Some(0))), index: 2, .. } if id.0 == first), "{target:?}");
+    app.run("appearance.setActiveItem", json!({"index": null})).unwrap();
+    let changed = "The gradient changed while the Color Picker was open. Reopen this dialog to continue.";
+    assert_eq!(target.paint_row_problem(&app), Some(changed), "no active row");
+    app.run("appearance.setActiveItem", json!({"index": 0})).unwrap();
+    assert_eq!(target.paint_row_problem(&app), None);
+    let steps = undo_len(&app);
+    set_hex(&mut app, &ctx, "#008000");
+    ok(&mut app, &ctx);
+    let color = Color::from_hex("#008000").unwrap();
+    expected[0][2].set_color(color, None);
+    expected[1][1].set_color(color, None);
+    assert_eq!(ramps(&app), expected);
+    assert_eq!(undo_len(&app), steps + 1);
+}
+
 #[test]
 fn a_point_picker_detects_a_point_deleted_from_the_second_frame() {
     let (mut app, _) = app();
@@ -1525,6 +1816,26 @@ fn a_point_picker_detects_a_point_deleted_from_the_second_frame() {
     app.run("select.typePath", both).unwrap();
     assert_eq!(app.session.proxy_freeform(false).unwrap().0.points.len(), index + 1);
     assert!(target.paint_row_problem(&app).is_some());
+}
+
+/// A picker for a stop or a point of several type frames stays valid when the same frames are selected again in another
+/// order behind the first one. It does not when another frame comes first.
+#[test]
+fn a_frame_picker_accepts_its_frames_in_another_order() {
+    for kind in ["linear", "freeform"] {
+        let (mut app, _) = app();
+        let [a, b, c] = [(); 3].map(|()| area_type(&mut app)["ids"][0].as_u64().unwrap());
+        app.run("select.typePath", json!({"ids": [a, b, c]})).unwrap();
+        app.run("paint.editGradient", json!({"kind": kind, "stroke": false, "stops": paired_picker_stops(0.6)})).unwrap();
+        let (target, _, _) = proxy_target(&app, false, None);
+        assert_eq!(matches!(target, Target::FreeformPoint { .. }), kind == "freeform", "{target:?}");
+
+        for (later, accepted) in [([a, b, c], true), ([a, c, b], true), ([b, a, c], false)] {
+            app.run("select.typePath", json!({"ids": later})).unwrap();
+            assert_eq!(app.session.doc().unwrap().selection.objects, later.map(NodeId), "{kind}");
+            assert_eq!(target.paint_row_problem(&app).is_none(), accepted, "{kind}: {later:?}");
+        }
+    }
 }
 
 #[test]

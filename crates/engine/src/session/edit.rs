@@ -2502,8 +2502,8 @@ impl Session {
     /// build on each other. A preview that starts from `start`, the interaction's paints or the inherited ones, begins a
     /// new run of them. `last` holds the paints before the run so far and those its last preview left: a field that no
     /// longer holds what that preview left was changed outside the previews. With `reorders_stops`, this preview or the
-    /// last one gives a gradient's stops another order ([`cmd::gradient::reorders_stops`]), so this one starts from the
-    /// paints before the run.
+    /// last one is an edit that gives another gradient when it runs on its own result
+    /// ([`cmd::gradient::reorders_stops`]), so this one starts from the paints before the run.
     fn start_preview_paint(
         &mut self,
         start: Option<&vectorcraft_tools::PaintDefaults>,

@@ -200,13 +200,18 @@ impl Freeform {
         f
     }
 
-    /// Color the points along `g`, first to last, mixing neighboring stops in the model they share
-    /// ([`Color::lerp_keep_model`]).
+    /// Color the points along `g`, first to last. A point at the place of a stop takes the color and the
+    /// opacity of that stop as they are, so the [stops](Self::stops) of the points give each point back its
+    /// own. Between two stops a point takes their mix in the model they share ([`Color::lerp_keep_model`]).
     pub fn recolor(&mut self, g: &Gradient) {
         let n = self.points.len();
         let at = (0..n).map(|k| k as f32 / (n - 1).max(1) as f32);
-        for (p, (color, opacity)) in self.points.iter_mut().zip(g.sample_increasing_with(at, Color::lerp_keep_model)) {
-            (p.color, p.opacity) = (color, opacity);
+        let mixed = g.sample_increasing_with(at.clone(), Color::lerp_keep_model);
+        // The stop that the mix at `t` ends with is the first one that does not lie before `t`.
+        let mut end = g.stops.iter().peekable();
+        for ((p, t), mixed) in self.points.iter_mut().zip(at).zip(mixed) {
+            while end.next_if(|s| s.offset < t).is_some() {}
+            (p.color, p.opacity) = end.peek().filter(|s| s.offset == t).map_or(mixed, |s| (s.color, s.opacity));
         }
     }
 
@@ -710,6 +715,35 @@ mod tests {
 
     fn close(a: [f32; 3], b: [f32; 3]) -> bool {
         a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-4)
+    }
+
+    /// A mix of two models is an RGB color, and a mix with a fraction of 1 can round to another opacity than that of the
+    /// stop it ends at.
+    #[test]
+    fn points_recolored_along_their_own_stops_keep_their_colors_and_opacities() {
+        let own = [(red(), 1.0), (Color::cmyk(0.2, 0.7, 0.1, 0.3), 0.1), (Color::gray(0.35), 0.7), (blue(), 0.3), (Color::gray(0.1), 1.0)];
+        for n in 1..=own.len() {
+            let points = own.iter().take(n).zip([0.0, 10.0, 20.0, 30.0, 40.0]);
+            let points = points.map(|(&(color, opacity), x)| FreeformPoint { opacity, ..FreeformPoint::new(Point::new(x, 0.0), color) }).collect();
+            let given = Freeform { points, ..Default::default() };
+            let mut recolored = given.clone();
+            recolored.recolor(&Gradient { stops: given.stops(), ..Default::default() });
+            assert_eq!(recolored, given, "{n} points");
+        }
+    }
+
+    /// Between two stops a point takes their mix, and where two stops lie at one place, the color of the first.
+    #[test]
+    fn points_between_the_stops_take_their_mix() {
+        let stop = |offset: f32, color: Color| GradientStop::new(offset, color);
+        let stops = vec![stop(0.0, Color::gray(0.0)), stop(0.5, Color::gray(0.4)), stop(0.5, red()), stop(1.0, Color::gray(1.0))];
+        let mut three = Freeform { points: vec![FreeformPoint::new(Point::ZERO, blue()); 3], ..Default::default() };
+        three.recolor(&Gradient { stops, ..Default::default() });
+        assert_eq!(three.points.iter().map(|p| p.color).collect::<Vec<_>>(), [Color::gray(0.0), Color::gray(0.4), Color::gray(1.0)]);
+        let mut mixed = Freeform { points: vec![FreeformPoint::new(Point::ZERO, blue()); 3], ..Default::default() };
+        mixed.recolor(&Gradient { stops: vec![stop(0.0, Color::gray(0.2)), stop(1.0, Color::gray(0.6))], ..Default::default() });
+        let Color::Gray { k } = mixed.points[1].color else { panic!("not a gray: {:?}", mixed.points[1].color) };
+        assert!((k - 0.4).abs() < 1e-6, "{k}");
     }
 
     #[test]
