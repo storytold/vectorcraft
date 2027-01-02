@@ -405,8 +405,12 @@ fn closing_the_dialog_cancels_the_send_and_a_new_one_waits_for_it() {
     assert_eq!(app.ui.status, "Closing Print Label canceled the label that was being sent.");
     std::io::copy(&mut printer, &mut std::io::sink()).unwrap();
     drop(printer);
+    // Without a frame, which would show the message and take it out of the queue.
+    let thread = app.label_print.closing.as_mut().and_then(|s| s.thread.take());
+    thread.expect("a send that is ending").join().unwrap();
     app.session.take_toasts();
-    wait_for_closing(&mut app);
+    follow_closing(&mut app);
+    assert!(app.label_print.closing.is_none());
     let messages = |app: &mut VectorcraftApp| app.session.take_toasts().into_iter().map(|t| t.message).collect::<Vec<_>>();
     let part = format!("{}: {PART_RECEIVED}", listener.local_addr().unwrap());
     assert_eq!(app.ui.status, part, "a receipt printer has printed what it got");
