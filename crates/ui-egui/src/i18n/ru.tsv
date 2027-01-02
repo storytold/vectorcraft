@@ -8227,7 +8227,7 @@ text-item-loss	text wrap	обтекание текстом
 @msg	the Word document's list numbers, bullets and list indents that can't be read were left out	номера, маркеры и отступы списков документа Word, которые нельзя прочитать, пропущены
 @msg	the Word document's package has more than {most} files	в пакете документа Word более {most} файлов
 @msg	the Word document's page background was left out	фон страницы документа Word пропущен
-@msg	the Word document's paragraphs whose formatting can't be read were placed in its default paragraph style	абзацы документа Word, форматирование которых нельзя прочитать, помещены в его стиле абзаца по умолчанию
+@msg	the Word document's paragraph formatting that can't be read was left out	форматирование абзацев документа Word, которое нельзя прочитать, пропущено
 @msg	the Word document's picture bullets were left out, and the characters it has for them were placed	графические маркеры списка документа Word пропущены, вместо них помещены символы, заданные для них в документе
 @msg	the Word document's settings for the numbers of its {notes} can't all be read, so its own numbers may be others	не все параметры нумерации в документе Word можно прочитать ({notes}), поэтому собственные номера могут быть другими
 @msg	the Word document's settings for the numbers of its {notes} can't be read, so its own numbers may be others: {why}	параметры нумерации в документе Word прочитать нельзя ({notes}), поэтому собственные номера могут быть другими: {why}

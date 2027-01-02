@@ -1649,7 +1649,7 @@ fn in_data(data: &mut Vec<u8>, grpprl: &[u8]) -> Vec<u8> {
 fn doc_paragraph_properties_in_the_data_stream_are_read() {
     use vectorcraft_doc::Justify;
     let styles = vec![Some((1, 0x0FFF, vec![], vec![])), Some((1, 0x0FFF, prls(&[(0xA414, &[160, 0])]), prls(&[(0x0835, &[1])])))];
-    let warning = "the Word document's paragraphs whose formatting can't be read were placed in its default paragraph style";
+    let warning = "the Word document's paragraph formatting that can't be read was left out";
     // A small stream, and one that takes sectors of its own.
     for before in [0, 5_000] {
         let mut data = vec![0xFF; before];
