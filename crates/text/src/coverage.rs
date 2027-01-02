@@ -2,7 +2,10 @@
 //! drawn with the glyph of the composed letter (`é`) in a font that has one, so the font needs no
 //! glyph for the mark.
 
+use std::collections::HashSet;
+
 use icu_normalizer::properties::{CanonicalDecomposition, Decomposed};
+use unicode_normalization::UnicodeNormalization;
 use unicode_normalization::char::is_combining_mark;
 use vectorcraft_doc::Digits;
 
@@ -56,6 +59,13 @@ fn is_joining_jamo(c: char, next: Option<char>) -> bool {
 /// lacks one of them, and for a single character.
 pub(crate) fn composed(cluster: &str, rules: ShaperRules, has: impl Fn(char) -> bool) -> Option<Vec<char>> {
     composed_in_steps(cluster, rules, has, &mut vec![])
+}
+
+/// The composed letters that a font which has them draws in place of characters of the grapheme cluster `cluster`: `é`
+/// for `e` and U+0301. Empty for a single character.
+pub fn composed_letters(cluster: &str) -> Vec<char> {
+    let typed: HashSet<char> = cluster.chars().collect();
+    if typed.len() < 2 { vec![] } else { cluster.nfc().filter(|c| !typed.contains(c)).collect() }
 }
 
 /// The most marks after one letter that the shaper puts in canonical order.
@@ -247,6 +257,23 @@ mod tests {
     /// What a font with the characters `font` draws `cluster` with.
     fn drawn(font: &str, cluster: &str) -> Option<String> {
         composed(cluster, ShaperRules::default(), |c| font.contains(c)).map(|drawn| drawn.into_iter().collect())
+    }
+
+    /// A letter and marks have a composed letter, whatever the order of the marks. A single character has none, nor do
+    /// characters that stay apart when text is composed.
+    #[test]
+    fn composed_letters_are_those_of_a_letter_with_marks() {
+        for (cluster, letters) in [
+            ("e\u{301}", "é"),
+            ("ê\u{301}", "ế"),
+            ("e\u{302}\u{323}", "ệ"),
+            ("\u{1112}\u{1161}\u{11AB}", "한"),
+            ("é", ""),
+            ("\u{212B}", ""),
+            ("\u{915}\u{93C}", ""),
+        ] {
+            assert_eq!(composed_letters(cluster).into_iter().collect::<String>(), letters, "{cluster}");
+        }
     }
 
     #[test]

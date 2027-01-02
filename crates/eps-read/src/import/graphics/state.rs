@@ -603,6 +603,14 @@ impl Out {
         fits.is_err().then_some(NO_MEMORY_FOR_ART)
     }
 
+    /// Whether a group under `clips` that takes the place of objects drawn is within what the file may draw
+    /// ([`Self::push`]).
+    pub(in super::super) fn group_fits(&mut self, clips: &[Arc<Clip>]) -> bool {
+        let elements = self.elements.saturating_add(1 + self.chain(clips).len());
+        let [_, room, _] = &mut self.room;
+        elements <= self.chunks.count(MAX_DRAWN) && room.check(elements).is_ok()
+    }
+
     /// Checks whether another outline may be made and whether there is memory for its `points`.
     pub(super) fn outlines_fit(&mut self, points: usize) -> Result<(), &'static str> {
         if self.outlined >= self.chunks.count(super::MAX_OUTLINED) {

@@ -848,7 +848,7 @@ pub(super) fn build_weighing(
     let SymbolType { size: symbol_text, instances, removed: symbol_shown, made: symbol_made, filled: symbol_filled, left_out } =
         take_symbol_type(&mut doc, &mut read, &source, page_type, &mut page_fonts, &mut warnings)?;
     let beside = warped_type.art_beside().chain(envelopes_drawn.iter_mut().map(|(_, art)| art)).collect();
-    leave_out_overprinted_fills(&mut doc, beside, &type_fills, &mut warnings);
+    leave_out_overprinted_fills(&mut doc, beside, &type_fills, &symbol_filled, &mut warnings);
     left_out.discard_removed(&mut infos, &mut typed_blends, &mut warped_type, &mut envelopes_drawn);
     // The later frames of a story whose earlier one goes with its symbol don't flow it as the file does.
     broken.extend(stories_broken_by_keys(&infos, &left_out.frames));

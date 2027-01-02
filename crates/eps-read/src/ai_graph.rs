@@ -478,12 +478,20 @@ fn may_show(n: &Node, window: Window, mut lines: impl Iterator<Item = Rect>, end
     let NodeKind::Path { path, .. } = &n.kind else { return false };
     // An inside stroke paints the spike of one subpath where another one's fill holds it, so the spikes are
     // those of the stroke before it is cut to its side.
-    let closed = ends_closed(std::iter::once(path));
-    let whole = |s: &StrokeLayer| StrokeLayer { width: aligned_width(s, closed), align: StrokeAlign::Center, ..s.clone() };
-    let strokes: Vec<StrokeLayer> = n.appearance.painted_strokes().map(whole).collect();
+    let path_closed = ends_closed(std::iter::once(path));
+    // A brush draws each subpath by whether that one is closed (`own`), a plain stroke by the whole path.
+    let strokes = |own: bool| -> Vec<(bool, StrokeLayer)> {
+        let whole = |s: &StrokeLayer| {
+            let closed = if s.brush.is_some() { own } else { path_closed };
+            (closed, StrokeLayer { width: aligned_width(s, closed), align: StrokeAlign::Center, ..s.clone() })
+        };
+        n.appearance.painted_strokes().map(whole).collect()
+    };
+    let (on_open, on_closed) = (strokes(false), strokes(true));
     path.subpaths.iter().any(|sp| {
+        let strokes = if sp.closed { &on_closed } else { &on_open };
         joints(sp).into_iter().filter(|(a, _)| ends(a.end())).any(|(a, b)| {
-            let tips = strokes.iter().filter_map(|s| s.miter_tip(closed, &a, &b));
+            let tips = strokes.iter().filter_map(|(closed, s)| s.miter_tip(*closed, &a, &b));
             tips.map(|tip| Rect::from_points(a.end(), tip)).any(shows)
         })
     })
@@ -2816,6 +2824,27 @@ mod tests {
         if let Some(s) = held.appearance.stroke_mut() {
             s.align = StrokeAlign::Inside;
         }
+        // The line beside a closed path with that spike, whose stroke is outside, and an open path that holds the spike.
+        // The stroke counts as open, as the last of them is. With a brush, it is twice as wide on the closed one.
+        let mut joined = lines(&[(300.0, 100.0), (300.0, 250.0)]);
+        if let NodeKind::Path { path, .. } = &mut joined.kind {
+            let mut beside = kurbo::BezPath::new();
+            for (i, at) in [(300.0, 100.0), (300.0, 250.0), (301.0, 100.0)].into_iter().enumerate() {
+                if i == 0 { beside.move_to(at) } else { beside.line_to(at) }
+            }
+            beside.close_path();
+            beside.move_to((200.0, 90.0));
+            beside.line_to((200.0, 600.0));
+            beside.line_to((400.0, 600.0));
+            path.subpaths.extend(craft_geom::PathData::from_bezpath(&beside).subpaths);
+        }
+        if let Some(s) = joined.appearance.stroke_mut() {
+            (s.align, s.join, s.miter_limit) = (StrokeAlign::Outside, LineJoin::Miter, 1000.0);
+        }
+        let mut brushed = joined.clone();
+        if let Some(s) = brushed.appearance.stroke_mut() {
+            s.brush = Some("Brush".into());
+        }
         let mut window = |r| path(shapes::rectangle(r), Paint::None, 1.0);
         let inside = window(Rect::new(120.0, 120.0, 180.0, 180.0));
         let around = window(Rect::new(250.0, 120.0, 320.0, 180.0));
@@ -2847,6 +2876,8 @@ mod tests {
             ("a path around a strip of a wide line", group(vec![&beside, &crossed], true), true),
             ("a path around a part of its miter spike", group(vec![&on_spike, &spiked], true), true),
             ("a path around a part of an inside stroke's miter spike", group(vec![&on_inside_spike, &held], true), true),
+            ("a path past the miter spike of an outside stroke", group(vec![&on_inside_spike, &joined], true), false),
+            ("a path around a part of that spike with a brush", group(vec![&on_inside_spike, &brushed], true), true),
             ("one path with a point between the corners", group(vec![&bent], false), true),
             ("a path around one piece of it", group(vec![&around, &bent], true), true),
             ("two paths that meet", group(vec![&upper, &lower], false), true),
