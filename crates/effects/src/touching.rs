@@ -8,7 +8,7 @@
 use std::cell::Cell;
 use std::collections::BTreeMap;
 
-use craft_geom::{BezPath, CubicBez, FillRule, Line, ParamCurve as _, PathData, PathEl, PathSeg, Point, Rect, Shape as _, Vec2, bez};
+use craft_geom::{BezPath, CubicBez, FillRule, Line, ParamCurve as _, PathData, PathEl, PathSeg, Point, Rect, Shape as _, SubPath, Vec2, bez};
 use craft_pathops::{PathfinderOp, Shape};
 use kurbo::{ParamCurveDeriv as _, ParamCurveNearest as _, QuadBez};
 use vectorcraft_three_d::spend_geometry_work;
@@ -66,10 +66,12 @@ fn close_gaps_within(paths: &[(&PathData, FillRule)], precision: f64, steps: usi
         return Ok(vec![]);
     }
     let widest = widest_at(precision);
-    let mut edges: Vec<Option<Edges>> = paths.iter().map(|(path, rule)| Edges::of(path, *rule)).collect();
+    let bounds: Vec<Option<Rect>> = paths.iter().map(|(path, _)| Edges::bounds_of(path)).collect();
     let work = Work(Cell::new(steps));
+    let beside = beside_each_other(&bounds, 4.0 * widest, &work)?;
+    let mut edges = edges_beside(paths.iter().copied(), &beside, |_| true);
     let mut closed = vec![];
-    for (i, behind) in beside_each_other(&edges, 4.0 * widest, &work)?.into_iter().enumerate() {
+    for (i, behind) in beside.into_iter().enumerate() {
         let Some(Some(front)) = edges.get(i) else { continue };
         let behind = behind.iter().filter_map(|&k| edges.get(k)?.as_ref());
         let moved = moved_onto(front, behind, widest, &work)?;
@@ -94,10 +96,13 @@ fn widest_at(precision: f64) -> f64 {
 /// where that is not certain.
 pub(crate) fn may_leave_gaps(paths: &[(PathData, FillRule)], joined: &[bool], precision: f64) -> Result<bool, TooManyEdges> {
     let widest = widest_at(precision);
-    let edges: Vec<Option<Edges>> = paths.iter().map(|(path, rule)| Edges::of(path, *rule)).collect();
+    let bounds: Vec<Option<Rect>> = paths.iter().map(|(path, _)| Edges::bounds_of(path)).collect();
     let work = Work(Cell::new(MAX_STEPS));
-    for (i, behind) in beside_each_other(&edges, widest, &work)?.into_iter().enumerate() {
-        let Some(Some(front)) = edges.get(i).filter(|_| joined.get(i) == Some(&true)) else { continue };
+    let beside = beside_each_other(&bounds, widest, &work)?;
+    let is_joined = |i: usize| joined.get(i) == Some(&true);
+    let edges = edges_beside(paths.iter().map(|(path, rule)| (path, *rule)), &beside, is_joined);
+    for (i, behind) in beside.into_iter().enumerate() {
+        let Some(Some(front)) = edges.get(i).filter(|_| is_joined(i)) else { continue };
         for back in behind.iter().filter_map(|&k| edges.get(k)?.as_ref()) {
             for edge in front.bands.near(&front.boxes, back.bounds.inflate(widest, widest), &work)? {
                 for k in back.bands.near(&back.boxes, front.boxes[edge].inflate(widest, widest), &work)? {
@@ -223,10 +228,25 @@ impl Bands {
     }
 }
 
+/// The edges of each of `paths` that `is_front` takes and that has others behind it in `beside`
+/// ([`beside_each_other`]), and of those others. `None` for a path that is beside no other.
+fn edges_beside<'p>(
+    paths: impl Iterator<Item = (&'p PathData, FillRule)>,
+    beside: &[Vec<usize>],
+    is_front: impl Fn(usize) -> bool,
+) -> Vec<Option<Edges>> {
+    let mut compared = vec![false; beside.len()];
+    for (i, behind) in beside.iter().enumerate().filter(|(i, behind)| !behind.is_empty() && is_front(*i)) {
+        compared[i] = true;
+        behind.iter().for_each(|&k| compared[k] = true);
+    }
+    paths.zip(compared).map(|((path, rule), compared)| if compared { Edges::of(path, rule) } else { None }).collect()
+}
+
 /// For each shape, those behind it whose bounds are at most `reach` from its own, back to front.
-fn beside_each_other(edges: &[Option<Edges>], reach: f64, work: &Work) -> Result<Vec<Vec<usize>>, TooManyEdges> {
-    let mut beside = vec![vec![]; edges.len()];
-    let shapes: Vec<(usize, Rect)> = edges.iter().enumerate().filter_map(|(i, e)| Some((i, e.as_ref()?.bounds))).collect();
+fn beside_each_other(bounds: &[Option<Rect>], reach: f64, work: &Work) -> Result<Vec<Vec<usize>>, TooManyEdges> {
+    let mut beside = vec![vec![]; bounds.len()];
+    let shapes: Vec<(usize, Rect)> = bounds.iter().enumerate().filter_map(|(i, bounds)| Some((i, (*bounds)?))).collect();
     let boxes: Vec<Rect> = shapes.iter().map(|(_, bounds)| *bounds).collect();
     let Some(bounds) = boxes.iter().copied().reduce(|a, b| a.union(b)) else { return Ok(beside) };
     let mut order: Vec<usize> = (0..boxes.len()).collect();
@@ -280,22 +300,62 @@ struct Edges {
     bands: Bands,
 }
 
+/// Are all coordinates of `path` at most [`MAX_COORDINATE`]? One that is not a number passes no comparison.
+fn has_exact_coordinates(path: &PathData) -> bool {
+    let exact = |p: Point| p.x.abs() <= MAX_COORDINATE && p.y.abs() <= MAX_COORDINATE;
+    path.anchors().all(|(_, _, a)| exact(a.p) && exact(a.h_in) && exact(a.h_out))
+}
+
+/// The contours of `path` that have edges, by their index.
+fn contours_with_edges(path: &PathData) -> impl Iterator<Item = (usize, &SubPath)> {
+    path.subpaths.iter().enumerate().filter(|(_, sub)| sub.anchors.len() >= 2)
+}
+
+/// Make `outline` the outline of the area that `sub` fills, closed with a line when `sub` is open.
+fn fill_outline(sub: &SubPath, outline: &mut BezPath) {
+    outline.truncate(0);
+    if sub.closed {
+        sub.to_bezpath_into(outline);
+    } else {
+        sub.closed_for_fill().to_bezpath_into(outline);
+    }
+}
+
+/// Tests: how many paths [`Edges::of`] listed the edges of on this thread.
+#[cfg(test)]
+thread_local! {
+    static EDGE_LISTS: Cell<usize> = const { Cell::new(0) };
+}
+
 impl Edges {
+    /// The `bounds` of [`Self::of`], without a list of the edges. `None` for the same paths.
+    fn bounds_of(path: &PathData) -> Option<Rect> {
+        if !has_exact_coordinates(path) {
+            return None;
+        }
+        let mut contour = BezPath::new();
+        let mut bounds: Option<Rect> = None;
+        for (_, sub) in contours_with_edges(path) {
+            fill_outline(sub, &mut contour);
+            for seg in contour.segments().filter(bez::has_length) {
+                let edge = control_box(&seg);
+                bounds = Some(bounds.map_or(edge, |b| b.union(edge)));
+            }
+        }
+        bounds
+    }
+
     /// `None` for a path that fills nothing or has coordinates past [`MAX_COORDINATE`].
     fn of(path: &PathData, rule: FillRule) -> Option<Self> {
-        // A coordinate that is not a number passes no comparison.
-        let exact = |p: Point| p.x.abs() <= MAX_COORDINATE && p.y.abs() <= MAX_COORDINATE;
-        if !path.anchors().all(|(_, _, a)| exact(a.p) && exact(a.h_in) && exact(a.h_out)) {
+        #[cfg(test)]
+        EDGE_LISTS.set(EDGE_LISTS.get() + 1);
+        if !has_exact_coordinates(path) {
             return None;
         }
         let (mut segs, mut corners, mut contours) = (vec![], vec![], vec![]);
-        for (i, sub) in path.subpaths.iter().enumerate().filter(|(_, sub)| sub.anchors.len() >= 2) {
-            let mut contour = BezPath::new();
-            if sub.closed {
-                sub.to_bezpath_into(&mut contour);
-            } else {
-                sub.closed_for_fill().to_bezpath_into(&mut contour);
-            }
+        let mut contour = BezPath::new();
+        for (i, sub) in contours_with_edges(path) {
+            fill_outline(sub, &mut contour);
             let start = segs.len();
             segs.extend(contour.segments().filter(bez::has_length));
             corners.extend(corners_of(&segs[start..]));

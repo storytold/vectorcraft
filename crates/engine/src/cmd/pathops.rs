@@ -1133,6 +1133,59 @@ fn clipped(path: PathData, rule: FillRule, clip: &Clip, lines: bool, precision: 
     Ok((PathData::new(subs), FillRule::NonZero))
 }
 
+/// The rectangle that `path` is when it has four straight sides along the axes and nothing else.
+fn upright_rectangle(path: &PathData) -> Option<Rect> {
+    let [sub] = path.subpaths.as_slice() else { return None };
+    if !sub.closed || sub.anchors.len() != 4 || sub.anchors.iter().any(|a| a.has_in() || a.has_out()) {
+        return None;
+    }
+    let corners: Vec<_> = sub.anchors.iter().map(|a| a.p).collect();
+    let [a, b, c, d] = corners[..] else { return None };
+    // The region of nested clips comes from a path operation, which can round.
+    let same = |from: f64, to: f64| (from - to).abs() <= 1e-9;
+    let level_first = same(a.y, b.y) && same(b.x, c.x) && same(c.y, d.y) && same(d.x, a.x);
+    let upright_first = same(a.x, b.x) && same(b.y, c.y) && same(c.x, d.x) && same(d.y, a.y);
+    let rect = Rect::from_points(a, c);
+    ((level_first || upright_first) && rect.area() > 0.0).then_some(rect)
+}
+
+/// Does `clip` show all of `path`, filled by `rule`, without cutting it? It is certain only for closed contours
+/// more than `precision` inside a rectangle along the axes that fill more than a sliver thinner than `precision`.
+/// `false` for every other path.
+fn shown_whole(path: &PathData, rule: FillRule, clip: &Clip, precision: f64) -> bool {
+    let Some(within) = upright_rectangle(&clip.path) else { return false };
+    let within = within.inset(-precision);
+    if !path.subpaths.iter().all(|sub| sub.closed) || has_invalid_coordinates(path) {
+        return false;
+    }
+    let inside = |b: Rect| within.x0 < b.x0 && b.x1 < within.x1 && within.y0 < b.y0 && b.y1 < within.y1;
+    if !path_outline::control_bounds(path).is_some_and(inside) {
+        return false;
+    }
+    let filled = match rule {
+        FillRule::NonZero => path.subpaths.iter().map(SubPath::area).sum::<f64>().abs(),
+        FillRule::EvenOdd => po::try_area(path, rule).unwrap_or(0.0),
+    };
+    2.0 * filled > precision * path.to_bezpath().perimeter(1e-3)
+}
+
+/// Tests: how many paths [`unite_operand`] cut by a clip on this thread.
+#[cfg(test)]
+thread_local! {
+    static UNITE_CUTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// `path`, filled by `rule`, as Unite takes it where `clip` shows it: the path itself when the clip cuts nothing
+/// off it ([`shown_whole`]), else what [`clipped`] gives.
+fn unite_operand(path: PathData, rule: FillRule, clip: &Clip, precision: f64) -> Result<(PathData, FillRule)> {
+    if shown_whole(&path, rule, clip, precision) {
+        return Ok((path, rule));
+    }
+    #[cfg(test)]
+    UNITE_CUTS.set(UNITE_CUTS.get() + 1);
+    clipped(path, rule, clip, false, precision)
+}
+
 fn shape_node_styled(d: &mut Document, path: PathData, style: &Style) -> Node {
     let mut n = shape_node(d, path, None);
     style.apply(&mut n);
@@ -2307,6 +2360,7 @@ fn apply_pf(s: &mut Session, p: &Value, op: PathfinderOp) -> Result<Value> {
                     let Some((p, r)) = node_path(l) else { continue };
                     no_area = no_area || (!grouped && has_open_subpath_without_area(&p, r));
                     let (p, r) = match clip {
+                        Some(clip) if op == PathfinderOp::Unite => unite_operand(p, r, clip, operand_precision)?,
                         Some(clip) => clipped(p, r, clip, false, operand_precision)?,
                         None => (p, r),
                     };
@@ -4258,6 +4312,86 @@ mod unite_tests {
             let e = clipped(PathData::single(sub), rule, &clip, false, UNITE_RUN_PRECISION).map(|_| ()).unwrap_err();
             assert_eq!(e.to_string(), "paths contain invalid coordinates");
         }
+    }
+
+    /// Unite takes a closed shape strictly inside an upright rectangular clip as it is, with its own fill rule,
+    /// and cuts every other one.
+    #[test]
+    fn unite_cuts_only_the_shapes_that_a_clip_can_change() {
+        use craft_geom::shapes::{ellipse, rectangle};
+
+        let clip = |path: PathData| Clip { path, rule: FillRule::NonZero, nested: false };
+        let upright = || clip(rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)));
+        let diamond = [(50.0, -50.0), (150.0, 50.0), (50.0, 150.0), (-50.0, 50.0)].map(Point::from);
+        let turned = clip(PathData::single(SubPath::polyline(&diamond, true)));
+        let crossed = [(0.0, 0.0), (100.0, 0.0), (0.0, 100.0), (100.0, 100.0)].map(Point::from);
+        let crossed = clip(PathData::single(SubPath::polyline(&crossed, true)));
+        let round = clip(ellipse(Rect::new(0.0, 0.0, 100.0, 100.0)));
+        let (square, disk) = (rectangle(Rect::new(40.0, 40.0, 60.0, 60.0)), ellipse(Rect::new(40.0, 20.0, 60.0, 40.0)));
+        let ring = PathData::new([square.subpaths.clone(), rectangle(Rect::new(45.0, 45.0, 55.0, 55.0)).subpaths].concat());
+        let twice = PathData::new([square.subpaths.clone(), square.subpaths.clone()].concat());
+        let mut open = square.clone();
+        open.subpaths[0].closed = false;
+        let sliver = rectangle(Rect::new(40.0, 40.0, 60.0, 40.000_000_1));
+        let cases = [
+            ("inside", square.clone(), FillRule::NonZero, upright(), false),
+            ("curves inside", disk, FillRule::NonZero, upright(), false),
+            ("ring inside", ring, FillRule::EvenOdd, upright(), false),
+            ("on the edge", rectangle(Rect::new(0.0, 40.0, 60.0, 60.0)), FillRule::NonZero, upright(), true),
+            ("partly outside", rectangle(Rect::new(-10.0, 40.0, 60.0, 60.0)), FillRule::NonZero, upright(), true),
+            ("open", open, FillRule::NonZero, upright(), true),
+            ("nothing filled", twice, FillRule::EvenOdd, upright(), true),
+            ("sliver", sliver, FillRule::NonZero, upright(), true),
+            ("turned clip", square.clone(), FillRule::NonZero, turned, true),
+            ("crossed clip", square.clone(), FillRule::NonZero, crossed, true),
+            ("round clip", square, FillRule::NonZero, round, true),
+        ];
+        for (name, path, rule, clip, cut) in cases {
+            let before = UNITE_CUTS.get();
+            let (shown, shown_rule) = unite_operand(path.clone(), rule, &clip, UNITE_RUN_PRECISION).unwrap();
+            assert_eq!(UNITE_CUTS.get() - before, usize::from(cut), "{name}");
+            if cut {
+                let expected = clipped(path, rule, &clip, false, UNITE_RUN_PRECISION).unwrap();
+                assert!((shown, shown_rule) == expected, "{name}");
+            } else {
+                assert!((shown, shown_rule) == (path, rule), "{name}");
+            }
+        }
+    }
+
+    /// The members of nested clip groups that the masks do not cut give the shape that Unite makes of them without
+    /// the masks, and shapes that touch along an edge become one contour. Only the member partly outside is cut.
+    #[test]
+    fn unite_of_nested_clip_groups_cuts_only_the_member_partly_outside() {
+        let unite = |clips: bool, outside: bool| {
+            let mut s = Session::new();
+            s.execute("file.new", &json!({"width": 400, "height": 400})).unwrap();
+            let mut make = |command: &str, p: Value| s.execute(command, &p).unwrap()["id"].as_u64().unwrap();
+            let mut rect = |x: f64, y: f64, size: f64| make("shape.rectangle", json!({"x": x, "y": y, "width": size, "height": size}));
+            // Two that touch, and one apart from all others.
+            let mut ids = vec![rect(20.0, 20.0, 20.0), rect(40.0, 20.0, 20.0), rect(120.0, 120.0, 20.0)];
+            if outside {
+                ids.push(rect(180.0, 20.0, 80.0));
+            }
+            if clips {
+                ids.push(rect(0.0, 0.0, 250.0));
+                let outer = rect(-50.0, -50.0, 250.0);
+                let inner = make("object.clippingMask.make", json!({"ids": ids}));
+                ids = vec![make("object.clippingMask.make", json!({"ids": [inner, outer]}))];
+            }
+            s.execute("select.set", &json!({"ids": ids})).unwrap();
+            let before = UNITE_CUTS.get();
+            let made = s.execute("object.pathfinder.unite", &json!({})).unwrap();
+            let united = NodeId(made["ids"][0].as_u64().unwrap());
+            let (path, _) = node_path(s.doc().unwrap().doc.node(united).unwrap()).unwrap();
+            (path, UNITE_CUTS.get() - before)
+        };
+        let (plain, _) = unite(false, false);
+        assert_eq!(plain.subpaths.len(), 2);
+        assert!(unite(true, false) == (plain, 0));
+        let (path, cuts) = unite(true, true);
+        assert_eq!((path.subpaths.len(), cuts), (3, 1));
+        assert!((po::area(&path, FillRule::NonZero).abs() - (1200.0 + 20.0 * 80.0)).abs() < 0.1);
     }
 
     #[test]
