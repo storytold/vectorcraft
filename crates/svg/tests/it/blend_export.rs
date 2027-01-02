@@ -2703,7 +2703,7 @@ fn a_placed_document_in_a_symbol_keeps_the_size_of_its_shadow_and_stroke() {
     use vectorcraft_doc::{ImageBlob, LinkInfo, PlacedDocument, Symbol, placed_document};
 
     fn numbers(svg: &str, before: &str) -> Vec<f64> {
-        svg.split(before).skip(1).filter_map(|rest| rest.split('"').next()?.parse().ok()).collect()
+        svg.split(before).skip(1).map(|rest| rest.split_once('"').unwrap().0.parse().unwrap()).collect()
     }
     let page = Rect::new(0.0, 0.0, 40.0, 40.0);
     for scale in [1.0, 0.5] {
