@@ -2989,9 +2989,10 @@ fn staged_inner(out: &mut Document, n: &Node, report: &mut FlattenReport, stage_
     }
     // The instances of a symbol name the members of its groups, which then stay where they are ([`placed_instance`]).
     if n.visible && !(report.keeps_parts && is_container(n)) && staged_whole(n, Target::of(out, report)) {
-        let mut v = n.clone();
+        let settled = with_taken_knockout(n, report.knocked_out);
+        let mut v = Node::clone(&settled);
         strip_raster(&mut v, false);
-        let made = staged_image(out, n, v, report);
+        let made = staged_image(out, &settled, v, report);
         // Without an image of the group, its members still get those that move.
         if made.is_some() || !is_container(n) {
             return made;
@@ -7756,6 +7757,37 @@ mod tests {
         // Blue that multiplies with white stays blue.
         let off = [32, 96, 208, 255].iter().zip(&drawn.pixels[..4]).map(|(want, got)| got.abs_diff(*want)).max();
         assert!(off < Some(4), "{:?}", &drawn.pixels[..4]);
+    }
+
+    /// On a page whose objects knock each other out, the image of a group whose fill mixes shows the top member
+    /// without the member below it, as the canvas does.
+    #[test]
+    fn the_image_of_a_group_whose_fill_mixes_keeps_the_knockout_of_the_page() {
+        use vectorcraft_color::{Color, Paint};
+        use vectorcraft_doc::{Appearance, Document};
+
+        let mut doc = Document::new(100.0, 100.0);
+        doc.page_knockout = true;
+        let mut group = group_that_mixes(&mut doc);
+        let mut upper = vectorcraft_doc::Node::clone(&group.children().unwrap()[0]);
+        upper.id = doc.alloc_id();
+        upper.appearance = Appearance::basic(Paint::solid(Color::WHITE), Paint::None, 0.0);
+        upper.opacity = 0.5;
+        group.children_mut().unwrap().push(std::sync::Arc::new(upper));
+        doc.insert(Some(doc.layers[0].id), 0, group).unwrap();
+
+        let mut report = super::FlattenReport::new(super::Which::All, &doc);
+        report.mixing = super::Mixing::Opaque;
+        report.live_raster.mixing = super::Mixing::Opaque;
+        let out = super::staged_document(&doc, &mut report).unwrap();
+        assert_eq!(images_and_effects(&out.layers[0]), (1, vec![]));
+        let area = craft_geom::Rect::new(50.0, 50.0, 51.0, 51.0);
+        for (what, d) in [("canvas", &doc), ("file", &out)] {
+            let drawn = vectorcraft_render::Renderer::new().render_region(d, area, 1.0, false);
+            // Blue that multiplies with white alone stays blue. The brown member would make it darker.
+            let off = [32, 96, 208, 255].iter().zip(&drawn.pixels[..4]).map(|(want, got)| got.abs_diff(*want)).max();
+            assert!(off < Some(4), "{what}: {:?}", &drawn.pixels[..4]);
+        }
     }
 
     /// Whether type with a painted frame needs staging in a file depends on how its fills mix, also when a Transform
