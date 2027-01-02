@@ -3083,6 +3083,44 @@ fn crop_marks_split_nested_clipping_pieces_without_marks_of_their_own() {
     assert_eq!(marked.children().unwrap().len(), 2);
 }
 
+/// A nested group with transparency of its own stays whole in the stroke pass, so the stroke and the Crop
+/// Marks in it are composited once, together. Another one is split into the piece with a stroke and the one
+/// with marks alone. The fill of the group around it goes to the stroked piece alone in both.
+#[test]
+fn a_nested_group_with_transparency_keeps_its_marks_with_its_strokes() {
+    let square = |id: u64, x: f64, look| Node::path(NodeId(id), shapes::rectangle(Rect::new(x, 0.0, x + 10.0, 10.0)), look);
+    let crop_marks = || crate::Effect { id: crate::marks::CROP_MARKS.into(), params: serde_json::json!({}), visible: true };
+    type Case = (&'static str, fn(&mut Node), usize);
+    let cases: [Case; 6] = [
+        ("plain", |_| {}, 2),
+        ("opacity", |n| n.opacity = 0.5, 1),
+        ("blend mode", |n| n.blend = BlendMode::Multiply, 1),
+        ("isolation", |n| n.isolate = true, 1),
+        ("knockout", |n| n.knockout = Knockout::On, 1),
+        ("opacity mask", |n| n.extras_mut().mask = Some(Box::new(OpacityMask::new(Node::group(NodeId(8), vec![]), true))), 1),
+    ];
+    for (what, change, parts) in cases {
+        let stroked = square(1, 0.0, Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 4.0));
+        let mut marked = square(2, 5.0, Appearance::default());
+        marked.appearance.effects.push(crop_marks());
+        let mut nested = Node::group(NodeId(3), vec![Arc::new(stroked), Arc::new(marked)]);
+        change(&mut nested);
+        let mut pieces = Node::group(NodeId(4), vec![Arc::new(nested)]);
+        pieces.extras_mut().clip_pieces = true;
+        pieces.appearance = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0).into();
+
+        let (mut groups, mut members) = (0, vec![]);
+        pieces.clip_paint().stroke.unwrap().walk(&mut |n| {
+            groups += usize::from(n.id == NodeId(3));
+            if n.path_data().is_some() {
+                members.push((n.id, n.extras().operand_instance, n.appearance.has_crop_marks()));
+            }
+        });
+        assert_eq!(groups, parts, "{what}");
+        assert_eq!(members, [(NodeId(1), false, false), (NodeId(2), parts == 1, true)], "{what}");
+    }
+}
+
 /// A nested group with a Transform effect stays whole in the stroke pass. The fill of the group around it
 /// goes to its stroked piece, and its other piece, at any depth, is marked to take none of it.
 #[test]

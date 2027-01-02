@@ -589,6 +589,19 @@ mod tests {
         assert_eq!(drawn(true, true, false), [""; 0]);
     }
 
+    /// An object draws with no pattern of a hidden row.
+    #[test]
+    fn an_object_draws_with_the_patterns_of_shown_rows() {
+        let tiles = |name: &str| Paint::Pattern { pattern: name.into(), xf: Default::default() };
+        for (shown, drawn) in [(true, vec!["Fill", "Stroke"]), (false, vec!["Stroke"])] {
+            let square = shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0));
+            let mut path = Node::path(NodeId(1), square, Appearance::basic(tiles("Fill"), tiles("Stroke"), 1.0));
+            path.appearance.fill_mut().unwrap().visible = shown;
+            let names: Vec<_> = drawn_patterns(&path, |_| None).into_iter().collect();
+            assert_eq!(names, drawn, "fill shown: {shown}");
+        }
+    }
+
     fn place(doc: &mut Document, key: &str, file: Document, art: Node) -> Node {
         let frame = file.artboards[0].rect;
         let p = PlacedDocument {

@@ -241,11 +241,12 @@ pub fn existing_mesh_ink_losses(doc: &Document, source: &Node) -> PaintSources {
 
 fn mesh_ink_notes(doc: Option<&Document>, source: &Node, include_kept: bool) -> PaintSources {
     let mut links = BTreeMap::new();
-    let mut shown = ShownArt { waiting: vec![(source, None)], followed: BTreeSet::new(), objects_left: MAX_COPIED_OBJECTS };
-    while let Some((art, instance)) = shown.waiting.pop() {
-        let repainted = instance.map(|instance| symbol_overrides::instance_art(art, &instance));
-        let mut open = vec![repainted.as_ref().unwrap_or(art)];
-        while let Some(n) = open.pop() {
+    let mut shown = ShownArt { waiting: vec![(source, Repaint::None)], followed: BTreeSet::new(), objects_left: MAX_COPIED_OBJECTS };
+    while let Some((art, repaint)) = shown.waiting.pop() {
+        let sampled = matches!(repaint, Repaint::Sampled);
+        let repainted = if let Repaint::By(instance) = repaint { Some(symbol_overrides::instance_art(art, &instance)) } else { None };
+        let mut open = vec![(repainted.as_ref().unwrap_or(art), Place { sampled, blended: false })];
+        while let Some((n, place)) = open.pop() {
             for (color, name) in n.extras().mesh_ink_sources.iter().flat_map(|sources| sources.iter()) {
                 if let Some(name) = name
                     && (include_kept || !keeps_mesh_ink(n, name))
@@ -253,63 +254,117 @@ fn mesh_ink_notes(doc: Option<&Document>, source: &Node, include_kept: bool) -> 
                     links.entry(name.clone()).or_insert(*color);
                 }
             }
-            mixed_links(n, &mut links, include_kept);
-            open.extend(n.children().into_iter().flatten().filter(|c| c.visible).map(|c| &**c));
+            if !place.sampled {
+                mixed_links(n, &mut links, include_kept, place.blended);
+            }
+            let inside = place.inside(n);
+            open.extend(drawn_members(n).map(|c| (c, inside)));
             if let Some(doc) = doc {
-                shown.follow(doc, n);
+                shown.follow(doc, n, place);
             }
         }
     }
     (!links.is_empty()).then(|| Arc::new(links.into_iter().map(|(name, color)| (color, Some(name))).collect()))
 }
 
+/// What the objects around an object do to its paints.
+#[derive(Clone, Copy)]
+struct Place {
+    /// It is in a Repeater whose copies take one sampled color in place of their paints.
+    sampled: bool,
+    /// It is a key of a blend, or a member of a group that is one, at any depth of groups. The steps of the
+    /// blend can show its hidden fills and strokes and its strokes without weight.
+    blended: bool,
+}
+
+impl Place {
+    /// The place of the members of `n`, which is in this one. The steps of a blend copy a key such as a
+    /// Repeat or an envelope whole, so what is hidden in it stays hidden.
+    fn inside(self, n: &Node) -> Self {
+        Self {
+            sampled: self.sampled || matches!(&n.kind, NodeKind::Repeat(spec) if spec.samples_colors()),
+            blended: matches!(n.kind, NodeKind::Blend { .. }) || (self.blended && matches!(n.kind, NodeKind::Group { .. })),
+        }
+    }
+}
+
+/// What changes the paints of the art of a symbol.
+enum Repaint {
+    None,
+    /// One sampled color takes the place of them all.
+    Sampled,
+    /// This instance.
+    By(Box<Node>),
+}
+
+/// The shown members of `n`, without the boundary of a Repeater, which draws nothing.
+fn drawn_members(n: &Node) -> impl Iterator<Item = &Node> {
+    let members = match &n.kind {
+        NodeKind::Repeat(spec) => spec.repeated(),
+        _ => n.children().map_or(&[][..], Vec::as_slice),
+    };
+    members.iter().filter(|c| c.visible).map(|c| &**c)
+}
+
 /// The maximum number of objects and mesh points [`mesh_ink_notes`] copies to repaint symbol art.
 /// Instances past that limit use their symbol's paints.
 const MAX_COPIED_OBJECTS: usize = 200_000;
 
+/// The key of symbol art in one sampled color, which no [`repaint_key`] is equal to.
+const SAMPLED_KEY: &str = "sampled";
+
 /// The art of symbols and patterns that [`mesh_ink_notes`] still has to look at.
 struct ShownArt<'a> {
-    /// Each with the instance whose paints change it, if one does.
-    waiting: Vec<(&'a Node, Option<Node>)>,
-    /// What has been added: true for a pattern, the name, and the [`repaint_key`] of the instance.
+    /// Each with what changes its paints.
+    waiting: Vec<(&'a Node, Repaint)>,
+    /// What has been added: true for a pattern, the name, and the [`repaint_key`] of the instance, or
+    /// [`SAMPLED_KEY`].
     followed: BTreeSet<(bool, String, Option<String>)>,
     objects_left: usize,
 }
 
 impl<'a> ShownArt<'a> {
     /// Add the art of the symbols and the patterns that `n` itself shows, inline graphics included, once
-    /// for each way that instances repaint it. A stain does not reach the art of an inline graphic.
-    fn follow(&mut self, doc: &'a Document, n: &Node) {
+    /// for each way that instances repaint it. A stain does not reach the art of an inline graphic. In a
+    /// `place` with a sampled color, that color takes the place of the patterns of `n` and of the paints of
+    /// its symbol's art.
+    fn follow(&mut self, doc: &'a Document, n: &Node, place: Place) {
         if let NodeKind::Text(t) = &n.kind {
             for graphic in t.runs.iter().filter_map(|run| run.inline.as_ref()) {
                 if self.followed.insert((false, graphic.symbol.clone(), None))
                     && let Some(symbol) = doc.symbol(&graphic.symbol)
                 {
-                    self.waiting.push((&*symbol.art, None));
+                    self.waiting.push((&*symbol.art, Repaint::None));
                 }
             }
         }
-        for (pattern, name) in crate::depth::uses(n) {
-            if pattern {
-                if self.followed.insert((true, name.to_owned(), None)) {
-                    let art = doc.pattern(name).into_iter().flat_map(|p| &p.art).filter(|n| n.visible);
-                    self.waiting.extend(art.map(|n| (&**n, None)));
-                }
-                continue;
+        for name in drawn_patterns(n, place.blended).filter(|_| !place.sampled) {
+            if self.followed.insert((true, name.to_owned(), None)) {
+                let art = doc.pattern(name).into_iter().flat_map(|p| &p.art).filter(|n| n.visible);
+                self.waiting.extend(art.map(|n| (&**n, Repaint::None)));
             }
-            let key = repaint_key(n);
-            let repaints = key.is_some();
-            if !self.followed.insert((false, name.to_owned(), key)) {
-                continue;
+        }
+        let NodeKind::SymbolInstance { symbol: name, .. } = &n.kind else { return };
+        if place.sampled {
+            if self.followed.insert((false, name.clone(), Some(SAMPLED_KEY.to_owned())))
+                && let Some(symbol) = doc.symbol(name)
+            {
+                self.waiting.push((&*symbol.art, Repaint::Sampled));
             }
-            let Some(symbol) = doc.symbol(name) else { continue };
-            if !repaints {
-                self.waiting.push((&*symbol.art, None));
-            } else if self.takes_copy(&symbol.art) {
-                self.waiting.push((&*symbol.art, Some(n.clone())));
-            } else if self.followed.insert((false, name.to_owned(), None)) {
-                self.waiting.push((&*symbol.art, None));
-            }
+            return;
+        }
+        let key = repaint_key(n);
+        let repaints = key.is_some();
+        if !self.followed.insert((false, name.clone(), key)) {
+            return;
+        }
+        let Some(symbol) = doc.symbol(name) else { return };
+        if !repaints {
+            self.waiting.push((&*symbol.art, Repaint::None));
+        } else if self.takes_copy(&symbol.art) {
+            self.waiting.push((&*symbol.art, Repaint::By(Box::new(n.clone()))));
+        } else if self.followed.insert((false, name.clone(), None)) {
+            self.waiting.push((&*symbol.art, Repaint::None));
         }
     }
 
@@ -329,6 +384,20 @@ impl<'a> ShownArt<'a> {
         self.objects_left = left.unwrap_or(0);
         left.is_some()
     }
+}
+
+/// The patterns that `n` itself draws with. Hidden fills and strokes and strokes without weight draw nothing,
+/// but those of a `blended` object count, because the steps of its blend can show them.
+fn drawn_patterns(n: &Node, blended: bool) -> impl Iterator<Item = &str> {
+    let (runs, type_path) = match &n.kind {
+        NodeKind::Text(t) => (t.runs.as_slice(), t.type_path_paint.as_deref().map_or(&[][..], |a| a.items.as_slice())),
+        _ => (&[][..], &[][..]),
+    };
+    let draws = move |item: &&AppearanceItem| blended || item.visible() && !matches!(item, AppearanceItem::Stroke(s) if s.width <= 0.0);
+    let rows = n.appearance.items.iter().chain(type_path).filter(draws).map(AppearanceItem::paint);
+    let characters = runs.iter().flat_map(move |r| [Some(&r.style.fill), (blended || r.style.has_stroke()).then_some(&r.style.stroke)]).flatten();
+    let extras = [&n.extras().colorize, &n.extras().repeater_color].into_iter().filter_map(|paint| paint.as_deref());
+    rows.chain(characters).chain(extras).filter_map(crate::depth::pattern_used).map(|(_, name)| name)
 }
 
 /// What symbol instance `n` changes in the paints of its symbol's art, as far as it decides which
@@ -357,13 +426,14 @@ fn keeps_mesh_ink(n: &Node, name: &str) -> bool {
 }
 
 /// Add to `links` the swatches, each with a color linked to it, that `n` itself, a gradient mesh or a
-/// piece cut from one, mixes with other colors. With `include_kept` false, add the inks lost from
-/// visible mesh fills.
-fn mixed_links(n: &Node, links: &mut BTreeMap<String, Color>, include_kept: bool) {
+/// piece cut from one, mixes with other colors. Hidden fills add none, except those of a `blended` object,
+/// because the steps of its blend can show them. With `include_kept` false, add only the inks that mesh
+/// fills lost.
+fn mixed_links(n: &Node, links: &mut BTreeMap<String, Color>, include_kept: bool, blended: bool) {
     for item in &n.appearance.items {
         let AppearanceItem::Fill(fill) = item else { continue };
         let Some(inks) = &fill.mesh_inks else { continue };
-        if !include_kept && (!fill.visible || inks.of(&fill.paint).is_some()) {
+        if !(fill.visible || blended) || (!include_kept && inks.of(&fill.paint).is_some()) {
             continue;
         }
         for (color, name, tint) in inks.corners.iter() {
@@ -425,9 +495,87 @@ mod tests {
         let mut art = Node::group(NodeId(1), vec![]);
         art.appearance.items = vec![fill("Lost", true, true), fill("Kept", false, true), fill("Hidden", true, false)];
 
-        let notes = mesh_ink_notes(None, &art, false).unwrap();
-        let names: Vec<_> = notes.iter().filter_map(|(_, name)| name.as_deref()).collect();
-        assert_eq!(names, ["Lost"]);
+        for (include_kept, noted) in [(false, vec!["Lost"]), (true, vec!["Kept", "Lost"])] {
+            let notes = mesh_ink_notes(None, &art, include_kept).unwrap();
+            let names: Vec<_> = notes.iter().filter_map(|(_, name)| name.as_deref()).collect();
+            assert_eq!(names, noted, "with kept inks: {include_kept}");
+        }
+
+        let art = Arc::new(art);
+        let boundary = Arc::new(Node::group(NodeId(2), vec![]));
+        let repeat = Node::new(NodeId(3), NodeKind::Repeat(crate::RepeatSpec::repeater(vec![art.clone()], boundary)));
+        for (what, key, noted) in [
+            ("a key", (*art).clone(), vec!["Hidden", "Lost"]),
+            ("a member of a group", Node::group(NodeId(4), vec![art.clone()]), vec!["Hidden", "Lost"]),
+            ("the source of a Repeater", repeat, vec!["Lost"]),
+        ] {
+            let blend = Node::new(NodeId(5), NodeKind::Blend { children: vec![Arc::new(key)], spec: Default::default() });
+            let notes = mesh_ink_notes(None, &blend, false).unwrap();
+            let names: Vec<_> = notes.iter().filter_map(|(_, name)| name.as_deref()).collect();
+            assert_eq!(names, noted, "{what} in a blend");
+        }
+    }
+
+    /// Only what draws counts: not the pattern of a hidden fill or of a stroke without weight, not the
+    /// boundary of a Repeater, and not the colors of sources whose copies take a sampled color.
+    #[test]
+    fn art_that_does_not_draw_leaves_its_mesh_inks_out() {
+        use craft_geom::{Affine, Rect, shapes};
+
+        use crate::live::{GradientMesh, MeshAppearance};
+        use crate::repeater::BackdropMode;
+        use crate::{Appearance, PatternDef, RepeatKind, RepeatSpec, Symbol};
+
+        let square = shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0));
+        let mut mesh = GradientMesh::for_path(&square, 1, 1, Color::WHITE, MeshAppearance::Flat, 0.0).unwrap();
+        mesh.points[0].set_paint(&Paint::Solid { color: Color::rgb(1.0, 0.5, 0.0), swatch: Some("Gold".into()), tint: 1.0 });
+        let mesh = Arc::new(Node::new(NodeId(2), NodeKind::Mesh(mesh)));
+        let mut d = Document::new(20.0, 20.0);
+        d.symbols.push(Symbol { name: "Mark".into(), art: mesh.clone(), dynamic: false });
+        d.patterns.push(PatternDef::new("Tile", vec![mesh.clone()]));
+
+        let plain = Arc::new(Node::path(NodeId(3), square.clone(), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0)));
+        let instance = Arc::new(Node::new(NodeId(4), NodeKind::SymbolInstance { symbol: "Mark".into(), xf: Affine::IDENTITY }));
+        let tiles = || Paint::Pattern { pattern: "Tile".into(), xf: Affine::IDENTITY };
+        let filled = |visible: bool| {
+            let mut n = Node::path(NodeId(5), square.clone(), Appearance::basic(tiles(), Paint::None, 0.0));
+            n.appearance.fill_mut().unwrap().visible = visible;
+            n
+        };
+        let stroked = |width: f64| Node::path(NodeId(6), square.clone(), Appearance::basic(Paint::None, tiles(), width));
+        let repeated = |source: &Arc<Node>, boundary: &Arc<Node>, sampled: bool| {
+            let mut spec = RepeatSpec::repeater(vec![source.clone()], boundary.clone());
+            if let RepeatKind::Repeater(grid) = &mut spec.kind
+                && sampled
+            {
+                grid.backdrop.colorizer = BackdropMode::BackdropContent;
+            }
+            Node::new(NodeId(7), NodeKind::Repeat(spec))
+        };
+        let blend = |key: Node| Node::new(NodeId(8), NodeKind::Blend { children: vec![Arc::new(key), plain.clone()], spec: Default::default() });
+        for (what, source, noted) in [
+            ("a pattern fill", filled(true), true),
+            ("a hidden pattern fill", filled(false), false),
+            ("a pattern stroke", stroked(1.0), true),
+            ("a pattern stroke without weight", stroked(0.0), false),
+            ("a pattern stroke without weight, whose blend has steps with more", blend(stroked(0.0)), true),
+            ("a hidden pattern fill in a Repeater that is a key of a blend", blend(repeated(&Arc::new(filled(false)), &plain, false)), false),
+            ("a hidden pattern fill in a blend in a Repeater", repeated(&Arc::new(blend(filled(false))), &plain, false), true),
+            ("the source of a Repeater", repeated(&mesh, &plain, false), true),
+            ("the boundary of a Repeater", repeated(&plain, &mesh, false), false),
+            ("a source whose copies take a sampled color", repeated(&mesh, &plain, true), false),
+            ("an instance whose copies take a sampled color", repeated(&instance, &plain, true), false),
+            ("a pattern whose copies take a sampled color", repeated(&Arc::new(filled(true)), &plain, true), false),
+            ("an instance in a Repeater", repeated(&instance, &plain, false), true),
+        ] {
+            let notes = mesh_ink_notes(Some(&d), &source, true);
+            let names: Vec<_> = notes.iter().flat_map(|notes| notes.iter()).filter_map(|(_, name)| name.as_deref()).collect();
+            assert_eq!(names, if noted { vec!["Gold"] } else { vec![] }, "{what}");
+        }
+
+        let mut shown = ShownArt { waiting: vec![], followed: BTreeSet::new(), objects_left: 1 };
+        shown.follow(&d, &instance, Place { sampled: true, blended: false });
+        assert_eq!((shown.waiting.len(), shown.objects_left), (1, 1), "symbol art in a sampled color is not copied");
     }
 
     /// Art in strokes only, as that of a wireframe, keeps the note itself. A fill among its paths takes it.
