@@ -92,6 +92,36 @@ fn members_close_gaps_to_what_a_cut_leaves() {
     assert_eq!(parts, drawn);
 }
 
+/// A member in front of an excluded one closes the gap to the edge that the exclusion leaves, whether it is
+/// added or excluded itself. The excluded member closes its own gap to the art behind it.
+#[test]
+fn members_close_gaps_to_what_an_excluded_member_leaves() {
+    use po::BoolOp::{Union, Xor};
+    let bar = |x0: f64, x1: f64| (shapes::rectangle(Rect::new(x0, 0.0, x1, 10.0)), FillRule::NonZero);
+    let contours = |members: &[(po::BoolOp, usize)], mut parts: Vec<(PathData, FillRule)>| {
+        close_member_gaps(members, &mut parts).unwrap();
+        member_area(members, &parts).unwrap().subpaths.len()
+    };
+    for front in [Union, Xor] {
+        // 0 to 15 and 20 to 30.
+        let parts = vec![bar(0.0, 30.0), bar(10.0, 20.0), bar(10.004, 15.0)];
+        assert_eq!(contours(&[(Union, 1), (Xor, 1), (front, 1)], parts), 2, "{front:?}");
+        assert_eq!(contours(&[(front, 1), (Xor, 1)], vec![bar(0.0, 10.0), bar(10.004, 20.0)]), 1, "{front:?}");
+    }
+}
+
+/// Past the limit on areas, the excluded members after the first one have their gaps closed in one search.
+#[test]
+fn excluded_members_past_the_limit_on_areas_share_one_search() {
+    let bar = |k: usize| (shapes::rectangle(Rect::new(k as f64 * 10.0, 0.0, k as f64 * 10.0 + 9.996, 10.0)), FillRule::NonZero);
+    let members = [(po::BoolOp::Union, 1)].into_iter().chain([(po::BoolOp::Xor, 1); 7]).collect::<Vec<_>>();
+    let mut parts: Vec<_> = (0..8).map(bar).collect();
+    crate::touching::GAP_SEARCHES.set(0);
+    close_member_gaps_within(&members, &mut parts, 0).unwrap();
+    assert_eq!(crate::touching::GAP_SEARCHES.get(), 2);
+    assert_eq!(member_area(&members, &parts).unwrap().subpaths.len(), 1);
+}
+
 /// Past the segments that the areas after the cuts can use, a compound shape is incomplete only when a member
 /// beside an edge leaves a thin gap. Without one it is made in full, as when no gaps are looked for.
 #[test]
@@ -3765,11 +3795,26 @@ fn an_offset_after_copies_with_shadows_reshapes_the_plain_instances_in_them() {
     }
 }
 
-/// Symbol instances in a symbol that stay instances for a mask do not count toward the art that an instance
-/// of that symbol makes under an effect that reshapes paths. Those that show a 3D effect do.
+/// The art of the instances nested in a symbol counts before an instance of it is measured for its images: the
+/// outer symbol has 3 objects and the one in it 2 more.
+#[test]
+fn an_instance_is_measured_only_with_room_for_its_nested_instances() {
+    let outer = Node::group(NodeId(21), vec![Arc::new(square_at_100()), Arc::new(with_effect(instance_of(22, "s"), offset_10()))]);
+    let doc = doc_with_symbols(vec![("s", Node::group(NodeId(20), vec![Arc::new(square_at_100())])), ("outer", outer)]);
+    let n = instance_of(6, "outer");
+    let (own, nested) = (crate::reshape::instance_art_nodes(&doc, &n).unwrap(), crate::reshape::nested_art_nodes(&doc, &n));
+    assert_eq!((own, nested), (4, 5));
+    let fits = |room: u64| with_placed_room(room, || placed_member_has_room(Some(&doc), &n));
+    assert_eq!([3, 4, 5].map(fits), [false, false, true]);
+}
+
+/// Symbol instances in a symbol that stay instances for a mask, their own or one in the art of their symbol, do
+/// not count toward the art that an instance of that symbol makes under an effect that reshapes paths. Those
+/// that show a 3D effect do.
 #[test]
 fn instances_that_stay_do_not_count_as_art() {
     let solid = with_effect(square_at_100(), effect("threeD.extrude", serde_json::json!({"depth": 10})));
+    let masked = masked_by(image_node(91), image_node(90), true);
     let nodes = |nested: Node| {
         let own = nested.count_with_masks() as u64;
         let outer = Node::group(NodeId(21), vec![Arc::new(square_at_100()), Arc::new(nested)]);
@@ -3777,6 +3822,7 @@ fn instances_that_stay_do_not_count_as_art() {
             ("s", Node::group(NodeId(20), vec![Arc::new(square_at_100())])),
             ("solid", Node::group(NodeId(20), vec![Arc::new(solid.clone())])),
             ("moved solid", Node::group(NodeId(23), vec![Arc::new(with_effect(instance_of(24, "solid"), scaled(50.0)))])),
+            ("masked", Node::group(NodeId(25), vec![Arc::new(masked.clone())])),
             ("outer", outer),
         ]);
         let _instances = crate::reshape::ReshapedInstances::enter(&[offset_10()]);
@@ -3787,6 +3833,8 @@ fn instances_that_stay_do_not_count_as_art() {
     assert_eq!(nodes(instance_of(22, "solid")), 4);
     assert_eq!(nodes(instance_of(22, "moved solid")), 6, "and the group and the instance between them");
     assert_eq!(nodes(masked_by(instance_of(22, "s"), image_node(90), true)), 2);
+    assert_eq!(nodes(instance_of(22, "masked")), 2);
+    assert_eq!(nodes(with_effect(instance_of(22, "masked"), offset_10())), 2);
 }
 
 /// Under an effect that reshapes plain instances, an instance with effects of its own adds no art inside its
@@ -13912,6 +13960,18 @@ fn a_warped_image_in_a_group_adds_no_shape() {
     let mut filled = edited.clone();
     filled.appearance = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0).into();
     assert_eq!(member_leaves(Some(&doc), &filled, None).len(), 1);
+
+    // A fill at 0% opacity draws nothing, and neither does a stroke of no weight, unless its Rasterize effect
+    // draws it on white.
+    let mut weightless = edited.clone();
+    let stroke = vectorcraft_doc::StrokeLayer::new(Paint::solid(Color::BLACK), 0.0);
+    weightless.appearance.items.push(AppearanceItem::Stroke(stroke));
+    assert!(is_bare_warp_piece(&weightless));
+    let white = effect(crate::RASTERIZE, serde_json::json!({"background": "white"}));
+    weightless.appearance.stroke_mut().unwrap().effects.push(white);
+    assert!(!is_bare_warp_piece(&weightless));
+    filled.appearance.fill_mut().unwrap().opacity = 0.0;
+    assert!(is_bare_warp_piece(&filled));
     edited.children_mut().unwrap().push(sq(4, 0.0, Color::BLACK));
     assert!(member_leaves(Some(&doc), &edited, None).iter().any(|l| l.id == NodeId(4)));
 }

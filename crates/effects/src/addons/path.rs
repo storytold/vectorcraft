@@ -178,12 +178,22 @@ pub(crate) fn apply(id: &str, p: &Value, path: &PathData, max: usize) -> PathDat
         }
         SIMPLIFY => incomplete(),
         SPLIT => {
-            let at = text(p, "anchors", "both");
-            let (corners, smooth) = (at != "smooth", at != "corner");
+            let (corners, smooth) = split_kinds(p);
             PathData::new(path.subpaths.iter().flat_map(|sp| tools::split_at_anchors(sp, corners, smooth)).collect())
         }
         _ => path.clone(),
     }
+}
+
+/// Does [`SPLIT`] with parameters `p` cut at corners, and does it at smooth anchors?
+fn split_kinds(p: &Value) -> (bool, bool) {
+    let at = text(p, "anchors", "both");
+    (at != "smooth", at != "corner")
+}
+
+/// Does [`SPLIT`] with parameters `p` cut at every anchor, whatever the path?
+pub(crate) fn splits_every_anchor(p: &Value) -> bool {
+    split_kinds(p) == (true, true)
 }
 
 /// Is every coordinate of `path` within [`MAX_COORDINATE`]?

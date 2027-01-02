@@ -2485,6 +2485,28 @@ fn copies_of_a_clip_group_that_clips_by_an_overlap_do_not_clip_each_other() {
     assert!(clip_outline(&group).is_none(), "as a clipping path");
 }
 
+/// A Transform effect of a clip group copies a clip group in the overlap group that clips it, also when that one
+/// clips by members that do not overlap yet.
+#[test]
+fn a_clip_group_whose_clipping_members_do_not_overlap_yet_is_copied() {
+    vectorcraft_doc::hit::set_clip_region(crate::reshaped_clip_outline);
+    let mut overlap = Node::group(NodeId(5), vec![Arc::new(clip_group(10, stroked_overlap()))]);
+    overlap.extras_mut().clip_intersect = true;
+    assert!(overlap.geometric_bounds().is_none(), "the members of the inner clipping path have no overlap");
+    let mut group = clip_group(12, overlap);
+    group.appearance.effects.push(fx("distort.transform", json!({"moveH": 200, "copies": 1})));
+    let art = crate::evaluate_container(None, &group).expect("the effect copies the clip group");
+    // The square of the overlap is from 50 to 150, and that of its copy from 250 to 350.
+    let mut squares: Option<Rect> = None;
+    art.clipping_path().expect("a clipping path").walk(&mut |n| {
+        if n.id == NodeId(3) {
+            squares = craft_geom::union_opt(squares, n.geometric_bounds());
+        }
+    });
+    let squares = squares.expect("the square");
+    assert!(squares.width() > 250.0, "{squares:?}");
+}
+
 /// Two overlapping squares, (50, 50) to (150, 150) and (100, 50) to (200, 150), as a group.
 fn overlapping_squares() -> Node {
     let square = |id: u64, x: f64, color: Color| {

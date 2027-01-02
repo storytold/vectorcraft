@@ -5,7 +5,7 @@ use craft_geom::{Affine, PathData, Point, Rect, SubPath, shapes};
 use serde_json::{Value, json};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::arrow::stroke_pieces;
-use vectorcraft_doc::{Appearance, AppearanceItem, Arrowhead, Dash, Document, Effect, Node, NodeId, NodeKind};
+use vectorcraft_doc::{Appearance, AppearanceItem, Arrowhead, Dash, Document, Effect, LineJoin, Node, NodeId, NodeKind, StrokeLayer};
 
 use crate::distort::{TransformOptions, transform_map, transform_move};
 use crate::{bake_document, expand_outlined, has_transform_art, has_transform_options, reshape, transform_from_result, transform_places};
@@ -808,6 +808,37 @@ fn copies_of_a_closed_path_that_an_effect_opens_each_have_the_arrowhead() {
     assert!(!has_transform_art(&n));
     assert!(crate::makes_separate_copies(&[split(), copying()], &n));
     assert!(!crate::makes_separate_copies(&[copying(), split()], &n));
+    // The path has corners only, so a cut at its smooth anchors leaves it closed until an effect rounds it.
+    let split_at = |anchors: &str| Effect { params: json!({"anchors": anchors}), ..split() };
+    let smooth = Effect { id: crate::addons::path::SMOOTH.into(), params: json!({}), visible: true };
+    for (before, opens) in [(vec![split_at("corner")], true), (vec![split_at("smooth")], false), (vec![smooth, split_at("smooth")], true)] {
+        let effects = [before, vec![copying()]].concat();
+        assert_eq!(has_transform_art(&arrow_with_own_effects(true, effects.clone())), opens, "{effects:?} on the stroke");
+        assert_eq!(crate::makes_separate_copies(&effects, &n), opens, "{effects:?} on the object");
+    }
+    // The cut is looked for without taking from the limit on copies, which has room here for none.
+    let n = arrow_with_own_effects(true, vec![copying(), split_at("corner"), copying()]);
+    let found = vectorcraft_doc::live::with_placement_work_limiting_copies(&mut 1, || (has_transform_art(&n), 0));
+    assert_eq!(found, Some((true, 0)));
+    // Outline Stroke outlines the stroke it is on. Only round joins have smooth anchors to cut at.
+    let outline = Effect { id: "path.outlineStroke".into(), params: json!({}), visible: true };
+    for (join, opens) in [(LineJoin::Round, true), (LineJoin::Miter, false)] {
+        let mut n = arrow_with_own_effects(true, vec![outline.clone(), split_at("smooth"), copying()]);
+        n.appearance.stroke_mut().unwrap().join = join;
+        n.appearance.items.push(AppearanceItem::Stroke(StrokeLayer::new(Paint::solid(Color::BLACK), 4.0)));
+        assert_eq!(has_transform_art(&n), opens, "{join:?} under a stroke with miter joins");
+    }
+}
+
+/// An effect makes no copies of a path without anchors, also where it changes the paint of each copy.
+#[test]
+fn a_path_without_anchors_has_no_separate_copies() {
+    let scaled = [transform(json!({"moveH": 25, "copies": 2, "strokes": true}))];
+    let square = PathData::single(SubPath::polyline(&[Point::ZERO, Point::new(10.0, 0.0), Point::new(10.0, 10.0)], true));
+    for (path, separate) in [(square, true), (PathData::default(), false)] {
+        let n = Node::path(NodeId(9), path, Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 4.0));
+        assert_eq!(crate::makes_separate_copies(&scaled, &n), separate, "{:?}", n.path_data());
+    }
 }
 
 /// The raster effects of a stroke whose copies are objects only for their arrowheads paint once around all

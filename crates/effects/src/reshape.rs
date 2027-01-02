@@ -136,16 +136,18 @@ fn needs_separate_copies(leaf: &Node, path: &PathData, rule: FillRule, split_bru
 }
 
 /// Do the visible Transform effects in `effects` make copies of `leaf`, a path or compound path, that are
-/// objects of their own, rather than contours of one path with it?
+/// objects of their own, rather than contours of one path with it? A path without anchors gets no copies.
 pub fn makes_separate_copies(effects: &[Effect], leaf: &Node) -> bool {
     // Transform Patterns and Scale Strokes & Effects change the paint of each copy.
     let changes_paint =
         |e: &Effect| geometry_makes_copies(std::slice::from_ref(e)) && crate::distort::TransformOptions::of(&e.params).reach_appearance();
     geometry_makes_copies(effects)
-        && (effects.iter().any(changes_paint)
-            || leaf_geometry(leaf).is_some_and(|(path, rule)| {
-                !path.is_empty() && (opened_before_copies(effects, leaf) || needs_separate_copies(leaf, &path, rule, splits_brushes(effects)))
-            }))
+        && leaf_geometry(leaf).is_some_and(|(path, rule)| {
+            !path.is_empty()
+                && (effects.iter().any(changes_paint)
+                    || opened_before_copies(effects, leaf)
+                    || needs_separate_copies(leaf, &path, rule, splits_brushes(effects)))
+        })
 }
 
 /// Is `n` a path or compound path with a visible Transform effect that makes copies? Expand
@@ -222,30 +224,56 @@ fn has_row_copies_apart(n: &Node) -> bool {
 /// `stackOrder` ([`copies_brush_order`]), or those of a stroke whose arrowheads each copy takes
 /// ([`copies_arrowheads`])?
 fn copies_apart(item: &AppearanceItem, at: usize, leaf: &Node) -> bool {
-    item.effects().get(at).is_some_and(|e| copies_brush_order(item, e)) || copies_arrowheads(item, at, leaf)
+    item.effects().get(at).is_some_and(|e| copies_brush_order(item, e)) || copies_arrowheads(item, at, leaf, false)
 }
 
 /// A Transform at `at` makes separate copies for a stroke's arrowheads unless a later Offset Path
 /// joins them, and only if the path it copies can have ends. The stroke's effects before it decide that
-/// ([`path_ends_after`]), and where they do not, the path of `leaf` and the leaf's own effects.
-fn copies_arrowheads(item: &AppearanceItem, at: usize, leaf: &Node) -> bool {
+/// ([`path_ends_after`]), and where they do not, the path of `leaf` and the leaf's own effects. With `made`,
+/// the path of `leaf` is the one that the effects before it made.
+fn copies_arrowheads(item: &AppearanceItem, at: usize, leaf: &Node, made: bool) -> bool {
     let AppearanceItem::Stroke(s) = item else { return false };
     if !has_arrowheads(s) || !s.effects.get(at).is_some_and(|e| geometry_makes_copies(std::slice::from_ref(e))) {
         return false;
     }
-    let leaf_ends =
-        || path_ends_after(&leaf.appearance.effects, s) == Some(true) || leaf_geometry(leaf).is_some_and(|(path, _)| takes_heads(&path, s));
-    !crate::offset::offsets(s.effects.iter().skip(at + 1)) && path_ends_after(&s.effects[..at], s).unwrap_or_else(leaf_ends)
+    let of_leaf = &leaf.appearance.effects;
+    let has_ends = || leaf_geometry(leaf).is_some_and(|(path, _)| takes_heads(&path, s));
+    let ends = |own: &[Effect], row: &[Effect]| if made { has_ends() } else { has_ends_after((own, row), item, leaf) };
+    let leaf_ends = || path_ends_after(of_leaf, s, |split| ends(split, &[])) == Some(true) || has_ends();
+    !crate::offset::offsets(s.effects.iter().skip(at + 1))
+        && path_ends_after(&s.effects[..at], s, |split| ends(of_leaf, split)).unwrap_or_else(leaf_ends)
+}
+
+/// Does the path of `leaf` have ends that take an arrowhead of its stroke `item` after the effects `own` on
+/// the object and then `row` on the stroke? The path is only looked at, so the evaluation around this one is
+/// not charged for it.
+fn has_ends_after((own, row): (&[Effect], &[Effect]), item: &AppearanceItem, leaf: &Node) -> bool {
+    use vectorcraft_doc::live::{generation_refusals, without_copy_room, without_second_charge};
+
+    let AppearanceItem::Stroke(s) = item else { return false };
+    let Some((path, _)) = leaf_geometry(leaf) else { return false };
+    let bounds = path.bounds().unwrap_or_default();
+    let ctx = GeomContext::of(leaf);
+    let made = || {
+        let path = crate::apply_geometry_with(own, &path, bounds, &ctx);
+        crate::apply_geometry_with(row, &path, bounds, &ctx.item(item))
+    };
+    takes_heads(&crate::measuring_effects(|| without_second_charge(generation_refusals(), || without_copy_room(made))), s)
 }
 
 /// Does the path that `effects` make for stroke `s` have ends that take an arrowhead? `Some(true)` after an
-/// effect that can open a closed path (Dashes to Geometry with a pattern, Split at Anchors, a live-effect plug-in),
-/// `Some(false)` after one that leaves closed outlines only (Outline Stroke with a width, Offset Path by a
-/// distance, Scribble, Convert to Shape, Close Path), whichever is last. `None` with neither: the ends of the path stay.
-fn path_ends_after(effects: &[Effect], s: &StrokeLayer) -> Option<bool> {
-    use crate::addons::path::{CLOSE, DASHES, SPLIT, dash_pattern};
-    effects.iter().rev().filter(|e| e.visible).find_map(|e| {
+/// effect that can open a closed path (Dashes to Geometry with a pattern, Split at Anchors, a live-effect
+/// plug-in), `Some(false)` after one that leaves closed outlines only (Outline Stroke with a width, Offset
+/// Path by a distance, Scribble, Convert to Shape, Close Path), whichever is last. A Split at Anchors that
+/// cuts only corners or only smooth anchors can find none, so `split_ends`, given the effects up to it, tells
+/// whether the path then has ends. `None` with neither: the ends of the path stay.
+fn path_ends_after(effects: &[Effect], s: &StrokeLayer, split_ends: impl Fn(&[Effect]) -> bool) -> Option<bool> {
+    use crate::addons::path::{CLOSE, DASHES, SPLIT, dash_pattern, splits_every_anchor};
+    effects.iter().enumerate().rev().filter(|(_, e)| e.visible).find_map(|(at, e)| {
         let id = e.id.as_str();
+        if id == SPLIT && !splits_every_anchor(&merged_params(id, &e.params)) {
+            return Some(split_ends(effects.get(..=at).unwrap_or_default()));
+        }
         let dashed = || dash_pattern(&merged_params(id, &e.params)).is_some();
         if id == SPLIT || (id == DASHES && dashed()) || vectorcraft_plugins::effect::plugin_id(id).is_some() {
             return Some(true);
@@ -263,8 +291,11 @@ fn path_ends_after(effects: &[Effect], s: &StrokeLayer) -> Option<bool> {
 /// stroke that draws ([`path_ends_after`])?
 fn opened_before_copies(effects: &[Effect], leaf: &Node) -> bool {
     let Some(at) = effects.iter().rposition(|e| geometry_makes_copies(std::slice::from_ref(e))) else { return false };
-    let opened = |s: &StrokeLayer| has_arrowheads(s) && path_ends_after(&effects[..at], s) == Some(true);
-    leaf.appearance.items.iter().any(|i| crate::draws(i) && matches!(i, AppearanceItem::Stroke(s) if opened(s)))
+    let opened = |i: &AppearanceItem| {
+        let AppearanceItem::Stroke(s) = i else { return false };
+        has_arrowheads(s) && path_ends_after(&effects[..at], s, |split| has_ends_after((split, &[]), i, leaf)) == Some(true)
+    };
+    leaf.appearance.items.iter().any(|i| crate::draws(i) && opened(i))
 }
 
 /// Does `e` make copies on a brushed stroke row with an explicit `stackOrder`?
@@ -3238,7 +3269,7 @@ pub(crate) fn outline_text_beside_graphics(doc: &Document, n: &Node) -> Option<N
 /// type, without the geometry effects and the perspective of `n`. Empty for type without inline graphics.
 /// `None` when a limit left some of the art out ([`outline_text_with_complete_graphics`]).
 pub fn inline_graphics_art(doc: &Document, n: &Node) -> Option<Vec<Node>> {
-    collect_inline_graphics(n, || outline_text_with_complete_graphics(doc, n))
+    collect_inline_graphics(doc, n, |n| outline_text_with_complete_graphics(doc, n))
 }
 
 /// The art of each inline graphic of type `n` with its object geometry effects and perspective, as
@@ -3248,15 +3279,25 @@ pub fn drawn_inline_graphics_art(doc: &Document, n: &Node) -> Option<Vec<Node>> 
         return inline_graphics_art(doc, n);
     }
     // The reshaped art keeps its inline marks and applies the type's projection in as_art_opts.
-    collect_inline_graphics(n, || reshape_with_complete_inlines(Some(doc), n, None))
+    collect_inline_graphics(doc, n, |n| reshape_with_complete_inlines(Some(doc), n, None))
 }
 
-fn collect_inline_graphics(n: &Node, art: impl FnOnce() -> Option<Node>) -> Option<Vec<Node>> {
+/// The inline graphics in the art that `art` makes of `n`. Letters past the limits of a Pathfinder effect of `n`
+/// are drawn as they are, so the graphics are then those of `n` without its Pathfinder effects.
+fn collect_inline_graphics(doc: &Document, n: &Node, art: impl Fn(&Node) -> Option<Node>) -> Option<Vec<Node>> {
+    let with_letters_as_they_are = || {
+        if !n.combines_letters() || crate::type_combine::combined_type_outline(Some(doc), n).is_some() {
+            return None;
+        }
+        let mut plain = n.clone();
+        plain.appearance.effects.retain(|e| !crate::is_pathfinder(&e.id));
+        art(&plain)
+    };
     let NodeKind::Text(t) = &n.kind else { return Some(vec![]) };
     if t.runs.iter().all(|r| r.inline.is_none()) {
         return Some(vec![]);
     }
-    let art = art()?;
+    let art = art(n).or_else(with_letters_as_they_are)?;
     let mut graphics = vec![];
     each_inline(&art, &mut |graphic| {
         let mut graphic = graphic.clone();
@@ -4169,21 +4210,30 @@ impl LetterOutlines {
 /// Whether the outlines of `all` that are copied for `parts`, lists of fills and strokes that each paint
 /// on their own, fit the limit on the copies of one effect. Those that fit are taken from the room for
 /// copies. A part copies one outline for each run of fills or strokes when it has several runs, one of
-/// its fills paints and its fills need contours of their own ([`TypePaths::rows`]).
+/// its fills paints and its fills need contours of their own ([`TypePaths::rows`]). Fills and strokes that
+/// draw nothing make no run.
 pub fn take_row_copies(all: &TypePaths, parts: &[&[AppearanceItem]]) -> bool {
+    take_run_copies(all, parts, crate::type_paths::drawn_runs)
+}
+
+/// [`take_row_copies`] for [`TypePaths::kept_rows`] of `items`, where fills and strokes that draw nothing
+/// make runs too.
+pub fn take_kept_row_copies(all: &TypePaths, items: &[AppearanceItem]) -> bool {
+    take_run_copies(all, &[items], crate::type_paths::kept_runs)
+}
+
+/// [`take_row_copies`] with the runs of fills and of strokes that `runs` gives.
+fn take_run_copies(all: &TypePaths, parts: &[&[AppearanceItem]], runs: impl Fn(&[AppearanceItem]) -> Vec<(bool, &[AppearanceItem])>) -> bool {
     let (fill, stroke) = (all.fill().elements().len(), all.stroke().elements().len());
     let copied = parts
         .iter()
-        .filter(|items| paints_a_fill(items) && row_runs(items).nth(1).is_some())
-        .flat_map(|items| row_runs(items))
-        .map(|run| if run.iter().any(AppearanceItem::is_fill) { fill } else { stroke })
+        .filter(|items| paints_a_fill(items))
+        .map(|items| runs(items))
+        .filter(|runs| runs.len() > 1)
+        .flatten()
+        .map(|(fills, _)| if fills { fill } else { stroke })
         .fold(0, usize::saturating_add);
     copied == 0 || all.fills_alike() || take_outline_copies(copied)
-}
-
-/// `items` as runs of fills and runs of strokes.
-fn row_runs(items: &[AppearanceItem]) -> impl Iterator<Item = &[AppearanceItem]> {
-    items.chunk_by(|a, b| a.is_fill() == b.is_fill())
 }
 
 /// Whether outlines of `copied` path elements fit the limit on the copies of one effect.
@@ -4921,9 +4971,9 @@ pub(crate) fn holds_drawn_live(n: &Node) -> bool {
 /// Does a clipping path in `n`, or `n` itself as part of one (`clipping`), hold a distorted image that
 /// supplies its frame to the region ([`is_plain_distorted_image`])? An image in a compound shape or a
 /// Pathfinder operation supplies none. Part of a clipping path, `n` clips by its
-/// [`clip_members`](crate::clip::clip_members).
+/// [`clip_members`](crate::clip::clip_members). A compound path clips by its paths alone.
 fn clips_by_distorted_image(n: &Node, clipping: bool) -> bool {
-    if crate::group::cuts_members(n) {
+    if crate::group::cuts_members(n) || matches!(n.kind, NodeKind::Compound { .. }) {
         return false;
     }
     if clipping {
@@ -10355,6 +10405,11 @@ pub(crate) fn nested_art_nodes(doc: &Document, n: &Node) -> u64 {
         if counts.visited > SYMBOL_ART_MAX_NODES || plain && crate::group::keeps_plain_instances(doc, s) {
             return;
         }
+        // Every instance of a symbol whose art holds such a mask stays ([`instance_art_nodes`]).
+        if holds_placed_mask(&s.art) {
+            counts.by_placement.insert(key, 0);
+            return;
+        }
         let nodes = s.art.count_with_masks() as u64;
         counts.visited = counts.visited.saturating_add(nodes);
         let mut count = Count { nodes, cut: HashSet::new() };
@@ -10829,8 +10884,10 @@ fn flat_row_copy_growth(n: &Node, path_members: bool) -> u64 {
         let apart = || (0..effects.len()).any(|at| copies_apart(item, at, n));
         let separate = item_transform_options(item) || copied_row_raster_at(effects).is_some() || apart();
         if separate {
-            // The row's original and copies get a group of their own.
-            sum.saturating_add(extra).saturating_add(1)
+            // The row's original and copies get a group of their own, and each copy the members of the path.
+            let packed = || n.path_data().filter(|_| path_members).map_or(0, compound_members);
+            let members = n.children().map_or_else(packed, Vec::len);
+            sum.saturating_add(extra.saturating_mul(members as u64 + 1)).saturating_add(1)
         } else if path_members {
             let paths = n.path_data().map_or_else(|| n.children().map_or(0, Vec::len), |p| p.subpaths.len());
             sum.saturating_add(extra.saturating_mul(paths as u64))
@@ -12537,8 +12594,9 @@ impl Step<'_> {
         {
             each_whole_object(art, &mut |object| {
                 let before = copy_cost(object);
-                // An object that its own effects left without art has nothing to copy.
-                if object.geometric_bounds().is_none() {
+                // An object that its own effects left without art has nothing to copy. Members that clip by an
+                // overlap they do not have yet are still copied.
+                if object.geometric_bounds().or_else(|| apart_overlap_bounds(object)).is_none() {
                     return;
                 }
                 let copy = if is_overlap_group(object) { copy_overlap_group } else { copy_object };
@@ -15184,7 +15242,7 @@ fn piece_stage(leaf: &mut Node, e: &Effect, at: &PieceStage, (appearance, index)
         return paint_piece(leaf, &item, (appearance, index), (plugin, &params), at.bounds, room, at.doc, Some(at.stage));
     }
     let copied = copies_carry(item.effects(), e, (at.j, at.outer));
-    let heads = copies_arrowheads(&item, at.j, leaf);
+    let heads = copies_arrowheads(&item, at.j, leaf, true);
     if reaches_appearance(e) || copied || copies_brush_order(&item, e) || heads {
         let params = merged_params(&e.id, &e.params);
         let (_, copies) = crate::distort::transform_map(at.bounds, &params, at.seed);
@@ -18485,6 +18543,17 @@ mod inline_member_tests {
 #[cfg(test)]
 mod copy_measure_tests {
     use super::*;
+
+    /// A distorted image in a clipping path is evaluated as a member of a group, and left out as one of a compound
+    /// path, which clips by its paths alone.
+    #[test]
+    fn a_compound_clipping_path_does_not_evaluate_a_distorted_image() {
+        let square = craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0));
+        let children = vec![Arc::new(Node::path(NodeId(2), square, Appearance::default())), crate::tests::distorted_warp_test_image(3)];
+        let group = Node::group(NodeId(1), children.clone());
+        let compound = Node::new(NodeId(1), NodeKind::Compound { children, rule: FillRule::NonZero });
+        assert_eq!([&group, &compound].map(|clip| clips_by_distorted_image(clip, true)), [true, false]);
+    }
 
     /// Art evaluated apart goes on with the steps taken to compare raised copies, with the size of the
     /// art given to them and with the number of refused operations that had their room back. What it adds or
