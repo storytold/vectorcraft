@@ -32,9 +32,9 @@ fn usable(r: Option<Rect>) -> Option<Rect> {
 
 /// Whether `art` holds a symbol instance, the art of its opacity masks included.
 pub(crate) fn holds_instances(art: &Node) -> bool {
-    matches!(art.kind, NodeKind::SymbolInstance { .. })
-        || art.extras().mask.as_deref().is_some_and(|m| holds_instances(&m.art))
-        || art.children().into_iter().flatten().any(|c| holds_instances(c))
+    let mut found = false;
+    crate::swatches::walk_with_masks_once(art, &mut HashSet::new(), &mut |n| found |= matches!(n.kind, NodeKind::SymbolInstance { .. }));
+    found
 }
 
 /// Returns a fresh name for a copy of `symbol` and adds it to `taken`. `taken` includes the names of
@@ -655,19 +655,12 @@ impl Measured {
 
 /// The names of the symbols the inline graphics in tree `n` show (opacity mask art included).
 fn inline_symbols(n: &Node) -> Vec<String> {
-    fn collect(n: &Node, out: &mut Vec<String>) {
+    let mut out = vec![];
+    crate::swatches::walk_with_masks_once(n, &mut HashSet::new(), &mut |n| {
         if let NodeKind::Text(t) = &n.kind {
             out.extend(t.runs.iter().filter_map(|r| r.inline.as_ref().map(|a| a.symbol.clone())));
         }
-        if let Some(m) = n.extras().mask.as_deref() {
-            collect(&m.art, out);
-        }
-        for c in n.children().into_iter().flatten() {
-            collect(c, out);
-        }
-    }
-    let mut out = vec![];
-    collect(n, &mut out);
+    });
     out
 }
 

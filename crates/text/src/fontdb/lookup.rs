@@ -21,10 +21,15 @@ use super::scan::{cataloged_face_names, cataloged_fonts, faces_by_file};
 use super::traits::{Alias, FontMatch, FontTraits, regular_rank};
 use super::{Arc, BezPath, CANONICAL_CACHE_MAX, Color, ColourContent, FontDb, GlyphImage, NEXT_ID, OUTLINE_CACHE_MAX, Ordering};
 
-fn has_file_fonts(n: &vectorcraft_doc::Node) -> bool {
+/// Whether text in `n` or in its opacity masks has file fonts. `searched` holds the art of the masks searched so
+/// far, unchanged, with itself as the result where it has such text: a mask that objects share is searched once.
+fn has_file_fonts(n: &vectorcraft_doc::Node, searched: &mut vectorcraft_doc::ChangedMasks) -> bool {
     matches!(&n.kind, vectorcraft_doc::NodeKind::Text(t) if t.file_fonts.is_some())
-        || n.extras().mask.as_ref().is_some_and(|mask| has_file_fonts(&mask.art))
-        || n.children().is_some_and(|children| children.iter().any(|child| has_file_fonts(child)))
+        || n.extras()
+            .mask
+            .as_ref()
+            .is_some_and(|mask| searched.changed(&mask.art, |art, searched| has_file_fonts(art, searched).then(|| Arc::clone(art))).is_some())
+        || n.children().is_some_and(|children| children.iter().any(|child| has_file_fonts(child, searched)))
 }
 
 /// The longest font file searched for a missing character.
@@ -1271,16 +1276,31 @@ impl FontDb {
         complete
     }
 
-    /// Bind text throughout a resource tree, including opacity masks, reporting rejected fonts.
+    /// Bind text throughout a resource tree, including opacity masks, reporting rejected fonts. `masks` holds
+    /// the masks bound so far: trees bound with one value go on sharing the masks they share.
     pub fn bind_node_file_fonts<'a>(
         &self,
         n: &mut vectorcraft_doc::Node,
         image: &impl Fn(&str) -> Option<&'a vectorcraft_doc::ImageBlob>,
+        masks: &mut vectorcraft_doc::ChangedMasks,
+    ) -> Vec<String> {
+        self.bind_searched_file_fonts(n, image, masks, &mut vectorcraft_doc::ChangedMasks::default())
+    }
+
+    /// [`Self::bind_node_file_fonts`] with the masks that [`has_file_fonts`] searched so far.
+    fn bind_searched_file_fonts<'a>(
+        &self,
+        n: &mut vectorcraft_doc::Node,
+        image: &impl Fn(&str) -> Option<&'a vectorcraft_doc::ImageBlob>,
+        masks: &mut vectorcraft_doc::ChangedMasks,
+        searched: &mut vectorcraft_doc::ChangedMasks,
     ) -> Vec<String> {
         fn visit<'a>(
             db: &FontDb,
             n: &mut vectorcraft_doc::Node,
             image: &impl Fn(&str) -> Option<&'a vectorcraft_doc::ImageBlob>,
+            masks: &mut vectorcraft_doc::ChangedMasks,
+            searched: &mut vectorcraft_doc::ChangedMasks,
             warnings: &mut Vec<String>,
         ) {
             if let vectorcraft_doc::NodeKind::Text(t) = &mut n.kind
@@ -1302,16 +1322,24 @@ impl FontDb {
                 }
             }
             if let Some(mask) = n.extras_if_any().and_then(|e| e.mask.as_mut())
-                && has_file_fonts(&mask.art)
+                && let Some(art) = masks.changed(&mask.art, |art, masks| {
+                    has_file_fonts(art, searched).then(|| {
+                        let mut art = Arc::clone(art);
+                        visit(db, Arc::make_mut(&mut art), image, masks, searched, warnings);
+                        art
+                    })
+                })
             {
-                visit(db, Arc::make_mut(&mut mask.art), image, warnings);
+                mask.art = art;
             }
-            for child in n.children_mut().into_iter().flatten().filter(|n| has_file_fonts(n)) {
-                visit(db, Arc::make_mut(child), image, warnings);
+            for child in n.children_mut().into_iter().flatten() {
+                if has_file_fonts(child, searched) {
+                    visit(db, Arc::make_mut(child), image, masks, searched, warnings);
+                }
             }
         }
         let mut warnings = vec![];
-        visit(self, n, image, &mut warnings);
+        visit(self, n, image, masks, searched, &mut warnings);
         warnings
     }
 
@@ -1321,8 +1349,12 @@ impl FontDb {
         let trees = layers.iter_mut().chain(symbols.iter_mut().map(|s| &mut s.art)).chain(graph_designs.iter_mut().map(|g| &mut g.art));
         let patterns = patterns.iter_mut().chain(pattern_edit.iter_mut().filter_map(|pe| pe.original.as_mut()));
         let mut warnings = vec![];
-        for root in trees.chain(patterns.flat_map(|p| &mut p.art)).filter(|n| has_file_fonts(n)) {
-            for note in self.bind_node_file_fonts(Arc::make_mut(root), &|key| images.get(key)) {
+        let (mut masks, mut searched) = (vectorcraft_doc::ChangedMasks::default(), vectorcraft_doc::ChangedMasks::default());
+        for root in trees.chain(patterns.flat_map(|p| &mut p.art)) {
+            if !has_file_fonts(root, &mut searched) {
+                continue;
+            }
+            for note in self.bind_searched_file_fonts(Arc::make_mut(root), &|key| images.get(key), &mut masks, &mut searched) {
                 if !warnings.contains(&note) {
                     warnings.push(note);
                 }

@@ -4,7 +4,7 @@ use craft_geom::{Affine, Point, Rect};
 use serde_json::{Value, json};
 use vectorcraft_color::Paint;
 use vectorcraft_doc::pattern::{PATTERN_EDIT_LAYER, RepeatKind, TileType, pattern_paint};
-use vectorcraft_doc::{Node, NodeKind};
+use vectorcraft_doc::{Node, NodeKind, OpacityMask};
 use vectorcraft_tools::{Mods, PointerEvent, PointerKind};
 
 use crate::tests_menucmds::place_undecodable_png;
@@ -278,6 +278,33 @@ fn replace_art_that_matches_the_tile_art_records_nothing() {
     s.execute("object.pattern.replaceArt", &json!({"name": "Dots"})).unwrap();
     assert_eq!(s.doc().unwrap().history.undo.len(), steps);
     assert_eq!(doc(&s), &before);
+}
+
+/// Art whose objects each have an opacity mask of their own matches tile art whose objects share one such mask.
+#[test]
+fn replace_art_with_a_mask_for_each_object_matches_a_shared_mask() {
+    let mut s = session();
+    make_dots(&mut s);
+    let ids = [0.0, 20.0].map(|x| rect(&mut s, x, 0.0, 10.0, 10.0));
+    let mask = OpacityMask::new(Node::group(doc_mut(&mut s).alloc_id(), vec![]), true);
+    for id in ids {
+        edit_node(&mut s, id, |n| n.extras_mut().mask = Some(Box::new(mask.clone())));
+    }
+    sel(&mut s, &ids);
+    s.execute("object.pattern.replaceArt", &json!({"name": "Dots"})).unwrap();
+    let [first, second] = [0, 1].map(|i| doc(&s).pattern("Dots").unwrap().art[i].extras().mask.clone().unwrap());
+    assert!(Arc::ptr_eq(&first.art, &second.art));
+
+    let own = OpacityMask::new(Node::group(doc_mut(&mut s).alloc_id(), vec![]), true);
+    edit_node(&mut s, ids[1], |n| n.extras_mut().mask = Some(Box::new(own)));
+    let (before, steps) = (doc(&s).clone(), s.doc().unwrap().history.undo.len());
+    s.execute("object.pattern.replaceArt", &json!({"name": "Dots"})).unwrap();
+    assert_eq!(s.doc().unwrap().history.undo.len(), steps);
+    assert_eq!(doc(&s), &before);
+
+    edit_node(&mut s, ids[1], |n| n.extras_mut().mask.as_mut().unwrap().invert = true);
+    s.execute("object.pattern.replaceArt", &json!({"name": "Dots"})).unwrap();
+    assert_eq!(s.doc().unwrap().history.undo.len(), steps + 1, "an inverted mask is another mask");
 }
 
 /// The geometric bounds of object `id`.

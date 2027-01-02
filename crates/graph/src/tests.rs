@@ -19,6 +19,33 @@ fn fmt_value_tiny_negative_is_zero() {
     assert_eq!(super::fmt_value(-0.006), "-0.01");
 }
 
+/// The searches for graph designs look once at each of the opacity masks that objects share at 40 levels.
+#[test]
+fn graph_designs_are_found_below_deeply_shared_masks() {
+    use std::collections::BTreeSet;
+    use std::sync::Arc;
+
+    use vectorcraft_doc::{Document, GraphDesign, Node, OpacityMask};
+
+    let mut d = Document::new(100.0, 100.0);
+    let swatch = Arc::new(Node::group(d.alloc_id(), vec![]));
+    d.graph_designs = ["Used", "Unused"].map(|name| GraphDesign { name: name.into(), art: swatch.clone() }).into();
+    let mut graph = Node::group(d.alloc_id(), vec![]);
+    // A column graph draws no markers, so it does not use the design of one.
+    let spec = GraphSpec { kind: GraphKind::Line, series_markers: vec![Some("Used".into())], ..GraphSpec::default() };
+    graph.extras_mut().graph = Some(Box::new(spec));
+    let art = (0..40).fold(graph, |art, _| {
+        let mask = OpacityMask::new(art, true);
+        let masked = [(); 2].map(|()| Arc::new(Node::group(d.alloc_id(), vec![]).with_mask(Some(Box::new(mask.clone())))));
+        Node::group(d.alloc_id(), masked.into())
+    });
+
+    assert_eq!(["Used", "Unused"].map(|name| super::names_in(&art, name)), [true, false]);
+    assert_eq!(["Used", "Unused"].map(|name| super::holds(&art, &BTreeSet::from([name.to_owned()]))), [true, false]);
+    d.layers.push(Arc::new(art));
+    assert_eq!(super::unused_designs(&d), ["Unused"]);
+}
+
 /// A series' kept opacity goes on its generated marks only: a column design made of one path keeps its own opacity.
 #[test]
 fn a_column_design_keeps_its_own_opacity_under_a_series_opacity() {

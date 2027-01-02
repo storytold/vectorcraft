@@ -349,9 +349,11 @@ fn changed_instances(before: &[Arc<Node>], after: &[Arc<Node>], natural: &HashMa
 /// Whether `n`, an object in it or the art of an opacity mask in it is an instance of a symbol in
 /// `natural`.
 fn holds_instance(n: &Node, natural: &HashMap<String, Affine>) -> bool {
-    matches!(&n.kind, NodeKind::SymbolInstance { symbol, .. } if natural.contains_key(symbol))
-        || n.extras().mask.as_ref().is_some_and(|m| holds_instance(&m.art, natural))
-        || n.children().is_some_and(|ch| ch.iter().any(|c| holds_instance(c, natural)))
+    let mut found = false;
+    vectorcraft_doc::swatches::walk_with_masks_once(n, &mut HashSet::new(), &mut |n| {
+        found |= matches!(&n.kind, NodeKind::SymbolInstance { symbol, .. } if natural.contains_key(symbol));
+    });
+    found
 }
 
 /// [`snap_instance`] on every instance of a symbol in `natural` in `n`, the art of its opacity
@@ -636,9 +638,9 @@ fn edited_symbol_layer(d: &Document) -> Option<(Vec<usize>, bool)> {
 /// Whether `n` is or holds a path or compound path ([`can_align`]), in the art of an opacity mask too: what
 /// [`snap_symbol_art`] snaps.
 fn holds_outline(n: &Node) -> bool {
-    can_align(n)
-        || n.extras().mask.as_ref().is_some_and(|m| holds_outline(&m.art))
-        || n.children().is_some_and(|ch| ch.iter().any(|c| holds_outline(c)))
+    let mut found = false;
+    vectorcraft_doc::swatches::walk_with_masks_once(n, &mut HashSet::new(), &mut |n| found = found || can_align(n));
+    found
 }
 
 /// How much of some objects the pixel grid moves.
@@ -970,6 +972,28 @@ mod tests {
 
     fn square(s: &mut Session) -> NodeId {
         made(s, "shape.rectangle", &json!({"x": 10, "y": 10, "width": 10, "height": 10}))
+    }
+
+    /// The searches for symbol instances and paths look once at each of the opacity masks that objects share at 40 levels.
+    #[test]
+    fn instances_and_paths_are_found_below_deeply_shared_masks() {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+        let art = square(&mut s);
+        let instance = made(&mut s, "symbol.new", &json!({"name": "Dot", "ids": [art.0]}));
+        let path = square(&mut s);
+        let mut d = (*s.doc().unwrap().doc).clone();
+        let natural = HashMap::from([("Dot".to_owned(), Affine::IDENTITY)]);
+        let bottoms = [Node::group(d.alloc_id(), vec![]), d.node(instance).unwrap().clone(), d.node(path).unwrap().clone()];
+        let found = bottoms.map(|bottom| {
+            let art = (0..40).fold(bottom, |art, _| {
+                let mask = OpacityMask::new(art, true);
+                let masked = [(); 2].map(|()| Arc::new(Node::group(d.alloc_id(), vec![]).with_mask(Some(Box::new(mask.clone())))));
+                Node::group(d.alloc_id(), masked.into())
+            });
+            (holds_instance(&art, &natural), holds_outline(&art))
+        });
+        assert_eq!(found, [(false, false), (true, false), (false, true)]);
     }
 
     /// What [`grid_moves`] and [`snaps_in`] tell of a copy of `node` in `doc`, on the layer with the art of the symbol being

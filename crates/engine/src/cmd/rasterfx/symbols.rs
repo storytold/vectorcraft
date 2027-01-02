@@ -16,7 +16,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use vectorcraft_doc::live::shows_hidden_members;
-use vectorcraft_doc::swatches::walk_with_masks;
+use vectorcraft_doc::swatches::walk_with_masks_once;
 use vectorcraft_doc::{Document, Node, NodeKind, Symbol, symbol_overrides};
 use vectorcraft_render::effects;
 
@@ -336,7 +336,7 @@ fn with_symbols_around(shown_by: &BTreeMap<&str, BTreeSet<&str>>, names: BTreeSe
 /// ([`symbol_overrides::gives_paint`]), in the art of the files placed in it too.
 fn repainted_symbols(d: &Document) -> HashSet<String> {
     fn collect(art: &Node, names: &mut HashSet<String>) {
-        walk_with_masks(art, &mut |n| {
+        walk_with_masks_once(art, &mut HashSet::new(), &mut |n| {
             if let NodeKind::SymbolInstance { symbol, .. } = &n.kind
                 && symbol_overrides::gives_paint(n)
             {
@@ -351,7 +351,7 @@ fn repainted_symbols(d: &Document) -> HashSet<String> {
     }
     let repaints = |art: &Node| {
         let mut found = false;
-        walk_with_masks(art, &mut |n| found |= symbol_overrides::gives_paint(n));
+        walk_with_masks_once(art, &mut HashSet::new(), &mut |n| found |= symbol_overrides::gives_paint(n));
         found
     };
     // The art of a file has the names of this document once it is taken out.

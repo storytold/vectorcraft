@@ -695,6 +695,39 @@ mod tests {
         }
     }
 
+    /// The objects of one placed copy share the opacity mask that their sources share, and the connector in it is
+    /// attached to the squares of that mask. Each placed copy has a mask of its own.
+    #[test]
+    fn placed_copies_share_an_opacity_mask_with_a_connector_as_their_sources_do() {
+        use std::sync::Arc;
+
+        let mut doc = Document::new(500.0, 500.0);
+        let members = joined(&mut doc, 0.0);
+        let mask = crate::OpacityMask::new(Node::group(doc.alloc_id(), members), true);
+        let parts = [(); 2].map(|()| {
+            let object = Node::path(doc.alloc_id(), PathData::default(), Appearance::default_art());
+            Arc::new(object.with_mask(Some(Box::new(mask.clone()))))
+        });
+        let mut placed = vec![];
+        for x in [0.0, 200.0] {
+            let mut masks = crate::TransformedMasks::default();
+            for part in &parts {
+                let mut copy = Node::clone(part);
+                crate::pattern::place_art_with(&mut copy, Affine::translate((x, 0.0)), false, &mut masks);
+                placed.push(copy);
+            }
+        }
+
+        let copies = doc.reid_placed_parts(&parts, placed);
+        let arts: Vec<_> = copies.iter().map(|copy| &copy.extras().mask.as_deref().unwrap().art).collect();
+        assert_eq!(arts.len(), 4);
+        for copy in arts.chunks(2) {
+            assert!(Arc::ptr_eq(copy[0], copy[1]));
+            assert_joined(copy[0].children().unwrap());
+        }
+        assert_ne!(arts[0].id, arts[2].id);
+    }
+
     /// Placed copies of art lose their IDs, and the connector in each goes with its own squares. So does
     /// the connector of brush art that a stroke in the copy was made into.
     #[test]

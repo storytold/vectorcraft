@@ -8,6 +8,8 @@ use vectorcraft_doc::{Document, Node, NodeKind};
 
 use crate::*;
 
+mod missing_names;
+
 include!("../../../engine/src/tests/support/clipboard.rs");
 
 /// A second document in the same session (as when copying between windows); it becomes active.
@@ -1657,13 +1659,9 @@ fn pasted_styles_are_not_matched_to_styles_that_paint_with_another_pattern() {
     assert_eq!(type_links(&s, ids_of(&v)[0]), links);
 }
 
-/// A style that paints with a pattern whose tile sets type in that same style is pasted with the
-/// pattern: when the pattern comes in as "Dots 2", the style paints with "Dots 2", and the tile's
-/// type is set in the style. Pasting again adds nothing. The commands do not make that loop, so the
-/// source is a document edited directly.
-#[test]
-fn a_pasted_style_and_the_pattern_whose_tile_uses_it_come_in_together() {
-    let mut s = session();
+/// Type set in the character style "Accent", which paints with the pattern "Dots", whose tile is type
+/// set in "Accent". The commands do not make that loop, so the document is edited directly.
+fn type_in_a_loop(s: &mut Session) -> NodeId {
     let t = id_of(&s.execute("text.create", &json!({"x": 10, "y": 50, "text": "Tile"})).unwrap());
     s.execute("charStyle.new", &json!({"name": "Accent", "attrs": {"kerning": 40}})).unwrap();
     s.execute("charStyle.apply", &json!({"name": "Accent", "id": t.0})).unwrap();
@@ -1672,11 +1670,21 @@ fn a_pasted_style_and_the_pattern_whose_tile_uses_it_come_in_together() {
     s.execute("charStyle.apply", &json!({"name": "Accent", "id": other.0})).unwrap();
     s.execute("paint.setFill", &json!({"swatch": "Dots", "ids": [other.0]})).unwrap();
     s.execute("charStyle.new", &json!({"name": "Painted", "id": other.0})).unwrap();
-    let d = doc_mut(&mut s);
+    let d = doc_mut(s);
     let painted = d.char_styles.iter().find(|x| x.name == "Painted").unwrap().attrs.clone();
     d.char_styles.retain(|x| x.name != "Painted");
     d.char_styles.iter_mut().find(|x| x.name == "Accent").unwrap().attrs = painted;
-    assert_eq!(style_pattern(&s, "Accent").as_deref(), Some("Dots"));
+    assert_eq!(style_pattern(s, "Accent").as_deref(), Some("Dots"));
+    other
+}
+
+/// A style that paints with a pattern whose tile sets type in that same style is pasted with the
+/// pattern: when the pattern comes in as "Dots 2", the style paints with "Dots 2", and the tile's
+/// type is set in the style. Pasting again adds nothing.
+#[test]
+fn a_pasted_style_and_the_pattern_whose_tile_uses_it_come_in_together() {
+    let mut s = session();
+    let other = type_in_a_loop(&mut s);
     copy(&mut s, &[other]);
     new_doc(&mut s);
     dots(&mut s, 30.0, "#0000ff");

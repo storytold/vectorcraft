@@ -1,5 +1,5 @@
 use super::edit::regenerate_detached;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 
 use super::{Arc, Document, GraphKind, GraphSpec, Node, Result};
 
@@ -63,7 +63,7 @@ pub fn redraw_detached(d: &mut Document, n: &mut Node, names: &BTreeSet<String>)
 /// with.
 pub fn drawn_designs(n: &Node) -> BTreeSet<String> {
     let mut names = BTreeSet::new();
-    vectorcraft_doc::swatches::walk_with_masks(n, &mut |m| {
+    vectorcraft_doc::swatches::walk_with_masks_once(n, &mut HashSet::new(), &mut |m| {
         if let Some(g) = m.extras().graph.as_deref() {
             let drawn = series_drawn_designs(g);
             for i in 0..g.series_markers.len().max(g.series_columns.len()) {
@@ -101,7 +101,7 @@ pub fn holds(n: &Node, names: &std::collections::BTreeSet<String>) -> bool {
     #[cfg(feature = "test-access")]
     DESIGN_WALKS.set(DESIGN_WALKS.get() + 1);
     let mut found = false;
-    vectorcraft_doc::swatches::walk_with_masks(n, &mut |m| {
+    vectorcraft_doc::swatches::walk_with_masks_once(n, &mut HashSet::new(), &mut |m| {
         found |= m.extras().graph.as_deref().is_some_and(|g| names.iter().any(|name| draws_with(g, name)));
     });
     found
@@ -131,7 +131,7 @@ pub fn redraw_in(d: &mut Document, n: &mut Node, names: &std::collections::BTree
 /// art, in symbols' art and in pattern tiles count, and so do those in the tile that canceling pattern
 /// editing brings back.
 pub fn unused_designs(d: &Document) -> Vec<String> {
-    let mut used = std::collections::HashSet::new();
+    let (mut used, mut masks) = (HashSet::new(), HashSet::new());
     let mut note = |n: &Node| {
         if let Some(g) = n.extras().graph.as_deref() {
             used.extend(g.series_markers.iter().flatten().cloned());
@@ -141,7 +141,7 @@ pub fn unused_designs(d: &Document) -> Vec<String> {
     let original = d.pattern_edit.as_ref().and_then(|e| e.original.as_ref());
     let tiles = d.patterns.iter().chain(original).flat_map(|p| p.art.iter());
     for art in d.layers.iter().chain(d.symbols.iter().map(|s| &s.art)).chain(tiles) {
-        vectorcraft_doc::swatches::walk_with_masks(art, &mut note);
+        vectorcraft_doc::swatches::walk_with_masks_once(art, &mut masks, &mut note);
     }
     d.graph_designs.iter().map(|x| x.name.clone()).filter(|n| !used.contains(n)).collect()
 }
@@ -150,7 +150,7 @@ pub fn unused_designs(d: &Document) -> Vec<String> {
 /// `name` for a series ([`names_design`]).
 pub fn names_in(n: &Node, name: &str) -> bool {
     let mut found = false;
-    vectorcraft_doc::swatches::walk_with_masks(n, &mut |m| {
+    vectorcraft_doc::swatches::walk_with_masks_once(n, &mut HashSet::new(), &mut |m| {
         found |= m.extras().graph.as_deref().is_some_and(|g| names_design(g, name));
     });
     found

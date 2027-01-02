@@ -109,9 +109,9 @@ impl Document {
 
 /// Does any object of `n`'s subtree, its opacity masks included, pass `test`?
 fn any_object(n: &Node, test: &dyn Fn(&Node) -> bool) -> bool {
-    test(n)
-        || n.extras().mask.as_ref().is_some_and(|m| any_object(&m.art, test))
-        || n.children().is_some_and(|ch| ch.iter().any(|c| any_object(c, test)))
+    let mut found = false;
+    crate::swatches::walk_with_masks_once(n, &mut HashSet::new(), &mut |n| found = found || test(n));
+    found
 }
 
 /// `fix` each object of `n`'s subtree, its opacity masks included, that passes `test`. Only those

@@ -338,14 +338,16 @@ pub fn each_text_mut(d: &mut Document, f: &mut impl FnMut(&mut vectorcraft_doc::
 /// graph keeping character or paragraph attributes for its labels, with or without labels drawn.
 pub fn each_node_with_text_mut(d: &mut Document, f: &mut impl FnMut(&mut Node) -> Result<()>) -> Result<()> {
     fn has_text(n: &Node) -> bool {
-        matches!(n.kind, NodeKind::Text(_))
-            || n.extras().graph.as_deref().is_some_and(|g| {
-                let l = &g.label_styles;
-                let chars = [&l.values, &l.categories, &l.legend].into_iter().any(Option::is_some);
-                chars || l.values_para.is_some() || l.categories_para.is_some() || l.legend_para.is_some()
-            })
-            || n.extras().mask.as_ref().is_some_and(|mask| has_text(&mask.art))
-            || n.children().is_some_and(|children| children.iter().any(|child| has_text(child)))
+        let mut found = false;
+        vectorcraft_doc::swatches::walk_with_masks_once(n, &mut std::collections::HashSet::new(), &mut |n| {
+            found |= matches!(n.kind, NodeKind::Text(_))
+                || n.extras().graph.as_deref().is_some_and(|g| {
+                    let l = &g.label_styles;
+                    let chars = [&l.values, &l.categories, &l.legend].into_iter().any(Option::is_some);
+                    chars || l.values_para.is_some() || l.categories_para.is_some() || l.legend_para.is_some()
+                });
+        });
+        found
     }
 
     fn visit(n: &mut Node, f: &mut impl FnMut(&mut Node) -> Result<()>) -> Result<()> {

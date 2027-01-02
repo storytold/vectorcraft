@@ -6,6 +6,7 @@
 //! Library styles stand alone: no id, and no links to the swatches of the document they came from
 //! ([`StyleLibrary::from_document`]).
 
+use std::collections::{BTreeMap, HashSet};
 use std::sync::{Arc, OnceLock};
 
 use craft_geom::Point;
@@ -13,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use vectorcraft_color::{BlendMode, Color, Gradient, GradientGeom, GradientKind, GradientPaint, GradientStop, Paint};
 
-use crate::swatches::{map_node_paints_in, walk_with_masks};
+use crate::swatches::{graph_paints, map_node_paints_in, node_paints, override_paints, walk_with_masks, walk_with_masks_once};
 use crate::{
     Appearance, AppearanceItem, Arrowhead, ChangedMasks, Dash, Document, Effect, FillLayer, GraphicStyle, Knockout, LineCap, LineJoin, Node,
     NodeKind, PatternDef, StrokeAlign, StrokeLayer, WidthProfile,
@@ -25,13 +26,17 @@ pub struct StyleLibrary {
     pub name: String,
     #[serde(default)]
     pub styles: Vec<GraphicStyle>,
-    /// The pattern swatches the styles' fills and strokes paint with.
+    /// The pattern swatches the styles' fills and strokes paint with, and those the tiles of these are painted with.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub patterns: Vec<PatternDef>,
     /// The definitions of the brushes the styles' strokes name, as a document stores its brush
     /// library (its `brushes` value). Files written before libraries held brushes have none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub brushes: Vec<Value>,
+    /// The names that the random variation of some of `brushes` starts from, by the names of these brushes. A brush that is
+    /// not listed varies from its own name.
+    #[serde(default, rename = "brushSeedNames", skip_serializing_if = "BTreeMap::is_empty")]
+    pub brush_seed_names: BTreeMap<String, String>,
 }
 
 impl StyleLibrary {
@@ -44,27 +49,23 @@ impl StyleLibrary {
     pub fn style(&self, name: &str) -> Option<&GraphicStyle> {
         self.styles.iter().find(|g| g.name == name)
     }
+    pub fn pattern(&self, name: &str) -> Option<&PatternDef> {
+        self.patterns.iter().find(|p| p.name == name)
+    }
 
     /// The document's styles `names` (empty: all of them, in panel order) as a library named
-    /// `name`, standing alone ([`GraphicStyle::standalone_with_inks`]) with the patterns they paint with,
-    /// whose art keeps the document's links until [`Self::unlink_tiles`]. Its `brushes` are left empty for
-    /// the caller, which can read brush definitions, to fill in. Call it with the document's color
-    /// settings active, which a gradient of two spot inks in a CMYK document separates with.
+    /// `name`, standing alone ([`GraphicStyle::standalone_with_inks`]) with the patterns they paint with
+    /// ([`patterns_with_tiles`]), whose art keeps the document's links until [`Self::unlink_tiles`]. The
+    /// caller that reads brush definitions fills in `brushes` and `brush_seed_names`, which start empty.
+    /// Call it with the document's color settings active, which a gradient of two spot inks in a CMYK document separates with.
     pub fn from_document(d: &Document, names: &[String], name: String) -> Result<Self, String> {
         if let Some(n) = names.iter().find(|n| d.graphic_style(n).is_none()) {
             return Err(format!("no graphic style `{n}`"));
         }
         let picked = d.graphic_styles.iter().filter(|g| names.is_empty() || names.contains(&g.name));
         let styles: Vec<GraphicStyle> = picked.map(|g| g.standalone_with_inks(Some(d))).collect();
-        let mut patterns: Vec<PatternDef> = vec![];
-        for p in styles.iter().flat_map(GraphicStyle::patterns) {
-            if !patterns.iter().any(|x| x.name == p)
-                && let Some(def) = d.pattern(p)
-            {
-                patterns.push(def.clone());
-            }
-        }
-        Ok(Self { name, styles, patterns, brushes: vec![] })
+        let patterns = patterns_with_tiles(styles.iter().flat_map(GraphicStyle::patterns), &d.patterns).into_iter().cloned().collect();
+        Ok(Self { name, styles, patterns, brushes: vec![], brush_seed_names: BTreeMap::new() })
     }
 
     /// Unlink the art of the library's pattern tiles ([`unlink_art`]), as its styles are unlinked
@@ -114,7 +115,7 @@ impl GraphicStyle {
 
     /// The names of the brushes the style draws with, each once: those its strokes use
     /// ([`Self::brushes`]), then those used by the strokes in the tile art of the patterns it paints
-    /// with, looked up in `patterns` ([`art_brushes`]).
+    /// with, looked up in `patterns` ([`patterns_with_tiles`], [`art_brushes`]).
     pub fn brushes_with_tiles<'a>(&'a self, patterns: &'a [PatternDef]) -> Vec<&'a str> {
         let mut out: Vec<&str> = vec![];
         let mut add = |b: &'a str| {
@@ -123,7 +124,7 @@ impl GraphicStyle {
             }
         };
         self.brushes().for_each(&mut add);
-        for p in self.patterns().filter_map(|name| patterns.iter().find(|p| p.name == name)) {
+        for p in patterns_with_tiles(self.patterns(), patterns) {
             for art in &p.art {
                 art_brushes(art, false, &mut add);
             }
@@ -132,11 +133,46 @@ impl GraphicStyle {
     }
 }
 
+/// The names of the patterns that `n` itself is painted with, by its own paints, those a symbol instance gives the
+/// art of its symbol, those a graph keeps and those of its Shaper looks.
+pub fn node_patterns(n: &Node) -> impl Iterator<Item = &str> {
+    let looks = n.extras().shaper.iter().flat_map(|spec| spec.looks()).flat_map(|look| &look.items).map(AppearanceItem::paint);
+    node_paints(n).chain(override_paints(n)).chain(graph_paints(n)).chain(looks).filter_map(|paint| match paint {
+        Paint::Pattern { pattern, .. } => Some(pattern.as_str()),
+        _ => None,
+    })
+}
+
+/// Those of `patterns` that are called `names`, then those that their tiles are painted with, those that the tiles of
+/// these are painted with and so on, each once.
+pub fn patterns_with_tiles<'a>(names: impl Iterator<Item = &'a str>, patterns: &'a [PatternDef]) -> Vec<&'a PatternDef> {
+    let mut names: Vec<&str> = names.collect();
+    let (mut looked_up, mut masks, mut out) = (HashSet::new(), HashSet::new(), vec![]);
+    let mut at = 0;
+    while let Some(&name) = names.get(at) {
+        at += 1;
+        if looked_up.insert(name)
+            && let Some(def) = patterns.iter().find(|p| p.name == name)
+        {
+            out.push(def);
+            for art in &def.art {
+                walk_with_masks_once(art, &mut masks, &mut |n| names.extend(node_patterns(n)));
+            }
+        }
+    }
+    out
+}
+
 /// Call `f` with the name of the brush of each stroke in `n` and its subtree, including type
 /// paths, opacity masks and Shaper looks, as [`GraphicStyle::brushes`] counts a style's strokes.
 /// Only the Shaper looks that edges can show count ([`crate::shaper::ShaperSpec::edge_looks`]),
 /// unless `undrawn` adds the others: a face draws no stroke.
 pub fn art_brushes<'a>(n: &'a Node, undrawn: bool, f: &mut dyn FnMut(&'a str)) {
+    art_brush_strokes(n, undrawn, &mut |_, name| f(name));
+}
+
+/// Call `f` with each stroke that [`art_brushes`] counts and the name of its brush.
+pub fn art_brush_strokes<'a>(n: &'a Node, undrawn: bool, f: &mut dyn FnMut(&'a StrokeLayer, &'a str)) {
     walk_with_masks(n, &mut |m| {
         let type_path = match &m.kind {
             NodeKind::Text(t) => t.type_path_paint.as_deref(),
@@ -148,7 +184,7 @@ pub fn art_brushes<'a>(n: &'a Node, undrawn: bool, f: &mut dyn FnMut(&'a str)) {
                 && s.brush_placement.is_none()
                 && let Some(b) = s.brush.as_deref()
             {
-                f(b);
+                f(s, b);
             }
         }
     });

@@ -5,8 +5,8 @@
 //! `graphicStyle.addFromLibrary` copies styles into the document; `graphicStyle.saveLibrary`
 //! writes the document's.
 
-use std::cell::LazyCell;
-use std::collections::{HashMap, HashSet};
+use std::cell::{LazyCell, OnceCell};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use serde_json::{Value, json};
@@ -22,7 +22,7 @@ use vectorcraft_doc::{
 use super::clipboard::resources::same_wrapped_now;
 use super::graph::tile_fits_art;
 use super::menucmds::squash;
-use super::object::CopyCount;
+use super::place::adopt::LackingNames;
 use super::swatchlib::{
     FileData, LibraryFile, LibraryInfo, concealed_library_id, concealed_library_ids, names_param, shown_id, shown_library_id, stem,
 };
@@ -31,8 +31,10 @@ use super::tile_fit::{may_fit_here, same_options};
 use super::{CommandSpec, Result, Session, always, bad, checked_ids_param, cmd, has_doc, str_param, switch_or, text_param, unique_name};
 
 mod brushes;
+mod tiles;
 
 use brushes::{Brushes, tile_key};
+use tiles::{paired_tiles, rename_patterns, tile_patterns};
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
@@ -59,7 +61,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Add to Graphic Styles",
             ["Window", "Graphic Style Libraries"],
             None,
-            "{library: id or name, name? | names?: [style names in the library] (default: all of it), apply?: false (also apply the first one to `ids` or the selection, as graphicStyle.apply; with nothing selected or targeted and no ids the next object drawn takes it, see appearance.newArt), add?: false (with apply: add its appearance on top, as Alt-click), ids? (with apply, an empty list is refused, as is a library without styles)} copy library styles into the document's Graphic Styles as one undo step (with the apply). A style the document already has (same name and look, whether or not its colors are linked to swatches) isn't added again. If it names a missing brush the library supplies under that name, the style is reused and the brush is restored in the same undo step. A name taken by another style gets a number (\"Halo 2\"). The patterns and brushes they paint with come along, the brushes their pattern tiles' strokes use included (a name taken by another pattern or swatch, by another brush, or by a missing brush that a document stroke names gets a number, including references in type paths, opacity masks, Shaper edits, graphic styles and the art of unused brushes; otherwise, one the document already has under any name is used as it is) → {library, added: [names in the document], existing: [names already there], applied?: name (applied to objects), newArt?: true (set for the next object drawn), warning?: a brush the styles use is in neither the library nor the document, so their strokes are drawn without it, or the type in a pattern keeps its saved Text Wrap shapes, warningDetails?: the same warnings as separate strings}",
+            "{library: id or name, name? | names?: [style names in the library] (default: all of it), apply?: false (also apply the first one to `ids` or the selection, as graphicStyle.apply; with nothing selected or targeted and no ids the next object drawn takes it, see appearance.newArt), add?: false (with apply: add its appearance on top, as Alt-click), ids? (with apply, an empty list is refused, as is a library without styles)} copy library styles into the document's Graphic Styles as one undo step (with the apply). A style the document already has (same name and look, whether or not its colors are linked to swatches) isn't added again. If it names a missing brush the library supplies under that name, the style is reused and the brush is restored in the same undo step. A name taken by another style gets a number (\"Halo 2\"). The patterns and brushes they paint with come along, the patterns their pattern tiles are painted with and the brushes those tiles' strokes use included, and each tile names them as the document does (a name taken by another pattern or swatch, by a missing pattern that the document's art, styles or swatches or the library's styles or pattern tiles name, by another brush, or by a missing brush that a document stroke names gets a number, including references in type paths, opacity masks, Shaper edits, graphic styles and the art of unused brushes, and a numbered pattern never gets the name of another pattern of the library, nor a numbered brush that of another brush its styles use; otherwise, one the document already has under any name is used as it is) → {library, added: [names in the document], existing: [names already there], applied?: name (applied to objects), newArt?: true (set for the next object drawn), warning?: a brush the styles use is in neither the library nor the document, so their strokes are drawn without it, or the type in a pattern keeps its saved Text Wrap shapes, warningDetails?: the same warnings as separate strings}",
             has_doc,
             add
         ),
@@ -68,7 +70,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Save Graphic Style Library…",
             ["Window", "Graphic Styles"],
             None,
-            "{path?, names?: [style names] (default: all), name?: library name (default: the document's), user?: false (save into the user library folder, listed under User Defined)} save the document's graphic styles as a .vcstyles library (JSON: the styles, unlinked from swatches, and the patterns and brushes they paint with, the brushes their pattern tiles' strokes use included, with brush art unlinked from swatches and graphic styles and pattern brush tiles detached from their source swatches); refuses to save a style whose pattern tile or brush art holds an object other than a path, compound path or group (an image, type or a gradient mesh, for example), or uses another pattern, or a symbol or image in a 3D effect, Shaper edits included; whose pattern tile uses a swatch, or strokes with a brush the document doesn't have or a placed file's brush; or whose brush art uses another brush → {path, count, library?: id when saved to the user folder}; without path or user → {data: the file's text, count}",
+            "{path?, names?: [style names] (default: all), name?: library name (default: the document's), user?: false (save into the user library folder, listed under User Defined)} save the document's graphic styles as a .vcstyles library (JSON: the styles, unlinked from swatches, and the patterns and brushes they paint with, the brushes their pattern tiles' strokes use included, with brush art unlinked from swatches and graphic styles and pattern brush tiles detached from their source swatches, and in brushSeedNames, by brush, the name that the random variation of a renamed brush starts from); refuses to save a style whose pattern tile or brush art holds an object other than a path, compound path or group (an image, type or a gradient mesh, for example), or uses another pattern, or a symbol or image in a 3D effect, Shaper edits included; whose pattern tile uses a swatch, or strokes with a brush the document doesn't have or a placed file's brush; or whose brush art uses another brush → {path, count, library?: id when saved to the user folder}; without path or user → {data: the file's text, count}",
             has_doc,
             save
         ),
@@ -157,35 +159,92 @@ fn get(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"id": shown_library_id(s, &info.id), "name": info.name, "category": info.category, "styles": styles}))
 }
 
-/// Pattern `name` of `lib` in `d`, with the brushes its tile strokes use brought along and named as
-/// in `d` ([`Brushes::bring_tile`]): the document's own when it has the same pattern (under any
-/// name), else the library's added (under a free name), its type wrapped with `wrap`. Returns the name
-/// it has in `d`. `copied` counts the tiles the command copies: an error when they would copy the opacity
-/// masks their objects share into too many objects ([`CopyCount::add_shared`]).
-fn bring_pattern(
-    d: &mut Document,
-    lib: &StyleLibrary,
-    name: &str,
-    brushes: &mut Brushes,
-    wrap: &mut AddedWrap,
-    copied: &mut CopyCount,
-) -> Result<String> {
-    let Some(def) = lib.patterns.iter().find(|p| p.name == name) else { return Ok(name.to_string()) };
-    if let Some(same) = matching_pattern(d, def, brushes) {
-        let (name, art) = (same.name.clone(), same.art.clone());
-        brushes.restore_tile(&art);
-        return Ok(name);
+/// What a command that adds library styles to a document keeps from one style to the next.
+struct Adding {
+    /// Library pattern name → its name in the document, filled in as they come.
+    patterns: HashMap<String, String>,
+    /// The names that a pattern does not get although the document has none of them
+    /// ([`missing_patterns`]), looked up before the first pattern is added.
+    missing: OnceCell<BTreeSet<String>>,
+    /// Wraps the type in the patterns added.
+    wrap: AddedWrap,
+}
+
+/// The names that the art, styles and swatches of `d` give for patterns it does not have, and the styles and
+/// pattern tiles of `lib` for patterns the library does not have.
+fn missing_patterns(d: &Document, lib: &StyleLibrary) -> BTreeSet<String> {
+    let mut of_lib = Document::new(1.0, 1.0);
+    of_lib.swatches = Vec::new().into();
+    of_lib.graphic_styles = lib.styles.clone().into();
+    of_lib.patterns = lib.patterns.clone();
+    let mut missing = LackingNames::of(d, &vectorcraft_brush::library(d)).patterns;
+    missing.extend(LackingNames::of(&of_lib, &[]).patterns);
+    missing
+}
+
+/// Pattern `name` of `lib` in `d`, with the patterns its tile is painted with brought along: for each of them the
+/// document's own when it has the same pattern (under any name), else the library's added ([`add_library_pattern`])
+/// under a free name ([`free_pattern_name`]). All the names are chosen before a tile is added, so each tile that comes
+/// in names the patterns as `d` does. Returns the name that the pattern has in `d`.
+fn bring_pattern(d: &mut Document, lib: &StyleLibrary, name: &str, brushes: &mut Brushes, adding: &mut Adding) -> String {
+    let (mut wanted, mut at, mut new) = (vec![name], 0, vec![]);
+    while let Some(&name) = wanted.get(at) {
+        at += 1;
+        if adding.patterns.contains_key(name) {
+            continue;
+        }
+        let Some(def) = lib.pattern(name) else {
+            adding.patterns.insert(name.to_string(), name.to_string());
+            continue;
+        };
+        let placed = if let Some(same) = matching_pattern(d, lib, def, brushes) {
+            restore_tiles(d, lib, same, def, brushes);
+            same.name.clone()
+        } else {
+            wanted.extend(tile_patterns(&def.art));
+            let free = free_pattern_name(d, lib, name, adding);
+            new.push((def, free.clone()));
+            free
+        };
+        adding.patterns.insert(name.to_string(), placed);
     }
-    copied.add_shared(&def.art)?;
+    for (def, name) in new {
+        add_library_pattern(d, def, name, brushes, adding);
+    }
+    adding.patterns.get(name).map_or_else(|| name.to_string(), String::clone)
+}
+
+/// `name`, or `name` with a number when it belongs to a pattern or swatch of `d`, to a missing pattern
+/// ([`Adding::missing`]) or to a library pattern that comes in with this one. The numbered name is not that of another
+/// pattern of `lib`.
+fn free_pattern_name(d: &Document, lib: &StyleLibrary, name: &str, adding: &Adding) -> String {
+    let missing = adding.missing.get_or_init(|| missing_patterns(d, lib));
+    let given = |n: &str| adding.patterns.values().any(|given| given == n);
+    let of_another = |n: &str| n != name && lib.pattern(n).is_some();
+    unique_name(name, |n| d.pattern(n).is_some() || d.swatch_name_taken(n) || missing.contains(n) || given(n) || of_another(n))
+}
+
+/// Add library pattern `def` to `d` as `name`, its type wrapped. Its tile names patterns as [`Adding::patterns`] does,
+/// and the brushes its strokes use, which are brought along, as `d` does ([`Brushes::bring_tile`]). Objects of the tile
+/// that share an opacity mask share one copy of it.
+fn add_library_pattern(d: &mut Document, def: &PatternDef, name: String, brushes: &mut Brushes, adding: &mut Adding) {
     let mut def = def.clone();
+    rename_patterns(&mut def.art, &|name| adding.patterns.get(name).filter(|placed| placed.as_str() != name).cloned());
     brushes.bring_tile(&mut def.art);
-    let new = unique_name(name, |n| d.pattern(n).is_some() || d.swatch_name_taken(n));
     let mut art = copy_tile_art(d, &def.art);
     // A library read from a file holds type without its layout.
-    art.iter_mut().for_each(|n| super::typecmd::refresh_bounds_in(d, n));
-    super::patterncmds::add_pattern(d, PatternDef { name: new.clone(), art, ..def });
-    wrap.resolve(d, |d, art| d.patterns.iter_mut().filter(|p| p.name == new).flat_map(|p| p.art.iter_mut()).for_each(art));
-    Ok(new)
+    let mut masks = ChangedMasks::default();
+    art.iter_mut().for_each(|n| super::typecmd::refresh_bounds_in_with(d, n, &mut masks));
+    super::patterncmds::add_pattern(d, PatternDef { name: name.clone(), art, ..def });
+    adding.wrap.resolve(d, |d, art| d.patterns.iter_mut().filter(|p| p.name == name).flat_map(|p| p.art.iter_mut()).for_each(art));
+}
+
+/// Restore the missing brushes that the strokes of the document's tile `p`, which matches library tile `def`, and of
+/// the tiles it is painted with use ([`Brushes::restore_tile`]).
+fn restore_tiles(d: &Document, lib: &StyleLibrary, p: &PatternDef, def: &PatternDef, brushes: &mut Brushes) {
+    for tile in paired_tiles(d, lib, p, def, &|_, _| true).into_iter().flatten() {
+        brushes.restore_tile(&tile.art);
+    }
 }
 
 fn copy_tile_art(d: &mut Document, art: &[Arc<Node>]) -> Vec<Arc<Node>> {
@@ -240,19 +299,22 @@ fn same_tile_art(d: &Document, have: &[Arc<Node>], wanted: &[Arc<Node>]) -> bool
 /// with the brushes its strokes use compared by [`Brushes::match_tile_names`]. Search for matching
 /// artwork with its original IDs first, then compare normalized artwork if no exact match exists, and
 /// last the artwork with both sides wrapped in the fonts now ([`same_wrapped_now`]).
-/// A tile whose missing brush the library would restore matches only when no other tile does, as
+/// The patterns of `lib` that the tile is painted with match in the same way, whatever their names
+/// ([`paired_tiles`]). A tile whose missing brush the library would restore matches only when no other tile does, as
 /// the brush comes back for every stroke that names it. A tile that is another because the document
 /// fitted it to its art ([`may_fit_here`]) matches only when no tile with the same rectangle does.
-fn matching_pattern<'a>(d: &'a Document, def: &PatternDef, brushes: &Brushes) -> Option<&'a PatternDef> {
-    matching_among(d, def, brushes, false).or_else(|| matching_among(d, def, brushes, true))
+fn matching_pattern<'a>(d: &'a Document, lib: &StyleLibrary, def: &PatternDef, brushes: &Brushes) -> Option<&'a PatternDef> {
+    matching_among(d, lib, def, brushes, false).or_else(|| matching_among(d, lib, def, brushes, true))
 }
 
 /// [`matching_pattern`] among the patterns of `d` with the rectangle of `def`, or with `fitted` among those whose
 /// tile is another because `d` fitted it to its art. Measuring the art of a tile copies the document, so only a
 /// tile with the same art is measured.
-fn matching_among<'a>(d: &'a Document, def: &PatternDef, brushes: &Brushes, fitted: bool) -> Option<&'a PatternDef> {
+fn matching_among<'a>(d: &'a Document, lib: &StyleLibrary, def: &PatternDef, brushes: &Brushes, fitted: bool) -> Option<&'a PatternDef> {
     let same = |p: &PatternDef| if fitted { may_fit_here(d, p, def) } else { same_options(p, def) };
-    let fits = |p: &PatternDef| !fitted || tile_fits_art(d, p);
+    let fits = |p: &PatternDef| (!fitted || tile_fits_art(d, p)) && same_painted_tiles(d, lib, p, def, brushes);
+    let restores =
+        |p: &PatternDef| paired_tiles(d, lib, p, def, &|_, _| true).is_some_and(|tiles| tiles.iter().any(|t| brushes.restores_tile(&t.art)));
     let wanted_key = tile_key(&def.art);
     let wanted_art = LazyCell::new(|| comparable_tile(&wanted_key, None));
     let (lacking, whole): (Vec<&PatternDef>, Vec<&PatternDef>) = d
@@ -260,7 +322,7 @@ fn matching_among<'a>(d: &'a Document, def: &PatternDef, brushes: &Brushes, fitt
         .iter()
         .filter(|p| p.art.len() == def.art.len() && same(p))
         .filter(|p| brushes.match_tile_names(&p.art, &def.art))
-        .partition(|p| brushes.restores_tile(&p.art));
+        .partition(|p| restores(p));
     [whole, lacking].into_iter().find_map(|tiles| {
         let exact = tiles.iter().find(|p| same_art_exactly(&tile_key(&p.art), &wanted_key) && fits(p));
         exact
@@ -271,7 +333,18 @@ fn matching_among<'a>(d: &'a Document, def: &PatternDef, brushes: &Brushes, fitt
 }
 
 /// Does the document's tile `p` match library tile `def`, as [`matching_pattern`] compares them?
-fn same_tile(d: &Document, p: &PatternDef, def: &PatternDef, brushes: &Brushes) -> bool {
+fn same_tile(d: &Document, lib: &StyleLibrary, p: &PatternDef, def: &PatternDef, brushes: &Brushes) -> bool {
+    same_own_tile(d, p, def, brushes) && same_painted_tiles(d, lib, p, def, brushes)
+}
+
+/// Do the tiles of `d` that tile `p` is painted with match those of `lib` that library tile `def` is painted with
+/// ([`paired_tiles`])?
+fn same_painted_tiles(d: &Document, lib: &StyleLibrary, p: &PatternDef, def: &PatternDef, brushes: &Brushes) -> bool {
+    paired_tiles(d, lib, p, def, &|p, def| same_own_tile(d, p, def, brushes)).is_some()
+}
+
+/// [`same_tile`] for the tile itself, whatever patterns it is painted with.
+fn same_own_tile(d: &Document, p: &PatternDef, def: &PatternDef, brushes: &Brushes) -> bool {
     let same = same_options(p, def);
     if p.art.len() != def.art.len() || !(same || may_fit_here(d, p, def)) || !brushes.match_tile_names(&p.art, &def.art) {
         return false;
@@ -282,32 +355,19 @@ fn same_tile(d: &Document, p: &PatternDef, def: &PatternDef, brushes: &Brushes) 
     same_art && (same || tile_fits_art(d, p))
 }
 
-/// Library style `g` as a document style: its patterns brought along (`renamed`: library pattern
-/// name → its name in `d`, filled in as they come), the `brushes` its strokes and pattern tiles use
-/// too, and a free name and id. `wrap`, `copied` and the error are as in [`bring_pattern`].
-fn adopt(
-    d: &mut Document,
-    lib: &StyleLibrary,
-    g: &GraphicStyle,
-    renamed: &mut HashMap<String, String>,
-    brushes: &mut Brushes,
-    wrap: &mut AddedWrap,
-    copied: &mut CopyCount,
-) -> Result<GraphicStyle> {
+/// Library style `g` as a document style: its patterns brought along, the `brushes` its strokes and
+/// pattern tiles use too, and a free name and id.
+fn adopt(d: &mut Document, lib: &StyleLibrary, g: &GraphicStyle, brushes: &mut Brushes, adding: &mut Adding) -> GraphicStyle {
     let mut g = g.clone();
     for it in &mut g.appearance.items {
         if let Paint::Pattern { pattern, .. } = it.paint_mut() {
-            let new = match renamed.get(pattern.as_str()) {
-                Some(new) => new.clone(),
-                None => bring_pattern(d, lib, pattern, brushes, wrap, copied)?,
-            };
-            renamed.insert(std::mem::replace(pattern, new.clone()), new);
+            *pattern = bring_pattern(d, lib, pattern, brushes, adding);
         }
     }
     brushes.bring(&mut g);
     g.name = unique_name(&g.name, |n| d.graphic_style(n).is_some());
     g.id = d.next_graphic_style_id();
-    Ok(g)
+    g
 }
 
 fn add(s: &mut Session, p: &Value) -> Result<Value> {
@@ -377,43 +437,45 @@ type PlacedStyles = Vec<(String, bool)>;
 
 /// The names of the styles `picked` of `lib` in the document, with whether each was added, whether a
 /// style or a brush was added, and the warning when type in the patterns added keeps its wrap shapes.
-/// An error when the patterns added would copy the opacity masks that objects of their tiles share into
-/// too many objects ([`bring_pattern`]).
 fn add_plain(s: &mut Session, lib: &StyleLibrary, picked: &[&GraphicStyle]) -> Result<(PlacedStyles, bool, Option<&'static str>)> {
     let d = &s.doc()?.doc;
-    let mut brushes = Brushes::new(d, lib);
-    let (existing, mut renamed) = loop {
+    let mut brushes = Brushes::new(d, lib, picked);
+    let (existing, renamed) = loop {
         let previous = brushes.count();
+        brushes.start_matching();
         let existing: Vec<_> = picked.iter().map(|g| reusable_plain_style(d, lib, &brushes, g)).collect();
         // Restore the names reused styles already reference before assigning brushes to new styles.
         for (style, name) in picked.iter().zip(&existing) {
             let Some(have) = name.as_deref().and_then(|name| d.graphic_style(name)) else { continue };
             brushes.restore(have);
             for (pattern, kept) in style.patterns().zip(have.patterns()) {
-                if lib.patterns.iter().any(|p| p.name == pattern)
+                if let Some(def) = lib.pattern(pattern)
                     && let Some(tile) = d.pattern(kept)
                 {
-                    brushes.restore_tile(&tile.art);
+                    restore_tiles(d, lib, tile, def, &mut brushes);
                 }
             }
         }
-        // Restore brushes in matching tiles and record the tiles for adoption.
-        let mut renamed = HashMap::new();
-        for (style, name) in picked.iter().zip(&existing) {
-            if name.is_some() {
+        // Restore brushes in matching tiles and record the tiles for adoption, with those that the tiles that come in
+        // are painted with.
+        let to_add = picked.iter().zip(&existing).filter(|(_, name)| name.is_none());
+        let mut wanted: Vec<&str> = to_add.flat_map(|(style, _)| style.patterns()).collect();
+        let (mut renamed, mut looked_up, mut at) = (HashMap::new(), HashSet::new(), 0);
+        while let Some(&pattern) = wanted.get(at) {
+            at += 1;
+            if !looked_up.insert(pattern) {
                 continue;
             }
-            for pattern in style.patterns() {
-                if !renamed.contains_key(pattern)
-                    && let Some(def) = lib.patterns.iter().find(|p| p.name == pattern)
-                    && let Some(tile) = matching_pattern(d, def, &brushes)
-                {
-                    brushes.restore_tile(&tile.art);
-                    renamed.insert(pattern.to_string(), tile.name.clone());
-                }
+            let Some(def) = lib.pattern(pattern) else { continue };
+            if let Some(tile) = matching_pattern(d, lib, def, &brushes) {
+                restore_tiles(d, lib, tile, def, &mut brushes);
+                renamed.insert(pattern.to_string(), tile.name.clone());
+            } else {
+                wanted.extend(tile_patterns(&def.art));
             }
         }
-        if brushes.count() == previous {
+        // A brush restored in this round can change which brush a style matched before varies as the library's does.
+        if brushes.count() == previous && !brushes.drop_unmatched() {
             break (existing, renamed);
         }
     };
@@ -421,22 +483,22 @@ fn add_plain(s: &mut Session, lib: &StyleLibrary, picked: &[&GraphicStyle]) -> R
         return Ok((existing.into_iter().flatten().map(|name| (name, false)).collect(), false, None));
     }
     s.edit("Add to Graphic Styles", |d, _| {
-        let (mut wrap, mut copied) = (AddedWrap::new(), CopyCount::default());
+        let mut adding = Adding { patterns: renamed, missing: OnceCell::new(), wrap: AddedWrap::new() };
         let placed = picked
             .iter()
             .zip(existing)
             .map(|(g, existing)| {
                 if let Some(name) = existing {
-                    return Ok((name, false));
+                    return (name, false);
                 }
-                let new = adopt(d, lib, g, &mut renamed, &mut brushes, &mut wrap, &mut copied)?;
+                let new = adopt(d, lib, g, &mut brushes, &mut adding);
                 let name = new.name.clone();
                 d.graphic_styles.push(new);
-                Ok((name, true))
+                (name, true)
             })
-            .collect::<Result<PlacedStyles>>()?;
+            .collect::<PlacedStyles>();
         brushes.store(d);
-        Ok((placed, true, wrap.note()))
+        Ok((placed, true, adding.wrap.note()))
     })
 }
 
@@ -453,9 +515,9 @@ fn matches_plain_style(d: &Document, lib: &StyleLibrary, brushes: &Brushes, have
     let mut candidate = style.clone();
     for (item, have_item) in candidate.appearance.items.iter_mut().zip(&have.appearance.items) {
         let Paint::Pattern { pattern, .. } = item.paint_mut() else { continue };
-        let Some(def) = lib.patterns.iter().find(|tile| tile.name == *pattern) else { continue };
+        let Some(def) = lib.pattern(pattern) else { continue };
         let Paint::Pattern { pattern: kept, .. } = have_item.paint() else { return false };
-        if !d.pattern(kept).is_some_and(|p| same_tile(d, p, def, brushes)) {
+        if !d.pattern(kept).is_some_and(|p| same_tile(d, lib, p, def, brushes)) {
             return false;
         }
         pattern.clone_from(kept);
@@ -668,54 +730,46 @@ mod tests {
         let wanted = style("Letters");
         let have = style("Measured");
         let mut lib = StyleLibrary { patterns: vec![pattern], ..Default::default() };
-        let brushes = Brushes::new(&d, &lib);
-        assert_eq!(matching_pattern(&d, &lib.patterns[0], &brushes).map(|p| p.name.as_str()), Some("Measured"));
+        let brushes = Brushes::new(&d, &lib, &[]);
+        assert_eq!(matching_pattern(&d, &lib, &lib.patterns[0], &brushes).map(|p| p.name.as_str()), Some("Measured"));
         assert!(matches_plain_style(&d, &lib, &brushes, &have, &wanted));
 
         lib.patterns[0].art = vec![text(30, "Bye", false)];
-        let brushes = Brushes::new(&d, &lib);
-        assert!(matching_pattern(&d, &lib.patterns[0], &brushes).is_none());
+        let brushes = Brushes::new(&d, &lib, &[]);
+        assert!(matching_pattern(&d, &lib, &lib.patterns[0], &brushes).is_none());
         assert!(!matches_plain_style(&d, &lib, &brushes, &have, &wanted));
     }
 
-    /// A style is not added when its pattern would copy an opacity mask that the tile's objects share into
-    /// too many objects. A smaller tile is added, with a mask of its own for each object.
+    /// The objects of a style's pattern that share an opacity mask share one copy of it in the document,
+    /// whatever its size. The type in the mask, which a library stores without its layout, is laid out in this
+    /// copy.
     #[test]
-    fn a_style_whose_pattern_shares_a_large_opacity_mask_is_not_added() {
+    fn the_objects_of_a_style_pattern_share_one_copy_of_their_opacity_mask() {
         let square = |id| Node::path(NodeId(id), craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 40.0)), Appearance::default());
-        let group = Node::group(NodeId(1), (2..1001).map(|id| Arc::new(square(id))).collect());
-        let mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(group, true)));
+        let letters = TextObject::point(Point::ZERO, "Hi", CharStyle::default());
+        let letters = Node::new(NodeId(2), NodeKind::Text(Box::new(letters)));
+        let group = Node::group(NodeId(1), [letters].into_iter().chain((3..1001).map(square)).map(Arc::new).collect());
+        let mask = Some(Box::new(OpacityMask::new(group, true)));
         let tile = (1001..1253).map(|id| Arc::new(square(id).with_mask(mask.clone()))).collect();
         let mut appearance = Appearance::default();
         appearance.set_fill(vectorcraft_doc::pattern::pattern_paint("Marks"));
-        let mut lib = StyleLibrary {
+        let lib = StyleLibrary {
             styles: vec![GraphicStyle::new("Marked", appearance)],
             patterns: vec![PatternDef::new("Marks", tile)],
             ..Default::default()
         };
         let mut s = crate::Session::new();
         s.execute("file.new", &serde_json::json!({"width": 200, "height": 100})).unwrap();
-        let before = s.doc().unwrap().doc.clone();
-        let steps = s.doc().unwrap().history.undo.len();
 
-        let error = super::add_plain(&mut s, &lib, &[&lib.styles[0]]).unwrap_err().to_string();
-        assert!(error.contains("would hold too many objects (at most 250000)"), "{error}");
-        assert_eq!(s.doc().unwrap().doc, before);
-        assert_eq!(s.doc().unwrap().history.undo.len(), steps);
-
-        // The first pattern is within the limit, and the two together are over it.
-        let rest = lib.patterns[0].art.split_off(200);
-        lib.patterns.push(PatternDef::new("Rest", rest));
-        let mut appearance = Appearance::default();
-        appearance.set_fill(vectorcraft_doc::pattern::pattern_paint("Rest"));
-        lib.styles.push(GraphicStyle::new("Second", appearance));
-        super::add_plain(&mut s, &lib, &[&lib.styles[0], &lib.styles[1]]).unwrap_err();
-        assert_eq!(s.doc().unwrap().doc, before);
-
-        lib.patterns[0].art.truncate(3);
         super::add_plain(&mut s, &lib, &[&lib.styles[0]]).unwrap();
         let art = &s.doc().unwrap().doc.pattern("Marks").unwrap().art;
-        assert_eq!((art.len(), crate::cmd::object::shared_mask_objects(art.iter().map(|n| &**n))), (3, 0));
+        let masks: Vec<&Arc<Node>> = art.iter().map(|n| &n.extras().mask.as_ref().unwrap().art).collect();
+        assert_eq!(masks.len(), 252);
+        for mask in &masks {
+            assert!(Arc::ptr_eq(mask, masks[0]));
+        }
+        let NodeKind::Text(letters) = &masks[0].children().unwrap()[0].kind else { panic!("the mask keeps its type") };
+        assert!(letters.cached_bounds.is_some_and(|b| b.width() > 0.0), "{:?}", letters.cached_bounds);
     }
 
     /// A tile that strokes with a brush the library doesn't hold stops only the save: the check a
@@ -766,10 +820,10 @@ mod tests {
         let lib = StyleLibrary::from_document(&d, &[], "Mine".into()).unwrap();
         let lib = style_libs::read(&style_libs::write(&lib), "Mine").unwrap();
         assert_eq!(lib.patterns[0].art[0].clipping_path_index(), Some(0), "first in the file");
-        let brushes = Brushes::new(&d, &lib);
-        assert_eq!(matching_pattern(&d, &lib.patterns[0], &brushes).map(|p| p.name.as_str()), Some("Clipped"));
+        let brushes = Brushes::new(&d, &lib, &[]);
+        assert_eq!(matching_pattern(&d, &lib, &lib.patterns[0], &brushes).map(|p| p.name.as_str()), Some("Clipped"));
         d.patterns[0].art = vec![clip(0)];
-        assert!(matching_pattern(&d, &lib.patterns[0], &brushes).is_none(), "the other square clips");
+        assert!(matching_pattern(&d, &lib, &lib.patterns[0], &brushes).is_none(), "the other square clips");
     }
 
     #[test]
@@ -798,9 +852,9 @@ mod tests {
         let different = d.reid(&clip);
         for (copy, matches) in [(different, false), (same, true)] {
             d.patterns = vec![PatternDef { art: vec![Arc::new(copy)], ..wanted.clone() }];
-            let brushes = Brushes::new(&d, &lib);
-            assert_eq!(matching_pattern(&d, wanted, &brushes).is_some(), matches);
-            assert_eq!(super::same_tile(&d, &d.patterns[0], wanted, &brushes), matches);
+            let brushes = Brushes::new(&d, &lib, &[]);
+            assert_eq!(matching_pattern(&d, &lib, wanted, &brushes).is_some(), matches);
+            assert_eq!(super::same_tile(&d, &lib, &d.patterns[0], wanted, &brushes), matches);
         }
     }
 
@@ -850,9 +904,9 @@ mod tests {
             // The same ids, and other ids with the clipping path in another place.
             for (base, clip_first) in [(0, false), (100, true)] {
                 let lib = StyleLibrary { patterns: vec![tile(base, clip_first, apart, opacity)], ..Default::default() };
-                let brushes = Brushes::new(&d, &lib);
-                let found = matching_pattern(&d, &lib.patterns[0], &brushes).is_some();
-                let kept = super::same_tile(&d, &d.patterns[0], &lib.patterns[0], &brushes);
+                let brushes = Brushes::new(&d, &lib, &[]);
+                let found = matching_pattern(&d, &lib, &lib.patterns[0], &brushes).is_some();
+                let kept = super::same_tile(&d, &lib, &d.patterns[0], &lib.patterns[0], &brushes);
                 assert_eq!((found, kept), (same, same), "apart: {apart}, opacity: {opacity}, base: {base}");
             }
         }
@@ -877,10 +931,10 @@ mod tests {
         let mut d = Document::new(100.0, 100.0);
         d.patterns = vec![tile(1.0)];
         let lib = StyleLibrary { patterns: vec![tile(1.0), tile(0.5)], ..Default::default() };
-        let brushes = Brushes::new(&d, &lib);
-        assert!(matching_pattern(&d, &lib.patterns[0], &brushes).is_some());
-        assert!(super::same_tile(&d, &d.patterns[0], &lib.patterns[0], &brushes));
-        assert!(!super::same_tile(&d, &d.patterns[0], &lib.patterns[1], &brushes));
+        let brushes = Brushes::new(&d, &lib, &[]);
+        assert!(matching_pattern(&d, &lib, &lib.patterns[0], &brushes).is_some());
+        assert!(super::same_tile(&d, &lib, &d.patterns[0], &lib.patterns[0], &brushes));
+        assert!(!super::same_tile(&d, &lib, &d.patterns[0], &lib.patterns[1], &brushes));
     }
 
     #[test]

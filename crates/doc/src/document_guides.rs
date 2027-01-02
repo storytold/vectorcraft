@@ -2,7 +2,9 @@ use super::document_ext::free_id;
 use super::guides::Guide;
 use super::limits::MAX_NEXT_ID;
 use super::node::{held_guides, map_held, strip_held};
-use super::{Affine, Arc, Document, Node, NodeId, NodeKind, PatternDef, Point, Rect, Selection, Symbol, SymbolBoxes, Vec2, artboard_holds};
+use super::{
+    Affine, Arc, ChangedMasks, Document, Node, NodeId, NodeKind, PatternDef, Point, Rect, Selection, Symbol, SymbolBoxes, Vec2, artboard_holds,
+};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ops::Range;
 
@@ -1479,15 +1481,22 @@ impl Document {
     }
 
     /// Copy related artwork with fresh IDs, retaining only connector targets inside the copy.
-    /// Ordinary `reid` deliberately drops bindings when copying unrelated artwork.
+    /// Ordinary `reid` deliberately drops bindings when copying unrelated artwork. The copies of objects that
+    /// share an opacity mask share one copy of it ([`Self::reid`]).
     pub fn reid_connector_parts(&mut self, parts: &[Arc<Node>]) -> Vec<Node> {
-        let densities = self.densities_to_copy(parts.iter().map(|part| &**part));
-        self.reid_parts_with(parts, &densities)
+        self.reid_connector_parts_with(parts, &mut ChangedMasks::default())
     }
 
-    /// [`Self::reid_connector_parts`] with the Symbol Set Densities that the copies take.
-    fn reid_parts_with(&mut self, parts: &[Arc<Node>], densities: &SourceDensities) -> Vec<Node> {
-        let mut copies: Vec<_> = parts.iter().map(|part| self.reid_with(part, densities)).collect();
+    /// [`Self::reid_connector_parts`] for some of the objects that one operation copies. `masks` holds the
+    /// opacity masks that the operation has copied so far, so all its copies of one mask are the same one.
+    pub fn reid_connector_parts_with(&mut self, parts: &[Arc<Node>], masks: &mut ChangedMasks) -> Vec<Node> {
+        let densities = self.densities_to_copy(parts.iter().map(|part| &**part));
+        self.reid_parts_with(parts, &densities, masks)
+    }
+
+    /// [`Self::reid_connector_parts_with`] with the Symbol Set Densities that the copies take.
+    fn reid_parts_with(&mut self, parts: &[Arc<Node>], densities: &SourceDensities, masks: &mut ChangedMasks) -> Vec<Node> {
+        let mut copies: Vec<_> = parts.iter().map(|part| self.reid_with(part, densities, masks)).collect();
         self.restore_copied_connectors(parts, &mut copies, false);
         copies
     }
@@ -1495,6 +1504,7 @@ impl Document {
     /// Fresh-ID copies of `placed`, which holds one copy or more of `parts`, each with a node for every
     /// part. The connectors in each copy are attached to its own objects, whatever IDs `placed` has: one that
     /// `parts` has is attached as there, and one made in the placed copy, as brush art is, as in that copy.
+    /// The objects of one copy share the opacity masks they share in `placed`. Each copy has masks of its own.
     pub fn reid_placed_parts(&mut self, parts: &[Arc<Node>], placed: Vec<Node>) -> Vec<Node> {
         let count = parts.len().max(1);
         let placed: Vec<_> = placed.into_iter().map(Arc::new).collect();
@@ -1502,26 +1512,35 @@ impl Document {
         for sources in placed.chunks(count) {
             let mut copy = self.reid_connector_parts(sources);
             self.restore_copied_connectors(parts, &mut copy, false);
-            parts.iter().zip(&mut copy).for_each(|(part, copy)| self.restore_mask_connectors(part, copy));
+            let mut masks = ChangedMasks::default();
+            parts.iter().zip(&mut copy).for_each(|(part, copy)| self.restore_mask_connectors(part, copy, &mut masks));
             copies.append(&mut copy);
         }
         copies
     }
 
     /// Attaches the connectors in the opacity-mask art of `copy` and of everything in it to the objects of
-    /// that art, as `source`, the same tree, has them ([`Self::release_moved_connector_ends`]).
-    fn restore_mask_connectors(&mut self, source: &Node, copy: &mut Node) {
+    /// that art, as `source`, the same tree, has them ([`Self::release_moved_connector_ends`]). `masks` is for
+    /// all the objects of one copy.
+    fn restore_mask_connectors(&mut self, source: &Node, copy: &mut Node, masks: &mut ChangedMasks) {
         if let Some(from) = source.extras().mask.as_deref()
             && let Some(mask) = copy.extras_if_any().and_then(|extras| extras.mask.as_deref_mut())
+            && let Some(art) = masks.changed(&mask.art, |art, masks| {
+                if !holds_connector(&from.art) && !holds_connector(art) {
+                    return None;
+                }
+                let mut art = Node::clone(art);
+                self.restore_drawn_connectors(Node::clone(&from.art), &mut art);
+                self.release_moved_connector_ends(&mut art);
+                self.restore_mask_connectors(&from.art, &mut art, masks);
+                Some(Arc::new(art))
+            })
         {
-            let art = Arc::make_mut(&mut mask.art);
-            self.restore_drawn_connectors(Node::clone(&from.art), art);
-            self.release_moved_connector_ends(art);
-            self.restore_mask_connectors(&from.art, art);
+            mask.art = art;
         }
         if let (Some(from), Some(to)) = (source.children(), copy.children_mut()) {
             for (from, to) in from.iter().zip(to) {
-                self.restore_mask_connectors(from, Arc::make_mut(to));
+                self.restore_mask_connectors(from, Arc::make_mut(to), masks);
             }
         }
     }
@@ -1658,14 +1677,15 @@ impl Document {
     /// Deep-clone `node` with fresh ids for it and all descendants, its images' own pixels taken
     /// in ([`Self::adopt_pixels`]). A copy of a symbol set keeps the Symbol Set Density recorded for its
     /// source, when the source is this document's set with that id, on a layer or in stored art such as a
-    /// symbol's; a node from another document may share the id of an unrelated set here.
+    /// symbol's; a node from another document may share the id of an unrelated set here. Objects in `node`
+    /// that share the art of an opacity mask share one copy of it in the copy, with one set of new ids.
     pub fn reid(&mut self, node: &Node) -> Node {
         let densities = self.densities_to_copy(std::iter::once(node));
-        self.reid_with(node, &densities)
+        self.reid_with(node, &densities, &mut ChangedMasks::default())
     }
 
-    /// [`Self::reid`] with the Symbol Set Densities that the copies take.
-    fn reid_with(&mut self, node: &Node, densities: &SourceDensities) -> Node {
+    /// [`Self::reid`] with the Symbol Set Densities that the copies take and the opacity masks copied so far.
+    fn reid_with(&mut self, node: &Node, densities: &SourceDensities, masks: &mut ChangedMasks) -> Node {
         let mut n = node.clone();
         self.set_fresh_id(&mut n);
         if node.is_clipping_path() && self.node(node.id) == Some(node) {
@@ -1708,13 +1728,15 @@ impl Document {
         }
         // Opacity-mask art is stored art ([`Self::reid_stored`]): the copy's gets ids of its own.
         if let Some(art) = n.extras().mask.as_ref().map(|m| Arc::clone(&m.art)) {
-            // One part always gives one copy.
-            let copy = self.reid_parts_with(std::slice::from_ref(&art), densities).pop();
-            let mut copy = copy.unwrap_or_else(|| self.reid_with(&art, densities));
-            keep_continued_paragraphs(&art, &mut copy);
-            let art = Arc::new(copy);
-            if let Some(m) = n.extras_if_any().and_then(|e| e.mask.as_mut()) {
-                m.art = art;
+            let copy = masks.changed(&art, |art, masks| {
+                // One part always gives one copy.
+                let copy = self.reid_parts_with(std::slice::from_ref(art), densities, masks).pop();
+                let mut copy = copy.unwrap_or_else(|| self.reid_with(art, densities, masks));
+                keep_continued_paragraphs(art, &mut copy);
+                Some(Arc::new(copy))
+            });
+            if let (Some(copy), Some(m)) = (copy, n.extras_if_any().and_then(|e| e.mask.as_mut())) {
+                m.art = copy;
             }
         }
         let on_path = n.extras().objects_on_path.is_some();
@@ -1722,7 +1744,7 @@ impl Document {
         let mut renamed = std::collections::HashMap::new();
         if let Some(ch) = n.children_mut() {
             let old = std::mem::take(ch);
-            *ch = old.iter().map(|c| Arc::new(self.reid_with(c, densities))).collect();
+            *ch = old.iter().map(|c| Arc::new(self.reid_with(c, densities, masks))).collect();
             crate::fitted_text::relink(&old, ch);
             if on_path {
                 renamed.extend(old.iter().zip(ch.iter()).map(|(o, c)| (o.id, c.id)));
@@ -1810,18 +1832,28 @@ pub fn with_settled_symbol_sets(art: &[Arc<Node>]) -> Vec<Arc<Node>> {
 }
 
 /// Calls `f` with `source` and its copy `copy`, and with each object in `source`, opacity masks included, and
-/// its copy.
+/// its copy. The objects of a mask come once for each copy of it, however many objects share the two.
 fn each_copied(source: &Node, copy: &Node, mut f: impl FnMut(&Node, &Node)) {
     let mut pairs = vec![(source, copy)];
+    let mut masks = HashSet::new();
     while let Some((s, c)) = pairs.pop() {
         f(s, c);
         if let (Some(sc), Some(cc)) = (s.children(), c.children()) {
             pairs.extend(sc.iter().zip(cc.iter()).map(|(a, b)| (&**a, &**b)));
         }
-        if let (Some(sm), Some(cm)) = (&s.extras().mask, &c.extras().mask) {
+        if let (Some(sm), Some(cm)) = (&s.extras().mask, &c.extras().mask)
+            && masks.insert((Arc::as_ptr(&sm.art), Arc::as_ptr(&cm.art)))
+        {
             pairs.push((&*sm.art, &*cm.art));
         }
     }
+}
+
+/// Whether `art`, or anything in it, opacity masks included, has a connector.
+fn holds_connector(art: &Node) -> bool {
+    let mut found = false;
+    crate::swatches::walk_with_masks_once(art, &mut HashSet::new(), &mut |n| found |= n.extras().connector.is_some());
+    found
 }
 
 /// The Symbol Set Densities that copies take, by the node that is copied ([`Document::densities_to_copy`]).
@@ -1840,7 +1872,7 @@ fn push_held<'a>(n: &'a Node, masks: &mut HashSet<*const Node>, left: &mut Vec<&
 
 /// Is `n` the symbol set `set`: a group of its id and name with the same objects in it, as far apart
 /// ([`spaced_alike`])? They can be painted otherwise.
-fn same_set(n: &Node, set: &Node) -> bool {
+pub(crate) fn same_set(n: &Node, set: &Node) -> bool {
     fn ids(n: &Node) -> impl Iterator<Item = NodeId> {
         n.children().into_iter().flatten().map(|c| c.id)
     }
