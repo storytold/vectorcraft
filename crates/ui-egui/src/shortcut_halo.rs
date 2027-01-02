@@ -1517,30 +1517,28 @@ fn draw_folder_leaders(painter: &egui::Painter, rt: &Runtime, profile: &HaloProf
     Some(FanData { folder_idx: fi, center: f_center, items: visible_items, start_deg: s_start, step_deg: s_step, radius: fan_r })
 }
 
-#[allow(clippy::too_many_arguments)]
-fn draw_root_nodes(
-    app: &mut VectorcraftApp,
-    ui: &mut egui::Ui,
-    painter: &egui::Painter,
-    profile: &HaloProfile,
-    style: &HaloStyle,
+struct OverlayCtx<'a> {
+    profile: &'a HaloProfile,
+    style: &'a HaloStyle,
     tools: ToolIcons,
     center: Pos2,
     n: usize,
     step: f32,
     m: Metrics,
     highlight_idx: Option<usize>,
-    out: &mut OverlayOutcome,
-) {
+}
+
+fn draw_root_nodes(app: &mut VectorcraftApp, ui: &mut egui::Ui, painter: &egui::Painter, octx: &OverlayCtx<'_>, out: &mut OverlayOutcome) {
     let raw_t = app.shortcut_halo.anim;
     let folder_active = app.shortcut_halo.open_folder.is_some() && !app.shortcut_halo.closing_folder;
     let dark_icon = Color32::from_rgb(0x26, 0x26, 0x28);
-    for (i, slot) in profile.slots.iter().take(n).enumerate() {
+    let style = octx.style;
+    for (i, slot) in octx.profile.slots.iter().take(octx.n).enumerate() {
         if slot.is_empty() {
             continue;
         }
-        let is_active = highlight_idx == Some(i);
-        let geom = root_node_geom(&app.shortcut_halo, center, n, i, step, m, is_active);
+        let is_active = octx.highlight_idx == Some(i);
+        let geom = root_node_geom(&app.shortcut_halo, octx.center, octx.n, i, octx.step, octx.m, is_active);
         let is_this_open = app.shortcut_halo.open_folder == Some(i);
         let available = slot.folder.is_some() || slot_availability(app, &slot.command).is_ok();
         let dim = (if folder_active && !is_this_open { 0.52 } else { 1.0 }) * if available { 1.0 } else { 0.45 };
@@ -1554,11 +1552,11 @@ fn draw_root_nodes(
             painter.circle_stroke(geom.pos, geom.radius + 4.0, Stroke::new(1.0, accent.linear_multiply(0.55 * geom.opacity)));
         }
 
-        let icon_rect = Rect::from_center_size(geom.pos, Vec2::splat(m.icon_side * geom.scale));
+        let icon_rect = Rect::from_center_size(geom.pos, Vec2::splat(octx.m.icon_side * geom.scale));
         let icon_tint = if is_active { accent } else { dark_icon }.linear_multiply(geom.opacity * dim);
-        paint_slot_icon(ui, icon_rect, slot, tools, icon_tint);
+        paint_slot_icon(ui, icon_rect, slot, octx.tools, icon_tint);
 
-        if (profile.always_show_labels || is_active) && raw_t > 0.7 {
+        if (octx.profile.always_show_labels || is_active) && raw_t > 0.7 {
             draw_label_pill(
                 painter,
                 geom.pos + vec2(0.0, geom.radius + 13.0),
@@ -1589,23 +1587,13 @@ fn draw_root_nodes(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn draw_sub_nodes(
-    app: &VectorcraftApp,
-    ui: &mut egui::Ui,
-    painter: &egui::Painter,
-    profile: &HaloProfile,
-    style: &HaloStyle,
-    tools: ToolIcons,
-    m: Metrics,
-    fan: FanData,
-    out: &mut OverlayOutcome,
-) {
+fn draw_sub_nodes(app: &VectorcraftApp, ui: &mut egui::Ui, painter: &egui::Painter, octx: &OverlayCtx<'_>, fan: FanData, out: &mut OverlayOutcome) {
     let items_len = fan.items.len();
     let dark_icon = Color32::from_rgb(0x26, 0x26, 0x28);
+    let style = octx.style;
     let layout = FanLayout { center: fan.center, len: items_len, start_deg: fan.start_deg, step_deg: fan.step_deg, radius: fan.radius };
     for (j, item) in fan.items.iter().enumerate() {
-        let geom = sub_node_geom(&app.shortcut_halo, &layout, j, m);
+        let geom = sub_node_geom(&app.shortcut_halo, &layout, j, octx.m);
         let is_sub_active = !app.shortcut_halo.hub_hovered && !app.shortcut_halo.gear_hovered && app.shortcut_halo.hovered_sub == Some(j);
         let sub_avail = slot_availability(app, &item.command).is_ok();
         let dim = if sub_avail { 1.0 } else { 0.45 };
@@ -1614,10 +1602,10 @@ fn draw_sub_nodes(
         let fill = Color32::from_rgba_unmultiplied(255, 255, 255, (fill_alpha as f32 * geom.opacity * dim) as u8);
         let stroke = Stroke::new(if is_sub_active { 2.4 } else { 1.6 }, accent.linear_multiply(geom.opacity * dim));
         painter.circle(geom.pos, geom.radius, fill, stroke);
-        let icon_rect = Rect::from_center_size(geom.pos, Vec2::splat(m.icon_side * geom.scale));
-        paint_slot_icon(ui, icon_rect, item, tools, if is_sub_active { accent } else { dark_icon }.linear_multiply(geom.opacity * dim));
+        let icon_rect = Rect::from_center_size(geom.pos, Vec2::splat(octx.m.icon_side * geom.scale));
+        paint_slot_icon(ui, icon_rect, item, octx.tools, if is_sub_active { accent } else { dark_icon }.linear_multiply(geom.opacity * dim));
 
-        if (profile.always_show_labels || is_sub_active) && app.shortcut_halo.folder_anim > 0.7 {
+        if (octx.profile.always_show_labels || is_sub_active) && app.shortcut_halo.folder_anim > 0.7 {
             draw_label_pill(
                 painter,
                 geom.pos + vec2(0.0, geom.radius + 12.0),
@@ -1716,10 +1704,11 @@ fn draw_halo_overlay(app: &mut VectorcraftApp, ctx: &egui::Context, visuals: &eg
             ui.set_min_size(area_rect.size());
             let painter = ui.painter().clone();
             draw_root_connector(&painter, &app.shortcut_halo, profile, highlight_idx, center, m);
+            let octx = OverlayCtx { profile, style: &style, tools, center, n, step, m, highlight_idx };
             let fan_data = draw_folder_leaders(&painter, &app.shortcut_halo, profile, center, m, step);
-            draw_root_nodes(app, ui, &painter, profile, &style, tools, center, n, step, m, highlight_idx, &mut out);
+            draw_root_nodes(app, ui, &painter, &octx, &mut out);
             if let Some(fan) = fan_data {
-                draw_sub_nodes(app, ui, &painter, profile, &style, tools, m, fan, &mut out);
+                draw_sub_nodes(app, ui, &painter, &octx, fan, &mut out);
             }
             if draw_center_hub(&app.shortcut_halo, ui, &painter, &style, center, m) {
                 out.want_close = true;
@@ -1986,34 +1975,37 @@ fn draw_empty_folder_editor(app: &mut VectorcraftApp, ui: &mut egui::Ui, profile
     });
 }
 
-#[allow(clippy::too_many_arguments)]
-fn update_mini_halo_drag(
-    app: &mut VectorcraftApp,
+struct MiniHaloDragCtx {
     folder_idx: Option<usize>,
-    c: Pos2,
+    center: Pos2,
     hub_r: f32,
     n: usize,
     pointer_pos: Option<Pos2>,
+}
+
+fn update_mini_halo_drag(
+    app: &mut VectorcraftApp,
+    dctx: &MiniHaloDragCtx,
     items: &mut Vec<HaloSlot>,
     changed: &mut bool,
 ) -> Option<(Option<usize>, usize, usize)> {
-    if app.shortcut_halo.settings_drag.is_some_and(|(df, s, _)| df != folder_idx || s >= n) {
+    if app.shortcut_halo.settings_drag.is_some_and(|(df, s, _)| df != dctx.folder_idx || s >= dctx.n) {
         app.shortcut_halo.settings_drag = None;
     }
     let (df, src, _) = app.shortcut_halo.settings_drag?;
     let mut target = src;
-    if let Some(p) = pointer_pos {
-        let delta = p - c;
-        if delta.length() > hub_r + 2.0 {
+    if let Some(p) = dctx.pointer_pos {
+        let delta = p - dctx.center;
+        if delta.length() > dctx.hub_r + 2.0 {
             let mut deg = delta.y.atan2(delta.x).to_degrees() + 90.0;
             if deg < 0.0 {
                 deg += 360.0;
             }
-            let step_deg = 360.0 / n as f32;
-            target = (((deg + step_deg * 0.5) % 360.0) / step_deg).floor() as usize % n;
+            let step_deg = 360.0 / dctx.n as f32;
+            target = (((deg + step_deg * 0.5) % 360.0) / step_deg).floor() as usize % dctx.n;
         }
     }
-    let active_drag = if let Some(updated) = reorder_halo_slot(app, folder_idx, src, target) {
+    let active_drag = if let Some(updated) = reorder_halo_slot(app, dctx.folder_idx, src, target) {
         *items = updated;
         app.shortcut_halo.settings_sel_idx = target;
         *changed = true;
@@ -2478,7 +2470,8 @@ fn draw_mini_halo_editor(app: &mut VectorcraftApp, ui: &mut egui::Ui, tools: Too
     let step = TAU / n as f32;
 
     let pointer_pos = ui.ctx().input(|inp| inp.pointer.interact_pos().or(inp.pointer.hover_pos()));
-    let mut active_drag = update_mini_halo_drag(app, folder_idx, c, hub_r, n, pointer_pos, &mut items, changed);
+    let dctx = MiniHaloDragCtx { folder_idx, center: c, hub_r, n, pointer_pos };
+    let mut active_drag = update_mini_halo_drag(app, &dctx, &mut items, changed);
 
     let sel_idx = app.shortcut_halo.settings_sel_idx.min(n - 1);
     let sel_slot = items[sel_idx].clone();
