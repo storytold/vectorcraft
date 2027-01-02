@@ -52,7 +52,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Delete Selection",
             ["Window", "Layers"],
             None,
-            "{ids?|id?} delete rows: layers, sublayers, groups or objects with what they hold (default: the highlighted rows, else the current layer). The last layer stays. An object among them, shown or hidden, on a locked artboard is an error, and nothing is deleted → {deleted}",
+            "{ids?|id?} delete rows: layers, sublayers, groups or objects with what they hold (default: the highlighted rows, else the current layer). The last layer stays. An object among them, shown or hidden, on a locked artboard is an error, and nothing is deleted; an object in a group or compound path, a guide too, counts as the outermost object around it does; guides directly in a layer or sublayer, and new art there that is still selected, don't count → {deleted}",
             has_doc,
             delete_rows
         ),

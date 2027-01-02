@@ -2353,7 +2353,7 @@ impl<'a> Reader<'a> {
             out.push("the Word document's floating pictures and shapes that can't be read were left out".to_string());
         }
         if self.seen.unread_formatting {
-            out.push("the Word document's paragraphs whose formatting can't be read were placed in its default paragraph style".to_string());
+            out.push("the Word document's paragraph formatting that can't be read was left out".to_string());
         }
         if self.seen.unread_sizes {
             out.push("the Word document's changes of the type size by font levels were left out".to_string());
