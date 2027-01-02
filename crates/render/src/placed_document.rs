@@ -92,8 +92,8 @@ pub(crate) struct Expansions {
     admitted: u32,
     // Snapshots before repeated draws share this table until a placement is visited.
     visits: Arc<HashMap<u64, (u32, u32)>>,
-    // Placement work already charged by measuring effect art. Tickets refer to
-    // the placement ancestry in which that art was sampled.
+    // Placement work already charged by measuring effect art or drawing
+    // a shared cached pattern tile, in the ancestry where it was sampled.
     measured: Arc<HashMap<u64, u64>>,
 }
 
@@ -188,6 +188,10 @@ fn placement_limit() -> u32 {
 pub(crate) struct PlacementCharge {
     path: u64,
     visits: Vec<(u64, u32)>,
+    // Only a pattern tile is shared by independent uses of the same raster.
+    // A tile entry's ticket persists with the image, but paid tickets live
+    // in Expansions, which is reset and restored with the frame allowance.
+    tile_ticket: Option<u64>,
 }
 
 impl PlacementCharge {
@@ -197,6 +201,18 @@ impl PlacementCharge {
 
     pub(crate) fn bytes(&self) -> usize {
         self.visits.capacity() * std::mem::size_of::<(u64, u32)>()
+    }
+
+    /// Mark a newly retained complete tile as paid by this draw. A raster
+    /// surrounding it cannot keep only its ordinary visit footprint, as that
+    /// would omit the fact that it paid for a shared tile.
+    pub(crate) fn share_tile(&mut self) {
+        if !self.is_empty() {
+            self.tile_ticket = Expansions::measured_ticket();
+            if self.tile_ticket.is_some() {
+                note_measured_placement_replay();
+            }
+        }
     }
 }
 
@@ -218,12 +234,15 @@ impl Expansions {
         }
         // Repeated draws finish with the maximum multiplicity of each visit, not
         // the sum of their raw visits. The frame cap also bounds this vector.
-        Some(PlacementCharge { path: placement_path(), visits: keys })
+        Some(PlacementCharge { path: placement_path(), visits: keys, tile_ticket: None })
     }
 
     pub(crate) fn admits_footprint(&self, footprint: &PlacementCharge) -> bool {
         if !footprint.is_empty() && footprint.path != placement_path() {
             return false;
+        }
+        if footprint.tile_ticket.is_some_and(|ticket| self.measured.get(&ticket) == Some(&placement_path())) {
+            return true;
         }
         let needed: u32 = footprint
             .visits
@@ -237,11 +256,20 @@ impl Expansions {
     }
 
     pub(crate) fn replay_footprint(&mut self, footprint: &PlacementCharge) {
+        if footprint.tile_ticket.is_some_and(Self::holds_measured_ticket) {
+            note_measured_placement_replay();
+            return;
+        }
         for &(key, count) in &footprint.visits {
             for _ in 0..count {
                 let admitted = self.admit(key);
                 debug_assert!(admitted, "a raster footprint must fit before reuse");
             }
+        }
+        if let Some(ticket) = footprint.tile_ticket
+            && Self::remember_measured_ticket(ticket)
+        {
+            note_measured_placement_replay();
         }
     }
     /// Replay just the content drawn after `before`, preserving both admitted work and visits
@@ -299,6 +327,20 @@ impl Expansions {
             }
             Arc::make_mut(&mut current.measured).insert(ticket, placement_path());
             Some(ticket)
+        })
+    }
+
+    /// A retained tile that has just replayed its complete footprint can be
+    /// shared by later paints of the same tile in this frame. If the bounded
+    /// ticket table is full, subsequent paints charge it as an ordinary raster.
+    fn remember_measured_ticket(ticket: u64) -> bool {
+        FRAME_EXPANSIONS.with_borrow_mut(|frame| {
+            let Some(current) = frame.as_mut() else { return false };
+            if current.measured.len() >= MAX_PLACED_EXPANSIONS as usize && !current.measured.contains_key(&ticket) {
+                return false;
+            }
+            Arc::make_mut(&mut current.measured).insert(ticket, placement_path());
+            true
         })
     }
 
@@ -500,6 +542,64 @@ fn repeated_content_replays_only_its_visits_and_keeps_both_passes() {
     assert_eq!(budget.snapshot().admitted(), 4);
     assert!(budget.admit(2)); // the first pass's different placement is not free
     assert!(!budget.admit(1)); // the earlier sibling was not replayed
+    PLACEMENT_LIMIT.set(limit);
+}
+
+/// A complete shared tile pays once in the frame that made it, or in the
+/// first frame that retrieves it. A discarded band cannot keep that payment.
+#[test]
+fn shared_tile_admissions_follow_frame_and_band_snapshots() {
+    let limit = PLACEMENT_LIMIT.replace(4);
+    let mut budget = Expansions::default();
+    let tile = {
+        let _frame = ExpansionFrame::begin();
+        assert!(budget.admit(99));
+        let start = budget.snapshot();
+        let before_visits = placement_expansion_visits();
+        for id in [1, 2, 3] {
+            assert!(budget.admit(id));
+        }
+        let mut tile = budget.snapshot().footprint(&start, placement_expansion_visits() - before_visits).unwrap();
+        tile.share_tile();
+        for _ in 0..20 {
+            assert!(budget.snapshot().admits_footprint(&tile));
+            budget.replay_footprint(&tile);
+        }
+        assert_eq!(budget.snapshot().admitted(), 4);
+        assert!(!budget.admit(99), "a shared tile cannot refund a sibling's admission");
+        let first = budget.snapshot();
+        budget.replay_from(&start);
+        assert!(budget.snapshot().admits_footprint(&tile));
+        budget.replay_footprint(&tile);
+        budget.finish_repeat(&first);
+        assert_eq!(budget.snapshot().admitted(), 4);
+        budget.restore(start);
+        assert_eq!(budget.snapshot().admitted(), 1);
+        assert!(budget.snapshot().admits_footprint(&tile));
+        budget.replay_footprint(&tile);
+        assert_eq!(budget.snapshot().admitted(), 4, "a new band pays for its cached tile");
+        tile
+    };
+
+    {
+        let _frame = ExpansionFrame::begin();
+        assert!(budget.admit(99));
+        assert!(budget.snapshot().admits_footprint(&tile));
+        budget.replay_footprint(&tile);
+        let done = budget.snapshot();
+        assert_eq!(done.admitted(), 4, "a later frame must pay");
+        assert!(done.admits_footprint(&tile));
+        let path = PLACEMENT_PATH.replace(99);
+        assert!(!budget.snapshot().admits_footprint(&tile), "a different placement ancestry cannot use the ticket");
+        PLACEMENT_PATH.set(path);
+    }
+    {
+        let _frame = ExpansionFrame::begin();
+        assert!(budget.admit(98));
+        assert!(budget.admit(99));
+        assert!(!budget.snapshot().admits_footprint(&tile), "the warmed tile cannot bypass a tight new frame");
+        assert_eq!(budget.snapshot().admitted(), 2);
+    }
     PLACEMENT_LIMIT.set(limit);
 }
 

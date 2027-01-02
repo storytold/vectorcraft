@@ -5748,6 +5748,44 @@ fn cold_sibling_pattern_tiles_do_not_each_get_a_placement_allowance() {
 }
 
 #[test]
+fn repeated_pattern_fills_share_one_nested_tile_admission() {
+    let _serial = serial();
+    vectorcraft_doc::placed_document::set_loader(gated_blue_page);
+    let mut d = Document::new(100.0, 100.0);
+    let key = "shared-placement-pattern-tile";
+    d.images.insert(key.into(), ImageBlob::new("application/json", b"wide 3".to_vec()));
+    let art = placed_node(d.alloc_id().0, key, 40.0, 20.0, Affine::IDENTITY);
+    let mut def = vectorcraft_doc::pattern::PatternDef::new(key, vec![Arc::new(art)]);
+    def.tile = Rect::new(0.0, 0.0, 40.0, 20.0);
+    d.patterns.push(def);
+    let layer = d.layers[0].id;
+    for i in 0..8 {
+        let x = f64::from(i) * 10.0;
+        let fill = vectorcraft_doc::pattern::pattern_paint(key);
+        let n = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(x, 0.0, x + 10.0, 100.0)), Appearance::basic(fill, Paint::None, 0.0));
+        d.insert(Some(layer), i as usize, n).unwrap();
+    }
+    let d = d.with_placed_art();
+    let opts = RenderOptions { progressive_placed: false, ..Default::default() };
+    let limit = placed_document::PLACEMENT_LIMIT.replace(4);
+    let before = placed_document::refused_placed_expansions();
+    let expanded = placed_document::EXPANDED.get();
+    let mut r = Renderer::new();
+    let cold = r.render(&d, 100, 100, Affine::IDENTITY, &opts);
+    assert!(placed_document::EXPANDED.get() - expanded >= 3, "the tile's real nested artwork is drawn");
+    assert_eq!(placed_document::refused_placed_expansions(), before, "eight fills reuse one three-placement tile");
+    let warm = r.render(&d, 100, 100, Affine::IDENTITY, &opts);
+    assert_eq!(placed_document::refused_placed_expansions(), before);
+    assert_eq!(warm.pixels, cold.pixels);
+
+    // A warm cache is not a grant for the next frame.
+    placed_document::PLACEMENT_LIMIT.set(2);
+    let _ = r.render(&d, 100, 100, Affine::IDENTITY, &opts);
+    placed_document::PLACEMENT_LIMIT.set(limit);
+    assert!(placed_document::refused_placed_expansions() > before, "a new frame with only two admissions cannot reuse the complete tile");
+}
+
+#[test]
 fn an_inline_bitmap_with_refused_nested_placements_is_not_kept() {
     let _serial = serial();
     settle();

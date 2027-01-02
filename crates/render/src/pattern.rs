@@ -1183,7 +1183,7 @@ pub(crate) fn set_pattern_paint(ctx: &mut RenderContext, name: &str, xf: Affine,
                 if !keep || previewed || incomplete || vectorcraft_doc::cancel::is_cancelled() {
                     return;
                 }
-                let Some(placements) = placements else { return };
+                let Some(mut placements) = placements else { return };
                 let mut c = c.borrow_mut();
                 if band_work_fallback {
                     let Some(has_fallbacks) = &mut c.frame_has_fallbacks else { return };
@@ -1192,6 +1192,10 @@ pub(crate) fn set_pattern_paint(ctx: &mut RenderContext, name: &str, xf: Affine,
                 let tiles = &mut c.tiles[ink.index()];
                 let listed: usize = unread.keys().map(|key| size_of::<(String, bool)>() + key.len()).sum();
                 let (t, bytes) = (tiles.tick(), size_of::<TileEntry>() + listed + placements.bytes() + w as usize * h as usize * 4);
+                // The complete image is shared by all matching fills of this
+                // tile. Its first draw paid the nested placement footprint;
+                // later cache hits in this frame need not pay it again.
+                placements.share_tile();
                 let entry = TileEntry {
                     brush_plate: f.brush_plate.cloned(),
                     art: def.art.clone(),
