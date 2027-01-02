@@ -22,7 +22,9 @@
 //! work alike, and they are listed. Embed (Break Link) turns one into an editable copy of its art.
 
 use std::borrow::Cow;
-use std::cell::{Cell, OnceCell, RefCell};
+#[cfg(test)]
+use std::cell::Cell;
+use std::cell::{OnceCell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
 use std::rc::Rc;
