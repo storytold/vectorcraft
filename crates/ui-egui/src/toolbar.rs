@@ -1157,20 +1157,10 @@ pub(crate) fn has_settings(tool: &str) -> bool {
 }
 
 /// `tool.settings {tool?}`: opens the settings of the tool that `params` names, or of the active tool when they name none
-/// ([`open_settings`]). Any other parameter is refused.
+/// ([`open_settings`]).
 pub(crate) fn run_settings(app: &mut VectorcraftApp, params: &serde_json::Value) -> Result<serde_json::Value, String> {
     use serde_json::Value;
-    let named = match params {
-        Value::Null => None,
-        Value::Object(given) => {
-            if let Some(key) = given.keys().find(|key| *key != "tool") {
-                return Err(format!("unknown parameter `{key}`; the command takes: tool"));
-            }
-            given.get("tool")
-        }
-        got => return Err(format!("the params must be an object, not {got}")),
-    };
-    let tool = match named {
+    let tool = match params.get("tool") {
         None => app.session.tool_id().to_owned(),
         Some(Value::String(tool)) => tool.clone(),
         Some(_) => return Err("`tool` must be a string".into()),

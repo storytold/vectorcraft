@@ -735,6 +735,7 @@ impl Session {
         if journaled
             && !unchanged_settings
             && !crate::command_sets::svg_source_unchanged(id, &r)
+            && !crate::command_sets::undo_group_unchanged(id, &r)
             && self.depth == 0
             && !(id == "select.all" && self.tool_wants_text() && typing)
             && (!self.previewing || self.active().is_none_or(|d| d.interaction.is_none()))

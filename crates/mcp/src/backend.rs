@@ -146,15 +146,28 @@ pub(crate) type SigningIn = Receiver<Result<ControlClient, ConnectError>>;
 
 /// Whether the call closes an undo group, as the last one of an atomic batch does. A canceled step
 /// drops the connection, and without this call the app would keep the group open: it signs in although
-/// the MCP call was canceled ([`for_call`]), and waits [`CALL_TIMEOUT`] for that.
+/// the MCP call was canceled ([`for_call`]), and waits [`CALL_TIMEOUT`] for that. It also waits for the
+/// app's reply, which says whether the group ended.
 pub(crate) fn closes_undo_group(method: &str, params: &Value) -> bool {
     method == "engine.execute" && params.get("command").and_then(Value::as_str) == Some("edit.undoGroup.end")
+}
+
+/// Whether the error of a call says that the app did not run it: it was not sent, the app or its control channel refused
+/// it first, or the command refused its parameters. Any other error can come after the app ran the call.
+pub(crate) fn never_ran(error: &str) -> bool {
+    ["nothing was sent", "nothing was run", "timeout: not run", "invalid parameters for"].iter().any(|text| error.contains(text))
 }
 
 /// Runs `sign_in` for a call of `method`; the cancel of the MCP call doesn't reach it when the call
 /// [closes an undo group](closes_undo_group).
 pub(crate) fn for_call<T>(method: &str, params: &Value, sign_in: impl FnOnce() -> T) -> T {
-    if closes_undo_group(method, params) { cancel::scope(&CancelToken::new(), None, sign_in) } else { sign_in() }
+    unless_closing(closes_undo_group(method, params), sign_in)
+}
+
+/// Runs `part`, a part of a call; the cancel of the MCP call doesn't reach it when the call `closes` an undo group
+/// ([`closes_undo_group`]).
+pub(crate) fn unless_closing<T>(closes: bool, part: impl FnOnce() -> T) -> T {
+    if closes { cancel::scope(&CancelToken::new(), None, part) } else { part() }
 }
 
 impl Remote {
@@ -330,9 +343,10 @@ impl Backend for Remote {
         let addr = self.addr.clone();
         let any_file = matches!(self.limit, Some(Limit::AnyFile));
         let client = self.open_client(method, &params)?;
+        let closes = closes_undo_group(method, &params);
         let (sent, params) = if any_file { in_any_file(method, params) } else { (method, params) };
-        // The app can't stop what it runs, but a cancelled call stops waiting for it.
-        let cancellable = cancel::is_cancellable();
+        // The app can't stop what it runs, but a cancelled call stops waiting for it, unless it closes an undo group.
+        let cancellable = !closes && cancel::is_cancellable();
         let result = if cancellable { client.call_until(sent, params, &cancel::is_cancelled) } else { client.call(sent, params) };
         match result {
             Ok(value) => Ok(value),

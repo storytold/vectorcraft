@@ -1108,7 +1108,7 @@ pub(super) fn listed_keys(text: &str) -> Option<BTreeSet<String>> {
 }
 
 /// Why the keys of a params text cannot be read, or `None` when they can.
-pub(super) fn unread(text: &str) -> Option<String> {
+pub fn unread(text: &str) -> Option<String> {
     text::doc_keys(text).err()
 }
 

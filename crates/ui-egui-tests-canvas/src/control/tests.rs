@@ -488,9 +488,11 @@ fn requests_refuse_params_that_are_not_an_object() {
     app.session.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
     let preview = app.ui.image_trace_preview;
     for method in ["engine.execute", "ui.menu.invoke"] {
-        for (id, params, got) in [("imageTrace.preview", json!("off"), "a string"), ("prefs.reset", json!(["General"]), "an array")] {
+        for (id, params, refused) in [
+            ("imageTrace.preview", json!("off"), "the params must be an object, not a string"),
+            ("prefs.reset", json!(["General"]), "invalid parameters for `prefs.reset`: the params must be an object, not an array"),
+        ] {
             let r = input_request(&mut app, method, json!({"command": id, "params": params}));
-            let refused = format!("invalid parameters for `{id}`: the params must be an object, not {got}");
             assert_eq!((&r["ok"], &r["error"]), (&json!(false), &json!(refused)), "{method}");
         }
     }
@@ -504,6 +506,136 @@ fn requests_refuse_params_that_are_not_an_object() {
     let r = input_request(&mut app, "engine.execute", json!({"command": "imageTrace.preview", "params": null}));
     assert_eq!(r["ok"], true, "{r}");
     assert_eq!(app.ui.image_trace_preview, !preview);
+}
+
+/// A request with a parameter that the command's description does not name is refused and changes nothing, for the app's own
+/// commands too. An empty object and null params run the command.
+#[test]
+fn requests_refuse_a_parameter_that_an_interface_command_does_not_take() {
+    let mut app = VectorcraftApp::new(Session::new(), Services::default());
+    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    app.run("view.rotate", json!({"angle": 30})).unwrap();
+    let state = |app: &VectorcraftApp| (app.session.prefs.use_precise_cursors, app.view().unwrap().rotation, app.ui.screen_mode);
+    let before = state(&app);
+    for method in ["engine.execute", "ui.menu.invoke"] {
+        for (id, params, refused) in [
+            ("view.preciseCursors", json!({"enabled": true}), "unknown parameter `enabled`; the command takes no parameters"),
+            ("view.rotateReset", json!({"angle": 0}), "unknown parameter `angle`; the command takes no parameters"),
+            ("view.rotate", json!({"angle": 10, "center": [0, 0]}), "unknown parameter `center`; the command takes: angle"),
+            ("view.screenMode", json!({"mod": 2}), "unknown parameter `mod`; did you mean `mode`?"),
+            // Options that the command passes on to an export.
+            ("file.exportAs", json!({"format": "png", "useArtboard": true}), "unknown parameter `useArtboard`; did you mean `useArtboards`?"),
+            ("file.export.svg", json!({"svg": {"minfy": true}}), "unknown parameter `svg.minfy`; did you mean `svg.minify`?"),
+            ("ui.savePdfDialog", json!({"marks": {"trimm": true}}), "unknown parameter `marks.trimm`; did you mean `marks.trim`?"),
+            ("ui.savePdfDialog", json!({"presett": null}), "unknown parameter `presett`; did you mean `preset`?"),
+            // Options of the PDF export that the dialog does not use, and one that it can't read.
+            ("ui.savePdfDialog", json!({"artboard": 1}), "the Save PDF dialog has no field for `artboard`: give `range`"),
+            ("ui.savePdfDialog", json!({"format": "pdf"}), "the Save PDF dialog has no field for `format`"),
+            ("ui.savePdfDialog", json!({"range": 2}), "`range` must be a string"),
+            (
+                "ui.dxfOptionsDialog",
+                json!({"exportSelection": true, "ppi": 72}),
+                "unknown parameter `ppi`; DXF doesn't take it (see document.formats)",
+            ),
+            ("file.saveForWeb", json!({"formt": "gif"}), "unknown parameter `formt`; did you mean `format`?"),
+            ("css.copy", json!({"scop": "all"}), "unknown parameter `scop`; did you mean `scope`?"),
+            // Parameters of the command whose form opens.
+            (
+                "ui.paramDialog",
+                json!({"command": "view.rotate", "params": {"__doc": 1, "angl": 10}}),
+                "unknown parameter `angl`; did you mean `angle`?",
+            ),
+            (
+                "ui.paramDialog",
+                json!({"command": "view.rotate", "params": {"angle": 10, "__params": {"angl": 10}}}),
+                "unknown parameter `angl`; did you mean `angle`?",
+            ),
+            (
+                "ui.paramDialog",
+                json!({"command": "view.rotate", "params": {"angle": 10, "__dco": 1}}),
+                "unknown parameter `__dco`; did you mean `__doc`?",
+            ),
+            ("ui.paramDialog", json!({"command": "text.areaOptions", "params": {"__rowGutterLinked": "12"}}), "`__rowGutterLinked` must be a number"),
+            (
+                "ui.paramDialog",
+                json!({"command": "view.rotate", "params": {"angle": 10, "__rowGutterLinked": 12}}),
+                "unknown parameter `__rowGutterLinked`; the command takes: __doc, __params",
+            ),
+            // Parameters of the command that its dialog has no field for.
+            (
+                "ui.paramDialog",
+                json!({"command": "object.rotate", "params": {"angle": 10, "ids": [1]}}),
+                "the dialog has no field for `ids`: give it in `__params`",
+            ),
+            (
+                "ui.paramDialog",
+                json!({"command": "edit.findReplace", "params": {"find": "a", "ids": [1]}}),
+                "unknown parameter `ids`; the command takes: find, replace, backwards, matchCase, wholeWord, hiddenLayers, lockedLayers",
+            ),
+            (
+                "file.exportAs",
+                json!({"format": "png", "ppi": 300}),
+                "`ppi` needs a `path`. Without one, Export As opens, which takes only: format, useArtboards, range",
+            ),
+            // Commands of panel menus.
+            ("ui.layers.showOpacity", json!({"onn": true}), "unknown parameter `onn`; did you mean `on`?"),
+            ("ui.actionStudio.playEntry", json!({"id": 1, "twice": true}), "unknown parameter `twice`; the command takes: id"),
+        ] {
+            let r = input_request(&mut app, method, json!({"command": id, "params": params}));
+            assert_eq!((&r["ok"], &r["error"]), (&json!(false), &json!(refused)), "{method} {id}");
+            assert!(!dialog_open(&app), "{method} {id} opens no dialog");
+        }
+    }
+    assert_eq!(state(&app), before, "a refused request changes nothing");
+    for (id, params) in [("view.preciseCursors", Value::Null), ("view.rotateReset", json!({}))] {
+        let r = input_request(&mut app, "engine.execute", json!({"command": id, "params": params}));
+        assert_eq!(r["ok"], true, "{id}: {r}");
+    }
+    assert_eq!(state(&app), (!before.0, 0.0, before.2));
+}
+
+/// An interface command that passes its options on to an engine command takes every option that the engine command's
+/// description names.
+#[test]
+fn interface_commands_take_the_options_of_the_engine_command_they_run() {
+    use vectorcraft_engine::cmd::params::doc_keys;
+    let session = Session::new();
+    for (id, engine) in [
+        ("css.copy", "css.selection"),
+        ("css.exportFile", "css.export"),
+        ("file.saveForWeb", "document.exportForWeb"),
+        ("file.exportAs", "document.exportDxf"),
+        ("ui.epsOptionsDialog", "document.exportEps"),
+    ] {
+        let options = doc_keys(vectorcraft_engine::find_command(engine).unwrap().params).unwrap().keys;
+        assert!(options.len() > 3, "{engine} names its options: {options:?}");
+        for option in options {
+            assert_eq!(crate::menus::check_params(&session, id, &json!({ option: null })), Ok(()), "{id} {option}");
+        }
+    }
+    for (id, params) in [
+        ("file.export.svg", json!({"path": "out.svg", "exportSelection": true, "range": "1", "svg": {"minify": true}})),
+        ("file.exportAs", json!({"format": "png", "range": "1", "useArtboards": true})),
+        (
+            "ui.savePdfDialog",
+            json!({"path": "out.pdf", "preset": "VectorCraft Default", "range": "1", "useArtboards": true, "tagged": false, "artboard": null}),
+        ),
+    ] {
+        assert_eq!(crate::menus::check_params(&session, id, &params), Ok(()), "{id} {params}");
+    }
+}
+
+/// A step of a saved action runs an interface command also with a parameter that the command does not take. Params that are
+/// not an object are refused.
+#[test]
+fn a_saved_step_runs_an_interface_command_with_a_parameter_it_does_not_take() {
+    let mut app = VectorcraftApp::new(Session::new(), Services::default());
+    let before = app.session.prefs.use_precise_cursors;
+    app.replay("view.preciseCursors", json!({"enabled": true})).unwrap();
+    assert_eq!(app.session.prefs.use_precise_cursors, !before);
+    let refused = app.replay("view.preciseCursors", json!(["enabled"]));
+    assert_eq!(refused, Err("the params must be an object, not an array".to_string()));
+    assert_eq!(app.session.prefs.use_precise_cursors, !before);
 }
 
 /// `ui.inspect` gives the measured density of the main window's display and the points an inch
@@ -772,6 +904,46 @@ fn pointer_reply_waits_for_a_merge_on_another_thread() {
     let press = press.try_recv().expect("the held Cmd-click was applied after the merge");
     assert_eq!(press["result"]["selection"].as_array().map(Vec::len), Some(0), "{press}: the lent selection tool deselected after the merge");
     assert_eq!(press["result"]["tool"], "shapeBuilder", "{press}");
+}
+
+/// An owned undo group expires once a pending gesture finishes after the control channel closes.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn an_undo_group_expires_after_a_pointer_wait_and_channel_close() {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut app = VectorcraftApp::new(Session::new(), Services::default()).with_control(rx);
+    app.now_override = Some(0.0);
+    app.run("file.new", json!({"width": 800, "height": 200})).unwrap();
+    for k in 0..40 {
+        app.run("shape.rectangle", json!({"x": k * 10, "y": 0, "width": 20, "height": 20})).unwrap();
+    }
+    app.run("select.all", json!({})).unwrap();
+    app.run("tool.select", json!({"tool": "shapeBuilder"})).unwrap();
+    let ctx = crate::testing::ui_context();
+    let send = |app: &mut VectorcraftApp, method, params| {
+        let (req, reply) = ControlRequest::new(method, params);
+        tx.send(req).unwrap();
+        app.run_control(&ctx);
+        reply
+    };
+    let begin = send(&mut app, "engine.execute", json!({"command": "edit.undoGroup.begin", "params": {"owner": "client"}}));
+    assert_eq!(begin.try_recv().unwrap()["result"]["began"], true);
+    let hover = send(&mut app, "ui.pointer", json!({"events": [{"kind": "move", "x": 15, "y": 10}]}));
+    assert_eq!(hover.try_recv().unwrap()["ok"], true);
+    app.session.tool_poll(app.view_info(), true).unwrap();
+    let mut merge = vectorcraft_tools::builder::testing::pause_next_merge().unwrap();
+    let click = send(&mut app, "ui.pointer", json!({"events": [{"kind": "down", "x": 15, "y": 10}, {"kind": "up", "x": 15, "y": 10}]}));
+    assert!(click.try_recv().is_err() && app.session.tool_editing());
+    merge.wait_started().unwrap();
+    app.drop_control_channel();
+    merge.release();
+    let requests = app.session.tool_poll(app.view_info(), true);
+    crate::canvas::apply_requests(&mut app, requests);
+    app.run_control(&ctx);
+    assert_eq!(app.session.undo_group_owner(), Some("client"));
+    app.now_override = Some(60.0);
+    app.run_control(&ctx);
+    assert_eq!(app.session.undo_group_owner(), None);
 }
 
 /// A Cmd-click held while a Shape Builder merge is computed on another thread makes the artboard

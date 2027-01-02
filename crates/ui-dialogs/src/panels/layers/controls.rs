@@ -17,9 +17,9 @@ use super::{Arc, Document, HashSet, Node, NodeId, NodeKind, Ui, Value, Vectorcra
 use crate::panel_drag::PanelDrag;
 
 /// The command of a Save Selection row that recalls one of the document's saved selections.
-const RECALL: &str = "ui.layers.recall";
+pub const RECALL: &str = "ui.layers.recall";
 /// The command of the menu's Show Opacity.
-const SHOW_OPACITY: &str = "ui.layers.showOpacity";
+pub const SHOW_OPACITY: &str = "ui.layers.showOpacity";
 
 // The footer's actions, in the order given to the bar.
 /// The footer's Delete Selection.
@@ -243,12 +243,6 @@ pub fn run(app: &mut VectorcraftApp, id: &str, params: &Value) -> Option<Result<
 /// `ui.layers.showOpacity {on?}`: shows the Opacity control under Search All with `on` true, hides
 /// it with false and switches it without `on`. Answers `{on}`.
 fn set_show_opacity(app: &mut VectorcraftApp, params: &Value) -> Result<Value, String> {
-    if !params.is_object() && !params.is_null() {
-        return Err("params must be an object or null".into());
-    }
-    if let Some(key) = params.as_object().and_then(|given| given.keys().find(|key| *key != "on")) {
-        return Err(format!("unknown parameter `{key}`; the command takes: on"));
-    }
     let on = match params.get("on") {
         None => !app.layers_panel().show_opacity,
         Some(on) => on.as_bool().ok_or("`on` must be true or false")?,

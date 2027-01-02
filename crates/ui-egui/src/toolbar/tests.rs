@@ -1304,8 +1304,8 @@ fn tool_settings_open_for_the_tools_that_have_them() {
     for bad in [json!(3), json!(null)] {
         assert_eq!(open(&mut app, json!({ "tool": bad })), Err("`tool` must be a string".into()), "{bad}");
     }
-    assert_eq!(open(&mut app, json!({ "tol": "rotate" })), Err("unknown parameter `tol`; the command takes: tool".into()));
-    assert_eq!(open(&mut app, json!([])), Err("the params must be an object, not []".into()));
+    assert_eq!(app.run_as_request("tool.settings", json!({ "tol": "rotate" })), Err("unknown parameter `tol`; did you mean `tool`?".into()));
+    assert_eq!(open(&mut app, json!([])), Err("the params must be an object, not an array".into()));
     // Without a tool, the active one's.
     app.select_tool("selection");
     assert_eq!(open(&mut app, json!({})).unwrap()["dialog"], "selectionToolSettings");

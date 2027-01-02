@@ -638,6 +638,8 @@ The step follows the second parameter of the function or closure that runs a com
 
 The lint also fails on a hit of `unread-params`, which reports a command of the engine whose params text cannot be read. Each entry of the `{…}` starts with a key, and a comma outside brackets, quotes and backticks starts the next entry. In `{ids?: two or more objects, in any order}`, `in any order` is no key, so `execute` accepts any parameter of a command without a parameter schema. Put such a note between brackets: `{ids? (two or more objects, in any order)}`. The rule also reports a text that is not a string literal, a constant of the file or a `concat!` of these. The text can be away from the command, so a change of any line of the file counts. To keep such a text on purpose, write `// test-lint: allow unread-params <reason>` on the line above the command's id.
 
+The app's own commands have their params texts in `UI_COMMANDS` (`crates/ui-egui/src/menus/ui_commands.rs`). `cargo xtask ui-commands`, and its `--check` in `cargo xtask ci`, read these texts in the same way and fail on one that they cannot read. The app refuses a parameter that the text of its command does not name, and checks none for a command whose text cannot be read.
+
 ### Commands that do not exist
 
 `s.execute("object.setStrokeWidth", &json!({"width": 0})).ok()` does nothing, because no command has that id: the test passes without the step. With `unwrap()` it fails. The lint also fails on a hit of `unknown-command`, which reports the id. Use the id that a `cmd!(…)` in `crates/engine/src` declares, with the parameters that its text lists, and check the result: `s.execute("stroke.set", &json!({"weight": 0})).unwrap()`. In a test of the refusal, check the error with `unwrap_err()`.

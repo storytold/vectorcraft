@@ -40,8 +40,8 @@ const FIXED: [&str; 2] = ["preserveAlpha", "preserveOverprints"];
 const FIXED_REASON: &str = "EPS has no alpha transparency, and Overprints sets whether overprints are kept.";
 
 /// Fields that are not remembered between exports (they belong to one export).
-const PER_EXPORT: [&str; 9] =
-    ["format", "path", "useArtboards", "range", "artboard", "artboards", "selectedOnly", "editableEps", io::EXPORT_SELECTION];
+const PER_EXPORT: [&str; 10] =
+    ["format", "path", "useArtboards", "range", "artboard", "artboards", "selectedOnly", "editableEps", "acknowledgeLoss", io::EXPORT_SELECTION];
 
 /// The options a first EPS Options dialog starts from (the export's defaults).
 fn defaults() -> Map<String, Value> {
