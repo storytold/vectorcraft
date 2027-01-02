@@ -993,6 +993,7 @@ A path from a command's params can be a link to the file of an open document. In
 
 A key, a salt, a token or an id that no other run may get comes from `getrandom::fill` or `getrandom::u64`. Both give random numbers on each system and in the browser, and an error when there are none. Return the error, or leave out what needs the value.
 To build for `wasm32-unknown-unknown`, a program must select a `getrandom` source, as the web app does with the `wasm_js` feature.
+`cargo xtask wasm` fails when the web app, its plug-in worker or the web panels do not select that source, or when the engine selects it without its default features.
 
 `random-source` reads the code that ships and reports two things:
 
