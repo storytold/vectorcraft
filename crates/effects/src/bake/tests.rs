@@ -2386,6 +2386,7 @@ fn type_whose_copies_carry_crop_marks_stays_type() {
         let d = doc_with(n.clone());
         let canvas = if n.children().is_some() { evaluate_container(Some(&d), &n) } else { reshape(Some(&d), &n, None) };
         let want = boxes(&canvas.unwrap());
+        assert_eq!(type_outlined_by_effects(&d), usize::from(!stays), "{case}: the type counted as outlined");
         // Baked for a writer, all pieces have ids of their own. Other bakes may leave the object's id on
         // the pieces of type that is outlined by itself.
         let shares_id = !stays && n.children().is_none();

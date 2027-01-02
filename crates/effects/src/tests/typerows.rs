@@ -207,6 +207,18 @@ fn the_type_that_effects_outline_is_counted() {
         doc.symbols.push(Symbol { dynamic: true, name: "S".into(), art: Arc::new(text) });
         assert_eq!(type_outlined_by_effects(&doc), want, "{what}");
     }
+    // A 3D effect on a group draws faces in place of its type, and leaves the group flat when it holds what
+    // can't become a solid, such as an instance of a missing symbol.
+    let square = Node::path(NodeId(61), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
+    for (what, member, want) in [("a square", square, 0), ("a missing symbol", instance(60, vec![]), 1)] {
+        let style = CharStyle { size: 24.0, fill: Paint::solid(Color::BLACK), ..Default::default() };
+        let text = vectorcraft_text::test_fonts::crossed_type(Point::new(20.0, 60.0), false, style).expect("the test font builds");
+        let mut text = Node::new(NodeId(50), NodeKind::Text(Box::new(text)));
+        text.appearance.effects.push(bent());
+        let extrude = Effect { id: "threeD.extrude".into(), params: json!({}), visible: true };
+        let doc = holding(vec![group_of(vec![extrude], vec![text, member])]);
+        assert_eq!(type_outlined_by_effects(&doc), want, "bent type and {what} in a group with a 3D effect");
+    }
     // Underlined type is outlined where a group moves it, and an instance that holds it moves as a whole.
     let underlined = || {
         let mut n = type_of(50, "A", vec![]);

@@ -2052,31 +2052,43 @@ fn imaged(n: &Node, which: Which) -> bool {
     }
 }
 
-/// Does a PDF hold an image in place of the art of `n`, without that of its members? See [`image_replaces`].
-pub(in crate::cmd) fn pdf_draws_image(n: &Node) -> bool {
-    image_replaces(n, Which::All)
+/// Does a PDF of `doc` hold an image in place of the art of `n`, without that of its members? See
+/// [`image_replaces`].
+pub(in crate::cmd) fn pdf_draws_image(doc: &Document, n: &Node) -> bool {
+    image_replaces(doc, n, Which::All)
 }
 
 /// Does an SVG of `doc`, which has filters (`filters`) or not (SVG Tiny 1.2), hold an image in place of the
 /// art of `n`, without that of its members? See [`image_replaces`].
 pub(in crate::cmd) fn svg_draws_image(doc: &Document, n: &Node, filters: bool) -> bool {
-    image_replaces(n, Which::Pixel { cmyk: doc.color_mode == ColorMode::Cmyk, filters })
+    image_replaces(doc, n, Which::Pixel { cmyk: doc.color_mode == ColorMode::Cmyk, filters })
 }
 
-/// Do the raster effects that `which` turns into images leave no vector art of `n`? Drop Shadow and Outer
-/// Glow keep it above their images. The effects on the fills and strokes of type put all of it in the image,
-/// unless each fill and stroke gets an image of its own ([`splits_for_blends`]). Those of other objects are
-/// apart from the members.
-fn image_replaces(n: &Node, which: Which) -> bool {
-    if matches!(n.kind, NodeKind::Text(_)) {
-        return imaged(n, which) && !below_only(n) && (bakes_whole(n) || !splits_for_blends(n));
+/// Do the raster effects that `which` turns into images leave no vector art of `n`, whose geometry effects are
+/// applied before them? Drop Shadow and Outer Glow keep the art above their images. An effect on a fill or
+/// stroke of type makes an image of that fill or stroke alone, so type is an image when its characters have no
+/// paint and each of its fills and strokes that draws is one. So it is when they become one image with the
+/// painted frame ([`staged_with_frame`]). The fills and strokes of other objects are apart from the members.
+fn image_replaces(doc: &Document, n: &Node, which: Which) -> bool {
+    let changes = |effects: &[Effect]| !effects::raster_effects(effects).iter().all(RasterFx::is_below);
+    if changes(&n.appearance.effects) {
+        let mut unpainted = n.clone();
+        unpainted.appearance.items.clear();
+        if imaged(&unpainted, which) {
+            return true;
+        }
     }
-    if effects::raster_effects(&n.appearance.effects).iter().all(RasterFx::is_below) {
-        return false;
+    let NodeKind::Text(t) = &n.kind else { return false };
+    if n.visible && imaged(n, which) && staged_with_frame(doc, n, Mixing::Kept) {
+        return true;
     }
-    let mut unpainted = n.clone();
-    unpainted.appearance.items.clear();
-    imaged(&unpainted, which)
+    let mut drawn = n.appearance.items.iter().filter(|i| effects::draws(i)).peekable();
+    // Each of them is a path of its own by then.
+    let is_image = |i: &AppearanceItem| {
+        let look = Appearance { items: vec![i.clone()], ..Default::default() };
+        changes(i.effects()) && imaged(&Node::path(n.id, PathData::default(), look), which)
+    };
+    !members::paints_characters(t) && drawn.peek().is_some() && drawn.all(is_image)
 }
 
 /// A filter on one uniform RGB paint can express the source-color adjustment exactly.

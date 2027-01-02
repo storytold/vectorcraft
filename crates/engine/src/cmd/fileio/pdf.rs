@@ -1460,7 +1460,8 @@ fn encode_carrying_at(
         notes.extend(flat_notes.clipping_text_warning().map(Note::loss));
         // The editing data of an AI file keeps the type live.
         if export {
-            notes.extend(super::export::outlined_type_warning(&art, &shown, hidden, &crate::cmd::rasterfx::pdf_draws_image).map(Note::loss));
+            let draws_image = |n: &Node| crate::cmd::rasterfx::pdf_draws_image(&art, n);
+            notes.extend(super::export::outlined_type_warning(&art, &shown, hidden, &draws_image).map(Note::loss));
         }
     }
     // The flattener, the editing data and the PDF pages can report the same loss.

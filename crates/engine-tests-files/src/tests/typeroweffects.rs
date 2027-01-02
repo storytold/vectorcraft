@@ -250,6 +250,27 @@ fn a_file_tells_how_much_type_its_effects_turn_into_outlines() {
                 let id = words(s);
                 dress(s, id, vec![fill(vec![crystals()])], vec![], |n| n.appearance.effects.push(bend()));
             },
+            [&[ONE], &[ONE]],
+        ),
+        (
+            "an effect on the type and a shadow on a fill above its characters",
+            &|s| {
+                let id = words(s);
+                let shadow = effect("stylize.dropShadow", json!({}));
+                dress(s, id, vec![], vec![fill(vec![shadow])], |n| n.appearance.effects.push(bend()));
+            },
+            [&[ONE], &[ONE]],
+        ),
+        (
+            "an effect on type whose characters have no paint and whose fill has a pixel effect",
+            &|s| {
+                let id = words(s);
+                dress(s, id, vec![fill(vec![crystals()])], vec![], |n| {
+                    let NodeKind::Text(t) = &mut n.kind else { panic!("type") };
+                    t.runs.iter_mut().for_each(|r| r.style.fill = Paint::None);
+                    n.appearance.effects.push(bend());
+                });
+            },
             [&[], &[]],
         ),
         (

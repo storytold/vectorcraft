@@ -6,6 +6,7 @@ use std::cell::Cell;
 use std::sync::Arc;
 
 use craft_geom::{FillRule, PathData, shapes};
+use vectorcraft_doc::depth::MAX_DEPTH;
 use vectorcraft_doc::node::ClipPaint;
 use vectorcraft_doc::{Appearance, Document, Node, NodeId, NodeKind, SymbolBoxes};
 use vectorcraft_render::effects;
@@ -151,20 +152,48 @@ pub(super) fn image_members(out: &mut Document, n: &Node) -> ImageMembers {
 /// retained members with the same clips as raster preparation, above an unpainted rectangle of the
 /// object's bounds with its geometry effects, about which the effects of the objects around it work. The
 /// pending geometry effects of those members can then be checked and measured independently of the image.
-/// The members of a symbol instance are those of its symbol's art where the instance places it.
+/// The members of a symbol instance are those of its symbol's art where the instance places it. An instance
+/// has none there when it is in [`MAX_DEPTH`] others, or when the symbol art placed for the whole document would
+/// pass [`effects::SYMBOL_ART_MAX_NODES`] objects, so the type in it does not count.
 pub(in crate::cmd) fn retained_vector_art(doc: &Document, draws_image: &dyn Fn(&Node) -> bool) -> Document {
-    // `inside` names the symbols of the instances around `n` whose art was placed.
-    fn retain(out: &mut Document, n: &Node, draws_image: &dyn Fn(&Node) -> bool, symbols: &SymbolBoxes, inside: &[&str]) -> Option<Node> {
+    retained_within(doc, draws_image, effects::SYMBOL_ART_MAX_NODES)
+}
+
+/// [`retained_vector_art`] that places at most `room` objects of symbol art.
+fn retained_within(doc: &Document, draws_image: &dyn Fn(&Node) -> bool, mut room: u64) -> Document {
+    /// The group that instance `n` of `symbol` places, when `room` has space for it. What is made counts
+    /// also when it does not fit.
+    fn place(d: &Document, n: &Node, symbol: &str, room: &mut u64) -> Option<Node> {
+        if d.symbol(symbol)?.art.count() as u64 > *room {
+            return None;
+        }
+        let placed = super::placed_symbol(d, n, true)?;
+        let made = placed.count() as u64;
+        let fits = made <= *room;
+        *room = room.saturating_sub(made);
+        fits.then_some(placed)
+    }
+
+    // `inside` names the symbols of the instances around `n`.
+    fn retain(
+        out: &mut Document,
+        n: &Node,
+        draws_image: &dyn Fn(&Node) -> bool,
+        symbols: &SymbolBoxes,
+        inside: &[&str],
+        room: &mut u64,
+    ) -> Option<Node> {
         if draws_image(n) {
             let symbol = match &n.kind {
                 NodeKind::SymbolInstance { symbol, .. } if held_artwork() != HiddenArtwork::Omitted => Some(symbol.as_str()),
                 _ => None,
             };
-            let placed = symbol.filter(|name| !inside.contains(name)).and_then(|_| super::placed_symbol(symbols.document(), n, true));
+            let placed =
+                symbol.filter(|name| inside.len() < MAX_DEPTH && !inside.contains(name)).and_then(|name| place(symbols.document(), n, name, room));
             let inside: Vec<&str> = inside.iter().copied().chain(symbol).collect();
             let ImageMembers { mut members, below, .. } = image_members(out, placed.as_ref().unwrap_or(n));
             for member in &mut members {
-                if let Some(art) = retain(out, member, draws_image, symbols, &inside) {
+                if let Some(art) = retain(out, member, draws_image, symbols, &inside, room) {
                     *member = Arc::new(art);
                 }
             }
@@ -188,7 +217,7 @@ pub(in crate::cmd) fn retained_vector_art(doc: &Document, draws_image: &dyn Fn(&
         let mut held = None;
         let clip = n.clipping_path_index();
         for (i, child) in n.children().into_iter().flatten().enumerate().filter(|(i, _)| Some(*i) != clip) {
-            if let Some(art) = retain(out, child, draws_image, symbols, inside)
+            if let Some(art) = retain(out, child, draws_image, symbols, inside, room)
                 && let Some(children) = held.get_or_insert_with(|| n.clone()).children_mut()
             {
                 children[i] = Arc::new(art);
@@ -200,13 +229,13 @@ pub(in crate::cmd) fn retained_vector_art(doc: &Document, draws_image: &dyn Fn(&
     let symbols = doc.symbol_boxes();
     let mut out = doc.clone();
     for (i, layer) in doc.layers.iter().enumerate() {
-        if let Some(art) = retain(&mut out, layer, draws_image, &symbols, &[]) {
+        if let Some(art) = retain(&mut out, layer, draws_image, &symbols, &[], &mut room) {
             out.layers[i] = Arc::new(art);
         }
     }
     let _resources = WrittenHidden::in_resources();
     for (i, symbol) in doc.symbols.iter().enumerate() {
-        if let Some(art) = retain(&mut out, &symbol.art, draws_image, &symbols, &[]) {
+        if let Some(art) = retain(&mut out, &symbol.art, draws_image, &symbols, &[], &mut room) {
             out.symbols[i].art = Arc::new(art);
         }
     }
@@ -533,12 +562,48 @@ mod tests {
 
         for (written, want) in [(HiddenArtwork::Included, vec![Rect::new(120.0, 30.0, 160.0, 50.0)]), (HiddenArtwork::Omitted, vec![])] {
             let _written = WrittenHidden::enter(written);
-            let kept = retained_vector_art(&d, &super::super::pdf_draws_image);
+            let kept = retained_vector_art(&d, &|n| super::super::pdf_draws_image(&d, n));
             let mut places = vec![];
             for layer in &kept.layers {
                 layer.walk(&mut |n| places.extend(n.geometric_bounds().filter(|_| n.id == id)));
             }
             assert_eq!(places, want);
+        }
+    }
+
+    /// Symbols that each hide a square and instances of the next one: the art placed for all of them stays
+    /// within the room, which the instances share, and goes [`MAX_DEPTH`] symbols deep.
+    #[test]
+    fn the_hidden_art_of_nested_rasterized_instances_is_kept_within_a_limit() {
+        for (symbols, instances, room, want) in [(6, 2, 1000, 63..=63), (6, 2, 30, 1..=7), (MAX_DEPTH + 8, 1, 1000, MAX_DEPTH..=MAX_DEPTH)] {
+            let mut d = Document::new(200.0, 100.0);
+            let mut hidden_squares = std::collections::HashSet::new();
+            let instance = |d: &mut Document, at: usize| {
+                let mut n = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: format!("Art {at}"), xf: Affine::IDENTITY });
+                n.appearance.effects.push(Effect { id: "rasterize".into(), params: json!({}), visible: true });
+                n
+            };
+            for at in 0..symbols {
+                let mut hidden = vec![square(d.alloc_id(), &[])];
+                hidden_squares.insert(hidden[0].id);
+                if at + 1 < symbols {
+                    hidden.extend((0..instances).map(|_| instance(&mut d, at + 1)));
+                }
+                hidden.iter_mut().for_each(|n| n.visible = false);
+                let shown = square(d.alloc_id(), &[]);
+                let art = Node::group(d.alloc_id(), std::iter::once(shown).chain(hidden).map(Arc::new).collect());
+                d.symbols.push(vectorcraft_doc::Symbol { name: format!("Art {at}"), art: Arc::new(art), dynamic: false });
+            }
+            let first = instance(&mut d, 0);
+            d.insert(Some(d.layers[0].id), 0, first).unwrap();
+
+            let _written = WrittenHidden::enter(HiddenArtwork::Included);
+            let kept = retained_within(&d, &|n| super::super::pdf_draws_image(&d, n), room);
+            let mut found = 0;
+            for layer in &kept.layers {
+                layer.walk(&mut |n| found += usize::from(hidden_squares.contains(&n.id)));
+            }
+            assert!(want.contains(&found), "{symbols} symbols with {instances} instances in a room of {room}: {found}");
         }
     }
 

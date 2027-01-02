@@ -5601,6 +5601,12 @@ fn container_copies_reshape_type(n: &Node, t: usize) -> bool {
     n.clips() || crate::marks::raster_before(n, t)
 }
 
+/// The marks above the copies of group or layer `n` that carry the effects before the one at `t`
+/// ([`crate::marks::marks_apart`]). `None` when the copies can't be drawn without them.
+fn container_marks_apart(d: &Document, n: &Node, t: usize) -> Option<Vec<Arc<Node>>> {
+    crate::marks::marks_apart(d, n, t, || evaluate_container(Some(d), n))
+}
+
 /// Can group or layer `n` hold type that [`container_keeping_type`] keeps as type under `moves`? Not in
 /// its clipping path, nor in a member that export bakes to art: a group, layer or blend with a 3D
 /// effect, or a group or layer with a Pathfinder or geometry effect or a fill or stroke of its own
@@ -5692,7 +5698,7 @@ fn container_keeping_type(d: &Document, n: &Node) -> Option<Node> {
         return None;
     }
     let marks = match carried {
-        Some(t) => crate::marks::marks_apart(d, n, t, || evaluate_container(Some(d), n))?,
+        Some(t) => container_marks_apart(d, n, t)?,
         None => vec![],
     };
     let moved = |n: &Node| {

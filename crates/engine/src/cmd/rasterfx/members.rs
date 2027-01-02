@@ -246,12 +246,15 @@ fn paints_itself(n: &Node) -> bool {
 fn unpainted(n: &Node) -> bool {
     let characters = match &n.kind {
         NodeKind::Path { .. } | NodeKind::Compound { .. } => false,
-        NodeKind::Text(t) => {
-            t.type_path_paint.is_some() || t.runs.iter().any(|r| !r.style.fill.is_none() || (!r.style.stroke.is_none() && r.style.stroke_width > 0.0))
-        }
+        NodeKind::Text(t) => t.type_path_paint.is_some() || paints_characters(t),
         _ => return false,
     };
     !characters && n.appearance.effects.is_empty() && !n.appearance.items.iter().any(effects::draws)
+}
+
+/// Do characters of `t` have a fill or a stroke of their own?
+pub(super) fn paints_characters(t: &TextObject) -> bool {
+    t.runs.iter().any(|r| !r.style.fill.is_none() || r.style.has_stroke())
 }
 
 fn masked(n: &Node) -> bool {

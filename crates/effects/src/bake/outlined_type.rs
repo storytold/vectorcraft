@@ -49,7 +49,7 @@ struct Search<'a> {
 
 impl Search<'_> {
     fn node(&mut self, n: &Node, around: &Around) {
-        if n.opacity <= 0.0 || draws_other_art(n) {
+        if n.opacity <= 0.0 || draws_other_art(self.doc, n) {
             return;
         }
         match &n.kind {
@@ -86,13 +86,7 @@ impl Search<'_> {
             Around::Reshapes => Around::Reshapes,
             _ if cuts_members(n) => Around::Reshapes,
             _ if !geometry_effects(n).is_empty() => match (around, transform_moves(&geometry_effects(n))) {
-                (Around::Plain, Some(moves))
-                    if !has_own_paint(n)
-                        && !has_pathfinder(n)
-                        && !crate::reshape::copied_container_raster_at(n).is_some_and(|t| super::container_copies_reshape_type(n, t)) =>
-                {
-                    Around::Moves(moves)
-                }
+                (Around::Plain, Some(moves)) if !has_own_paint(n) && !has_pathfinder(n) && self.copies_keep_type(n) => Around::Moves(moves),
                 _ => Around::Reshapes,
             },
             Around::Moves(_) if has_own_paint(n) || has_pathfinder(n) => Around::Reshapes,
@@ -104,6 +98,15 @@ impl Search<'_> {
         for (_, c) in n.children().into_iter().flatten().enumerate().filter(|(i, _)| Some(*i) != clip) {
             self.node(c, &inside);
         }
+    }
+
+    /// Can the type in group or layer `n` stay type in copies of `n` that carry the raster effects and Crop Marks
+    /// listed before their Transform effect ([`super::container_keeping_type`])? Also true when the copies carry
+    /// none or `n` holds no type.
+    fn copies_keep_type(&self, n: &Node) -> bool {
+        crate::reshape::copied_container_raster_at(n).is_none_or(|t| {
+            !super::container_copies_reshape_type(n, t) && (!super::holds_type(n) || super::container_marks_apart(self.doc, n, t).is_some())
+        })
     }
 
     /// Do the effects or the perspective of type `n`, or those `around` it, reshape its characters?
@@ -126,9 +129,10 @@ impl Search<'_> {
 }
 
 /// Does an effect of `n` draw art of another kind than the outlines of the type in it: shaded faces, halftone
-/// dots or an image?
-fn draws_other_art(n: &Node) -> bool {
-    crate::exports_three_d(n)
+/// dots or an image? A 3D effect that does not take the art of `n` leaves it flat ([`crate::takes_three_d_art`],
+/// with the symbols of `doc`).
+fn draws_other_art(doc: &Document, n: &Node) -> bool {
+    crate::takes_three_d_art(Some(doc), n)
         || crate::has_vector_bevel(n)
         || crate::addons::halftone::has_halftone(n)
         || n.appearance.effects.iter().any(|e| e.visible && e.id == crate::RASTERIZE)
