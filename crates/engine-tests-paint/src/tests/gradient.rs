@@ -1004,9 +1004,7 @@ fn gradient_proxy_skips_a_graph_with_only_generated_paint() {
     let graph = wrap_in_graph_design(doc, generated);
 
     // What is selected, and the objects that the Fill proxy shows with the Selection tool and with the Gradient tool.
-    for (selected, selection, gradient) in
-        [(vec![graph.0, editable.0], Some(editable), Some(editable)), (vec![graph.0], Some(generated), None)]
-    {
+    for (selected, selection, gradient) in [(vec![graph.0, editable.0], Some(editable), Some(editable)), (vec![graph.0], Some(generated), None)] {
         s.execute("select.set", &json!({"ids": selected})).unwrap();
         for (tool, shown) in [("selection", selection), ("gradient", gradient)] {
             s.select_tool(tool, ViewInfo::default()).unwrap();
