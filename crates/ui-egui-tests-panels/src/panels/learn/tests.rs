@@ -732,7 +732,7 @@ fn the_preferences_keep_the_progress() {
     assert_eq!((ui.learn_practice.clone(), ui.learn.clone(), ui.learn_locate.is_none()), (Practice::default(), View::default(), true));
 
     let mut next = self::app();
-    next.ui = ui;
+    *next.ui = ui;
     assert_eq!(next.run("learn.list", json!({})).unwrap(), list);
     assert_eq!(next.run("learn.next", json!({"tutorial": "pen-paths"})).unwrap()["tutorial"], "smooth-curves");
     let again = next.run("learn.finish", json!({"tutorial": "pen-paths"})).unwrap();
@@ -754,7 +754,7 @@ fn read_progress(progress: Option<Value>) -> crate::state::UiState {
     };
     let ui = crate::state::UiState::read_preferences(&serde_json::to_vec(&saved).unwrap()).expect("the preferences read").ui;
     assert!(ui.control_bar, "the other preferences read as usual");
-    ui
+    *ui
 }
 
 /// Preferences saved before the progress was kept read with none. Saved progress keeps only the

@@ -160,7 +160,7 @@ fn selection_tools_saved_binding_runs_and_reset_removes_it() {
     let saved = serde_json::to_string(&original.ui).unwrap();
     let (mut restored, id, mut keys) = app();
     // As the host loads saved preferences: the UI state, then what it restores.
-    restored.ui = serde_json::from_str::<UiState>(&saved).unwrap();
+    *restored.ui = serde_json::from_str::<UiState>(&saved).unwrap();
     vectorcraft_ui_egui::prefs_dialog::restore(&mut restored);
     let before = path_state(&restored, id);
     keys.tap(&mut restored, Key::Backtick, control());

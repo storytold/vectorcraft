@@ -714,7 +714,7 @@ mod tests {
             start(&mut app, mode, "/tmp/closed.svg", false);
             let current = fields(&app);
             assert!(code_text(&mut app, mode, false, &current).unwrap().contains("<svg "));
-            app.session = Session::new();
+            *app.session = Session::new();
             let shown = code_text(&mut app, mode, false, &current).unwrap();
             assert!(shown.contains("no active document"), "{shown}");
             assert!(preview_params(&app, mode, false, &current).unwrap_err().contains("no active document"));

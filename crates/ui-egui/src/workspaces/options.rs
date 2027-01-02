@@ -596,8 +596,8 @@ mod tests {
             (restored.shared_options.grid, restored.shared_options.smart_guides, restored.shortcut_set_pending),
             (Some(false), Some(true), true)
         );
-        later.ui = restored.clone().sanitized();
-        assert_eq!(later.ui, restored);
+        *later.ui = restored.clone().sanitized();
+        assert_eq!(*later.ui, restored);
         assert_eq!(later.ui.shared_options, restored.shared_options);
         assert_eq!(later.ui.shortcut_set_pending, restored.shortcut_set_pending);
         super::super::sync_options(&mut later);
@@ -621,7 +621,7 @@ mod tests {
         let mut app = app();
         save_as(&mut app.ui, "Mine").unwrap();
         let mut other = self::app();
-        other.ui = crate::settings::from_app(&app).ui.sanitized();
+        *other.ui = crate::settings::from_app(&app).ui.sanitized();
         set(&mut app, &json!({"grid": false, "snapToGrid": true})).unwrap();
         app.run("view.snapToGrid", json!({})).unwrap();
         let mut ui = crate::settings::from_app(&app).ui;
@@ -631,7 +631,7 @@ mod tests {
         let shared = crate::settings::from_app(&other).ui;
         assert_eq!((shared.workspace_options.grid, shared.view.grid), (None, true));
         ui.view = shared.view;
-        app.ui = ui.sanitized();
+        *app.ui = ui.sanitized();
         assert_eq!((app.ui.view.grid, shared_switch(&app.ui, "grid"), listed(&app.ui)), (false, true, json!({"grid": false, "snapToGrid": false})));
         reset(&mut app);
         assert_eq!((app.ui.view.grid, app.ui.view.snap_to_grid), (false, true));
@@ -755,7 +755,7 @@ mod tests {
         let mut running = app();
         running.run("shortcuts.preset", json!({"name": PRESETS[0]})).unwrap();
         assert_ne!(running.shortcut_overrides, other.shortcut_overrides);
-        running.ui = crate::settings::from_app(&other).ui.sanitized();
+        *running.ui = crate::settings::from_app(&other).ui.sanitized();
         super::super::sync_options(&mut running);
         assert_eq!((active_set(&running), &running.shortcut_overrides), ("Shared", &other.shortcut_overrides));
     }

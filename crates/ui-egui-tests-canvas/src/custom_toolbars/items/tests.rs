@@ -15,7 +15,7 @@ fn a_saved_button_that_cleared_a_choice_is_dropped() {
     let held = ["object.group", "object.slice.select", "no.such", "variable.highlight", "object.lock"];
     let labels = json!({"object.slice.select": "Slices", "object.lock": "Keep"});
     saved["custom_toolbars"] = json!([{"id": 1, "name": "Mine", "slots": [["pen"]], "commands": held, "labels": labels}]);
-    app.ui = serde_json::from_value::<UiState>(saved).unwrap().sanitized();
+    *app.ui = serde_json::from_value::<UiState>(saved).unwrap().sanitized();
     assert_eq!(commands(&app), ["object.group", "no.such", "object.lock"]);
     assert_eq!(app.ui.custom_toolbars[0].labels, [("object.lock".to_string(), "Keep".to_string())].into());
 }

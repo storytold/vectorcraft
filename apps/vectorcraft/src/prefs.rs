@@ -297,7 +297,7 @@ pub(crate) fn start_app(session: Session, services: Services, store: Option<&Sha
     let mut app = VectorcraftApp::boxed(session, services);
     if let Some(store) = store {
         let ui = store.lock().get().ui.clone();
-        app.ui = ui.sanitized();
+        *app.ui = ui.sanitized();
         vectorcraft_ui_egui::prefs_dialog::restore(&mut app);
         vectorcraft_ui_egui::workspaces::sync_options(&mut app);
     }
@@ -771,7 +771,7 @@ mod tests {
         fn open(dir: &Path) -> Self {
             let (store, _) = SettingsStore::<AppSettings>::open_at(dir);
             let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
-            app.ui = *store.get().ui.clone();
+            app.ui = store.get().ui.clone();
             Window { store, app }
         }
 
@@ -884,7 +884,7 @@ action_sets = [{ name = "Mine", actions = [{ name = 7, steps = [["client.secret"
 
         let (store, report) = SettingsStore::<AppSettings>::open_at(dir.path());
         let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
-        app.ui = (*store.get().ui).clone();
+        app.ui = store.get().ui.clone();
         let (store, mut unsaved) = (SharedSettings::new(store), Unsaved::new(&report));
         flush(&app, &store, &mut unsaved);
         let text = std::fs::read_to_string(dir.path().join("config.toml")).unwrap();
@@ -975,7 +975,7 @@ action_sets = [{ name = "Mine", actions = [{ name = 7, steps = [["client.secret"
             assert_eq!(original, None, "{unread}");
             let (store, mut unsaved) = (SharedSettings::new(store), Unsaved::at_start(&report, original.as_deref()));
             let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
-            app.ui = (*store.lock().get().ui).clone();
+            app.ui = store.lock().get().ui.clone();
             app.ui.status.clear();
             let mut clock = SampleClock::new();
             for save in 1..=2 {
@@ -1016,7 +1016,7 @@ action_sets = [{ name = "Mine", actions = [{ name = 7, steps = [["client.secret"
             let original = keep_original(&report, &files);
             let (store, mut unsaved) = (SharedSettings::new(store), Unsaved::at_start(&report, original.as_deref()));
             let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
-            app.ui = (*store.lock().get().ui).clone();
+            app.ui = store.lock().get().ui.clone();
             app.ui.status = "Safe Mode".into();
             tell_reset(&mut app, &report, original.as_deref());
             let mut clock = SampleClock::new();
@@ -1050,7 +1050,7 @@ action_sets = [{ name = "Mine", actions = [{ name = 7, steps = [["client.secret"
         let original = keep_original(&report, &files);
         let (store, mut unsaved) = (SharedSettings::new(store), Unsaved::at_start(&report, original.as_deref()));
         let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
-        app.ui = (*store.lock().get().ui).clone();
+        app.ui = store.lock().get().ui.clone();
         tell_reset(&mut app, &report, original.as_deref());
         start_notices::keep(&mut app);
         let mut clock = SampleClock::new();

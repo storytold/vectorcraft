@@ -162,7 +162,7 @@ fn a_saved_toolbar_without_enclosing_lasso_keeps_its_layout() {
     let id = vectorcraft_tools::addons::enclosing_lasso::ID;
     let saved = ToolbarCategory { name: Some("Select".into()), slots: vec![["lasso", "magicWand"].iter().map(|t| t.to_string()).collect()] };
     app.ui.toolbar_edits = ToolbarEdits { basic: Some(vec![saved]), ..Default::default() };
-    app.ui = std::mem::take(&mut app.ui).sanitized();
+    *app.ui = std::mem::take(&mut app.ui).sanitized();
     assert_eq!(slots(&app), [["lasso", "magicWand"]]);
     assert!(slot_of(&app, id).is_none());
     app.run("toolbar.reset", json!({})).unwrap();
@@ -265,7 +265,7 @@ fn a_saved_toolbar_without_trim_at_crossings_keeps_its_layout() {
     let trim = vectorcraft_tools::addons::trim::ID;
     let saved = ToolbarCategory { name: Some("Draw".into()), slots: vec![["eraser", "scissors", "knife"].iter().map(|id| id.to_string()).collect()] };
     app.ui.toolbar_edits = ToolbarEdits { basic: Some(vec![saved]), ..Default::default() };
-    app.ui = std::mem::take(&mut app.ui).sanitized();
+    *app.ui = std::mem::take(&mut app.ui).sanitized();
     assert_eq!(slots(&app), [["eraser", "scissors", "knife"]]);
     assert!(slot_of(&app, trim).is_none());
     app.run("toolbar.reset", json!({})).unwrap();
