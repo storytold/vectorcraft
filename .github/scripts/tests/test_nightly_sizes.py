@@ -24,21 +24,23 @@ WARNING = "::warning title=Download sizes::GitHub no longer lists the installers
 class NightlySizesTests(unittest.TestCase):
     def check(
         self, nights, released=({"linux": 100_000_000},), run="", limit="5", failure=None,
-        built="c0ffee", parents=("f00d",), changed=("Cargo.lock", "Cargo.toml"),
+        built="c0ffee", parents=("f00d",), changed=("Cargo.lock", "Cargo.toml"), releases=(("v1.0.0", ""),),
     ):
         """The exit code, the printed lines and the job summary. `nights` has the sizes of each night, the newest
-        last, as runs 101, 102 and so on. `released` has those of each run on the branch `release` for the commit
-        `built`. The tag v1.0.0 is at the commit c0ffee, which has `parents` and `changed` those files. `self.asked`
-        gets the commits whose runs were looked for."""
+        last, as runs 101, 102 and so on. `releases` has the tag of each release, the newest first, and `draft` or
+        `prerelease` for one that is that. `released` has the sizes of each run on the branch `release` for the commit
+        `built`. Each tag is at the commit c0ffee, which has `parents` and `changed` those files. `self.asked` gets the
+        commits whose runs were looked for."""
         files = {100 + n: night for n, night in enumerate(nights, 1)}
         ids = sorted(files, reverse=True)
         runs = {RELEASE_RUN + n: sizes for n, sizes in enumerate(released)}
         self.asked = []
 
         def listed(path, query):
-            if path == "releases/latest":
-                return {"tag_name": "v1.0.0"}
-            if path == "commits/v1.0.0":
+            if path == "releases":
+                self.assertEqual(query, {"per_page": ["50"], "page": ["1"]})
+                return [{"tag_name": tag, "draft": kind == "draft", "prerelease": kind == "prerelease"} for tag, kind in releases]
+            if path.startswith("commits/"):
                 return {"sha": "c0ffee", "parents": [{"sha": sha} for sha in parents], "files": [{"filename": name} for name in changed]}
             if path == "actions/workflows/release.yml/runs":
                 if query == {"branch": ["main"], "event": ["schedule"], "status": ["success"], "per_page": ["50"]}:
@@ -83,7 +85,14 @@ class NightlySizesTests(unittest.TestCase):
         self.assertEqual(code, 1)
         grew = "The installers for linux grew from 100,000,000 bytes in v1.0.0 to 112,500,000 bytes (+12.5 %)"
         self.assertEqual(printed.count("::error"), 1, printed)
-        self.assertNotIn("::warning", printed)
+        warnings = [
+            "GitHub lists no installers for web built for v1.0.0, so their growth counts from the night before.",
+            "There is no earlier size for bsd, so this night's growth was not checked there.",
+        ]
+        self.assertEqual(
+            [line for line in printed.splitlines() if "::warning" in line],
+            [f"::warning title=Download sizes::{warning}" for warning in warnings],
+        )
         self.assertIn(f"::error title=Download sizes::{grew}. This is reported at each further 5 %.", printed)
         self.assertIn("| Installers for | Size | Since the night before | Since v1.0.0 |\n|---|---:|---:|---:|\n| bsd | 0.0 MB | new | new |\n", summary)
         self.assertIn("| linux | 112.5 MB | +12.5 % | +12.5 % |\n| web | 7.1 MB | +1.0 % | new |\n", summary)
@@ -106,6 +115,37 @@ class NightlySizesTests(unittest.TestCase):
         code, _, summary = self.check([{"linux": 101_000_000, "web": 10_100_000}], released)
         self.assertEqual(code, 0)
         self.assertIn("| linux | 101.0 MB | new | +1.0 % |\n| web | 10.1 MB | new | +1.0 % |\n", summary)
+
+    def test_a_platform_that_one_release_run_lacks_is_taken_from_another(self):
+        nights = [{"bsd": 20_000_000, "linux": 100_000_000, "web": 10_000_000}] * 2
+        code, printed, summary = self.check(nights, [{"bsd": 10_000_000}, {"linux": 100_000_000, "web": 10_000_000}])
+        self.assertEqual(code, 0, printed)
+        self.assertNotIn("::", printed)
+        self.assertIn("| bsd | 20.0 MB | +0.0 % | +100.0 % |\n| linux | 100.0 MB | +0.0 % | +0.0 % |\n", summary)
+
+    def test_the_first_listed_of_release_runs_with_equally_many_platforms_counts(self):
+        released = [{"linux": 100_000_000, "web": 10_000_000}, {"linux": 99_950_000, "bsd": 10_000_000}]
+        code, printed, summary = self.check([{"linux": 104_980_000}], released)
+        self.assertEqual(code, 0, printed)
+        self.assertIn("| linux | 105.0 MB | new | +5.0 % |\n", summary)
+
+    def test_a_platform_that_the_release_lacks_is_compared_with_the_night_before(self):
+        before = {"linux": 100_000_000, "web": 10_000_000}
+        warning = "::warning title=Download sizes::GitHub lists no installers for web built for v1.0.0, so their growth counts from the night before."
+        grew = "The installers for web grew from 10,000,000 bytes in the night before to 10,500,000 bytes (+5.0 %)"
+        error = f"::error title=Download sizes::{grew}. This is reported at each further 5 %."
+        for size, messages in ((10_499_999, [warning]), (10_500_000, [warning, error])):
+            with self.subTest(size=size):
+                code, printed, summary = self.check([before, {"linux": 100_000_000, "web": size}])
+                self.assertEqual(code, len(messages) - 1)
+                self.assertEqual([line for line in printed.splitlines() if line.startswith("::")], messages)
+                self.assertIn("| linux | 100.0 MB | +0.0 % | +0.0 % |\n| web | 10.5 MB | +5.0 % | new |\n", summary)
+
+    def test_the_last_release_is_the_published_one_with_the_highest_version(self):
+        others = [("v0.9.3", ""), ("v1.2.0", "draft"), ("v1.1.0-rc.1", "prerelease"), ("v1.1.0-nightly.3", "prerelease"), ("preview", "")]
+        code, printed, summary = self.check([{"linux": 104_000_000}], releases=[*others, ("v1.0.0", ""), ("v0.10.0", "")])
+        self.assertEqual(code, 0, printed)
+        self.assertIn("| Installers for | Size | Since the night before | Since v1.0.0 |\n", summary)
 
     def test_the_build_for_a_commit_that_only_sets_the_version_is_the_one_of_its_parent(self):
         for built, asked in (("c0ffee", ["c0ffee"]), ("f00d", ["c0ffee", "f00d"])):
@@ -138,6 +178,8 @@ class NightlySizesTests(unittest.TestCase):
     def test_what_cannot_be_compared_fails(self):
         self.refused("no night has built the installers", [])
         self.refused("the night has no installers to measure", [{}])
+        for releases in ((), (("v1.0.0", "draft"), ("v1.0.0-rc.1", "prerelease"), ("preview", ""))):
+            self.refused("no published release has a version that is not a pre-release",[{"linux": 1}], releases=releases)
         self.refused("GitHub did not answer for actions/workflows/release.yml/runs", [{"linux": 1}], failure="HTTP 502\n")
         for limit in ("", "0", "-5", "five", "9" * 400):
             self.refused("LIMIT_PERCENT is not a number of percent above zero", [{"linux": 1}], limit=limit)
