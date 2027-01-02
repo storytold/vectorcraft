@@ -13,11 +13,12 @@
 //! - The comment is `// Not carried: <reason>`, directly above the `static`, or directly above the
 //!   `thread_local!` for all of its statics. A comment that no static needs is reported too.
 //!
-//! The check follows the path of a call to functions in files that have a `thread_local!`. It does not look up
-//! imports: where the module of a call has no function with that name, every function of the file or the crate
-//! with the name counts. It does not follow methods, so a carrier whose setter is a method has a row with that
-//! method. It does not know whether the reason of a comment is true, and a static that is added to a
-//! `thread_local!` with a comment of its own gets that reason too.
+//! The check follows the whole path of a call to functions in files that have a `thread_local!`. It does not look
+//! up imports: where the module that the path leads to has no function with that name, every function of the file
+//! or the crate with the name counts, and after a path those in modules with its last name come first. It does
+//! not follow methods, so a carrier whose setter is a method has a row with that method. It does not know whether
+//! the reason of a comment is true, and a static that is added to a `thread_local!` with a comment of its own
+//! gets that reason too.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
@@ -326,12 +327,33 @@ fn by_name<'a>(sources: &'a [Source]) -> HashMap<&'a str, Vec<Place>> {
     all
 }
 
-/// The functions that a call with the path `path` in the function `from` can name. The same file comes before
-/// the other files of its crate, and those before the other crates. Among these it is the function declared
-/// nearest around a call without a path, and the one in the module that a path names. An import can bring a
-/// function from elsewhere, so without such a one it is each of them.
+/// The functions with the name `name` in the module that the modules `path` lead to from the function `from`: from the
+/// root of the crate that `path` starts with, or from the module of `from`. Imports are not looked up.
+fn in_module(sources: &[Source], named: &HashMap<&str, Vec<Place>>, from: Place, path: &[&str], name: &str) -> Vec<Place> {
+    let own = &sources[from.0];
+    let here = &own.functions[from.1].modules;
+    let leads = |part: &&&str| matches!(**part, "crate" | "self" | "super") || part.starts_with("vectorcraft_");
+    let (start, below) = path.split_at(path.iter().take_while(leads).count());
+    let other = start.iter().find_map(|part| part.strip_prefix("vectorcraft_")).map(|other| format!("crates/{}", other.replace('_', "-")));
+    let kept = if other.is_some() || start.first() == Some(&"crate") {
+        0
+    } else {
+        here.len().saturating_sub(start.iter().filter(|part| **part == "super").count())
+    };
+    let module: Vec<&str> = here[..kept].iter().map(String::as_str).chain(below.iter().copied()).collect();
+    let of_crate = other.unwrap_or_else(|| crate_of(own.path));
+    let is_there = |&(file, at): &Place| crate_of(sources[file].path) == of_crate && sources[file].functions[at].modules == module;
+    named.get(name).into_iter().flatten().copied().filter(is_there).collect()
+}
+
+/// The functions that a call with the path `path` in the function `from` can name: the one in the module that
+/// the whole path leads to. An import can bring a function from elsewhere, so without such a one the same file
+/// comes before the other files of its crate, and those before the other crates. Among these it is the function
+/// declared nearest around a call without a path, and each one in a module with the last name of a path, or each
+/// of them without one.
 fn called(sources: &[Source], named: &HashMap<&str, Vec<Place>>, from: Place, path: &str) -> Vec<Place> {
     let (owner, name) = path.rsplit_once("::").unwrap_or(("", path));
+    let parts: Vec<&str> = owner.split("::").filter(|part| !part.is_empty()).collect();
     let own = &sources[from.0];
     let caller = &own.functions[from.1];
     let function = |&(file, at): &Place| &sources[file].functions[at];
@@ -347,7 +369,16 @@ fn called(sources: &[Source], named: &HashMap<&str, Vec<Place>>, from: Place, pa
         let near = in_files(&|source| same(source) && is(source), name);
         if near.is_empty() { in_files(&|source| !same(source) && is(source), name) } else { near }
     };
-    let owner = owner.rsplit("::").next().unwrap_or_default();
+    let (owner, modules) = parts.split_last().map_or(("", &[][..]), |(owner, modules)| (*owner, modules));
+    let is_type = owner.starts_with(|c: char| c.is_ascii_uppercase());
+    let of_type = format!("{owner}::{name}");
+    if !matches!(owner, "" | "Self") {
+        let (modules, name) = if is_type { (modules, of_type.as_str()) } else { (parts.as_slice(), name) };
+        let there = in_module(sources, named, from, modules, name);
+        if !there.is_empty() {
+            return there;
+        }
+    }
     match owner {
         "" => {
             let here = in_files(&|source| source.path == own.path, name);
@@ -358,17 +389,10 @@ fn called(sources: &[Source], named: &HashMap<&str, Vec<Place>>, from: Place, pa
             let of_type = caller.name.rsplit_once("::").map_or("", |(of_type, _)| of_type);
             in_files(&|source| source.path == own.path, &format!("{of_type}::{name}"))
         }
-        "self" | "super" => {
-            let module = &caller.modules[..caller.modules.len().saturating_sub(path.matches("super::").count())];
-            first(in_files(&same, name), &|other| other.modules == module)
-        }
-        "crate" => first(in_files(&same, name), &|other| other.modules.is_empty()),
-        _ if owner.starts_with(|c: char| c.is_ascii_uppercase()) => nearest(&|_| true, &format!("{owner}::{name}")),
+        "self" | "super" | "crate" => in_files(&same, name),
+        _ if is_type => nearest(&|_| true, &of_type),
         _ => match owner.strip_prefix("vectorcraft_") {
-            Some(other) => {
-                let there = in_files(&|source| crate_of(source.path) == format!("crates/{}", other.replace('_', "-")), name);
-                first(there, &|other| other.modules.is_empty())
-            }
+            Some(other) => in_files(&|source| crate_of(source.path) == format!("crates/{}", other.replace('_', "-")), name),
             None => first(nearest(&|source| source.is_in(owner), name), &|other| other.modules.last().is_some_and(|last| last == owner)),
         },
     }
@@ -558,7 +582,19 @@ mod tests {
             here.replace("fn set(&self) {\n", &format!("fn set(&self) {{\n        {write}write(1);\n"))
         };
         let other = module("other", &missed);
+        // Modules, and types, with one name in two modules.
+        let inner = module("left", &module("inner", &kept)) + &module("right", &module("inner", &missed));
+        let kit = |flag: &str| helpers(flag).replace("fn read", "impl Kit {\nfn read") + "}\n";
+        let kits = module("left", &kit("KEPT")) + &module("right", &kit("MISSED"));
         let cases = [
+            vec![(FILE, calls("crate::depth::left::inner::", "left::inner::") + &inner)],
+            vec![(FILE, calls("self::left::inner::", "super::depth::left::inner::") + &inner)],
+            vec![(FILE, calls("crate::depth::left::Kit::", "left::Kit::") + &kits)],
+            vec![
+                (FILE, calls("vectorcraft_color::inner::", "vectorcraft_color::inner::")),
+                ("crates/color/src/inner.rs", kept.clone()),
+                ("crates/doc/src/inner.rs", missed.clone()),
+            ],
             vec![(FILE, calls("", "") + &kept + &other)],
             vec![(FILE, calls("self::", "crate::depth::") + &kept + &other)],
             vec![(FILE, module("inner", &calls("super::", "super::")) + &kept + &other)],

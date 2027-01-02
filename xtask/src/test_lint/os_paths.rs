@@ -127,6 +127,9 @@ const PLAIN: &[&[u8]] = &[b"plain", b"plain_path", b"unprefixed", b"without_verb
 /// Calls whose arguments an assertion compares with the rest of its operand.
 const COMPARED_CALLS: &[&[u8]] = &[b"contains", b"ends_with", b"eq", b"json!", b"starts_with", b"vec!"];
 
+/// Functions that make a list without items.
+const EMPTY_LISTS: &[&[u8]] = &[b"Vec::new", b"Vec::with_capacity", b"BTreeSet::new", b"HashSet::new"];
+
 /// What an expression is known to be.
 #[derive(Clone, Default)]
 struct Value {
@@ -150,13 +153,28 @@ struct Value {
     given: bool,
     /// The text of a path from [`SHARED`].
     shared: bool,
+    /// A text that is from [`SHARED`] in one case, or for one item of a list, and not in another.
+    partly: bool,
+    /// A list that the code writes out, whose facts are those of its items.
+    list: bool,
+    /// Such a list without items so far.
+    empty: bool,
     /// The bindings the value comes from.
     bound: Vec<(usize, usize)>,
 }
 
 impl Value {
-    /// Facts that can reach a use from either alternative.
-    fn either(mut self, other: Self) -> Self {
+    /// Facts that can reach a use from either alternative. A list without items adds none to those of the other.
+    fn either(mut self, mut other: Self) -> Self {
+        if self.empty {
+            std::mem::swap(&mut self, &mut other);
+        }
+        if other.empty {
+            self.comes_from(other.bound);
+            return self;
+        }
+        self.partly |= other.partly || (self.shared && other.is_not_shared()) || (other.shared && self.is_not_shared());
+        self.list &= other.list;
         self.plain = self.single() && other.single();
         self.mixed |= other.mixed;
         self.several |= other.several;
@@ -178,6 +196,16 @@ impl Value {
         self.bound.dedup();
     }
 
+    /// What is known about an item of the list.
+    fn item(self) -> Self {
+        Self { list: false, empty: false, ..self }
+    }
+
+    /// Whether it is the text of a path or of a reply without [`SHARED`].
+    fn is_not_shared(&self) -> bool {
+        (self.text || self.given) && !self.shared
+    }
+
     /// Whether a `join` with this value adds one name.
     fn single(&self) -> bool {
         self.name || self.plain
@@ -190,7 +218,8 @@ impl Value {
 
     /// Whether anything is known.
     fn known(&self) -> bool {
-        self.path || self.slash || self.raw || self.text || self.name || self.mixed || self.plain || self.several || self.given || self.shared
+        let of_path = self.path || self.slash || self.raw || self.text || self.mixed;
+        of_path || self.name || self.plain || self.several || self.given || self.shared || self.list
     }
 }
 
@@ -353,6 +382,12 @@ pub(super) fn hits(file: &File, module_cfgs: &[String]) -> Vec<Hit> {
             .or_insert(hit);
     }
     merged.into_values().collect()
+}
+
+/// The bodies of the branches that a `cfg!` keeps from running in a test build for `target`, each from its `{` to
+/// its `}`.
+pub(super) fn excluded_branches(file: &File, target: &Target) -> Vec<(usize, usize)> {
+    windows_branches(file, true, target).0
 }
 
 /// Excluded branch bodies and the dependencies of every branch, for one target and build mode.
@@ -545,7 +580,7 @@ impl Source<'_> {
         if shadowed { Value::default() } else { value_at(locals, own, at) }
     }
 
-    /// The string literals in `from..to`: where each starts, and its text.
+    /// The string literals in the code of `from..to` that this Windows build can run: where each starts, and its text.
     fn literals(&self, from: usize, to: usize) -> Vec<(usize, Cow<'_, str>)> {
         let (mut out, mut i) = (vec![], from);
         while let Some(quote) = find(&self.m[..to], b"\"", i) {
@@ -553,7 +588,9 @@ impl Source<'_> {
             let hashes = self.m[..quote].iter().rev().take_while(|&&c| c == b'#').count();
             let at = quote.checked_sub(hashes + 1).filter(|&at| self.m[at] == b'r').unwrap_or(quote);
             let Some((text, end)) = self.literal_text(at) else { break };
-            out.push((at, text));
+            if self.active(at) {
+                out.push((at, text));
+            }
             i = end;
         }
         out
@@ -635,9 +672,13 @@ impl Source<'_> {
         let values: Vec<_> = items.into_iter().map(|(from, to)| self.value(from, to, locals)).collect();
         let plain = !values.is_empty() && values.iter().all(Value::single);
         let list = self.m[open] == b'[';
+        let empty = list && values.is_empty();
+        // The items of a tuple or of the arguments are different things: each has to be from one source itself.
+        let partly = values.iter().any(|value| value.partly);
         let (texts, others): (Vec<_>, Vec<_>) = values.into_iter().partition(|value| value.text || value.shared);
         let all = texts.into_iter().reduce(Value::either).or_else(|| others.into_iter().filter(|_| list).reduce(Value::either));
-        Value { plain, name: false, raw: false, ..all.unwrap_or_default() }
+        let all = all.unwrap_or_default();
+        Value { plain, name: false, raw: false, list, empty, partly: partly || list && all.partly, ..all }
     }
 
     /// The text that the `format!` with its arguments in `open..=close` writes. It is one name when its template
@@ -676,6 +717,8 @@ impl Source<'_> {
             Value { path: true, plain: argument.single(), text: false, name: false, given: false, ..argument }
         } else if is(b"OsStr::new") || is(b"OsString::from") || name[0].is_ascii_uppercase() {
             argument()
+        } else if EMPTY_LISTS.iter().any(|&list| is(list)) {
+            Value { list: true, empty: true, ..Value::default() }
         } else {
             Value::default()
         }
@@ -740,7 +783,7 @@ impl Source<'_> {
                 value.comes_from(argument.bound);
             }
         }
-        Value { name: false, plain: false, several: false, given: false, ..value }
+        Value { name: false, plain: false, several: false, given: false, ..value.item() }
     }
 
     /// What the method with the argument at `open` returns for `value` when that argument is no closure
@@ -757,9 +800,9 @@ impl Source<'_> {
     /// The item of `value` at the index in the brackets at `open`.
     fn indexed(&self, value: Value, open: usize) -> Value {
         match self.m.get(skip_ws(&self.m, open + 1)) {
-            _ if value.given => value,
+            _ if value.given => value.item(),
             Some(b'"') => Value { given: true, ..Value::default() },
-            Some(c) if c.is_ascii_digit() => value,
+            Some(c) if c.is_ascii_digit() => value.item(),
             _ => Value::default(),
         }
     }
@@ -868,7 +911,7 @@ impl Source<'_> {
                 from: end,
                 to: close,
                 except: vec![],
-                value,
+                value: value.item(),
             });
         }
         let body = skip_ws(m, end + 1);
@@ -966,7 +1009,7 @@ impl Source<'_> {
         for (name, place) in &element.names {
             let mut value = match place {
                 Some(place) if !list.plain && !list.given => self.column(start, to, *place, locals),
-                _ => list.clone(),
+                _ => list.clone().item(),
             };
             if value.known() {
                 value.bound.push((element.decl, element.from));
@@ -1247,15 +1290,13 @@ impl Source<'_> {
         out
     }
 
-    /// The calls `name.push(…)` and `name.insert(…)` in the body that can add several names to a path, or a text
-    /// to a list, in their order.
+    /// The calls `name.push(…)` and `name.insert(…)` in the body, in their order.
     fn pushes(&self, open: usize, close: usize) -> Vec<Addition<'_>> {
         let m = &self.m;
         let calls = calls_at(m, open + 1, close).into_iter().filter(|(_, name, method)| *method && matches!(name.as_str(), "push" | "insert"));
         let pushes = calls.filter_map(|(at, method, _)| {
             let args = skip_ws(m, at + method.len());
-            let adds = self.slash_argument(args) || !self.literal_after(skip_ws(m, args + 1));
-            let end = matching(m, args).filter(|_| adds)? + 1;
+            let end = matching(m, args)? + 1;
             let before = m[..at].trim_ascii_end().strip_suffix(b".")?.trim_ascii_end();
             let start = before.iter().rposition(|&c| !is_ident(c)).map_or(0, |i| i + 1);
             // `self.path.push` changes a field, which has no local.
@@ -1266,7 +1307,8 @@ impl Source<'_> {
         pushes.collect()
     }
 
-    /// Adds to `locals` what the path or the list in a local is after `push`.
+    /// Adds to `locals` what the path or the list in a local is after `push`. One name changes nothing that is known
+    /// about a path.
     fn push_names(&self, push: &Push, locals: &mut Vec<Local>) {
         let seen = |at: usize| locals.iter().rposition(|own| own.name == push.name && own.holds_at(at));
         let (Some(pushed), Some(own)) = (seen(push.span.0), seen(push.call)) else { return };
@@ -1275,21 +1317,26 @@ impl Source<'_> {
             return;
         }
         let (mut value, own) = (value_at(locals, pushed, push.span.0), locals[own].clone());
-        if self.slash_argument(push.args.0) {
-            value.slash = true;
+        let added = self.parts(push.args.0, push.args.1, locals);
+        if value.list {
+            value = value.either(Value { plain: added.single(), name: false, raw: false, list: true, empty: false, ..added });
         } else {
-            let added = self.parts(push.args.0, push.args.1, locals);
-            if added.text && added.two_separators() {
+            let is_path = (value.path || value.two_separators()) && !value.text;
+            if self.slash_argument(push.args.0) {
+                value.slash = true;
+            } else if added.text && added.two_separators() {
                 value = Value { path: false, ..value.either(added) };
-            } else if (value.path || value.two_separators()) && !value.text && !added.single() {
+            } else if is_path && !added.single() {
                 value.mixed = true;
                 value.slash |= added.slash;
                 value.comes_from(added.bound);
+            } else if !is_path && (added.shared || value.shared && added.is_not_shared()) {
+                value = value.either(added);
             } else {
                 return;
             }
+            (value.plain, value.name, value.several) = (false, false, false);
         }
-        (value.plain, value.name, value.several) = (false, false, false);
         value.bound.push(push.span);
         value.bound.extend(self.branch_gates(push.span.0));
         value.bound.extend(&push.calls);
@@ -1443,17 +1490,28 @@ impl Source<'_> {
     }
 
     /// The texts of an `assert_eq!` or `assert_ne!` with the operands `args` that one operand has from [`SHARED`]
-    /// while the other has the text of a path or of a reply without it.
+    /// while the other has, or can have, the text of a path or of a reply without it.
     fn one_side<'a>(&self, chains: &'a [Chain], args: &[(usize, usize)]) -> Vec<&'a Value> {
         let &[left, right] = args else { return vec![] };
-        let compared = |(from, to): (usize, usize)| {
-            chains.iter().filter(|c| from <= c.at && c.at < to && self.exposed(from, c.at)).map(|c| &c.value).collect::<Vec<_>>()
-        };
-        let (left, right) = (compared(left), compared(right));
-        let shared = |values: &[&Value]| values.iter().any(|value| value.shared);
-        let other = |values: &[&Value]| !shared(values) && values.iter().any(|value| value.text || value.given);
-        let one = shared(&left) && other(&right) || shared(&right) && other(&left);
-        if one { left.into_iter().chain(right).collect() } else { vec![] }
+        let compared =
+            |(from, to): (usize, usize)| chains.iter().filter(|c| from <= c.at && c.at < to && self.exposed(from, c.at)).collect::<Vec<_>>();
+        let (in_left, in_right) = (compared(left), compared(right));
+        let shared = |texts: &[&Chain]| texts.iter().any(|c| c.value.shared);
+        let other =
+            |texts: &[&Chain], from: usize| self.partly_shared(texts, from) || !shared(texts) && texts.iter().any(|c| c.value.is_not_shared());
+        let one = shared(&in_left) && other(&in_right, right.0) || shared(&in_right) && other(&in_left, left.0);
+        if one { in_left.into_iter().chain(in_right).map(|c| &c.value).collect() } else { vec![] }
+    }
+
+    /// Whether one of `texts`, those of the operand at `from`, is only in part from [`SHARED`], or the operand is an
+    /// array with an item from it and the text of a path that is not.
+    fn partly_shared(&self, texts: &[&Chain], from: usize) -> bool {
+        let m = &self.m;
+        let open = from + m[from..].iter().take_while(|&&c| c == b'&' || c.is_ascii_whitespace()).count();
+        let is_item = |c: &&&Chain| m.get(open) == Some(&b'[') && enclosing_open(m, c.at) == Some(open);
+        let items: Vec<&Value> = texts.iter().filter(is_item).map(|c| &c.value).collect();
+        let mixed = items.iter().any(|item| item.shared) && items.iter().any(|item| item.text && !item.shared);
+        mixed || texts.iter().any(|c| c.value.partly)
     }
 
     /// `==` and `!=` on the text of a path `checked` accepts there, unless the other side is a
@@ -1993,6 +2051,14 @@ mod tests {
         };
         assert_eq!(constant("sub/a.png"), [(4, "path-text")]);
         assert_eq!(constant("a.png"), []);
+        for (value, hits) in [
+            ("if cfg!(windows) { \"a\" } else { \"sub/a\" }", vec![]),
+            ("if cfg!(windows) { \"sub/a\" } else { \"a\" }", vec![(4, "path-text")]),
+            ("if cfg!(debug_assertions) { \"sub/a\" } else { \"a\" }", vec![(4, "path-text")]),
+        ] {
+            let src = format!("const STEM: &str = {value};\n#[test]\nfn t() {{\n    assert_eq!(shown, root.join(STEM).to_string_lossy());\n}}\n");
+            assert_eq!(hits_in("crates/x/src/tests.rs", &src), hits, "{value}");
+        }
         let pushed = "let mut p = PathBuf::from(&root);\n    p.push(reply[\"path\"].as_str().unwrap());\n    ";
         assert_eq!(in_test(&format!("{pushed}{compared}")), [(5, "path-text")], "a push");
         let given = "let p = root.join(reply[\"path\"].as_str().unwrap());\n    ";
@@ -2030,6 +2096,22 @@ mod tests {
         };
         assert_eq!(filled("f.as_str().unwrap()"), [(7, "path-text")], "a list filled in a loop");
         assert_eq!(filled("\"a.svg\""), []);
+        // The names that a test adds to a list one by one.
+        let added = |start: &str, adds: &str| {
+            in_test(&format!(
+                "let mut names = {start}; {adds}\n    for n in names {{\n        assert_eq!(shown, root.join(n).to_string_lossy());\n    }}"
+            ))
+        };
+        let hit = [(5, "path-text")];
+        for start in ["vec![]", "Vec::new()", "vec![\"b.svg\"]"] {
+            assert_eq!(added(start, "names.push(\"a.svg\");"), [], "{start}");
+            assert_eq!(added(start, "names.insert(0, \"a.svg\");"), [], "{start}");
+            assert_eq!(added(start, "if web { names.push(\"a.svg\"); }"), [], "{start}");
+            assert_eq!(added(start, "names.push(\"a.svg\"); names.push(\"sub/a.svg\");"), hit, "{start}");
+            assert_eq!(added(start, "names.push(\"a.svg\"); names.push(reply[\"path\"].as_str().unwrap());"), hit, "{start}");
+            assert_eq!(added(start, "names.push(name_of(3)); names.push(\"a.svg\");"), hit, "{start}");
+        }
+        assert_eq!(added("names_of(3)", "names.push(\"a.svg\");"), hit, "a list with other names");
         let any = |list: &str| in_test(&format!("assert!({list}.iter().any(|n| root.join(n).to_string_lossy() == shown));"));
         assert_eq!(any("reply[\"files\"].as_array().unwrap()"), [(3, "path-text")]);
         assert_eq!(any("[\"a.svg\", \"b.svg\"]"), []);
@@ -2246,6 +2328,51 @@ use nested::STEM;
         }
         let lists = "let want: Vec<String> = paths.iter().map(portable_path).collect();\n    assert_eq!(reply[\"files\"], json!(want));";
         assert_eq!(in_test(lists), [(4, "path-text")], "a list of them");
+    }
+
+    #[test]
+    fn path_text_follows_the_shared_function_into_a_list_that_a_test_fills() {
+        for (list, add) in [
+            ("vec![]", "push(portable_path(&p))"),
+            ("Vec::new()", "push(portable_path(&p))"),
+            ("vec![]", "insert(0, portable_path(&p))"),
+            ("BTreeSet::new()", "insert(portable_path(&p))"),
+            ("BTreeMap::new()", "insert(portable_path(&p), 3)"),
+        ] {
+            let filled = |other: &str| in_test(&format!("let mut xs = {list};\n    xs.{add};\n    assert_eq!({other}, json!(xs));"));
+            assert_eq!(filled("reply[\"files\"]"), [(5, "path-text")], "{list}, {add}");
+            assert_eq!(filled("json!([portable_path(&q)])"), [], "{list}, {add}");
+        }
+    }
+
+    /// A side that is from `portable_path` in one case only is not the same on every system.
+    #[test]
+    fn path_text_reports_a_side_that_is_only_in_part_from_the_shared_function() {
+        let raw = "q.to_string_lossy().into_owned()";
+        for text in [
+            format!("if web {{ portable_path(&p) }} else {{ {raw} }}"),
+            format!("if web {{ {raw} }} else {{ portable_path(&p) }}"),
+            "if web { portable_path(&p) } else { reply[\"path\"].as_str().unwrap().to_owned() }".to_owned(),
+            format!("vec![portable_path(&p), {raw}]"),
+        ] {
+            let compared = format!("let text = {text};\n    assert_eq!(text, portable_path(&q));");
+            assert_eq!(in_test(&compared), [(4, "path-text")], "{text}");
+        }
+        for list in [format!("[portable_path(&p), {raw}]"), format!("&[{raw}, portable_path(&p)]"), format!("vec![{raw}, portable_path(&p)]")] {
+            assert_eq!(in_test(&format!("assert_eq!({list}, want.map(portable_path));")), [(3, "path-text")], "{list}");
+        }
+        let filled = format!("let mut xs = vec![portable_path(&p)];\n    xs.push({raw});\n    assert_eq!(xs, [portable_path(&q)]);");
+        assert_eq!(in_test(&filled), [(5, "path-text")], "a list that the test fills");
+        // The parts of a tuple are compared each with its own, and both branches can be from the function.
+        for text in [
+            "(portable_path(&p), reply[\"name\"].as_str().unwrap())",
+            "(portable_path(&p), q.to_string_lossy().into_owned())",
+            "if web { portable_path(&p) } else { portable_path(&q) }",
+            "if cfg!(windows) { portable_path(&p) } else { q.to_string_lossy().into_owned() }",
+        ] {
+            let compared = format!("let text = {text};\n    assert_eq!(text, (portable_path(&q), name));");
+            assert_eq!(in_test(&compared), [], "{text}");
+        }
     }
 
     #[test]

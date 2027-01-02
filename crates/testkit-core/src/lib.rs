@@ -64,8 +64,25 @@ fn running_dir(named: Option<std::ffi::OsString>, built: &str) -> std::path::Pat
 ///
 /// [`Path`]: std::path::Path
 pub fn portable_path(path: impl AsRef<std::path::Path>) -> String {
-    let path: std::path::PathBuf = path.as_ref().components().collect();
-    path.to_str().expect("a path that a test compares is valid Unicode").replace(std::path::MAIN_SEPARATOR, "/")
+    use std::path::Component;
+    let mut text = String::new();
+    let mut after_name = false;
+    // A `PathBuf` would read each name again: `a:stream` as a path on the drive `a:`, and `.` after `\\?\` as nothing.
+    for component in path.as_ref().components() {
+        let part = component.as_os_str().to_str().expect("a path that a test compares is valid Unicode");
+        match component {
+            Component::Prefix(_) => text.push_str(&part.replace(std::path::MAIN_SEPARATOR, "/")),
+            Component::RootDir => text.push('/'),
+            Component::CurDir | Component::ParentDir | Component::Normal(_) => {
+                if after_name {
+                    text.push('/');
+                }
+                text.push_str(part);
+                after_name = true;
+            }
+        }
+    }
+    text
 }
 
 /// A per-process temporary directory for test output (created on first use). It is made with
@@ -255,6 +272,17 @@ mod tests {
         // On Linux and macOS `\` is a character of a name.
         let drive = if cfg!(windows) { "C:/out/a.png" } else { "C:\\out\\a.png" };
         assert_eq!(super::portable_path("C:\\out\\a.png"), drive);
+        for (path, on_windows) in [
+            (r"\\?\C:\out\.\a.png", "//?/C:/out/./a.png"),
+            (r"\\?\C:\out\..\a.png", "//?/C:/out/../a.png"),
+            (r"\\?\C:\out\a.png", "//?/C:/out/a.png"),
+            (r"C:\one\a:stream", "C:/one/a:stream"),
+            (r"C:\two\a:stream", "C:/two/a:stream"),
+            (r"\\server\share\a.png", "//server/share/a.png"),
+            (r"C:a.png", "C:a.png"),
+        ] {
+            assert_eq!(super::portable_path(path), if cfg!(windows) { on_windows } else { path });
+        }
     }
 
     #[test]
