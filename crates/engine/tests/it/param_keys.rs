@@ -349,8 +349,16 @@ fn a_null_effect_leaves_the_name_of_the_effect_to_id() {
             doc.layers[0].children().unwrap()[0].appearance.effects.iter().map(|e| e.id.clone()).collect::<Vec<_>>()
         };
         let steps = s.active().unwrap().history.undo.len();
-        let e = s.execute(cmd, &json!({"effect": 5, "id": "stylize.dropShadow"})).unwrap_err().to_string();
-        assert!(e.contains("`effect` must be a string"), "{cmd}: {e}");
+        let wrong = json!({"effect": 5, "id": "stylize.dropShadow"});
+        // The batch stops before its first step adds a second object.
+        let circle = json!({"command": "shape.ellipse", "params": {"x": 80, "y": 10, "width": 20, "height": 20}});
+        let batch = json!({"commands": [circle, {"command": cmd, "params": wrong}]});
+        for (id, params) in [(cmd, &wrong), ("command.batch", &batch)] {
+            for e in [s.check_params(id, params).unwrap_err(), s.execute(id, params).unwrap_err()] {
+                assert!(e.to_string().contains("`effect` must be a string"), "{id}: {e}");
+            }
+        }
+        assert_eq!(s.active().unwrap().doc.layers[0].children().unwrap().len(), 1, "{cmd}");
         assert_eq!((effects(&s), s.active().unwrap().history.undo.len()), (vec![], steps), "{cmd}");
 
         let params = json!({"effect": null, "id": "stylize.dropShadow"});

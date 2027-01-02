@@ -2210,14 +2210,15 @@ fn placed_from_drawing_area(doc: &Document, clip: &Clipboard, same_doc: bool) ->
     clip.nodes.iter().map(|n| !same_doc || !was_off(n)).collect()
 }
 
-/// An error when `dv` moves an artboard of `clip` off the drawing area of `doc`. Artboards copied from there in this
-/// document (`same_doc`) can go anywhere, and so can those of a saved step.
-fn check_artboards_at(doc: &Document, clip: &Clipboard, dv: Vec2, same_doc: bool) -> Result<()> {
-    let fit_moved_by = |dv: Vec2| doc.new_artboards_fit_drawing_area(&clip.artboards.iter().map(|a| a.rect + dv).collect::<Vec<_>>());
-    if super::is_reading_saved_step() || fit_moved_by(dv) || (same_doc && !fit_moved_by(Vec2::ZERO)) {
+/// An error when a paste into `doc` puts an artboard of `clip`, moved by `dv`, outside the drawing area. An artboard
+/// copied from there in this document (`same_doc`) can go anywhere, and so can those of a saved step.
+fn check_pasted_artboards(doc: &Document, clip: &Clipboard, dv: Vec2, same_doc: bool, mode: PasteMode) -> Result<()> {
+    if super::is_reading_saved_step() {
         return Ok(());
     }
-    Err(bad("edit.paste", crate::ARTBOARD_OFF_DRAWING_AREA_ERR))
+    let fit_moved_by = |dv: Vec2| doc.new_artboards_fit_drawing_area(&clip.artboards.iter().map(|a| a.rect + dv).collect::<Vec<_>>());
+    let outside = fit_moved_by(Vec2::ZERO).into_iter().zip(fit_moved_by(dv)).any(|(fitted, fits)| !fits && (fitted || !same_doc));
+    if outside { Err(bad(mode.label(), crate::ARTBOARD_OFF_DRAWING_AREA_ERR)) } else { Ok(()) }
 }
 
 /// Insert clipboard resources atomically in the active editable context using the requested placement mode.
@@ -2245,7 +2246,7 @@ fn paste_clip(s: &mut Session, p: &Value, mode: PasteMode, clip: &Clipboard, cho
         };
         (&clip.artboards, dv)
     });
-    boards.filter(|_| boards_at.is_some()).map_or(Ok(()), |(_, dv)| check_artboards_at(&st.doc, clip, dv, same_doc))?;
+    boards.map_or(Ok(()), |(_, dv)| check_pasted_artboards(&st.doc, clip, dv, same_doc, mode))?;
     let checked = placed_from_drawing_area(&st.doc, clip, same_doc);
     // Drawing modes (#3705): Draw Inside puts what Paste, Paste in Place and Paste on All
     // Artboards bring inside the object it draws into; Draw Behind puts what Paste in Place and

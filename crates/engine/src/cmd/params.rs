@@ -1427,10 +1427,14 @@ pub(crate) fn check_saved_effect_value_words(id: &str, params: &Value) -> Result
     Ok(())
 }
 
-/// Checks the switches of a command that applies an effect, the values it gives the effect and the word
-/// beside its amount. The values of a plug-in's effect are checked only as the command runs if `plugins_change`.
+/// Checks the switches of a command that applies an effect, that `effect` is a text or null, the values it gives the
+/// effect and the word beside its amount. The values of a plug-in's effect are checked only as the command runs if
+/// `plugins_change`, and the type of `effect` only outside a saved step.
 fn check_applied_effect(id: &str, params: &Value, plugins_change: bool) -> Result<()> {
     super::check_switches(params, &[super::effectcmd::DEFAULT_ON_ART], id)?;
+    if !super::is_reading_saved_step() {
+        super::text_or_null(params, "effect", id)?;
+    }
     if let (Some(effect), Some(given)) = (super::effectcmd::requested_effect(params), params.get("params"))
         && !(plugins_change && effect.starts_with(vectorcraft_plugins::effect::PREFIX))
     {

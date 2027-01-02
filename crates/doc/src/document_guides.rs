@@ -962,14 +962,14 @@ impl Document {
         self.canvas.is_infinite() || fits(r, self.drawing_area())
     }
 
-    /// Would new artboards with rectangles `rects` all fit within the document's drawing area? A new artboard that
-    /// makes the document a large canvas ([`Self::is_large_canvas`]) makes the drawing area large. Always `true` on an
-    /// infinite canvas.
-    pub fn new_artboards_fit_drawing_area(&self, rects: &[Rect]) -> bool {
+    /// For each rectangle of `rects`: would a new artboard there fit within the document's drawing area when all of
+    /// them are added? A new artboard that makes the document a large canvas ([`Self::is_large_canvas`]) makes the
+    /// drawing area large. Always `true` on an infinite canvas.
+    pub fn new_artboards_fit_drawing_area(&self, rects: &[Rect]) -> Vec<bool> {
         let large = self.is_large_canvas() || rects.iter().any(|r| r.width().max(r.height()) > crate::DRAWING_AREA_SIDE);
         let half = if large { crate::LARGE_CANVAS_HALF } else { crate::DRAWING_AREA_HALF };
         let area = Rect::from_center_size(self.drawing_area().center(), (2.0 * half, 2.0 * half));
-        self.canvas.is_infinite() || rects.iter().all(|r| fits(*r, area))
+        rects.iter().map(|r| self.canvas.is_infinite() || fits(*r, area)).collect()
     }
 
     /// Would any new rectangle in `now` move its artboard from inside the drawing area to outside it?

@@ -495,6 +495,36 @@ fn paste_centers_copied_artboards_on_artboards_at() {
     assert_eq!(d.artboards[3].rect.x0 - d.artboards[2].rect.x0, 1000.0, "as they lay");
 }
 
+/// A paste is refused when one of the copied artboards would be outside the drawing area: right of the last artboard, in
+/// place in another document, and at a point for an artboard that was copied from the drawing area. One that was outside
+/// it in the same document can be pasted there again.
+#[test]
+fn a_paste_refuses_each_copied_artboard_outside_the_drawing_area() {
+    let refused = |s: &mut Session, command: &str, params: serde_json::Value| {
+        let state = |s: &Session| (s.doc().unwrap().doc.clone(), s.doc().unwrap().history.undo.len());
+        let before = state(s);
+        let e = s.execute(command, &params).unwrap_err().to_string();
+        assert!(e.contains(crate::ARTBOARD_OFF_DRAWING_AREA_ERR), "{command} {params}: {e}");
+        assert_eq!(state(s), before, "{command} {params}");
+    };
+    let mut s = session();
+    let edge = s.doc().unwrap().doc.drawing_area().x1;
+    s.execute("artboard.new", &json!({"x": edge - 110.0, "y": 0, "width": 100, "height": 100})).unwrap();
+    s.execute("artboard.copy", &json!({"index": 0, "art": false})).unwrap();
+    refused(&mut s, "edit.paste", json!({}));
+    s.replay("edit.paste", &json!({})).unwrap();
+    assert_eq!(s.doc().unwrap().doc.artboards.len(), 3);
+
+    // The third artboard is outside the drawing area now. Its own copy can go there, and the first one's cannot.
+    s.execute("artboard.copy", &json!({"indices": [0, 2], "art": false})).unwrap();
+    refused(&mut s, "edit.paste", json!({"artboardsAt": [20_000, 0]}));
+    s.execute("artboard.copy", &json!({"index": 2, "art": false})).unwrap();
+    s.execute("edit.paste", &json!({"artboardsAt": [20_000, 0]})).unwrap();
+    assert_eq!(s.doc().unwrap().doc.artboards.len(), 4);
+    s.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
+    refused(&mut s, "edit.pasteInPlace", json!({}));
+}
+
 /// A paste of copied artboards takes neither `center` nor `dx` and `dy`. The artboards and their art go right of the last
 /// artboard, or are centered on `artboardsAt`.
 #[test]

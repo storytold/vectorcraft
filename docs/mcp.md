@@ -23369,8 +23369,8 @@ A place that puts an object completely off the drawing area is refused with the 
 `Objects cannot be moved completely outside the drawing area`, and nothing changes. This holds for every paste command,
 `library.use {center}`, the `dx` and `dy` of `edit.duplicate` and `symbol.duplicateLinked`, `edit.dropSelection {at}`, the
 `x` and `y` of `symbol.place`, `symbol.placeFromDocument`, `symbol.addFromLibrary`, `brush.placeArt` and
-`pattern.placeArt`, and the `at` and `rect` of `file.place`. `artboardsAt` is refused when it would put a copied artboard
-outside the drawing area. An object or artboard that was off the drawing area of the same document when it was copied or
+`pattern.placeArt`, and the `at` and `rect` of `file.place`. A paste is refused when a copied artboard would be
+outside the drawing area, right of the last artboard as well as at `artboardsAt`. An object or artboard that was off the drawing area of the same document when it was copied or
 duplicated can be put there again. A saved step plays as it did. The commands that draw new art from its coordinates, such
 as `shape.rectangle`, `path.create` and `text.create`, draw it where the coordinates say.
 With nothing selected, `edit.pasteInFront` / `edit.pasteInBack` put them
