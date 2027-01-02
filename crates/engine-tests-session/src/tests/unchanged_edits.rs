@@ -1120,3 +1120,33 @@ fn an_undo_scope_taken_back_leaves_what_it_began_with() {
         assert_eq!(steps(&s), count, "{command}");
     }
 }
+
+/// An undo scope that begins while a preview is open has no undo step of its own for what the preview changes, so it
+/// cannot be taken back: it stays open with the change, and the preview goes on. A scope without a change is taken back.
+/// The same holds for a scope in an undo group.
+#[test]
+fn an_undo_scope_in_an_open_preview_is_not_taken_back_with_an_edit_left_in_place() {
+    for grouped in [false, true] {
+        for (dx, taken_back) in [(3, false), (0, true)] {
+            let (mut s, square) = moved_square();
+            let count = steps(&s);
+            if grouped {
+                s.begin_undo_group();
+            }
+            s.begin_interaction("Move").unwrap();
+            let scope = s.begin_undo_scope().unwrap();
+            if dx != 0 {
+                s.preview("object.move", &json!({"dx": dx, "dy": 0})).unwrap();
+            }
+            let moved = Some(15.0 + f64::from(dx));
+            assert_eq!((left_edge(&s, square), steps(&s)), (moved, count), "grouped {grouped}, moved {dx}");
+            assert_eq!(s.take_back_undo_scope(scope.clone()), taken_back, "grouped {grouped}, moved {dx}");
+            assert_eq!(left_edge(&s, square), moved, "grouped {grouped}, moved {dx}");
+            assert_eq!(s.doc().unwrap().undo_group.is_some(), grouped || !taken_back, "grouped {grouped}, moved {dx}");
+            assert!(s.in_interaction(), "grouped {grouped}, moved {dx}: the preview goes on");
+            s.end_undo_scope(scope, false);
+            s.cancel_interaction().unwrap();
+            assert_eq!((left_edge(&s, square), steps(&s)), (Some(15.0), count), "grouped {grouped}, moved {dx}: canceled");
+        }
+    }
+}
