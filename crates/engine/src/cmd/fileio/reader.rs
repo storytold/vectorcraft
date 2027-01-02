@@ -14,6 +14,7 @@ pub use vectorcraft_doc::source::{OpenFile, Source};
 use vectorcraft_doc::source_icc::InkSource;
 
 use super::super::Result;
+use super::psdlayers::ShapeColors;
 use super::{LoadOptions, RasterImage, load, trimmed};
 
 /// Reads a file from the shared source.
@@ -101,12 +102,24 @@ pub struct Read {
     pub eps: Option<Eps>,
     /// The document only shows the file's embedded preview.
     pub preview_only: bool,
+    /// The colors of a PSD or PSB file's solid color shapes, which the color policies act on.
+    pub(crate) shapes: ShapeColors,
 }
 
 impl Read {
     /// `doc` as read from its file, with `warnings`, and nothing else to say about the file.
     pub(crate) fn of(doc: Document, warnings: Vec<String>) -> Self {
-        Self { doc, warnings, native: None, restored: false, inks: None, svg: Svg::default(), eps: None, preview_only: false }
+        Self {
+            doc,
+            warnings,
+            native: None,
+            restored: false,
+            inks: None,
+            svg: Svg::default(),
+            eps: None,
+            preview_only: false,
+            shapes: ShapeColors::default(),
+        }
     }
 }
 

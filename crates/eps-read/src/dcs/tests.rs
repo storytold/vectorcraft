@@ -252,6 +252,36 @@ fn plate_files_are_read_with_the_callback() {
     assert_eq!(err, "the Cyan plate can't be read: not found");
 }
 
+/// A cancel stops the placement before it asks for the next plate file. After the last one it gives no plates.
+#[test]
+fn a_canceled_placement_reads_no_more_plate_files() {
+    use vectorcraft_doc::cancel::{CancelToken, Cancelled, scope};
+
+    let main = "%!PS-Adobe-2.0 EPSF-1.2\n%%BoundingBox: 0 0 20 10\n%%CyanPlate: pic.C\n%%BlackPlate: pic.K\n%%EndComments\nshowpage\n";
+    let dcs = read(main.as_bytes()).unwrap();
+    let plate = plate_eps(1, 1, &[0]);
+    // Canceled before the placement, and while the first and the second file are read.
+    for (at, want) in [(0, &[][..]), (1, &["pic.C"][..]), (2, &["pic.C", "pic.K"][..])] {
+        let token = CancelToken::new();
+        if at == 0 {
+            token.cancel();
+        }
+        let mut asked = vec![];
+        let placed = scope(&token, None, || {
+            place(main.as_bytes(), &dcs, &mut |f| {
+                asked.push(f.to_string());
+                if asked.len() == at {
+                    token.cancel();
+                }
+                Ok(plate.as_bytes().to_vec())
+            })
+        });
+        let err = placed.unwrap_err();
+        assert!(err.ends_with(&Cancelled.to_string()), "{err}");
+        assert_eq!(asked, want);
+    }
+}
+
 #[test]
 fn plates_printing_elsewhere_on_the_page_stay_in_register() {
     // The Black plate's one solid pixel prints on the right half of the page only.

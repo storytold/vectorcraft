@@ -168,6 +168,40 @@ fn exports_and_libraries_of_an_unsaved_document_keep_every_part_of_its_name() {
     let _ = std::fs::remove_dir_all(d);
 }
 
+/// The name of the group that holds the slices of the PSD file `psd`.
+fn slices_group(psd: &[u8]) -> String {
+    let file = craft_psd::PsdFile::from_bytes(psd).unwrap();
+    craft_psd::slices::SlicesResource::from_bytes(&file.resource(1050).expect("slices").data).unwrap().group_name
+}
+
+/// The slices of a PSD file are in a group named after the document: its title without a file extension
+/// the app knows, the name Data Recovery gave it, or the name of its file when `Untitled-N` is its title.
+#[test]
+fn a_psd_names_the_group_of_its_slices_after_the_document() {
+    let rows = [
+        ("project.v2", None, false, "project.v2"),
+        ("Poster.svg", None, false, "Poster"),
+        ("logo.svg", None, true, "logo.svg"),
+        ("Untitled-1", Some("/art/logo.svg.vectorcraft"), false, "logo.svg"),
+    ];
+    for (title, path, recovered, group) in rows {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 200, "height": 100, "name": title})).unwrap();
+        rect(&mut s);
+        let st = s.doc_mut().unwrap();
+        st.path = path.map(Into::into);
+        if recovered {
+            st.mark_recovered();
+        }
+        s.execute("object.slice.create", &json!({"x": 0, "y": 0, "width": 200, "height": 100})).unwrap();
+        s.execute("select.all", &json!({})).unwrap();
+        for cmd in ["document.export", "document.serialize", "document.exportSelection"] {
+            let r = s.execute(cmd, &json!({"format": "psd"})).unwrap();
+            assert_eq!(slices_group(&b64(&r)), group, "{cmd} of {title} at {path:?}, recovered: {recovered}");
+        }
+    }
+}
+
 /// A document with only its default title exports under the stem of its saved file.
 #[test]
 fn exports_of_a_saved_untitled_document_use_its_file_stem() {

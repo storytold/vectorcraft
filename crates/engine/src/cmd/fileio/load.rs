@@ -14,7 +14,8 @@ pub use vectorcraft_engine_base::file_name;
 pub(crate) use vectorcraft_import::load::psd_image;
 pub(crate) use vectorcraft_import::load::{
     CLIP_KEYWORD, MAX_PNG_CLIP, MAX_RASTER_ALLOC, as_png, err, file_clipped, has_dcs_identity, image_clip, is_raster_image, pixels_png,
-    png_with_clip, preview_dcs_clip, preview_dcs_key, preview_dcs_stamps, preview_with_clip, preview_with_metadata, samples_png, size_note, stored,
+    png_with_clip, preview_dcs_clip, preview_dcs_key, preview_dcs_stamps, preview_had_spot_plates, preview_with_clip, preview_with_metadata,
+    samples_png, size_note, stored,
 };
 use vectorcraft_import::load::{PSD_CLIP_LEFT_OUT, image_doc};
 pub use vectorcraft_import::load::{RasterImage, raster_image, texture_image};
@@ -33,6 +34,7 @@ use super::super::{Result, Session, bad, bool_or, clipboard, parse_range, str_pa
 use super::imagepolicy::{ImageAnswer, ImageProfile, keep_policy_note, note_untagged};
 use super::losses::{LossySource, document_losses};
 use super::pdfimport::LoadOptions;
+use super::psdlayers::ShapeColors;
 use super::reader::{self, FileInput, Reader, Reading, Source as FileSource};
 use super::{Format, ImagePolicies, SAVE_FORMATS, file_stamp, format, jxlread, psdread, read_file, source_stamp};
 use crate::cmd::dimension;
@@ -79,6 +81,8 @@ pub struct Loaded {
     pub(crate) icc_left_out: bool,
     /// What a raster image file says about its image's profile, which the profile question is about.
     pub(crate) image_profile: Option<ImageProfile>,
+    /// The colors of a PSD or PSB file's solid color shapes, which the color policies act on.
+    pub(crate) shapes: ShapeColors,
     /// The color settings that turned inks of a raster image file, or of the images of a drawing or a
     /// Word file, into RGB as it was decoded, which happens to an image whose inks can't be kept, such as
     /// one with transparency, and to the inks of a PDF's soft mask that become grays. Those of a drawing,
@@ -2020,14 +2024,20 @@ pub(super) fn read_image(file: FileSource<'_>, _: &Reading<'_>) -> Result<Raster
     raster_image_from(file)
 }
 
-/// What the raster image file `file` of `format`, read into `doc`, says about the profile of its
-/// colors; `None` for a file of another kind. `stores_rgb` is what its reader says ([`Reading::stores_rgb`]).
-/// Fails when the file changed until this was read.
-fn image_profile(doc: &Document, format: &Format, file: FileSource<'_>, stores_rgb: Option<bool>) -> Result<Option<ImageProfile>> {
+/// What the raster image file `file` of `format`, read into `doc` with the solid color `shapes`, says
+/// about the profile of its colors; `None` for a file of another kind. `stores_rgb` is what its reader
+/// says ([`Reading::stores_rgb`]). Fails when the file changed until this was read.
+fn image_profile(
+    doc: &Document,
+    shapes: &ShapeColors,
+    format: &Format,
+    file: FileSource<'_>,
+    stores_rgb: Option<bool>,
+) -> Result<Option<ImageProfile>> {
     if !format.raster {
         return Ok(None);
     }
-    let profile = ImageProfile::of(doc, format.id, file, stores_rgb)?;
+    let profile = ImageProfile::of(doc, shapes, format.id, file, stores_rgb)?;
     file.finish()?;
     Ok(profile)
 }
@@ -2235,14 +2245,15 @@ fn loaded(
     let mut svg_placeholders = vec![];
     let mut inks = None;
     let mut layers_unread = false;
+    let mut shapes = ShapeColors::default();
     let (mut doc, mut warnings, restored) = match (format.id, read) {
         // The formats after this one are read from `bytes`: the whole file, or the parts of it that
         // [`excerpted`] took. [`Reader::Image`] reads raster images from the source.
         (_, Some((other, read))) => {
             (icc_left_out, layers_unread) = (reading.icc_left_out.get(), reading.layers_unread.get());
-            let reader::Read { doc, warnings, native, restored, inks: noted, svg, eps, preview_only: only_preview } = *read;
+            let reader::Read { doc, warnings, native, restored, inks: noted, svg, eps, preview_only: only_preview, shapes: colors } = *read;
             format = other.unwrap_or(format);
-            (inks, preview_only) = (noted, only_preview);
+            (inks, preview_only, shapes) = (noted, only_preview, colors);
             if let Some(native) = native {
                 (native_pdf_compatible, native_has_preview, converted) = (Some(native.pdf_compatible), native.has_preview, native.old);
             }
@@ -2578,7 +2589,7 @@ fn loaded(
     warnings.extend(crate::cmd::plugin_generated::open_notes(&doc));
     warnings.extend(crate::cmd::compositefonts::installed_names_note(&doc));
     warnings.extend(vectorcraft_tools::distort::perspective::PerspectiveGrid::unreadable(&doc));
-    let image_profile = image_profile(&doc, format, source, reading.stores_rgb.get())?;
+    let image_profile = image_profile(&doc, &shapes, format, source, reading.stores_rgb.get())?;
     Ok(Loaded {
         visual_mismatch,
         doc,
@@ -2597,6 +2608,7 @@ fn loaded(
         native_editable_eps,
         icc_left_out,
         image_profile,
+        shapes,
         inks,
         layers_unread,
         svg_placeholders,
@@ -2794,7 +2806,8 @@ impl BeforePolicies {
     /// `doc`, the document read again with its linked files (`links`), shows those that are gone, or can't
     /// be read, as they were read before, and the modified ones it doesn't update. A substitute for a
     /// missing file is reported as missing before it can be installed. One that was missing
-    /// before stays missing. The files left unread that a placed document kept so links to are named again.
+    /// before stays missing. The files left unread that a placed document kept so links to are named again,
+    /// and so are the swatches that the spot plates of an image kept so do not replace.
     /// Adds the color settings of what it shows so to `inks` → the notes to give:
     /// [`KEPT_LINKS`] when files are gone, and [`OLD_INK_COLORS`] when the inks of an image would become
     /// other colors now.
@@ -2814,6 +2827,9 @@ impl BeforePolicies {
             // The files it links to that were left unread then still are.
             if let Some(left) = self.links.nested_left.get(&path) {
                 links.warn_of_file(&path, left.clone());
+            }
+            if let Some(warnings) = self.links.swatch_warnings.get(&path) {
+                links.warn_of_swatches(&path, warnings.clone());
             }
             let Some(source) = self.links.inks.get(&path).cloned() else { continue };
             if source.changed(&through) {
@@ -2838,6 +2854,40 @@ impl BeforePolicies {
         let notes = [(!kept.is_empty()).then_some(KEPT_LINKS), old_inks.then_some(OLD_INK_COLORS)];
         notes.into_iter().flatten().collect()
     }
+}
+
+/// A linked spot PSD that is gone when the links of its document are read again shows what the first read
+/// gave, with the spot swatch that the document lacked and the warning about the swatch that it had.
+#[cfg(test)]
+#[test]
+fn a_restored_legacy_preview_keeps_its_spot_swatch_warning() {
+    use super::tests_psdread::{spot_inks, wide_spot_psd, with_an_older_preview};
+    use crate::cmd::links::{LinkBase, resolve, resolve_with_first_read};
+
+    let dir = vectorcraft_testkit::TempDir::new("psd-kept-swatch-warning");
+    let path = dir.join("spots.psd");
+    let bytes = wide_spot_psd([127, 255]);
+    std::fs::write(&path, &bytes).unwrap();
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 400, "height": 40})).unwrap();
+    s.execute("swatch.new", &json!({"name": "TestBlue", "color": "#ff00ff"})).unwrap();
+    with_an_older_preview(path.to_str().unwrap(), &bytes, &mut s);
+    let mut second = s.doc().unwrap().doc.as_ref().clone();
+    let mut first = second.clone();
+    let base = LinkBase::file(None);
+    let links = resolve(&mut first, base, false, false);
+    let warning = "the document's swatch `TestBlue` is kept: it is a process color, so the plate prints as process inks";
+    let conflicts = |read: &Resolved| read.warnings.iter().filter(|note| note.as_str() == warning).count();
+    assert_eq!((links.updated.len(), conflicts(&links)), (0, 1));
+
+    std::fs::remove_file(path).unwrap();
+    let mut after = resolve_with_first_read(&mut second, base, false, false, Some(&first));
+    assert_eq!((after.missing.len(), conflicts(&after)), (1, 0));
+    let before = BeforePolicies { doc: first, links };
+    let notes = before.keep_links(&mut second, &mut after, &mut None);
+    assert_eq!(notes, [KEPT_LINKS]);
+    assert_eq!((after.missing.len(), conflicts(&after)), (0, 1));
+    assert_eq!(spot_inks(&second), [Some(true), Some(false)]);
 }
 
 /// A document whose dimensions were redrawn in its color mode as it was read, to redraw them again when
@@ -3154,9 +3204,12 @@ struct DecodedImages {
 impl TakenImages {
     /// The policies the working settings `working` have for the images, with the answer to the
     /// profile question they were taken in with, when they take them in otherwise than they were
-    /// last taken in.
-    fn changed(&self, working: &vectorcraft_color::cms::ColorSettings) -> Option<ImagePolicies> {
-        Some(ImagePolicies::of_settings(&self.doc, working).answered(self.policies.answer())).filter(|now| now.differ_from(&self.policies))
+    /// last taken in. The colors of the file's solid color `shapes` change with the working spaces
+    /// under every policy.
+    fn changed(&self, working: &vectorcraft_color::cms::ColorSettings, shapes: &ShapeColors) -> Option<ImagePolicies> {
+        let now = ImagePolicies::of_settings(&self.doc, working).answered(self.policies.answer());
+        let differ = if shapes.fills.is_empty() { now.differ_from(&self.policies) } else { !now.same_as(&self.policies) };
+        differ.then_some(now)
     }
 }
 
@@ -3394,6 +3447,7 @@ fn text_or_load(name: &str, file: FileSource<'_>, p: &Value, opts: &LoadOptions,
         native_editable_eps: false,
         icc_left_out: false,
         image_profile: None,
+        shapes: ShapeColors::default(),
         inks,
         layers_unread: false,
         svg_placeholders: vec![],
@@ -3890,7 +3944,7 @@ impl ReadFile {
             || self.linked.as_deref().is_some_and(|linked| linked.changed(&self.loaded.doc))
             || self.redrawn.as_ref().is_some_and(|before| before.changed_context().is_some())
             || self.tagged.as_deref().is_some_and(TaggedDocument::changed)
-            || self.taken.as_ref().is_some_and(|taken| taken.changed(&vectorcraft_color::cms::working_settings()).is_some())
+            || self.taken.as_ref().is_some_and(|taken| taken.changed(&vectorcraft_color::cms::working_settings(), &self.loaded.shapes).is_some())
     }
 
     /// The rest of [`read_for_open_asking`], once: the color management policies with the profile
@@ -4139,7 +4193,8 @@ impl ReadFile {
         let Some(left) = self.left.take() else { return Ok(()) };
         let base = crate::cmd::links::LinkBase::file(self.path.as_deref());
         let mut doc = self.loaded.doc.clone();
-        let taken = left.images.as_ref().map_or(Ok((vec![], false)), |policies| policies.open(&mut doc, self.loaded.icc_left_out));
+        let open = |policies: &ImagePolicies| policies.open(&mut doc, self.loaded.icc_left_out, &self.loaded.shapes, self.opts.grays);
+        let taken = left.images.as_ref().map_or(Ok((vec![], false)), open);
         let (mut notes, changed) = match taken {
             Ok(taken) => taken,
             Err(e) => {
@@ -4190,12 +4245,12 @@ impl ReadFile {
     fn take_images_again(&mut self) -> Result<()> {
         let Some(taken) = &mut self.taken else { return Ok(()) };
         let working = vectorcraft_color::cms::working_settings();
-        let Some(now) = taken.changed(&working) else { return Ok(()) };
+        let Some(now) = taken.changed(&working, &self.loaded.shapes) else { return Ok(()) };
         let mut doc = taken.doc.clone();
         // The kept document shows its images as the CMYK policy it was read with says.
         doc.edit_nodes_where(|n| n.extras().embedded_profile, |n| n.extras_mut().embedded_profile = false);
         let mut notes = show_embedded_cmyk_profiles(&now, &mut doc);
-        let (images, changed) = now.open(&mut doc, self.loaded.icc_left_out)?;
+        let (images, changed) = now.open(&mut doc, self.loaded.icc_left_out, &self.loaded.shapes, self.opts.grays)?;
         self.loaded.warnings.retain(|w| !taken.notes.contains(w));
         notes.extend(images);
         notes.retain(|note| keep_policy_note(note, &self.loaded.warnings));
@@ -4356,6 +4411,7 @@ fn linked_pages(
         native_editable_eps: false,
         icc_left_out: false,
         image_profile: None,
+        shapes: ShapeColors::default(),
         // The previews of the pages are drawn through these settings.
         inks: Some(InkSource::through(Arc::clone(through))),
         layers_unread: false,
@@ -4769,31 +4825,31 @@ pub(super) fn read_psd(source: FileSource<'_>, reading: &Reading<'_>) -> Result<
         psd_image(&file).and_then(|mut img| {
             reading.icc_left_out.set(img.icc_left_out);
             let note = img.note.take();
-            Ok((image_doc(&title, img)?, note.into_iter().collect()))
+            Ok(reader::Read::of(image_doc(&title, img)?, note.into_iter().collect()))
         })
     };
     // What was read before the file couldn't be read any further is incomplete.
     file.check()?;
-    let (mut doc, mut warnings) = read?;
+    let mut read = read?;
     // The slices become user slices over the canvas (`importSlices`, default on), whether the layers
     // or the merged image came in.
     if reading.options.import_slices
-        && let Some(canvas) = doc.artboards.first().map(|a| a.rect)
+        && let Some(canvas) = read.doc.artboards.first().map(|a| a.rect)
     {
         let (slices, notes) = super::psd_slices(&file, canvas)?;
         for (rect, options) in slices {
-            crate::cmd::slices::add_slice(&mut doc, rect, options);
+            crate::cmd::slices::add_slice(&mut read.doc, rect, options);
         }
-        warnings.extend(notes);
+        read.warnings.extend(notes);
     }
     reading.stores_rgb.set(Some(psdread::untagged_rgb(&file)));
-    Ok(reader::Read::of(doc, warnings))
+    Ok(read)
 }
 
 /// The layers of a PSD or PSB file as layers (`layers` on in the options), or its merged image when it
 /// has none or they can't be read ([`Reading::layers_unread`]), and the warnings. A `layerComp` the
 /// file doesn't list is an error.
-fn layered_doc(name: &str, file: &PsdSource<'_>, reading: &Reading<'_>) -> Result<(Document, Vec<String>)> {
+fn layered_doc(name: &str, file: &PsdSource<'_>, reading: &Reading<'_>) -> Result<reader::Read> {
     let opts = reading.options;
     let comp = super::psd_chosen_comp(file, opts.layer_comp.as_ref())
         .map_err(|e| super::psd_comp_cancelled(&e).unwrap_or_else(|| bad("document.open", e)))?;
@@ -4811,15 +4867,17 @@ fn layered_doc(name: &str, file: &PsdSource<'_>, reading: &Reading<'_>) -> Resul
                     notes.push(PSD_KEEP_SPOTS.into());
                 }
                 notes.extend(img.note.take());
-                return Ok((image_doc(name, img)?, notes));
+                return Ok(reader::Read::of(image_doc(name, img)?, notes));
             }
             Ok(None) => {}
             Err(error) => {
+                vectorcraft_doc::cancel::check()?;
                 file.check()?;
                 notes.push(error.note());
                 if matches!(error, SpotError::Damaged(_)) {
                     let layered = has_layers()?;
                     let merged = if layered { psd_composite_before_layers(file) } else { psd_composite(file) };
+                    vectorcraft_doc::cancel::check()?;
                     file.check()?;
                     match merged {
                         Ok(mut img) => {
@@ -4827,7 +4885,7 @@ fn layered_doc(name: &str, file: &PsdSource<'_>, reading: &Reading<'_>) -> Resul
                                 notes.push(PSD_MERGED_AFTER_SPOT_DAMAGE.into());
                             }
                             notes.extend(img.note.take());
-                            return Ok((image_doc(name, img)?, notes));
+                            return Ok(reader::Read::of(image_doc(name, img)?, notes));
                         }
                         Err(e) => merged_error = Some(e),
                     }
@@ -4840,7 +4898,7 @@ fn layered_doc(name: &str, file: &PsdSource<'_>, reading: &Reading<'_>) -> Resul
     vectorcraft_doc::cancel::check()?;
     file.check()?;
     match layers {
-        Ok(Some((doc, warnings))) => {
+        Ok(Some(super::psdlayers::Layers { doc, warnings, shapes })) => {
             if comp.is_some() {
                 notes.extend(psd_comp_spot_note(file));
             }
@@ -4851,7 +4909,7 @@ fn layered_doc(name: &str, file: &PsdSource<'_>, reading: &Reading<'_>) -> Resul
             if psdread::merged_cut_short(file)? {
                 notes.push(psdread::MERGED_CUT_SHORT.into());
             }
-            return Ok((doc, notes));
+            return Ok(reader::Read { shapes, ..reader::Read::of(doc, notes) });
         }
         // The merged image shows the layers as the file stores them, not as the comp does.
         Ok(None) if comp.is_some() => return Err(bad("document.open", "no layers for the layer comp")),
@@ -4864,7 +4922,7 @@ fn layered_doc(name: &str, file: &PsdSource<'_>, reading: &Reading<'_>) -> Resul
     }
     let mut img = psd_composite(file)?;
     notes.extend(img.note.take());
-    Ok((image_doc(name, img)?, notes))
+    Ok(reader::Read::of(image_doc(name, img)?, notes))
 }
 
 fn is_loss(note: &str) -> bool {

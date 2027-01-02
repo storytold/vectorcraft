@@ -12,7 +12,8 @@
 //! An image of gray samples and the plates of a DCS or spot PSD file stay as they are. The RGB numbers
 //! of an image file without a profile that File › Place, Replace Image or a link brings in are read in
 //! the document's RGB space under every policy ([`RasterImage::untagged`]), unless the file says in
-//! another way which space they are in.
+//! another way which space they are in. So are those of the layers that File › Place reads from a PSD
+//! or PSB file without a profile.
 //!
 //! A linked image has the colors an embedded one gets. When these differ from the ones the file's own
 //! pixels show, its link says how to make them ([`ImagePolicies::link_pixels`]), and each read of the
@@ -21,6 +22,10 @@
 //!
 //! The answer to the question File › Open asks about the profile an image file embeds, or doesn't
 //! ([`ImageProfile`]), stands in for the policy of the image's colors ([`ImageAnswer`]).
+//!
+//! The solid color shapes of a PSD or PSB file's layers follow the policies too ([`shapes`]).
+
+mod shapes;
 
 use std::borrow::Borrow;
 use std::cell::Cell;
@@ -37,11 +42,12 @@ use vectorcraft_doc::source::Source;
 use vectorcraft_doc::{ColorMode, Document, ImageBlob, LinkedPixels, Node, NodeKind};
 
 use super::load::{CLIP_KEYWORD, MAX_PNG_CLIP, RasterImage, as_png, image_clip, png_with_clip, stored};
+use super::psdlayers::{ShapeColor, ShapeColors};
 use super::psdread::{NOT_CMYK, NOT_RGB};
 use super::{pcxread, psdread, pxrread, tgaread};
 use crate::cancel;
 use crate::cmd::Result;
-use crate::cmd::colormgmt::{CMYK_BPC_WARNING, ProfileChoice, ProfileQuestion};
+use crate::cmd::colormgmt::{CMYK_BPC_WARNING, Grays, ProfileChoice, ProfileQuestion};
 
 const UNUSABLE_CMYK_NOTE_PREFIX: &str = "the CMYK profile the image embeds can't be used (";
 
@@ -93,20 +99,22 @@ pub(crate) enum ImageProfile {
 
 impl ImageProfile {
     /// That of the images of `d`, the document that `file`, a raster image file of format `format`,
-    /// was read into: those of a layered file share one profile, and any with inks make it a CMYK
-    /// one. `None` for a file without images. `stores_rgb` is what the reader of the file says
-    /// ([`super::Reading::stores_rgb`]). Decodes no pixels. Without `stores_rgb`, a file on disk is one
-    /// of a format whose first bytes tell about its colors, of which this reads the parts that do, or
-    /// whose image was read from the whole file.
-    pub(super) fn of(d: &Document, format: &str, source: Source<'_>, stores_rgb: Option<bool>) -> Result<Option<Self>> {
-        if d.images.is_empty() {
+    /// was read into, and of its solid color `shapes`: those of a layered file share one profile, and
+    /// any with inks make it a CMYK one. `None` for a file without either. `stores_rgb` is what the
+    /// reader of the file says ([`super::Reading::stores_rgb`]). Decodes no pixels. Without
+    /// `stores_rgb`, a file on disk is one of a format whose first bytes tell about its colors, of
+    /// which this reads the parts that do, or whose image was read from the whole file.
+    pub(super) fn of(d: &Document, shapes: &ShapeColors, format: &str, source: Source<'_>, stores_rgb: Option<bool>) -> Result<Option<Self>> {
+        let shape = shapes.fills.values().next();
+        if d.images.is_empty() && shape.is_none() {
             return Ok(None);
         }
         let blobs = || d.images.values().filter(|blob| !blob.is_separated());
+        let inked_shape = matches!(shape, Some(ShapeColor::Cmyk(_)));
         let mut cmyk = blobs().filter(|blob| blob.is_cmyk()).peekable();
-        if cmyk.peek().is_some() {
-            let embedded = cmyk.find_map(|blob| {
-                let icc = blob.cmyk_icc_profile()?;
+        if cmyk.peek().is_some() || inked_shape {
+            let of_shape = (inked_shape && !shapes.icc.is_empty()).then(|| shapes.icc.clone());
+            let embedded = cmyk.filter_map(ImageBlob::cmyk_icc_profile).chain(of_shape).find_map(|icc| {
                 // An image shows its inks through the profile, which takes a transform to its inks too.
                 let used = |own: &IccProfile| converts(own) && own.usable();
                 let own = IccProfile::from_bytes(None, &icc).ok().filter(used)?;
@@ -114,7 +122,8 @@ impl ImageProfile {
             });
             return Ok(Some(embedded.unwrap_or(Self::Missing(ColorMode::Cmyk))));
         }
-        let mut rgb = blobs().filter_map(|blob| rgb_icc(&blob.bytes)).peekable();
+        let of_shape = shape.map(|_| shapes.icc.clone());
+        let mut rgb = blobs().filter_map(|blob| rgb_icc(&blob.bytes)).chain(of_shape).peekable();
         if rgb.peek().is_none() {
             return Ok(Some(Self::Unasked));
         }
@@ -430,19 +439,23 @@ impl ImagePolicies {
         if blob.is_cmyk() {
             return self.plan_cmyk(blob);
         }
-        let assigns = self.assigns_rgb();
-        if self.rgb == Policy::PreserveEmbedded && !assigns {
+        if self.rgb == Policy::PreserveEmbedded && !self.assigns_rgb() {
             return Plan::Keep;
         }
-        let Some(icc) = rgb_icc(&blob.bytes) else { return Plan::Keep };
+        rgb_icc(&blob.bytes).map_or(Plan::Keep, |icc| self.plan_rgb(&icc))
+    }
+
+    /// What the policies do with RGB numbers in the profile `icc`, empty for none.
+    fn plan_rgb(&self, icc: &[u8]) -> Plan {
+        let assigns = self.assigns_rgb();
         if icc.is_empty() {
             return if assigns { Plan::AssignRgb(None) } else { Plan::Keep };
         }
-        match usable_rgb(&icc) {
+        match usable_rgb(icc) {
             Ok(own) if assigns && !converts(&own) => Plan::AssignRgb((self.rgb == Policy::Convert).then(|| NO_TRANSFORM.to_owned())),
             Ok(_) if self.rgb == Policy::PreserveEmbedded => Plan::Keep,
             Ok(own) => {
-                if is_rgb_space(&self.cms, &own, &icc) {
+                if is_rgb_space(&self.cms, &own, icc) {
                     Plan::Keep
                 } else if self.rgb == Policy::Convert {
                     Plan::ConvertRgb(Arc::new(own))
@@ -480,7 +493,12 @@ impl ImagePolicies {
             let other = self.cmyk == Policy::Convert && blob.icc_of_cmyk_image().is_some_and(|icc| !icc.is_empty());
             return if other { Plan::Unusable("CMYK", NOT_CMYK.to_owned()) } else { Plan::Keep };
         };
-        if is_cmyk_space(&self.cms, &icc) {
+        self.plan_inks(icc)
+    }
+
+    /// What the policies do with ink amounts in the CMYK profile `icc`, empty for none.
+    fn plan_inks(&self, icc: Vec<u8>) -> Plan {
+        if icc.is_empty() || self.cmyk == Policy::PreserveEmbedded || is_cmyk_space(&self.cms, &icc) {
             return Plan::Keep;
         }
         if self.cmyk != Policy::Convert {
@@ -602,15 +620,19 @@ impl ImagePolicies {
         cancel::check()?;
         Ok(match made {
             Ok(made) => (RasterImage { note: img.note, gray: img.gray, ..made }, bpc_skipped.then(|| CMYK_BPC_WARNING.to_owned())),
-            Err(why) => {
-                let what = if self.chosen(space == "CMYK") {
-                    "the choice made when the file was opened".to_owned()
-                } else {
-                    format!("Color Settings' {space} policy")
-                };
-                (img, Some(format!("{what} did not change the image: {why}")))
-            }
+            Err(why) => (img, Some(self.unchanged_note(space, why))),
         })
+    }
+
+    /// The note for an image that keeps its `space` colors ("RGB", "CMYK") though a policy or an answer
+    /// asks for others, and `why`.
+    fn unchanged_note(&self, space: &str, why: &str) -> String {
+        let what = if self.chosen(space == "CMYK") {
+            "the choice made when the file was opened".to_owned()
+        } else {
+            format!("Color Settings' {space} policy")
+        };
+        format!("{what} did not change the image: {why}")
     }
 
     /// The note for an RGB image, or a CMYK one with `cmyk`, whose file embeds a profile that is not
@@ -626,14 +648,16 @@ impl ImagePolicies {
     /// [`Self::embedded`] takes in their pixels → those it changed, by the key they had, and its
     /// notes, each once. Which profile their inks show through is left to [`Self::show_profiles`].
     /// Those of opacity masks hold amounts of coverage, so they are not given a profile that was
-    /// assigned.
+    /// assigned. With `untagged_rgb`, the RGB pixels without a profile, except those of opacity masks,
+    /// are read in the document's RGB space ([`RasterImage::untagged`]).
     pub(crate) fn images_of<'a, N: Borrow<Node> + 'a>(
         &self,
         nodes: impl IntoIterator<Item = &'a N>,
         blobs: &BTreeMap<String, ImageBlob>,
+        untagged_rgb: bool,
     ) -> Result<(BTreeMap<String, RasterImage>, Vec<String>)> {
         let mut images = vec![];
-        let assigns = self.assigns_rgb();
+        let assigns = untagged_rgb || self.assigns_rgb();
         let mut found = |n: &'a Node| {
             if let NodeKind::Image(im) = &n.kind {
                 images.push(im);
@@ -648,6 +672,7 @@ impl ImagePolicies {
             let Some(blob) = blobs.get(&im.key).filter(|_| !made.contains_key(&im.key)) else { continue };
             let (key, blob, ppi) = (im.key.clone(), blob.clone(), super::ppi::resolution(&blob.bytes));
             let clip = image_clip(&blob).map(|path| (path, FillRule::EvenOdd));
+            let untagged = untagged_rgb && rgb_icc(&blob.bytes).is_some_and(|icc| icc.is_empty());
             let img = RasterImage {
                 key,
                 blob,
@@ -657,9 +682,10 @@ impl ImagePolicies {
                 clip,
                 note: None,
                 icc_left_out: false,
-                untagged: false,
+                untagged,
                 embedded_profile: None,
                 gray: false,
+                spot_swatches: false,
             };
             let (img, note) = self.recolored(img)?;
             notes.extend(note.filter(|note| !notes.contains(note)));
@@ -669,19 +695,13 @@ impl ImagePolicies {
         Ok((made, notes))
     }
 
-    /// Take in the images of `d`, the document a raster image file opens as (`icc_left_out`:
-    /// [`RasterImage::icc_left_out`] of the file's image) → what became of their colors and what the
-    /// policies warn of, and whether an image changed. An image that could not be converted shows its
-    /// inks through its own profile. An error, with `d` as it was, when the work is canceled.
-    pub(super) fn open(&self, d: &mut Document, icc_left_out: bool) -> Result<(Vec<String>, bool)> {
-        if self.keep_all() {
-            return Ok((vec![], false));
-        }
-        let (made, warned) = self.images_of(&d.layers, &d.images)?;
+    /// What became of the RGB and of the CMYK colors of a file that opens: a note for each of the two
+    /// that `changed` holds for (CMYK with `true`).
+    fn changed_notes(&self, changed: impl Fn(bool) -> bool) -> Vec<String> {
         let mut notes = vec![];
         for (space, policy, to, cmyk) in [("RGB", self.rgb, &self.cms.settings().rgb, false), ("CMYK", self.cmyk, &self.cms.settings().cmyk, true)] {
             // An assigned profile has its note from the document it was assigned to.
-            if (!cmyk && self.assigns_rgb()) || !made.values().any(|img| img.blob.is_cmyk() == cmyk) {
+            if (!cmyk && self.assigns_rgb()) || !changed(cmyk) {
                 continue;
             }
             notes.push(if policy == Policy::Convert {
@@ -693,13 +713,32 @@ impl ImagePolicies {
                 format!("the {space} profile the file embeds was not used: Color Settings' {space} policy is {}", policy.label())
             });
         }
+        notes
+    }
+
+    /// Take in the images of `d`, the document a raster image file opens as (`icc_left_out`:
+    /// [`RasterImage::icc_left_out`] of the file's image), and the paths of its solid color `shapes`
+    /// ([`Self::color_shapes`], with `grays`) → what became of their colors and what the policies warn
+    /// of, and whether a policy changed an image or a shape. An image that could not be converted shows
+    /// its inks through its own profile. An error, with `d` as it was, when the work is canceled.
+    pub(super) fn open(&self, d: &mut Document, icc_left_out: bool, shapes: &ShapeColors, grays: Grays) -> Result<(Vec<String>, bool)> {
+        let mut shapes = self.shapes_of(shapes, false)?;
+        if self.keep_all() {
+            self.color_shapes(d, &mut shapes, grays);
+            return Ok((vec![], false));
+        }
+        let (made, warned) = self.images_of(&d.layers, &d.images, false)?;
+        self.color_shapes(d, &mut shapes, grays);
+        let shape_changed = |cmyk| shapes.changed.is_some_and(|mode| (mode == ColorMode::Cmyk) == cmyk);
+        let mut notes = self.changed_notes(|cmyk| shape_changed(cmyk) || made.values().any(|img| img.blob.is_cmyk() == cmyk));
         notes.extend(warned);
+        notes.extend(shapes.note.take().filter(|note| !notes.contains(note)));
         // The file has one image.
         notes.extend(self.left_out_note(icc_left_out, d.images.values().any(ImageBlob::is_cmyk)));
         // Each of these images has the note that says why it was not converted.
         let _repeated = show_opened_through_own_profile(d, |key, blob| !made.contains_key(key) && self.unconverted(blob));
         if made.is_empty() {
-            return Ok((notes, false));
+            return Ok((notes, shapes.changed.is_some()));
         }
         let changed = |n: &Node| matches!(&n.kind, NodeKind::Image(im) if made.contains_key(&im.key));
         let show_made = |n: &mut Node| {
@@ -717,15 +756,7 @@ impl ImagePolicies {
         } else {
             d.edit_nodes_where(changed, show_made);
         }
-        let mut shown = HashSet::new();
-        for n in &d.layers {
-            vectorcraft_doc::swatches::walk_with_masks(n, &mut |n| {
-                if let NodeKind::Image(im) = &n.kind {
-                    shown.insert(im.key.as_str());
-                }
-            });
-        }
-        d.images.retain(|key, _| !made.contains_key(key) || shown.contains(key.as_str()));
+        retain_layer_images(&d.layers, &mut d.images, &made);
         d.images.extend(made.into_values().map(|img| (img.key, img.blob)));
         Ok((notes, true))
     }
@@ -962,9 +993,26 @@ pub(crate) fn linked_colors(img: RasterImage, pixels: &LinkedPixels) -> Result<(
     })
 }
 
+/// Remove replaced images that the layers and their opacity masks no longer use.
+pub(crate) fn retain_layer_images<'a, N: Borrow<Node> + 'a>(
+    nodes: impl IntoIterator<Item = &'a N>,
+    blobs: &mut BTreeMap<String, ImageBlob>,
+    made: &BTreeMap<String, RasterImage>,
+) {
+    let mut shown = HashSet::new();
+    for n in nodes {
+        vectorcraft_doc::swatches::walk_with_masks(n.borrow(), &mut |n| {
+            if let NodeKind::Image(im) = &n.kind {
+                shown.insert(im.key.as_str());
+            }
+        });
+    }
+    blobs.retain(|key, _| !made.contains_key(key) || shown.contains(key.as_str()));
+}
+
 /// Change with `f` the nodes of `n`'s tree for which `wants` holds, except those of opacity masks.
 /// Copies out of the shared art only the branches that hold one.
-fn edit_outside_masks(n: &mut Arc<Node>, wants: &impl Fn(&Node) -> bool, f: &impl Fn(&mut Node)) {
+pub(crate) fn edit_outside_masks(n: &mut Arc<Node>, wants: &impl Fn(&Node) -> bool, f: &impl Fn(&mut Node)) {
     let mut any = false;
     n.walk(&mut |c| any |= wants(c));
     if !any {

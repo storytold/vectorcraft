@@ -203,6 +203,13 @@ fn the_exporter_is_given_its_parameters_and_the_file_it_writes() {
         let r = s.execute(cmd, &json!({"format": "plugin.test.params"})).unwrap();
         assert_eq!(sent(&r)["_context"]["name"], "logo.svg", "{cmd}");
     }
+    // A saved document that only has the name New gave it goes by the name of its file.
+    let mut saved = session();
+    saved.doc_mut().unwrap().path = Some("/art/project.v2.vectorcraft".into());
+    for cmd in ["document.export", "document.exportSelection", "document.serialize"] {
+        let r = saved.execute(cmd, &json!({"format": "plugin.test.params"})).unwrap();
+        assert_eq!(sent(&r)["_context"]["name"], "project.v2", "{cmd}");
+    }
 
     // Given ones, clamped as a filter's are, and the path's extension when the exporter lists it.
     let path = dir.join("Poster.tsq");

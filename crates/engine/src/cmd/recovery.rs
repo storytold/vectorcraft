@@ -1774,9 +1774,9 @@ pub fn waits_for_fonts(s: &Session, st: &DocState) -> bool {
 /// Why a complex document with unsaved changes gets no copy.
 const COMPLEX_SKIP: &str = "complex document (Data Recovery is off for complex documents)";
 
-/// A file name part from a title: letters, digits, `-`, `_` and spaces (others as `-`).
-fn safe_stem(title: &str) -> String {
-    let stem: String = fileio::file_stem(title).chars().map(|c| if c.is_alphanumeric() || matches!(c, '-' | '_' | ' ') { c } else { '-' }).collect();
+/// A file name part from a name without an extension: letters, digits, `-`, `_` and spaces (others as `-`).
+fn safe_stem(name: &str) -> String {
+    let stem: String = name.chars().map(|c| if c.is_alphanumeric() || matches!(c, '-' | '_' | ' ') { c } else { '-' }).collect();
     let stem = stem.trim().chars().take(60).collect::<String>();
     if stem.is_empty() { "Untitled".into() } else { stem }
 }
@@ -1885,7 +1885,7 @@ fn jobs_skipping(
                 match slots.iter().rev().find(usable) {
                     Some(slot) => slot.file.clone(),
                     None => {
-                        let f = fresh_name(store.as_ref(), &area, &safe_stem(&title), &taken)?;
+                        let f = fresh_name(store.as_ref(), &area, &safe_stem(&st.save_stem()), &taken)?;
                         taken.push(f.clone());
                         f
                     }

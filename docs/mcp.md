@@ -5401,15 +5401,16 @@ preferences (the folder the desktop app uses, so both see the same ones; `VECTOR
   them through the profile its file embeds, as under `preserveEmbedded`, until `links.embed` converts them. A CMYK image with transparency becomes RGB when it is read (below): it keeps
   neither its inks nor its profile, and has no warning when that profile can't be used. A CMYK document shows every
   image's inks through its own profile. A raster image file that `document.open` or `file.newFromTemplate` reads follows the
-  policies as an embedded image does (below), and so do the opaque layers of a CMYK PSD or PSB file and the images of
-  an RGB one that carry the file's profile. The document is
+  policies as an embedded image does (below), and so do the opaque layers of a CMYK PSD or PSB file, the images of
+  an RGB one that carry the file's profile, and the solid color shapes of both that come in as paths. The document is
   not tagged with the image's profile. The `profileChoice` of `document.open` is about the image of such a file
   (`file.newFromTemplate` takes none, so a template's images follow the policies): `useEmbedded`, `convert` and
   `discard` take the place of its model's policy for an image whose profile is not the working space
   (`useEmbedded` shows a CMYK image's inks through its profile as `preserveEmbedded` does; with `colorMode` `cmyk` it
   keeps the profile, and a warning says that the inks show through the working CMYK profile), and `assignWorking` and `assign` tag the document of an image without a
   usable profile and give an RGB image that profile with its color numbers kept (inks show through the document's
-  CMYK profile, and a shape layer of a PSD or PSB file that comes in as a path keeps the color it was read with). A
+  CMYK profile). A solid color shape of an RGB PSD or PSB file that comes in as a path keeps its color numbers then
+  too. A PSD or PSB file that holds only such shapes has the same question as one with images. A
   choice is not used for a gray image (gray samples, or a BMP or PCX palette of only grays; the palette of any other file counts as RGB), for one that embeds the working space, for one with a
   profile when the choice is about a missing one or the reverse, for one read into other colors than its
   file stores (AVIF, a gray or CMYK JPEG 2000 file, CMYK with transparency), for a JPEG 2000, HEIC or JPEG XL image
@@ -5512,10 +5513,19 @@ preferences (the folder the desktop app uses, so both see the same ones; `VECTOR
   an indexed, Separation or DeviceN color space whose colors are CMYK are stored as RGB the same way when the file is
   opened, and through the document's settings when it is placed. An
   Affinity document that embeds a usable CMYK profile converts its pixel layers through that profile. The images of an RGB PSD
-  or PSB file, its layers included, follow the policies when they carry the file's profile. The policies don't act on what is converted to sRGB from that profile when the file is read: the color
-  of a shape that comes in as a path, and the images stored without the profile. An RGB JPEG 2000
-  or HEIC file keeps the RGB ICC profile it embeds with its own color numbers, and the policies act on it as on any RGB
-  image. When the profile can be read but an image can't be tagged with it (for example, its length is not the size its header declares), the colors
+  or PSB file, its layers included, follow the policies when they carry the file's profile. The policies don't act on the images
+  stored without the profile, whose colors are converted to sRGB from it when the file is read.
+  A solid color shape of an RGB or CMYK PSD or PSB file that comes in as a path follows the policies too, opened or placed
+  with `layers: true`, but a path has no profile of its own. In an RGB file, its color numbers stay under `off` and when the
+  file's profile is the document's, and `convert` converts them. Under `preserveEmbedded` the path has the color that the
+  file's profile gives its numbers, in the document's RGB space. An RGB shape in a file without a usable RGB profile
+  shows its numbers as sRGB when the file is opened without a profile choice. When the file is placed, it shows them in
+  the document's RGB space, or as sRGB when the file has 32 bits per channel.
+  In a CMYK file, the ink amounts of a CMYK color stay unless the policy is `convert`, and they show through the
+  document's CMYK profile, also under `preserveEmbedded`. A shape keeps the color it was read with in a gray file, when
+  its color can't be converted into the file's profile, and when it has another kind of color than CMYK in a CMYK file.
+  An RGB JPEG 2000 or HEIC file keeps the RGB ICC profile it embeds with its own color numbers, and the policies act on
+  it as on any RGB image. When the profile can be read but an image can't be tagged with it (for example, its length is not the size its header declares), the colors
   are converted to sRGB through it and the image is stored without a profile. A gray or CMYK JPEG 2000 file is converted
   to sRGB through its own ICC profile when it is read, and stored without a profile. A HEIC file whose ICC profile can't be read, is not of RGB
   colors or can't convert its pixels is read as sRGB. One without an ICC profile is converted when its `nclx` color
@@ -5531,7 +5541,9 @@ preferences (the folder the desktop app uses, so both see the same ones; `VECTOR
   document's profile, whatever profile the file embeds. In a CMYK document, `convert` converts the inks of a linked CMYK
   image into the document's CMYK profile. In a document whose RGB profile is not sRGB, the numbers of an RGB file
   without a profile are read in the document's profile under every policy, both when it is linked and when `file.place`
-  or `links.replaceEmbedded` embeds it. A gray image (gray samples, or a BMP or PCX palette of only grays; the palette
+  or `links.replaceEmbedded` embeds it. So are the numbers of the pixel layers and solid color shapes of an RGB PSD or
+  PSB file without a profile that is placed with `layers: true`. An RGB PSD or PSB file without a profile that has 32
+  bits per channel shows its colors as sRGB in all these cases. A gray image (gray samples, or a BMP or PCX palette of only grays; the palette
   of any other file counts as RGB) and a bitmap from the clipboard keep their colors. So do files of the formats above
   that are converted to sRGB when they are read, and files that name their color space without a profile. A PNG file
   names it with a `cICP` chunk that specifies its primaries and transfer function, or else with an `sRGB` chunk, or else
@@ -23128,6 +23140,15 @@ or a PSD file that ends in its merged image, when it can read the header and the
 part of the picture may be missing. A GIF cut after its first frame opens without this warning. So does a PSD file
 opened as its layers whose ZIP-compressed merged image ends after the part that is checked: the check unpacks no more of
 it than the decode allowance (see `note` of `links.list`).
+When decoding a PackBits row of a PSD or PSB file gives fewer samples than the row has, the rest of the row is
+blank: white or no ink in a color channel, the lightest palette color in an indexed image, and transparent in a
+transparency channel. In a layer mask, the rest of the row hides the layer as far as the mask's density allows, also
+when the mask is inverted. A warning says that the file is damaged. Image data that ends inside the stored bytes of a
+row can't be read. A merged image with a row that is too short comes in without its spot plates, and a warning says that
+too. If that row is in a color channel, a file with layers opens and places as its layers with `layers: true` when they
+can be imported. When they can't, the file comes in as its damaged merged image, with warnings, or is refused when a
+`layerComp` is given. The rows
+of the channels after the last one that is read, such as a saved selection after the last spot channel, are not checked.
 Opaque CMYK PSD/PSB merged images retain their 8-bit or 16-bit ink samples, CMYK ICC profile, resolution, and
 clipping path when placed, linked, relinked, updated, or embedded. `file.place.info`, `image.info`, and `links.info`
 report CMYK for these images. The inks are kept when the ICC profile and twice the ink samples fit in the decode
@@ -23748,7 +23769,8 @@ writes carry it (PDF `Title`, the XMP `dc:title` of PDF, JPEG, TIFF, WebP and PS
 EPS and `.ai` `%%Title`), where the document has one.
 JPEG, TIFF, WebP and PSD exports store File Info as an XMP packet (a PSD in image resource 1060): the title,
 author, author title, description, keywords, rating, and copyright status, notice and URL, each where it is set. The
-packet has no dates, and a blank or `Untitled-N` title is left out of it. `document.export` gives a document that has a file and only such a title the
+packet has no dates, and a blank or `Untitled-N` title is left out of it. `document.export`, `document.serialize` and
+`document.exportSelection` give a document that has a file and only such a title the
 file's name without its extension as its title, so the packet holds that name unless it is an `Untitled-N` name too. An
 export with none of these fields gives a file without a packet. A JPEG has room for a packet of 65,504 bytes: a longer
 one is left out, and the reply's `warnings` say it was.
@@ -27548,6 +27570,8 @@ VectorCraft's own rules:
 - An object slice is written as a user slice over its object's bounds. Each slice keeps its name, its type (Image
   or No Image), its link, target, message, alternative text, cell text and background color. An HTML Text slice is
   written as No Image with its type's text as HTML. Text alignment is written as the default.
+- The group that holds the slices has the name that an export without a path takes, without its extension: `Poster`
+  for a document titled `Poster.svg`, and `project.v2` for one titled `project.v2`.
 - The web app rejects exports with more than 10000 slices.
 - A slice text longer than 65536 characters or a slice without finite bounds is an error.
 
@@ -27558,6 +27582,13 @@ A document with transparency keeps it. `file.place {path}` links the file like a
 again when it changes).
 
 An opaque 8-bit RGB, CMYK or grayscale PSD or PSB with supported printing spot channels keeps the named plates.
+Each spot plate adds a spot swatch when the file is opened or placed, when `links.update` or `links.relink` reads it, and
+when a document opens that stored the linked file's image without its plates. A document that stored it with the plates
+gets none from an unchanged file when it opens, so a deleted swatch stays deleted. VectorCraft 0.24 and earlier stored
+the image of a CMYK file in RGB. A document from such a version gets the swatches if the color settings still convert
+the inks in the same way. A swatch that the document already has under the plate's name is kept. When the file itself is
+opened, its spot swatch replaces a default swatch with that name. The plates of a separated TIFF file that wasn't made
+from a PSD or PSB file add no swatches.
 The process base of an RGB file converts through its embedded RGB profile when usable. White pixels stay clear.
 For a CMYK file, the plates keep their ink amounts and source profile together. Place and Embed warn when the
 CMYK policy would otherwise discard or convert that profile. Separations with Preserve Numbers off use the
@@ -27781,7 +27812,8 @@ The rest are VectorCraft's own rules:
   stores. A solid color fill layer that stores no pixels comes in as an image of its color (RGB, CMYK, Grayscale, Lab
   or HSB) over the canvas when it has no vector mask or a disabled one. With an enabled vector mask that shows it
   inside a path at a density of 100%, it comes in as that path filled with the color: a CMYK color stays CMYK in a CMYK
-  file, and any other comes in as RGB. When it is merged, or its vector mask is inverted, has no path or has a density
+  file, and any other comes in as RGB. The policies of `edit.colorSettings` act on the color as on the pixels of a layer
+  with the same numbers, except that a path has no profile. When it is merged, or its vector mask is inverted, has no path or has a density
   below 100%, it is an image shown through the mask instead. When its vector mask can't be read, it is an image shown
   through the mask the file stores drawn from the vector mask, if there is one and it is enabled; otherwise it isn't
   drawn. A gradient or pattern shape that stores no pixels isn't drawn either. The layers clipped to a shape that isn't
@@ -27828,7 +27860,8 @@ The rest are VectorCraft's own rules:
   memory than allowed), the strokes of shape layers that store no pixels, mask feathers and vector masks that can't be
   read are not applied; the `warnings` count them. A vector mask that can't be read isn't counted when the file stores a
   mask drawn from it that is enabled: that mask is used instead.
-- Layer channels may be raw, PackBits or zipped (with or without prediction) at 8, 16 and 32 bits.
+- Layer channels may be raw, PackBits or zipped (with or without prediction) at 8, 16 and 32 bits. The rest of a PackBits
+  row that ends early is blank, as in the merged image, and a warning counts the layers.
 - A file without layers opens as its merged image. When no layer comp is selected and the layers can't be read,
   the importer opens the merged image with a warning. If the merged image can't be read either, the import returns an error.
 

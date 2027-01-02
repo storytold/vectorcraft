@@ -19,8 +19,9 @@ fn open(f: &[u8], p: Value) -> (Session, Value) {
     (s, r)
 }
 
-#[test]
-fn damaged_spot_data_opens_the_merged_psd_even_when_layers_are_requested() {
+/// A file of one red pixel in a layer, whose merged image ends before the data of the spot channel that it
+/// declares. The merged image takes the last 5 bytes.
+fn file_with_damaged_spots() -> Vec<u8> {
     let mut f = file(1, 1, &[layer("Red layer", [0, 0, 1, 1], [255, 0, 0, 255])], 8, false, false);
     // The layer's own alpha is fine. The merged RGB planes are opaque and the declared spot is missing.
     f[12..14].copy_from_slice(&4u16.to_be_bytes());
@@ -38,6 +39,23 @@ fn damaged_spot_data_opens_the_merged_psd_even_when_layers_are_requested() {
         resources.resize(resources.len().next_multiple_of(2), 0);
     }
     f.splice(30..34, (resources.len() as u32).to_be_bytes().into_iter().chain(resources));
+    f
+}
+
+/// [`file_with_damaged_spots`] with a whole spot channel and a merged image of two gray pixels, whose red row
+/// gives only the first one's sample.
+fn file_with_a_short_merged_row() -> Vec<u8> {
+    let mut f = file_with_damaged_spots();
+    f[18..22].copy_from_slice(&2u32.to_be_bytes());
+    f.truncate(f.len() - 5);
+    // Red's first packet asks for a second sample that isn't there. The spot row is intact.
+    f.extend([0, 1, 0, 2, 0, 2, 0, 2, 0, 2, 1, 128, 255, 128, 255, 128, 255, 255]);
+    f
+}
+
+#[test]
+fn damaged_spot_data_opens_the_merged_psd_even_when_layers_are_requested() {
+    let mut f = file_with_damaged_spots();
     assert!(super::psdlayers::import_active(&f, false, None).unwrap().is_some());
     for (command, layers) in [("document.open", false), ("document.open", true), ("file.place", true)] {
         let mut s = Session::new();
@@ -63,16 +81,37 @@ fn damaged_spot_data_opens_the_merged_psd_even_when_layers_are_requested() {
     unsupported[50..52].copy_from_slice(&10u16.to_be_bytes());
     check_readable_layers_without_spots(&unsupported, "unsupported display color space");
 
-    let mut broken_row = f.clone();
-    broken_row[18..22].copy_from_slice(&2u32.to_be_bytes());
-    broken_row.truncate(broken_row.len() - 5);
-    // Red's first packet asks for a second sample that isn't there. The spot row is intact.
-    broken_row.extend([0, 1, 0, 2, 0, 2, 0, 2, 0, 2, 1, 128, 255, 128, 255, 128, 255, 255]);
-    check_readable_layers_without_spots(&broken_row, "merged image can't be read");
+    check_readable_layers_without_spots(&file_with_a_short_merged_row(), "merged image can't be read");
 
     // When the merged RGB is also cut short, the intact layer is still readable.
     f.pop();
     check_readable_layers_without_spots(&f, "merged image can't be read");
+}
+
+/// When neither the layers nor a color row of the merged image can be read whole, the file opens and places as
+/// its merged image, with the missing samples blank and a warning about each part.
+#[test]
+fn a_psd_with_damaged_layers_and_a_short_merged_row_comes_in_as_its_merged_image() {
+    let mut f = file_with_a_short_merged_row();
+    // The record gives the layer's transparency, channel -1, one byte less than it takes.
+    let transparency = f.windows(6).position(|w| w == [255, 255, 0, 0, 0, 3]).unwrap();
+    f[transparency + 5] = 2;
+    assert_eq!(super::psd_info(&f).unwrap().layers, 1);
+    assert!(super::psdlayers::import_active(&f, false, None).is_err());
+    for command in ["document.open", "file.place"] {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 8, "height": 8})).unwrap();
+        let p = json!({"name": "layers.psd", "dataBase64": vectorcraft_format::base64_encode(&f), "layers": true});
+        let report = s.execute(command, &p).unwrap();
+        let warnings: Vec<_> = report["warnings"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+        for start in [super::psdread::PSD_SPOTS_LEFT_OUT, super::PSD_LAYERS_UNREAD, super::psdread::MERGED_ROWS_SHORT] {
+            assert!(warnings.iter().any(|w| w.starts_with(start)), "{command}: `{start}` in {warnings:?}");
+        }
+        let d = &s.doc().unwrap().doc;
+        let mut rgba = vec![];
+        d.visit_images(|_, im| rgba.extend(d.image_blob(im).unwrap().rgba().unwrap().2));
+        assert_eq!(rgba, [128, 128, 128, 255, 255, 128, 128, 255], "{command}");
+    }
 }
 
 fn check_readable_layers_without_spots(f: &[u8], note: &str) {
@@ -3577,6 +3616,465 @@ fn a_solid_color_shape_is_converted_from_the_embedded_gray_profile() {
     }
 }
 
+/// The RGB color 200, 40, 90 of a fill layer, for [`descriptor`].
+const CRIMSON: [(&[u8], f64); 3] = [(b"Rd  ", 200.0), (b"Grn ", 40.0), (b"Bl  ", 90.0)];
+
+/// A solid color fill layer that stores no pixels and comes in as a path, in the color that `values`
+/// give ([`descriptor`]).
+fn shape_of(name: &'static str, values: &[(&[u8], f64)]) -> L {
+    let mut l = layer(name, [0; 4], [0; 4]);
+    l.blocks.push((*b"SoCo", descriptor(values)));
+    l.blocks.push((*b"vmsk", vector_mask(0, false, &[square(1, 0.25, 0.25, 0.75, 0.5)])));
+    l
+}
+
+/// The color numbers of `n`, a path, or an image of one color, as an opaque pixel stores them.
+fn numbers_of(d: &vectorcraft_doc::Document, n: &Node) -> [u8; 4] {
+    if matches!(n.kind, NodeKind::Image(_)) {
+        return super::tests_psdread::tagged_png(cmyk_blob(d, n)).1.get_pixel(0, 0).0;
+    }
+    let color = path_of(n).1;
+    let vectorcraft_color::Color::Rgb { r, g, b } = color else { panic!("{}: {color:?}", name(n)) };
+    let [r, g, b] = [r, g, b].map(|v| (v * 255.0).round() as u8);
+    [r, g, b, 255]
+}
+
+/// A solid color shape that comes in as a path follows the RGB policy as the pixels of a layer with the
+/// same numbers do, opened and placed: Off keeps the numbers without the profile, and Convert to
+/// Working Space converts them. Under Preserve Embedded Profiles the pixels keep the profile, and the
+/// path has the color it gives them. A file with only a shape has the same warning and unsaved changes.
+#[test]
+fn a_solid_color_shape_follows_the_rgb_policy() {
+    use super::tests_psdread::{icc_resource, near, swapped_rgb_profile};
+    use vectorcraft_color::cms;
+    let icc = icc_resource(&swapped_rgb_profile());
+    let layers = [layer("Pixels", [0, 0, 2, 2], [200, 40, 90, 255]), shape_of("Shape", &CRIMSON)];
+    let [both, alone] = [&layers[..], &layers[1..]].map(|layers| file_in(16, 16, layers, 8, (false, false), 3, &icc));
+    let (stored, shown) = ([200, 40, 90, 255], [40, 200, 90, 255]);
+    let cases = [
+        (cms::Policy::Off, Some("was not used"), [stored, stored]),
+        (cms::Policy::Convert, Some("were converted"), [shown, shown]),
+        (cms::Policy::PreserveEmbedded, None, [stored, shown]),
+    ];
+    for (rgb_policy, says, colors) in cases {
+        let settings = cms::ColorSettings { rgb_policy, ..Default::default() };
+        let active = std::sync::Arc::new(cms::Cms::new(&settings).unwrap());
+        for (f, names, colors) in [(&both, &["Pixels", "Shape"][..], &colors[..]), (&alone, &["Shape"][..], &colors[1..])] {
+            let check = |how: &str, d: &vectorcraft_doc::Document, objects: &[std::sync::Arc<Node>]| {
+                let found: Vec<&str> = objects.iter().map(|n| name(n)).collect();
+                assert_eq!(found, names, "{rgb_policy:?}, {how}");
+                for (n, want) in objects.iter().zip(colors) {
+                    let got = numbers_of(d, n);
+                    assert!(near(got, *want, 1), "{rgb_policy:?}, {how}, {}: {got:?}, not {want:?}", name(n));
+                }
+            };
+            let (s, r) = cms::with_active(std::sync::Arc::clone(&active), || open(f, json!({})));
+            let ds = s.doc().unwrap();
+            let opened: Vec<_> = ds.doc.layers.iter().map(|l| l.children().unwrap()[0].clone()).collect();
+            check("opened", &ds.doc, &opened);
+            let warnings = r["warnings"].as_array().unwrap();
+            assert_eq!(warnings.len(), usize::from(says.is_some()), "{rgb_policy:?}, {names:?}: {warnings:?}");
+            if let Some(says) = says {
+                assert!(warnings[0].as_str().unwrap().contains(says), "{rgb_policy:?}, {names:?}: {warnings:?}");
+            }
+            assert_eq!(ds.is_dirty(), says.is_some(), "{rgb_policy:?}, {names:?}: unsaved changes");
+
+            let (s, r) = cms::with_active(std::sync::Arc::clone(&active), || place(f, json!({"layers": true})));
+            let r = r.unwrap();
+            assert_eq!(r["warnings"], json!([]), "{rgb_policy:?}, {names:?}");
+            check("placed", &s.doc().unwrap().doc, placed(&s, &r).children().unwrap());
+        }
+    }
+}
+
+/// In a file whose profile is the document's RGB space, a solid color shape has the file's numbers under
+/// every RGB policy, also for a color outside sRGB, and there is no warning.
+#[test]
+fn a_solid_color_shape_in_the_documents_rgb_space_keeps_its_numbers() {
+    use super::tests_psdread::{icc_resource, near};
+    use vectorcraft_color::cms;
+    let icc = icc_resource(&cms::icc_bytes(cms::WIDE_GAMUT_RGB).unwrap());
+    let green = shape_of("Shape", &[(b"Rd  ", 0.0), (b"Grn ", 255.0), (b"Bl  ", 0.0)]);
+    let f = file_in(16, 16, &[layer("Pixels", [0, 0, 2, 2], [0, 255, 0, 255]), green], 8, (false, false), 3, &icc);
+    for rgb_policy in [cms::Policy::Off, cms::Policy::PreserveEmbedded, cms::Policy::Convert] {
+        let settings = cms::ColorSettings { rgb: cms::WIDE_GAMUT_RGB.into(), rgb_policy, ..Default::default() };
+        let active = std::sync::Arc::new(cms::Cms::new(&settings).unwrap());
+        let (s, r) = cms::with_active(std::sync::Arc::clone(&active), || open(&f, json!({})));
+        assert_eq!((&r["warnings"], s.doc().unwrap().is_dirty()), (&json!([]), false), "{rgb_policy:?}");
+        let opened = [0, 1].map(|i| {
+            let d = &s.doc().unwrap().doc;
+            numbers_of(d, &d.layers[i].children().unwrap()[0])
+        });
+        let (s, r) = cms::with_active(active, || place(&f, json!({"layers": true})));
+        let r = r.unwrap();
+        assert_eq!(r["warnings"], json!([]), "{rgb_policy:?}");
+        let group = placed(&s, &r);
+        let put = [0, 1].map(|i| numbers_of(&s.doc().unwrap().doc, &group.children().unwrap()[i]));
+        for (what, got) in [("opened pixels", opened[0]), ("opened shape", opened[1]), ("placed pixels", put[0]), ("placed shape", put[1])] {
+            assert!(near(got, [0, 255, 0, 255], 1), "{rgb_policy:?}, {what}: {got:?}");
+        }
+    }
+}
+
+/// The layers of an RGB file without a profile, placed as objects, have the file's numbers in the
+/// document's RGB space under every RGB policy, as its merged image has: pixels carry the document's
+/// profile, and a solid color shape has the numbers themselves. A profile assigned to the document while
+/// the file is read counts. A layer mask carries no profile, also when its layer has the same pixels.
+#[test]
+fn placing_untagged_psd_layers_keeps_rgb_numbers_in_the_documents_profile() {
+    use super::tests_psdread::{near, tagged_png};
+    use vectorcraft_color::cms;
+
+    if !crate::tests::in_own_process("cmd::fileio::tests_psdlayers::placing_untagged_psd_layers_keeps_rgb_numbers_in_the_documents_profile") {
+        return;
+    }
+    let (crimson, gray) = ([200, 40, 90, 255], [128, 128, 128, 255]);
+    let mut masked = layer("Masked", [0, 0, 1, 1], gray);
+    masked.mask = Some(([0, 0, 1, 1], 0, 0, vec![128]));
+    let layers = [layer("Pixels", [0, 0, 2, 2], crimson), shape_of("Shape", &CRIMSON), masked];
+    let icc = cms::icc_bytes(cms::WIDE_GAMUT_RGB).unwrap();
+    for depth in [8, 16] {
+        let mut f = file(16, 16, &layers, depth, false, false);
+        let plane = 16 * 16 * usize::from(depth / 8);
+        let merged_at = f.len() - 4 * plane;
+        for (samples, value) in f[merged_at..].chunks_exact_mut(plane).zip(crimson) {
+            samples.fill(value);
+        }
+        let params = json!({"name": "layers.psd", "dataBase64": vectorcraft_format::base64_encode(&f)});
+        for rgb_policy in [cms::Policy::Off, cms::Policy::PreserveEmbedded, cms::Policy::Convert] {
+            cms::set_active(&cms::ColorSettings { rgb: cms::SRGB.into(), rgb_policy, ..Default::default() }).unwrap();
+            for read_first in [false, true] {
+                let what = format!("{depth} bits, {rgb_policy:?}, read before the profile is assigned: {read_first}");
+                let mut s = Session::new();
+                s.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
+                let layered = merge(params.clone(), json!({"layers": true}));
+                let read = read_first.then(|| s.prepare_place(&layered).unwrap().read().unwrap());
+                s.execute("edit.assignProfile", &json!({"rgb": cms::WIDE_GAMUT_RGB})).unwrap();
+                let layered = match read {
+                    Some(read) => s.place_read(read).unwrap(),
+                    None => s.execute("file.place", &layered).unwrap(),
+                };
+                let merged = s.execute("file.place", &params).unwrap();
+                let d = &s.doc().unwrap().doc;
+                let (group, merged) = (placed(&s, &layered), placed(&s, &merged));
+                let [pixels, shape, masked] = group.children().unwrap().as_slice() else { panic!("{what}: {layered}") };
+                let got = numbers_of(d, shape);
+                assert!(near(got, crimson, 1), "{what}, the shape: {got:?}");
+                let mask = &masked.extras().mask.as_deref().expect("a mask").art;
+                let images = [
+                    ("the layer", &**pixels, true, crimson),
+                    ("the merged image", &merged, true, crimson),
+                    ("the masked layer", &**masked, true, gray),
+                    ("the mask", &**mask, false, gray),
+                ];
+                for (which, node, tagged, numbers) in images {
+                    let (stored, px) = tagged_png(cmyk_blob(d, node));
+                    assert!(stored.as_deref() == tagged.then_some(&*icc), "{what}, {which}: the profile");
+                    assert_eq!(px.get_pixel(0, 0).0, numbers, "{what}, {which}: the numbers");
+                }
+            }
+        }
+    }
+}
+
+/// A color outside sRGB in a file with another RGB profile can be inside a larger RGB space of the document.
+/// A solid color shape has it there under Preserve Embedded Profiles too: the numbers that Convert to
+/// Working Space gives the pixels of a layer with the same color.
+#[test]
+fn a_solid_color_shape_keeps_a_color_outside_srgb_in_a_larger_rgb_space() {
+    use super::tests_psdread::{icc_resource, near};
+    use vectorcraft_color::cms;
+    let icc = icc_resource(&cms::icc_bytes(cms::WIDE_GAMUT_RGB).unwrap());
+    let green = shape_of("Shape", &[(b"Rd  ", 0.0), (b"Grn ", 255.0), (b"Bl  ", 0.0)]);
+    let f = file_in(16, 16, &[layer("Pixels", [0, 0, 2, 2], [0, 255, 0, 255]), green], 8, (false, false), 3, &icc);
+    // The numbers of the pixels and of the shape, opened and then placed.
+    let colors = |rgb_policy| {
+        let settings = cms::ColorSettings { rgb: cms::PROPHOTO_RGB.into(), rgb_policy, ..Default::default() };
+        let active = std::sync::Arc::new(cms::Cms::new(&settings).unwrap());
+        let (s, _) = cms::with_active(std::sync::Arc::clone(&active), || open(&f, json!({})));
+        let d = &s.doc().unwrap().doc;
+        let opened = [0, 1].map(|i| numbers_of(d, &d.layers[i].children().unwrap()[0]));
+        let (s, r) = cms::with_active(active, || place(&f, json!({"layers": true})));
+        let group = placed(&s, &r.unwrap());
+        [opened, [0, 1].map(|i| numbers_of(&s.doc().unwrap().doc, &group.children().unwrap()[i]))]
+    };
+    let converted = colors(cms::Policy::Convert);
+    let preserved = colors(cms::Policy::PreserveEmbedded);
+    for (how, [want, shape], [pixels, shown]) in [("opened", converted[0], preserved[0]), ("placed", converted[1], preserved[1])] {
+        assert_eq!(pixels, [0, 255, 0, 255], "{how}: the pixels keep the profile");
+        assert!(!near(want, pixels, 20), "{how}: {want:?} are not the converted numbers");
+        for (policy, got) in [("Convert", shape), ("Preserve", shown)] {
+            assert!(near(got, want, 1), "{how}, {policy}: {got:?}, not {want:?}");
+        }
+    }
+}
+
+/// Without a conversion for the rendering intent in the file's profile, Convert to Working Space leaves a
+/// solid color shape in the color that the profile shows. There is one warning, and the opened document has
+/// no unsaved changes.
+#[test]
+fn a_solid_color_shape_that_cannot_be_converted_keeps_its_color_with_a_warning() {
+    use super::tests_psdread::{icc_resource, near, one_way_rgb_profile};
+    use vectorcraft_color::cms;
+    let icc = one_way_rgb_profile();
+    let f = file_in(16, 16, &[shape_of("Shape", &CRIMSON)], 8, (false, false), 3, &icc_resource(&icc));
+    let own = cms::IccProfile::from_bytes(None, &icc).unwrap();
+    let crimson = [200.0, 40.0, 90.0].map(|v: f32| v / 255.0);
+    let [r, g, b] = own.to_srgb(&crimson, cms::Intent::RelativeColorimetric).unwrap().map(|v| (v * 255.0).round() as u8);
+    let settings = cms::ColorSettings { intent: cms::Intent::Saturation, rgb_policy: cms::Policy::Convert, ..Default::default() };
+    let active = std::sync::Arc::new(cms::Cms::new(&settings).unwrap());
+    let check = |how: &str, s: &Session, shape: &Node, reply: &Value| {
+        let got = numbers_of(&s.doc().unwrap().doc, shape);
+        assert!(near(got, [r, g, b, 255], 1), "{how}: {got:?}, not {:?}", [r, g, b]);
+        let warnings = reply["warnings"].as_array().unwrap();
+        assert_eq!(warnings.len(), 1, "{how}: {warnings:?}");
+        assert!(warnings[0].as_str().unwrap().contains("did not change the image"), "{how}: {warnings:?}");
+    };
+    let (s, reply) = cms::with_active(std::sync::Arc::clone(&active), || open(&f, json!({})));
+    let opened = s.doc().unwrap();
+    check("opened", &s, &opened.doc.layers[0].children().unwrap()[0], &reply);
+    assert!(!opened.is_dirty(), "no color was converted");
+    let (s, reply) = cms::with_active(active, || place(&f, json!({"layers": true})));
+    let reply = reply.unwrap();
+    check("placed", &s, &placed(&s, &reply).children().unwrap()[0], &reply);
+}
+
+/// With `colorMode` `cmyk`, a solid color shape has the inks of the color that the RGB policy gives it:
+/// under Off, those of the same numbers in a file without a profile. `grays` `black` puts a gray on the
+/// black plate.
+#[test]
+fn a_solid_color_shape_opened_in_cmyk_mode_follows_the_rgb_policy() {
+    use super::tests_psdread::{icc_resource, swapped_rgb_profile};
+    use vectorcraft_color::{Color, cms};
+    let layers = [shape_of("Color", &CRIMSON), shape_of("Gray", &[(b"Rd  ", 128.0), (b"Grn ", 128.0), (b"Bl  ", 128.0)])];
+    let tagged = file_in(16, 16, &layers, 8, (false, false), 3, &icc_resource(&swapped_rgb_profile()));
+    let plain = file(16, 16, &layers, 8, false, false);
+    let inks = |f: &[u8], rgb_policy| {
+        let settings = cms::ColorSettings { rgb_policy, ..Default::default() };
+        let active = std::sync::Arc::new(cms::Cms::new(&settings).unwrap());
+        let (s, _) = cms::with_active(active, || open(f, json!({"colorMode": "cmyk", "grays": "black"})));
+        let layers = &s.doc().unwrap().doc.layers;
+        assert_eq!(layers.len(), 2);
+        [0, 1].map(|i| {
+            let color = path_of(&layers[i].children().unwrap()[0]).1;
+            let Color::Cmyk { c, m, y, k } = color else { panic!("{}: {color:?}", name(&layers[i])) };
+            [c, m, y, k].map(|v| (v * 100.0).round())
+        })
+    };
+    let [color, gray] = inks(&tagged, cms::Policy::Off);
+    assert_eq!(color, inks(&plain, cms::Policy::PreserveEmbedded)[0], "the same numbers without a profile");
+    assert!(color[1] > color[0], "a red has more magenta than cyan: {color:?}");
+    let shown = inks(&tagged, cms::Policy::PreserveEmbedded)[0];
+    assert!(shown[0] > shown[1], "the profile shows the numbers as a green: {shown:?}");
+    assert_eq!(gray[..3], [0.0; 3], "{gray:?}");
+    assert!(gray[3] > 30.0, "{gray:?}");
+}
+
+/// The CMYK color of a solid color shape of a CMYK file follows the CMYK policy as the file's opaque
+/// layers do, opened and placed: Preserve Numbers keeps its inks, and Convert to Working Space gives the
+/// ones that print the same color. Under Preserve Embedded Profiles they stay, without a warning.
+#[test]
+fn a_cmyk_color_shape_follows_the_cmyk_policy() {
+    use vectorcraft_color::{Color, cms};
+    let (profile, resources) = profile_resource(cms::FOGRA52_CMYK);
+    let shape = shape_of("Shape", &[(b"Cyn ", 25.0), (b"Mgnt", 50.0), (b"Ylw ", 75.0), (b"Blck", 10.0)]);
+    let f = cmyk_file(16, 16, &[shape], 8, &resources);
+    let own = std::sync::Arc::new(cms::IccProfile::from_bytes(None, &profile).unwrap());
+    let percent = |color: Color| {
+        let Color::Cmyk { c, m, y, k } = color else { panic!("{color:?}") };
+        [c, m, y, k].map(|v| (v * 100.0).round())
+    };
+    let stored = [25.0, 50.0, 75.0, 10.0];
+    for (cmyk_policy, says) in
+        [(cms::Policy::PreserveEmbedded, None), (cms::Policy::PreserveNumbers, Some("was not used")), (cms::Policy::Convert, Some("were converted"))]
+    {
+        let settings = cms::ColorSettings { cmyk_policy, ..Default::default() };
+        let active = std::sync::Arc::new(cms::Cms::new(&settings).unwrap());
+        let want = if cmyk_policy == cms::Policy::Convert {
+            let converted = percent(active.tagged_cmyk(&own, [0.25, 0.5, 0.75, 0.1]).unwrap());
+            assert_ne!(converted, stored, "the profiles differ");
+            converted
+        } else {
+            stored
+        };
+        let (s, r) = cms::with_active(std::sync::Arc::clone(&active), || open(&f, json!({})));
+        let ds = s.doc().unwrap();
+        assert_eq!(percent(path_of(&ds.doc.layers[0].children().unwrap()[0]).1), want, "{cmyk_policy:?}, opened");
+        assert_eq!(ds.is_dirty(), says.is_some(), "{cmyk_policy:?}: unsaved changes");
+        let warnings = r["warnings"].as_array().unwrap();
+        assert_eq!(warnings.len(), usize::from(says.is_some()), "{cmyk_policy:?}: {warnings:?}");
+        if let Some(says) = says {
+            assert!(warnings[0].as_str().unwrap().contains(says), "{cmyk_policy:?}: {warnings:?}");
+        }
+        let (s, r) = cms::with_active(active, || place(&f, json!({"layers": true})));
+        let r = r.unwrap();
+        assert_eq!(r["warnings"], json!([]), "{cmyk_policy:?}");
+        assert_eq!(percent(path_of(&placed(&s, &r).children().unwrap()[0]).1), want, "{cmyk_policy:?}, placed");
+    }
+}
+
+/// Without a conversion for the rendering intent in the file's CMYK profile, Convert to Working Space leaves
+/// the inks of a solid color shape as they are. There is one warning, and the opened document has no unsaved
+/// changes.
+#[test]
+fn a_cmyk_color_shape_that_cannot_be_converted_keeps_its_inks_with_a_warning() {
+    use super::tests_psdread::{icc_resource, one_way_ink_profile};
+    use vectorcraft_color::{Color, cms};
+    let shape = shape_of("Shape", &[(b"Cyn ", 25.0), (b"Mgnt", 50.0), (b"Ylw ", 75.0), (b"Blck", 10.0)]);
+    let f = cmyk_file(16, 16, &[shape], 8, &icc_resource(&one_way_ink_profile()));
+    let settings = cms::ColorSettings { intent: cms::Intent::Saturation, cmyk_policy: cms::Policy::Convert, ..Default::default() };
+    let active = std::sync::Arc::new(cms::Cms::new(&settings).unwrap());
+    let check = |how: &str, shape: &Node, reply: &Value| {
+        let color = path_of(shape).1;
+        let Color::Cmyk { c, m, y, k } = color else { panic!("{how}: {color:?}") };
+        assert_eq!([c, m, y, k].map(|v| (v * 100.0).round()), [25.0, 50.0, 75.0, 10.0], "{how}");
+        let warnings = reply["warnings"].as_array().unwrap();
+        assert_eq!(warnings.len(), 1, "{how}: {warnings:?}");
+        assert!(warnings[0].as_str().unwrap().contains("did not change the image"), "{how}: {warnings:?}");
+    };
+    let (s, reply) = cms::with_active(std::sync::Arc::clone(&active), || open(&f, json!({})));
+    let opened = s.doc().unwrap();
+    check("opened", &opened.doc.layers[0].children().unwrap()[0], &reply);
+    assert!(!opened.is_dirty(), "no color was converted");
+    let (s, reply) = cms::with_active(active, || place(&f, json!({"layers": true})));
+    let reply = reply.unwrap();
+    check("placed", &placed(&s, &reply).children().unwrap()[0], &reply);
+}
+
+/// The black point of a CMYK profile without a table from Lab can't be measured. Convert to Working Space
+/// converts the shapes of such a file without black-point compensation, with one warning for all of them.
+#[test]
+fn cmyk_color_shapes_convert_with_one_warning_when_black_point_compensation_is_skipped() {
+    use super::tests_psdread::{icc_resource, one_way_ink_profile};
+    use crate::cmd::colormgmt::CMYK_BPC_WARNING;
+    use vectorcraft_color::{Color, cms};
+
+    let icc = one_way_ink_profile();
+    let values: [(&[u8], f64); 4] = [(b"Cyn ", 25.0), (b"Mgnt", 50.0), (b"Ylw ", 75.0), (b"Blck", 10.0)];
+    let shapes = [shape_of("First", &values), shape_of("Second", &values)];
+    let f = cmyk_file(16, 16, &shapes, 8, &icc_resource(&icc));
+    let settings = cms::ColorSettings { cmyk_policy: cms::Policy::Convert, ..Default::default() };
+    let active = std::sync::Arc::new(cms::Cms::new(&settings).unwrap());
+    let own = std::sync::Arc::new(cms::IccProfile::from_bytes(None, &icc).unwrap());
+    let (want, skipped) = active.tagged_cmyk_with_status(&own, [0.25, 0.5, 0.75, 0.1]).unwrap();
+    assert!(skipped);
+    assert_ne!(want, Color::cmyk(0.25, 0.5, 0.75, 0.1));
+
+    let check = |how: &str, shapes: &[std::sync::Arc<Node>], reply: &Value| {
+        let colors: Vec<_> = shapes.iter().map(|shape| path_of(shape).1).collect();
+        assert_eq!(colors, [want; 2], "{how}");
+        let warnings = reply["warnings"].as_array().unwrap();
+        assert_eq!(warnings.iter().filter(|w| w.as_str() == Some(CMYK_BPC_WARNING)).count(), 1, "{how}: {warnings:?}");
+    };
+    let (s, reply) = cms::with_active(std::sync::Arc::clone(&active), || open(&f, json!({"layers": true})));
+    let opened = s.doc().unwrap();
+    assert_eq!(opened.doc.layers.len(), 2);
+    let colors: Vec<_> = opened.doc.layers.iter().flat_map(|layer| layer.children().unwrap().iter().cloned()).collect();
+    check("opened", &colors, &reply);
+    let (s, reply) = cms::with_active(active, || place(&f, json!({"layers": true})));
+    let reply = reply.unwrap();
+    check("placed", placed(&s, &reply).children().unwrap(), &reply);
+}
+
+/// A file with only a solid color shape has the profile question of an image file: one about its RGB or
+/// CMYK profile when it embeds one, and one about a missing profile when it doesn't. The answer acts on
+/// the shape's color.
+#[test]
+fn a_file_with_only_a_solid_color_shape_has_the_profile_question() {
+    use super::tests_psdread::{icc_resource, near, swapped_rgb_profile};
+    use vectorcraft_color::cms;
+    let shape = [shape_of("Shape", &CRIMSON)];
+    let tagged = file_in(16, 16, &shape, 8, (false, false), 3, &icc_resource(&swapped_rgb_profile()));
+    for (choice, want) in [("useEmbedded", [40, 200, 90, 255]), ("convert", [40, 200, 90, 255]), ("discard", [200, 40, 90, 255])] {
+        let (s, r) = open(&tagged, json!({"profileChoice": choice}));
+        assert_eq!(r["profileChoice"], json!({"issue": "mismatch", "model": "rgb", "choice": choice}), "{r}");
+        let ds = s.doc().unwrap();
+        let got = numbers_of(&ds.doc, &ds.doc.layers[0].children().unwrap()[0]);
+        assert!(near(got, want, 1), "{choice}: {got:?}, not {want:?}");
+        assert_eq!(ds.is_dirty(), choice != "useEmbedded", "{choice}: unsaved changes");
+    }
+    let (s, r) = open(&file(16, 16, &shape, 8, false, false), json!({"profileChoice": "leave"}));
+    assert_eq!(r["profileChoice"], json!({"issue": "missing", "model": "rgb", "choice": "leave"}), "{r}");
+    let d = &s.doc().unwrap().doc;
+    assert!(near(numbers_of(d, &d.layers[0].children().unwrap()[0]), [200, 40, 90, 255], 1));
+
+    let inked = [shape_of("Shape", &[(b"Cyn ", 0.0), (b"Mgnt", 100.0), (b"Ylw ", 50.0), (b"Blck", 0.0)])];
+    for (resources, issue, choice) in [(profile_resource(cms::FOGRA52_CMYK).1, "mismatch", "discard"), (vec![], "missing", "leave")] {
+        let (s, r) = open(&cmyk_file(16, 16, &inked, 8, &resources), json!({"profileChoice": choice}));
+        assert_eq!(r["profileChoice"], json!({"issue": issue, "model": "cmyk", "choice": choice}), "{r}");
+        let color = path_of(&s.doc().unwrap().doc.layers[0].children().unwrap()[0]).1;
+        assert_eq!(color, vectorcraft_color::Color::cmyk(0.0, 1.0, 0.5, 0.0), "{issue}");
+    }
+}
+
+/// An RGB profile assigned as a file without one opens leaves the numbers of a solid color shape as they
+/// are, as it does those of a layer's pixels.
+#[test]
+fn an_assigned_profile_keeps_the_numbers_of_a_solid_color_shape() {
+    use super::tests_psdread::near;
+    // The open puts the assigned profile in use for the whole process.
+    if !crate::tests::in_own_process("cmd::fileio::tests_psdlayers::an_assigned_profile_keeps_the_numbers_of_a_solid_color_shape") {
+        return;
+    }
+    let layers = [layer("Pixels", [0, 0, 2, 2], [200, 40, 90, 255]), shape_of("Shape", &CRIMSON)];
+    let p = json!({"profileChoice": "assign", "assignProfile": vectorcraft_color::cms::WIDE_GAMUT_RGB});
+    let (s, r) = open(&file(16, 16, &layers, 8, false, false), p);
+    assert_eq!(r["profileChoice"], json!({"issue": "missing", "model": "rgb", "choice": "assign"}), "{r}");
+    let d = &s.doc().unwrap().doc;
+    assert_eq!(d.layers.len(), 2);
+    for l in &d.layers {
+        let got = numbers_of(d, &l.children().unwrap()[0]);
+        assert!(near(got, [200, 40, 90, 255], 1), "{}: {got:?}", name(l));
+    }
+}
+
+/// When Color Settings change after a file was read, a solid color shape of it opens, and is placed, in
+/// the color that the new settings give, with the warnings of the new ones.
+#[test]
+fn a_solid_color_shape_takes_the_color_settings_in_force_when_it_comes_in() {
+    use super::tests_psdread::{icc_resource, near, swapped_rgb_profile};
+    use vectorcraft_color::cms;
+    let f = file_in(16, 16, &[shape_of("Shape", &CRIMSON)], 8, (false, false), 3, &icc_resource(&swapped_rgb_profile()));
+    let under = |rgb: &str, rgb_policy| {
+        let settings = cms::ColorSettings { rgb: rgb.into(), rgb_policy, ..Default::default() };
+        std::sync::Arc::new(cms::Cms::new(&settings).unwrap())
+    };
+    let keeps = under(cms::SRGB, cms::Policy::PreserveEmbedded);
+    let off = under(cms::SRGB, cms::Policy::Off);
+    let wide = under(cms::WIDE_GAMUT_RGB, cms::Policy::PreserveEmbedded);
+    let [r, g, b] = wide.srgb_to_rgb([40.0, 200.0, 90.0].map(|v| v / 255.0)).map(|v| (v * 255.0).round() as u8);
+    assert!(r.abs_diff(40) > 10, "the spaces differ: {r}, {g}, {b}");
+    for (what, before, now, want, warned) in [
+        ("to Off", &keeps, &off, [200, 40, 90, 255], 1),
+        ("from Off", &off, &keeps, [40, 200, 90, 255], 0),
+        ("another working space", &keeps, &wide, [r, g, b, 255], 0),
+    ] {
+        let mut read = cms::with_active(std::sync::Arc::clone(before), || {
+            let mut read = read_for_open("layers.psd", &f, None, &json!({}), false, false).unwrap();
+            read.finish_read().unwrap();
+            read
+        });
+        let mut s = Session::new();
+        let r = cms::with_active(std::sync::Arc::clone(now), || {
+            assert!(read.read_left(), "{what}");
+            read.finish_read().unwrap();
+            open_read(&mut s, read).unwrap()
+        });
+        assert_eq!(r["warnings"].as_array().unwrap().len(), warned, "{what}: {r}");
+        let d = &s.doc().unwrap().doc;
+        let got = numbers_of(d, &d.layers[0].children().unwrap()[0]);
+        assert!(near(got, want, 1), "{what}, opened: {got:?}, not {want:?}");
+
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 20, "height": 20})).unwrap();
+        let p = json!({"name": "layers.psd", "dataBase64": vectorcraft_format::base64_encode(&f), "layers": true});
+        let read = cms::with_active(std::sync::Arc::clone(before), || s.prepare_place(&p).unwrap().read().unwrap());
+        let r = cms::with_active(std::sync::Arc::clone(now), || s.place_read(read).unwrap());
+        let got = numbers_of(&s.doc().unwrap().doc, &placed(&s, &r).children().unwrap()[0]);
+        assert!(near(got, want, 1), "{what}, placed: {got:?}, not {want:?}");
+    }
+}
+
 /// The vector mask of a layer with pixels, and of a group, becomes an opacity mask holding its
 /// path: white, clipping to it, or black when it is inverted; switched off when it is disabled, and
 /// not linked when it isn't.
@@ -4140,6 +4638,54 @@ fn a_layered_file_that_stops_being_readable_opens_nothing() {
         let expected = if cancels { crate::EngineError::Cancelled } else { SourceError::Changed.into() };
         assert_eq!(opened.unwrap_err().to_string(), expected.to_string());
         assert_eq!(s.documents().len(), 0);
+    }
+}
+
+/// A file whose spot plates are damaged, and that changes before its merged image is read in their place, has
+/// no layer decoded for the placement.
+#[test]
+fn a_damaged_spot_file_that_changes_decodes_no_layer_for_the_placement() {
+    use std::cell::Cell;
+    use std::rc::Rc;
+    use vectorcraft_doc::cancel::{CancelToken, ProgressSink, scope};
+    use vectorcraft_doc::source::{READ_STEP, SourceError};
+
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 8, "height": 8})).unwrap();
+    // Reads `f` for a placement with its layers, and cuts its last 5 bytes off after the report with the number
+    // `cut` → the error, the number of reports and that of the layers decoded.
+    let read = |f: &[u8], cut: usize| {
+        let (_dir, path) = on_disk(f);
+        let file = std::sync::Arc::new(OpenFile::open(&path).unwrap());
+        let job = s.prepare_place(&json!({"path": path.to_string_lossy(), "layers": true})).unwrap().with_file(file);
+        let reports = Rc::new(Cell::new(0));
+        let (seen, left) = (Rc::clone(&reports), f.len() as u64 - 5);
+        let sink: ProgressSink = Rc::new(move |_, _, what| {
+            if what != READ_STEP {
+                return;
+            }
+            seen.set(seen.get() + 1);
+            if seen.get() == cut {
+                std::fs::File::options().write(true).open(&path).unwrap().set_len(left).unwrap();
+            }
+        });
+        psdlayers::ALPHA_DECODES.set(0);
+        let read = scope(&CancelToken::new(), Some(sink), || job.read());
+        (read.err().map(|e| e.to_string()), reports.get(), psdlayers::ALPHA_DECODES.get())
+    };
+    let sound = file(1, 1, &[layer("Red layer", [0, 0, 1, 1], [255, 0, 0, 255])], 8, false, false);
+    let (error, _, decoded) = read(&sound, 0);
+    assert_eq!(error, None);
+    assert_ne!(decoded, 0, "the layer of a file without spot channels is decoded on this thread");
+
+    let f = file_with_damaged_spots();
+    let (error, reports, decoded) = read(&f, 0);
+    assert_eq!((error, decoded), (None, 0), "the merged image is placed");
+    assert!(reports > 3, "{reports} reports");
+    // The last report comes after the file was checked.
+    for cut in 1..reports {
+        let (error, _, decoded) = read(&f, cut);
+        assert_eq!((error, decoded), (Some(SourceError::Changed.to_string()), 0), "cut after report {cut}");
     }
 }
 

@@ -56,7 +56,9 @@ pub fn freehand_input_limit() -> usize {
 pub(crate) mod imagemap;
 mod imagepolicy;
 pub use imagepolicy::ImagePolicies;
-pub(crate) use imagepolicy::{keep_policy_note, linked_colors, note_untagged, rgb_icc, set_shown_profile, unusable_profile_note};
+pub(crate) use imagepolicy::{
+    edit_outside_masks, keep_policy_note, linked_colors, note_untagged, retain_layer_images, rgb_icc, set_shown_profile, unusable_profile_note,
+};
 pub(crate) mod importer;
 pub use importer::MAX_HELD_DRAWING;
 mod in_order;
@@ -66,8 +68,8 @@ mod losses;
 mod mesh3d;
 pub(crate) use load::{
     MAX_RASTER_ALLOC, file_clipped, fit_in_edited_fonts, fitted_in_story_fonts, has_dcs_identity, image_clip, in_story_fonts, name_story_fonts,
-    pixels_png, preview_dcs_clip, preview_dcs_key, preview_dcs_stamps, preview_with_clip, preview_with_metadata, reflow_edited_threads,
-    reflow_threads_keeping_file_fonts, size_note,
+    pixels_png, preview_dcs_clip, preview_dcs_key, preview_dcs_stamps, preview_had_spot_plates, preview_with_clip, preview_with_metadata,
+    reflow_edited_threads, reflow_threads_keeping_file_fonts, size_note,
 };
 pub mod hpgl;
 mod metafile;
@@ -116,8 +118,8 @@ pub(crate) use export::{
     shows_incomplete_effect,
 };
 pub use export::{
-    NativeSelection, encode_native_into, expand_export_presets, export_doc, export_source, for_format, selection_doc, selection_page_params,
-    unused_option_notes, write_native_with,
+    NativeSelection, encode_native_into, expand_export_presets, export_doc, export_reply_name, export_source, for_format, name_for_encoder,
+    selection_doc, selection_page_params, unused_option_notes, write_native_with,
 };
 pub(crate) use export::{
     contour_warnings_over, counting_cuts_over, flattened_contour_warnings_over, include_artboard_fill, keep_clip_outline, png_dimensions,
@@ -177,8 +179,8 @@ pub(crate) use pdfimport::opened_page_document;
 pub use pdfimport::{LoadOptions, any_page_holds_art, carries_copy, page_document, pages_can_link, pages_hold_art, shared_page_document};
 pub(crate) use psdcomps::chosen as psd_chosen_comp;
 pub use psdcomps::{CompChoice as PsdCompChoice, LayerComp as PsdLayerComp, comps as psd_layer_comps};
-pub(crate) use psdlayers::import_active as psd_layers;
 pub use psdlayers::{LAYER_WARNINGS as PSD_LAYER_WARNINGS, MERGED_WARNING as PSD_MERGED_WARNING, PsdInfo, info as psd_info};
+pub(crate) use psdlayers::{Layers as PsdLayers, ShapeColors as PsdShapeColors, import_active as psd_layers};
 pub(crate) use psdread::SpotError;
 pub(crate) use psdread::uses_cmyk_context as psd_uses_cmyk_context;
 pub(crate) use psdslices::over as psd_slices;

@@ -457,6 +457,28 @@ fn a_plate_file_past_the_limit_needs_free_memory() {
     assert!(unknown.contains("`pic.C` is larger than 1 MB"), "{unknown}");
 }
 
+/// Canceling while the plates of a DCS file are stored stops before the next one and places nothing.
+#[test]
+fn canceling_the_plates_of_a_dcs_file_places_nothing() {
+    use vectorcraft_doc::cancel::{CancelToken, ProgressSink, scope};
+
+    let dir = temp_dir("cancel-plates");
+    let source = write(&dir, "two.eps", &two_plates());
+    let mut s = session();
+    let token = CancelToken::new();
+    let plates = std::rc::Rc::new(std::cell::Cell::new(0));
+    let (stop, stored) = (token.clone(), plates.clone());
+    let sink: ProgressSink = std::rc::Rc::new(move |_, _, what| {
+        if what == "Reading image plates" {
+            stored.set(stored.get() + 1);
+            stop.cancel();
+        }
+    });
+    let placed = scope(&token, Some(sink), || s.execute("file.place", &json!({"path": source})));
+    assert!(matches!(placed, Err(EngineError::Cancelled)), "{placed:?}");
+    assert_eq!((plates.get(), s.doc().unwrap().doc.images.len()), (1, 0));
+}
+
 /// The plates `file.place.info` lists: a warning says why none are when there isn't the memory to
 /// read them.
 #[test]

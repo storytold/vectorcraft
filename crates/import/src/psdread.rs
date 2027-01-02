@@ -143,7 +143,7 @@ pub(super) struct Header<'a> {
     /// The image resources.
     pub(super) resources: Cow<'a, [u8]>,
     /// The merged image: its compression method, then its channels.
-    merged: Part<'a>,
+    pub(super) merged: Part<'a>,
     /// What the layer and mask information gives about the layers.
     blocks: LayerBlocks<'a>,
     /// The embedded CMYK profile as read, once it is asked for ([`cmyk_profile`]).
@@ -713,8 +713,9 @@ pub(super) fn row_bytes(width: usize, depth: u16) -> usize {
     if depth == 1 { width.div_ceil(8) } else { width * usize::from(depth / 8) }
 }
 
-/// Undo PackBits: `src` into `dst` (a row; a short or overlong run leaves the rest as it is).
-pub(super) fn unpack_bits(mut src: &[u8], dst: &mut [u8]) {
+/// Undo PackBits: `src` into `dst` (a row; an overlong run ends with it) → the number of bytes of `dst`
+/// that `src` gives. The rest stays as it is.
+fn unpack_bits(mut src: &[u8], dst: &mut [u8]) -> usize {
     let mut at = 0;
     while let Some((&n, rest)) = src.split_first() {
         src = rest;
@@ -742,28 +743,95 @@ pub(super) fn unpack_bits(mut src: &[u8], dst: &mut [u8]) {
             break;
         }
     }
+    at.min(dst.len())
 }
 
-/// The first `channels` channels of the merged image, each as `height` rows of `row` bytes, one after
-/// the other. An error when there isn't enough memory for them.
-fn channel_data(h: &Header<'_>, channels: usize, row: usize, strict: bool) -> Result<Vec<u8>, String> {
+/// The bytes of one sample, repeated to fill four.
+pub(super) type Sample = [u8; 4];
+
+/// The sample of `depth` bits that [`sample`] reads as 1 when `full`, and as 0 otherwise.
+pub(super) fn end_sample(depth: u16, full: bool) -> Sample {
+    if depth == 32 && full {
+        return 1.0f32.to_be_bytes();
+    }
+    // A set bit of a 1-bit channel is 0.
+    [if full == (depth == 1) { 0 } else { 255 }; 4]
+}
+
+/// The sample of channel `c` of an image in `h`'s mode that leaves the paper bare: white, no ink, or
+/// transparent in a channel after the colors. In an indexed image it is the lightest color.
+pub(super) fn blank_sample(h: &Header<'_>, c: usize) -> Sample {
+    match h.mode {
+        mode if mode != Mode::Multichannel && c >= mode.colors() => end_sample(h.depth, false),
+        Mode::Indexed => {
+            let light = |i: u8| [0, 256, 512].map(|at| h.palette.get(at + usize::from(i)).map_or(0, |&v| u32::from(v))).iter().sum::<u32>();
+            [(0..=255).max_by_key(|&i| light(i)).unwrap_or_default(); 4]
+        }
+        // The middle of the a and b axes.
+        Mode::Lab if c > 0 => [128; 4],
+        _ => end_sample(h.depth, true),
+    }
+}
+
+/// Undo PackBits: `src` into the row `dst` → whether it gives the whole row. Samples of `depth` bits
+/// that it doesn't give become `blank`.
+fn unpack_row(src: &[u8], dst: &mut [u8], depth: u16, blank: Sample) -> bool {
+    let given = unpack_bits(src, dst);
+    if given == dst.len() {
+        return true;
+    }
+    let size = usize::from(depth / 8).max(1);
+    for (d, b) in dst.iter_mut().skip(given / size * size).zip(blank.iter().cycle()) {
+        *d = *b;
+    }
+    false
+}
+
+/// The samples of the channels read.
+pub(super) struct Samples {
+    /// The rows of each channel, one channel after the other.
+    pub(super) data: Vec<u8>,
+    /// Whether PackBits rows ended early. Blank samples stand for those they lack.
+    pub(super) short_rows: bool,
+}
+
+impl Samples {
+    fn whole(data: Vec<u8>) -> Self {
+        Self { data, short_rows: false }
+    }
+}
+
+/// The first `channels` channels of the merged image, each as `height` rows of `row` bytes. An error
+/// when there isn't enough memory for them, and with `strict` when a PackBits row ends early or runs
+/// past its end.
+fn channel_data(h: &Header<'_>, channels: usize, row: usize, strict: bool) -> Result<Samples, String> {
+    use craft_psd::compression::packbits::decode_to_slice;
     let (rows, all) = (h.height as usize, h.channels);
     let (method, data) = h.merged.split_u16()?;
     let mut r = data.scan_samples();
     let wanted = channels * rows * row;
     match method {
-        0 => r.part(wanted as u64)?.samples(),
+        0 => r.part(wanted as u64)?.samples().map(Samples::whole),
         1 => {
             // Every row's byte count (4 bytes each in a PSB), channel by channel: those of the
             // channels read, then the others'.
             let size = if h.psb { 4 } else { 2 };
             let counts = r.part((channels * rows * size) as u64)?.bytes()?;
             r.part(((all - channels) * rows * size) as u64)?;
-            let mut out = zeroed(wanted).map_err(|e| e.to_string())?;
-            unpack_rows(&mut r, &counts, size, out.chunks_exact_mut(row), strict)?;
-            Ok(out)
+            let mut samples = Samples::whole(zeroed(wanted).map_err(|e| e.to_string())?);
+            let out = samples.data.chunks_exact_mut(row);
+            if strict {
+                each_row(&mut r, (&counts, size), out, |_, src, dst| decode_to_slice(src, dst).map_err(|e| e.to_string()))?;
+            } else {
+                let blank: Vec<Sample> = (0..channels).map(|c| blank_sample(h, c)).collect();
+                each_row(&mut r, (&counts, size), out, |i, src, dst| {
+                    samples.short_rows |= !unpack_row(src, dst, h.depth, blank.get(i / rows).copied().unwrap_or_default());
+                    Ok(())
+                })?;
+            }
+            Ok(samples)
         }
-        2 | 3 => inflate(&data, wanted, method == 3, h.depth, row),
+        2 | 3 => inflate(&data, wanted, method == 3, h.depth, row).map(Samples::whole),
         m => Err(format!("the PSD file's image data uses an unknown compression ({m})")),
     }
 }
@@ -785,18 +853,20 @@ fn fills_row(src: &[u8], len: usize) -> bool {
     at < src.len()
 }
 
-/// Undo PackBits: the next bytes of `r` into the rows `out`, as many for each row as its count of
-/// `size` bytes in `counts` says. With `strict`, a row whose data doesn't fill it is an error. What a
-/// large count says comes after the data that fills the row is not read.
-fn unpack_rows<'o>(r: &mut Scan<'_>, counts: &[u8], size: usize, out: impl Iterator<Item = &'o mut [u8]>, strict: bool) -> Result<(), String> {
-    for (dst, n) in out.zip(counts.chunks_exact(size)) {
+/// Gives `unpack` the number of each row of `out`, its PackBits data and the row. The data of a row is the
+/// next bytes of `r`, as many as its count of `size` bytes in `counts` says. What a large count says comes
+/// after the data that fills the row is not read.
+fn each_row<'o>(
+    r: &mut Scan<'_>,
+    (counts, size): (&[u8], usize),
+    out: impl Iterator<Item = &'o mut [u8]>,
+    mut unpack: impl FnMut(usize, &[u8], &mut [u8]) -> Result<(), String>,
+) -> Result<(), String> {
+    for (i, (dst, n)) in out.zip(counts.chunks_exact(size)).enumerate() {
+        r.check_cancel()?;
         let count = n.iter().fold(0usize, |n, &b| n << 8 | usize::from(b));
         let src = r.take_start(count, dst.len().saturating_mul(2), |src| fills_row(src, dst.len()))?;
-        if strict {
-            craft_psd::compression::packbits::decode_to_slice(src, dst).map_err(|e| e.to_string())?;
-        } else {
-            unpack_bits(src, dst);
-        }
+        unpack(i, src, dst)?;
     }
     Ok(())
 }
@@ -818,6 +888,9 @@ pub(super) fn check_merged_packbits(file: &PsdSource<'_>, max_alloc: u64) -> Res
 
 /// The note of a file whose merged image, the last part of the file, isn't all there.
 pub const MERGED_CUT_SHORT: &str = "this PSD file ends early: part of its merged image is missing";
+
+/// The note of a file whose merged image has rows that end early ([`Samples::short_rows`]).
+pub const MERGED_ROWS_SHORT: &str = "this PSD file is damaged: the pixels missing from its merged image came in blank";
 
 /// Checks whether `file` ends inside its merged image. A file that ends before the image has none.
 pub fn merged_cut_short<'a>(file: impl Into<PsdSource<'a>>) -> Result<bool, cancel::Cancelled> {
@@ -864,54 +937,72 @@ fn inflate(src: &Part<'_>, wanted: usize, predicted: bool, depth: u16, row: usiz
     let mut out = zeroed(wanted).map_err(|e| e.to_string())?;
     src.inflate_into(&mut out)?;
     if predicted && row > 0 {
-        match depth {
-            8 => out.chunks_exact_mut(row).for_each(|r| (1..r.len()).for_each(|i| r[i] = r[i].wrapping_add(r[i - 1]))),
-            16 => out.chunks_exact_mut(row).for_each(|r| {
-                let mut prev = 0u16;
-                for s in r.as_chunks_mut::<2>().0 {
-                    prev = prev.wrapping_add(u16::from_be_bytes(*s));
-                    *s = prev.to_be_bytes();
-                }
-            }),
-            32 => {
-                let w = row / 4;
-                let mut planes = vec![0u8; row];
-                for r in out.chunks_exact_mut(row) {
-                    let mut prev = 0u8;
-                    for (dst, &b) in planes.iter_mut().zip(r.iter()) {
-                        prev = prev.wrapping_add(b);
-                        *dst = prev;
-                    }
-                    for (x, s) in r.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-                        for (k, v) in s.iter_mut().enumerate() {
-                            *v = planes.get(k * w + x).copied().unwrap_or(0);
-                        }
-                    }
-                }
-            }
-            // 1-bit.
-            _ => return Err("zipped 1-bit PSD image data with prediction can't be read".into()),
+        if depth == 1 {
+            return Err("zipped 1-bit PSD image data with prediction can't be read".into());
+        }
+        let mut planes = vec![0u8; if depth == 32 { row } else { 0 }];
+        for r in out.chunks_exact_mut(row) {
+            src.check_cancel()?;
+            undo_prediction(r, depth, &mut planes);
         }
     }
     Ok(out)
 }
 
-/// One channel of a layer: its compression method, then `rows` rows of `row` bytes (PackBits rows
-/// after their byte counts, 4 bytes each in a PSB).
+/// The samples of `depth` bits that the differences in the row `r` give ([`inflate`]), in their place.
+/// `planes` has the size of the row for samples of 32 bits.
+fn undo_prediction(r: &mut [u8], depth: u16, planes: &mut [u8]) {
+    match depth {
+        32 => {
+            let w = r.len() / 4;
+            let mut prev = 0u8;
+            for (dst, &b) in planes.iter_mut().zip(r.iter()) {
+                prev = prev.wrapping_add(b);
+                *dst = prev;
+            }
+            for (x, s) in r.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                for (k, v) in s.iter_mut().enumerate() {
+                    *v = planes.get(k * w + x).copied().unwrap_or(0);
+                }
+            }
+        }
+        16 => {
+            let mut prev = 0u16;
+            for s in r.as_chunks_mut::<2>().0 {
+                prev = prev.wrapping_add(u16::from_be_bytes(*s));
+                *s = prev.to_be_bytes();
+            }
+        }
+        _ => (1..r.len()).for_each(|i| r[i] = r[i].wrapping_add(r[i - 1])),
+    }
+}
+
+/// The transparency of a layer, as [`layer_samples`] reads it.
+#[cfg(test)]
 pub(super) fn layer_channel(data: &Part<'_>, rows: usize, row: usize, psb: bool, depth: u16) -> Result<Vec<u8>, String> {
+    layer_samples(data, rows, row, psb, depth, end_sample(depth, false)).map(|samples| samples.data)
+}
+
+/// One channel of a layer: its compression method, then `rows` rows of `row` bytes (PackBits rows
+/// after their byte counts, 4 bytes each in a PSB). A PackBits row that ends early goes on with the
+/// sample `blank`.
+pub(super) fn layer_samples(data: &Part<'_>, rows: usize, row: usize, psb: bool, depth: u16, blank: Sample) -> Result<Samples, String> {
     let (method, data) = data.split_u16()?;
     let mut r = data.scan_samples();
     let wanted = rows.checked_mul(row).ok_or(TRUNCATED)?;
     match method {
-        0 => r.part(wanted as u64)?.samples(),
+        0 => r.part(wanted as u64)?.samples().map(Samples::whole),
         1 => {
             let size = if psb { 4 } else { 2 };
             let counts = r.part(rows.checked_mul(size).ok_or(TRUNCATED)? as u64)?.bytes()?;
-            let mut out = zeroed(wanted).map_err(|e| e.to_string())?;
-            unpack_rows(&mut r, &counts, size, out.chunks_exact_mut(row.max(1)), false)?;
-            Ok(out)
+            let mut samples = Samples::whole(zeroed(wanted).map_err(|e| e.to_string())?);
+            each_row(&mut r, (&counts, size), samples.data.chunks_exact_mut(row.max(1)), |_, src, dst| {
+                samples.short_rows |= !unpack_row(src, dst, depth, blank);
+                Ok(())
+            })?;
+            Ok(samples)
         }
-        2 | 3 => inflate(&data, wanted, method == 3, depth, row),
+        2 | 3 => inflate(&data, wanted, method == 3, depth, row).map(Samples::whole),
         m => Err(format!("the PSD file's layer data uses an unknown compression ({m})")),
     }
 }
@@ -1273,14 +1364,16 @@ pub(super) struct TaggedImage {
     pub(super) icc: Option<Vec<u8>>,
     /// The warning for an embedded profile that can't be used.
     pub(super) note: Option<String>,
+    /// [`Samples::short_rows`].
+    pub(super) short_rows: bool,
 }
 
-/// [`decode`] with CMYK converted by [`ink_converter`], and the profile the document's pixels are
+/// [`decode_rgba`] with CMYK converted by [`ink_converter`], and the profile the document's pixels are
 /// in ([`samples_profile`]). Pixels in a gray profile come back as gray, with alpha when some are
 /// see-through, others as RGBA.
 pub(super) fn decode_tagged(file: &PsdSource<'_>, max_alloc: u64) -> Result<TaggedImage, String> {
     let h = file.header()?;
-    let img = decode(file, max_alloc, ink_converter(h))?;
+    let (img, short_rows) = decode_rgba(file, max_alloc, ink_converter(h))?;
     match samples_profile(h) {
         Ok(Some((icc, profile))) => {
             let img = if profile.kind == ProfileKind::Gray {
@@ -1290,10 +1383,10 @@ pub(super) fn decode_tagged(file: &PsdSource<'_>, max_alloc: u64) -> Result<Tagg
             } else {
                 img.into()
             };
-            Ok(TaggedImage { img, icc: Some(icc.into_owned()), note: None })
+            Ok(TaggedImage { img, icc: Some(icc.into_owned()), note: None, short_rows })
         }
-        Ok(None) => Ok(TaggedImage { img: img.into(), icc: None, note: ink_profile_note(cmyk_profile(h), true) }),
-        Err(note) => Ok(TaggedImage { img: img.into(), icc: None, note: Some(note) }),
+        Ok(None) => Ok(TaggedImage { img: img.into(), icc: None, note: ink_profile_note(cmyk_profile(h), true), short_rows }),
+        Err(note) => Ok(TaggedImage { img: img.into(), icc: None, note: Some(note), short_rows }),
     }
 }
 
@@ -1301,6 +1394,8 @@ pub(super) fn decode_tagged(file: &PsdSource<'_>, max_alloc: u64) -> Result<Tagg
 pub(super) struct InkImage {
     pub(super) image: craft_image_codecs::Image,
     pub(super) note: Option<String>,
+    /// [`Samples::short_rows`].
+    pub(super) short_rows: bool,
 }
 
 /// Whether [`decode_cmyk`] gives the inks of a PSD or PSB, when they fit in memory: its merged image
@@ -1329,24 +1424,27 @@ pub(super) fn decode_cmyk(file: &PsdSource<'_>, max_alloc: u64) -> Result<Option
     if samples.saturating_mul(2).saturating_add(icc.map_or(0, |p| p.len() as u64)) > max_alloc {
         return Ok(None);
     }
-    let count = pixels as usize;
-    let data = channel_data(h, 4, row_bytes(h.width as usize, h.depth), false)?;
+    let (count, width) = (pixels as usize, h.width as usize);
+    let Samples { data, short_rows } = channel_data(h, 4, row_bytes(width, h.depth), false)?;
     let mut out = reserved(samples as usize).map_err(|e| e.to_string())?;
-    for i in 0..count {
-        for channel in 0..4 {
-            let at = (channel * count + i) * sample_bytes;
-            if h.depth == 8 {
-                out.push(255 - data.get(at).copied().ok_or(TRUNCATED)?);
-            } else {
-                let pair = data.get(at..at + 2).ok_or(TRUNCATED)?.try_into().map_err(|_| TRUNCATED)?;
-                out.extend((65535 - u16::from_be_bytes(pair)).to_ne_bytes());
+    for line in 0..h.height as usize {
+        h.merged.check_cancel()?;
+        for i in line * width..(line + 1) * width {
+            for channel in 0..4 {
+                let at = (channel * count + i) * sample_bytes;
+                if h.depth == 8 {
+                    out.push(255 - data.get(at).copied().ok_or(TRUNCATED)?);
+                } else {
+                    let pair = data.get(at..at + 2).ok_or(TRUNCATED)?.try_into().map_err(|_| TRUNCATED)?;
+                    out.extend((65535 - u16::from_be_bytes(pair)).to_ne_bytes());
+                }
             }
         }
     }
     let sample = if h.depth == 16 { SampleType::U16 } else { SampleType::U8 };
     let mut image = Image::from_raw(h.width, h.height, ChannelLayout::Cmyk, sample, out).map_err(|e| e.to_string())?;
     image.icc = icc.map(<[u8]>::to_vec);
-    Ok(Some(InkImage { image, note: ink_profile_note(profile, false) }))
+    Ok(Some(InkImage { image, note: ink_profile_note(profile, false), short_rows }))
 }
 
 /// The names and display colors of the named printing channels. DisplayInfo (1077, or legacy
@@ -1510,6 +1608,44 @@ impl SpotError {
     }
 }
 
+/// Writes the process inks that `convert` gives for the red, green and blue 8-bit samples `rgb` of `h`'s
+/// pixels to the plates `inks`. An error once the current job is canceled.
+pub(super) fn rgb_to_inks(h: &Header<'_>, rgb: [&[u8]; 3], convert: impl Fn([f32; 3]) -> [f32; 4], inks: &mut [InkPlate]) -> Result<(), String> {
+    if rgb.iter().all(|plane| plane.iter().all(|&v| v == 255)) {
+        return Ok(());
+    }
+    // After a cancel, the rest of the tables is filled without a conversion, and the first line stops the job.
+    let convert = |rgb| {
+        if h.merged.check_cancel().is_err() {
+            return [0.0; 4];
+        }
+        convert(rgb)
+    };
+    let cmy = cms::ProofLut::build(|rgb| {
+        let [c, m, y, _] = convert(rgb);
+        [c, m, y]
+    });
+    let black = cms::ProofLut::build(|rgb| [convert(rgb)[3], 0.0, 0.0]);
+    let width = h.width as usize;
+    for line in 0..h.height as usize {
+        h.merged.check_cancel()?;
+        for i in line * width..(line + 1) * width {
+            let pixel = rgb.map(|plane| plane[i]);
+            // White represents clear paper even when a profile maps its white point to a tint.
+            if pixel == [255; 3] {
+                continue;
+            }
+            let pixel = pixel.map(|v| f32::from(v) / 255.0);
+            let [c, m, y] = cmy.apply(pixel);
+            let [k, ..] = black.apply(pixel);
+            for (plate, amount) in inks.iter_mut().zip([c, m, y, k]) {
+                plate.data[i] = byte(amount);
+            }
+        }
+    }
+    Ok(())
+}
+
 /// The process and spot plates of an 8-bit opaque RGB, grayscale, CMYK or named Multichannel PSD or PSB. Keep spot
 /// amounts independently of the RGB preview and display solidity. CMYK samples keep their values.
 pub(super) fn decode_spots<'a>(file: &'a PsdSource<'_>, max_alloc: u64, cms: &cms::Cms) -> Result<Option<SpotImage<'a>>, SpotError> {
@@ -1530,8 +1666,11 @@ pub(super) fn decode_spots<'a>(file: &'a PsdSource<'_>, max_alloc: u64, cms: &cm
     if !Separated::fits(h.width, h.height, plates) || pixels * (read + plates + 5) as u64 + icc.map_or(0, |p| p.len() as u64) > max_alloc {
         return Err(SpotError::Unavailable("the PSD spot plates exceed the image size limit".into()));
     }
-    let raw = channel_data(h, read, h.width as usize, true).map_err(SpotError::Damaged)?;
+    let raw = channel_data(h, read, h.width as usize, true)
+        .map_err(|reason| if file.is_readable() { SpotError::Damaged(reason) } else { SpotError::Unavailable(reason) })?
+        .data;
     let mut planes = raw.chunks_exact(pixels as usize);
+    let check_cancel = || h.merged.check_cancel().map_err(SpotError::Unavailable);
     let intent = cms::Intent::RelativeColorimetric;
     let same_profile = icc.is_some_and(|profile| cms.has_cmyk_icc(profile));
     let embedded = own.filter(|_| !same_profile).and_then(|own| cms.with_cmyk_profile(own.read.profile?).ok());
@@ -1560,12 +1699,14 @@ pub(super) fn decode_spots<'a>(file: &'a PsdSource<'_>, max_alloc: u64, cms: &cm
         Mode::Multichannel => {}
         Mode::Cmyk => {
             for (plate, plane) in inks.iter_mut().zip(planes.by_ref()) {
+                check_cancel()?;
                 for (amount, &sample) in plate.data.iter_mut().zip(plane) {
                     *amount = 255 - sample;
                 }
             }
         }
         Mode::Gray => {
+            check_cancel()?;
             let gray = planes.next().ok_or_else(|| SpotError::Damaged(TRUNCATED.into()))?;
             for (amount, &sample) in inks[3].data.iter_mut().zip(gray) {
                 *amount = 255 - sample;
@@ -1573,35 +1714,17 @@ pub(super) fn decode_spots<'a>(file: &'a PsdSource<'_>, max_alloc: u64, cms: &cm
         }
         _ => {
             let mut plane = || planes.next().ok_or_else(|| SpotError::Damaged(TRUNCATED.into()));
-            let [red, green, blue] = [plane()?, plane()?, plane()?];
-            if red.iter().chain(green).chain(blue).any(|&v| v != 255) {
-                let convert = |rgb: [f32; 3]| {
-                    let srgb = rgb_profile.as_ref().and_then(|profile| profile.to_srgb(&rgb, intent)).unwrap_or(rgb);
-                    cms.srgb_to_cmyk(srgb, intent)
-                };
-                let cmy = cms::ProofLut::build(|rgb| {
-                    let [c, m, y, _] = convert(rgb);
-                    [c, m, y]
-                });
-                let black = cms::ProofLut::build(|rgb| [convert(rgb)[3], 0.0, 0.0]);
-                for (i, (&r, (&g, &b))) in red.iter().zip(green.iter().zip(blue)).enumerate() {
-                    // White represents clear paper even when a profile maps its white point to a tint.
-                    if [r, g, b] == [255; 3] {
-                        continue;
-                    }
-                    let rgb = [r, g, b].map(|v| f32::from(v) / 255.0);
-                    let [c, m, y] = cmy.apply(rgb);
-                    let [k, ..] = black.apply(rgb);
-                    for (plate, amount) in inks.iter_mut().zip([c, m, y, k]) {
-                        plate.data[i] = byte(amount);
-                    }
-                }
-            }
+            let convert = |rgb: [f32; 3]| {
+                let srgb = rgb_profile.as_ref().and_then(|profile| profile.to_srgb(&rgb, intent)).unwrap_or(rgb);
+                cms.srgb_to_cmyk(srgb, intent)
+            };
+            rgb_to_inks(h, [plane()?, plane()?, plane()?], convert, &mut inks).map_err(SpotError::Unavailable)?;
         }
     }
     let planes = raw.chunks_exact(pixels as usize).collect::<Vec<_>>();
     inks.retain(|p| p.data.iter().any(|&v| v != 0));
     for (index, name, color) in spots {
+        check_cancel()?;
         let plane = planes.get(index).ok_or_else(|| SpotError::Damaged(TRUNCATED.into()))?;
         let mut data = copied(plane).map_err(|e| SpotError::Unavailable(e.to_string()))?;
         for amount in &mut data {
@@ -1628,11 +1751,17 @@ pub(super) fn decode_spots<'a>(file: &'a PsdSource<'_>, max_alloc: u64, cms: &cm
     Ok(Some(SpotImage { plates: plates.with_psd_equivalents(equivalents), icc, profile_note }))
 }
 
-/// A Photoshop document's merged image as straight RGBA. For Multichannel, its [`inks`] print
-/// over white to produce an opaque image. CMYK converts through `cmyk` (ink amounts 0..1 → sRGB).
-/// Fails before allocating the image if it would need more than `max_alloc` bytes.
+/// [`decode_rgba`]'s image.
+#[cfg(any(test, feature = "test-access"))]
 pub fn decode<'a>(file: impl Into<PsdSource<'a>>, max_alloc: u64, cmyk: impl Fn([f32; 4]) -> [f32; 3]) -> Result<image::RgbaImage, String> {
-    let file = file.into();
+    decode_rgba(&file.into(), max_alloc, cmyk).map(|(img, _)| img)
+}
+
+/// A Photoshop document's merged image as straight RGBA, with its [`Samples::short_rows`]. For
+/// Multichannel, its [`inks`] print over white to produce an opaque image. CMYK converts through `cmyk`
+/// (ink amounts 0..1 → sRGB). Fails before allocating the image if it would need more than `max_alloc`
+/// bytes.
+pub(super) fn decode_rgba(file: &PsdSource<'_>, max_alloc: u64, cmyk: impl Fn([f32; 4]) -> [f32; 3]) -> Result<(image::RgbaImage, bool), String> {
     let h = file.header()?;
     let colors = h.mode.colors();
     let alpha = merged_alpha(h);
@@ -1647,11 +1776,12 @@ pub fn decode<'a>(file: impl Into<PsdSource<'a>>, max_alloc: u64, cmyk: impl Fn(
     if need > max_alloc {
         return Err(too_large());
     }
-    let data = channel_data(h, channels, row, false)?;
+    let Samples { data, short_rows } = channel_data(h, channels, row, false)?;
     let rgba = zeroed(w * rows * 4).map_err(|_| too_large())?;
     let mut out = image::RgbaImage::from_raw(h.width, h.height, rgba).ok_or_else(too_large)?;
     let linear = h.depth == 32;
     for (y, line) in out.rows_mut().enumerate() {
+        h.merged.check_cancel()?;
         let planes: Vec<&[u8]> = (0..channels).map(|c| data.get((c * rows + y) * row..(c * rows + y + 1) * row).unwrap_or_default()).collect();
         for (x, px) in line.enumerate() {
             let v = |c: usize| planes.get(c).map_or(0.0, |p| sample(p, x, h.depth, false));
@@ -1668,5 +1798,5 @@ pub fn decode<'a>(file: impl Into<PsdSource<'a>>, max_alloc: u64, cmyk: impl Fn(
             px.0 = [byte(rgb[0]), byte(rgb[1]), byte(rgb[2]), byte(a)];
         }
     }
-    Ok(out)
+    Ok((out, short_rows))
 }

@@ -3379,6 +3379,25 @@ fn restoring_an_empty_title_keeps_the_original_path() {
     assert_eq!(st.path.as_deref(), Some(path.to_str().unwrap()));
 }
 
+/// The copy in the store is named after the document: every part of a title without a file, less a file
+/// extension the app knows, or the stem of its file. What a file name can't have becomes `-`.
+#[test]
+fn a_recovery_copy_has_the_whole_name_of_its_document() {
+    let rows = [
+        ("sample.v2", None, "sample-v2-1"),
+        ("logo.svg", None, "logo-1"),
+        ("Untitled-1", Some("/art/Poster: final.v3.vectorcraft"), "Poster- final-v3-1"),
+    ];
+    for (title, path, copy) in rows {
+        let (mut s, store) = session();
+        let st = s.doc_mut().unwrap();
+        Arc::make_mut(&mut st.doc).title = title.into();
+        st.path = path.map(Into::into);
+        s.execute("file.recovery.save", &json!({})).unwrap();
+        assert_eq!(copies(store.as_ref()), [copy], "{title} at {path:?}");
+    }
+}
+
 /// A document without a file keeps every part of its name through one recovery after another,
 /// whether or not a new copy was written in between. Only a file extension the app knows goes.
 #[test]
