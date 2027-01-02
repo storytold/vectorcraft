@@ -233,15 +233,45 @@ fn run_cut(
 }
 
 /// Whether `a` and `b` have the same contours. Closed paths use [`SAME_OUTLINE`], and open paths allow only rounding
-/// differences. Each contour of `a` is compared with the next 64 unmatched contours of `b`.
+/// differences. Short segments of a closed contour do not count ([`without_short_segments`]). Each contour of `a` is
+/// compared with the next 64 unmatched contours of `b`.
 fn same_outline(a: &PathData, b: &PathData) -> bool {
     let near: fn(Point, Point) -> bool = if a.is_closed() { |p, q| p.distance(q) <= SAME_OUTLINE } else { same_point };
-    let mut left: VecDeque<&SubPath> = b.subpaths.iter().collect();
+    let mut left: VecDeque<(&SubPath, Option<SubPath>)> = b.subpaths.iter().map(|sp| (sp, without_short_segments(sp))).collect();
     a.subpaths.len() == left.len()
         && a.subpaths.iter().all(|sp| {
-            let found = left.iter().take(64).position(|other| same_contour(sp, other, near));
+            let long = without_short_segments(sp);
+            let found = left.iter().take(64).position(|(other, other_long)| {
+                let shorter = long.is_some() || other_long.is_some();
+                same_contour(sp, other, near) || (shorter && same_contour(long.as_ref().unwrap_or(sp), other_long.as_ref().unwrap_or(other), near))
+            });
             found.and_then(|k| left.remove(k)).is_some()
         })
+}
+
+/// The closed contour `sp` without its short segments, those whose points all lie within [`SAME_OUTLINE`] of the anchor
+/// that is kept before them. The boolean operations can leave such a segment where a contour touches the line of the cut.
+/// `None` when the contour is open, has no such segment or consists of them.
+fn without_short_segments(sp: &SubPath) -> Option<SubPath> {
+    let n = sp.anchors.len();
+    if !sp.closed || n < 2 {
+        return None;
+    }
+    let short = |from: Point, i: usize| {
+        let c = sp.segment(i);
+        [c.p1, c.p2, c.p3].iter().all(|q| from.distance(*q) <= SAME_OUTLINE)
+    };
+    // The walk starts at the end of a segment that is not short, and that segment closes the new contour.
+    let start = (0..n).find(|&i| !short(sp.anchors[i].p, i))? + 1;
+    let mut anchors = vec![sp.anchors[start % n]];
+    for i in start..start + n - 1 {
+        let next = sp.anchors[(i + 1) % n];
+        match anchors.last_mut() {
+            Some(kept) if short(kept.p, i) => kept.h_out = next.h_out,
+            _ => anchors.push(next),
+        }
+    }
+    (anchors.len() < n).then(|| SubPath::new(anchors, true))
 }
 
 /// Whether the anchors and segment handles of two contours match according to `near`. Closed contours may start at
@@ -635,6 +665,39 @@ mod tests {
             assert!(axis.misses(&square(x)), "{x}");
         }
         assert!(!axis.misses(&square(15.0)));
+    }
+
+    /// Segments within 0.0001 pt of an anchor do not change an outline, wherever the contour starts and whichever way it
+    /// runs. A longer one does, and so do short ones that add up to more, and a loop that comes back to its anchor.
+    #[test]
+    fn short_segments_beside_an_anchor_leave_an_outline_the_same() {
+        let corners = [(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0)].map(Point::from);
+        let square = polygon(&corners);
+        for (after, added, same) in [
+            (1, vec![(10.0, 3e-5)], true),
+            (1, vec![(10.0, 3e-5), (10.0, 6e-5)], true),
+            (3, vec![(0.0, 3e-5)], true),
+            (1, vec![(10.0, 2e-4)], false),
+            (1, vec![(10.0, 4e-5), (10.0, 8e-5), (10.0, 1.2e-4), (10.0, 1.6e-4)], false),
+        ] {
+            let between: Vec<Point> = added.iter().copied().map(Point::from).collect();
+            let mut points = [&corners[..=after], &between, &corners[after + 1..]].concat();
+            for turn in 0..points.len() {
+                points.rotate_left(1);
+                let back: Vec<Point> = points.iter().rev().copied().collect();
+                for other in [polygon(&points), polygon(&back)] {
+                    assert_eq!(same_outline(&square, &other), same, "{added:?} after {after}, turned by {turn}");
+                    assert_eq!(same_outline(&other, &square), same, "{added:?} after {after}, turned by {turn}");
+                }
+            }
+        }
+        let mut anchors: Vec<Anchor> = corners.iter().map(|p| Anchor::corner(*p)).collect();
+        anchors[1].h_out = Point::new(14.0, -4.0);
+        anchors.insert(2, Anchor::with_handles(Point::new(10.0, 3e-5), Point::new(14.0, 4.0), Point::new(10.0, 3e-5)));
+        let looped = PathData::single(SubPath::new(anchors, true));
+        assert!(!same_outline(&square, &looped) && !same_outline(&looped, &square));
+        let dot = polygon(&corners.map(|p| Point::new(p.x * 1e-6, p.y * 1e-6)));
+        assert!(same_outline(&dot, &dot) && !same_outline(&dot, &square));
     }
 
     #[test]

@@ -2016,7 +2016,7 @@ mod tests {
             (level, json!({"height": 0.010000001, "proportional": true}), [grown, 0.010000001]),
             (upright, json!({"width": 0.0100000000001, "proportional": true}), [0.01, 1e6]),
             (thin, json!({"height": 0.016}), [1e6, 0.016]),
-            (thin, json!({"height": 0.0156402587890625, "proportional": true}), [1_000_976.5625, 0.0156402587890625]),
+            (thin, json!({"height": 0.015_640_258_789_062_5, "proportional": true}), [1_000_976.5625, 0.015_640_258_789_062_5]),
             (thinner, json!({"height": 0}), [1e5, 0.0]),
             (thinner, json!({"height": -4e-5}), [1e5, -4e-5]),
             (flat, json!({"height": 1e-5}), [1e4, 1e-5]),

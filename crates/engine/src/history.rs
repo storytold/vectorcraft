@@ -324,10 +324,22 @@ pub(crate) struct BatchBegan<'a> {
 }
 
 impl HistoryEntry {
+    /// Leaves out of [`HistoryEntry::unrecorded`] what a command that records no step took back after this step: `later` is
+    /// that state after the command, and a part of it that is as before this step counts as one that the step did not
+    /// change.
+    pub(crate) fn settle_unrecorded(&mut self, later: &crate::cmd::Unrecorded) {
+        let settled = self.unrecorded.settled(&crate::cmd::Unrecorded::of(&self.doc), later);
+        if settled != *self.unrecorded {
+            self.unrecorded = Arc::new(settled);
+        }
+    }
+
     /// Joins `later`, the undo step right after this one, into this step. The caller then estimates the memory of the
     /// joined step ([`HistoryEntry::recost_paints`], [`HistoryEntry::recost`]).
     pub(crate) fn join(&mut self, later: Self) {
-        self.unrecorded = Arc::new(self.unrecorded.moved(&crate::cmd::Unrecorded::of(&later.doc), &later.unrecorded));
+        let between = crate::cmd::Unrecorded::of(&later.doc);
+        self.settle_unrecorded(&between);
+        self.unrecorded = Arc::new(self.unrecorded.moved(&between, &later.unrecorded));
         self.edited_unrecorded = self.edited_unrecorded.and(later.edited_unrecorded);
         self.swatch_edits.extend(later.swatch_edits);
         // Undo and Redo of a step with both take the weight from the paints, so each side of them has the weight of its

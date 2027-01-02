@@ -28359,7 +28359,8 @@ stay square to it, as in the reference app. `object.distort` turns it as the war
 (the Transform and Properties panels' Rotate field), and `object.setBounds` with its default `basis: "box"` measures
 whole-object width, height and the reference point along the turned box. The x and y values stay in page coordinates.
 Without `copy`, an angle, a size or a position that the selection has already changes nothing and adds no undo step,
-and a turn by a multiple of 360° changes nothing either.
+and a turn by a multiple of 360° changes nothing either. With `absolute`, a multiple of 360° is the angle 0°, so a
+turned box turns back to it.
 During an object edit without copy, directly selected anchors use page-aligned bounds. The panels' X, Y, W and H
 send `basis: "page"` and measure the box square to the page. Objects turned together share the box. A new group starts
 square to the page. `object.rotateBoundingBox {angle}` turns the selection's box by `angle` without moving the art

@@ -12,7 +12,9 @@
 //! It leaves out:
 //!
 //! - controls that give one value for each click ([`PICKS`]), also when a local holds one;
-//! - code that waits for the end of the edit ([`ENDS`]);
+//! - code that waits for the end of the edit ([`ENDS`]), where the name of a local or a parameter counts by the
+//!   value that it gets;
+//! - code of a named closure that is only passed to the functions that apply an edit as a gesture;
 //! - commands that set a preference or an option of a tool ([`OPTIONS`]), which record no undo step.
 //!
 //! It does not find a field that is bound to a local (`Bind::bound`), code that goes through the events itself
@@ -207,7 +209,7 @@ impl Code<'_> {
     fn next(&self, value: Span) -> Next {
         let m = &self.m;
         let Some(Place { open, statement: (start, end), outer, calls }) = self.place(value) else { return Next::Values(vec![]) };
-        if self.waits(value.0) || calls.iter().any(|(_, name, _)| gestures().contains(name)) {
+        if self.waits(value.0) || self.is_held_back(value.0) || calls.iter().any(|(_, name, _)| gestures().contains(name)) {
             return Next::Values(vec![]);
         }
         let first = first_word(m, start);
@@ -396,22 +398,30 @@ impl Code<'_> {
                 return if all { operands.all(|ends| ends) } else { operands.any(|ends| ends) };
             }
         }
+        if let Some(((a, b), equals)) = compared_with_bool(expr) {
+            return self.end_condition((from + a, from + b), when == equals, follow_param);
+        }
         if code.first() == Some(&b'!') {
             return self.end_condition((from + 1, to), !when, follow_param);
         }
         if code.first() == Some(&b'(') && matching(m, from) == Some(from + code.len() - 1) {
             return self.end_condition((from + 1, from + code.len() - 1), when, follow_param);
         }
-        self.end_test((from, to)) == Some(when) || (follow_param && self.param_checks_end(from, expr, when))
+        self.end_test((from, to)) == Some(when) || self.name_checks_end(from, expr, when, follow_param)
     }
 
-    /// Checks whether each call in the file passes an end test for the parameter used as a condition.
-    fn param_checks_end(&self, at: usize, name: &str, when: bool) -> bool {
+    /// Checks whether the local used as a condition gets an end test as its value, or, with `follow_param`, whether each
+    /// call in the file passes one for the parameter used as a condition.
+    fn name_checks_end(&self, at: usize, name: &str, when: bool, follow_param: bool) -> bool {
         let m = &self.m;
         if name.is_empty() || !name.bytes().all(is_ident) {
             return false;
         }
-        let Some((_, Some(Source::Param(own, index)))) = binding(m, &self.all, name, at) else { return false };
+        let (own, index) = match binding(m, &self.all, name, at) {
+            Some((_, Some(Source::Let(value)))) => return self.end_condition(value, when, false),
+            Some((_, Some(Source::Param(own, index)))) if follow_param => (own, index),
+            _ => return false,
+        };
         let mut calls = calls_of(self.file, &self.all, own).into_iter().filter(|(at, _)| is_ident(m[*at]));
         let checks_end = |(_, args): (usize, Vec<Span>)| args.get(index).is_some_and(|&arg| self.end_condition(arg, when, false));
         calls.next().is_some_and(checks_end) && calls.all(checks_end)
@@ -425,8 +435,11 @@ impl Code<'_> {
         if checks_phase && (!mentions("Commit") || ["Begin", "Update", "_"].into_iter().any(mentions)) {
             return None;
         }
-        let (at, name) =
-            ENDS.into_iter().flat_map(|name| words(m, name.as_bytes(), from, to).into_iter().map(move |at| (at, name))).min_by_key(|x| x.0)?;
+        let mut named: Vec<(usize, &str)> =
+            ENDS.into_iter().flat_map(|name| words(m, name.as_bytes(), from, to).into_iter().map(move |at| (at, name))).collect();
+        named.sort_unstable();
+        let (at, name, inner) =
+            named.into_iter().find_map(|(at, name)| Some((at, name, if checks_phase { true } else { self.tells_end(at, name)? })))?;
         // A fallback that can supply a live value makes this test inconclusive.
         if calls_at(m, from, to).into_iter().any(|(at, name, method)| {
             method
@@ -444,7 +457,19 @@ impl Code<'_> {
         let suffix = m.get(after..to).unwrap_or_default().trim_ascii_start();
         let negated = m[from..start.max(from)].trim_ascii_end().ends_with(b"!") || self.in_negation(at, from);
         let unequal = if checks_phase { !top_level_at(std::str::from_utf8(&m[from..to]).ok()?, "!=").is_empty() } else { suffix.starts_with(b"!=") };
-        Some(!(negated ^ (suffix.starts_with(b".is_none()") || unequal)))
+        Some((negated ^ (suffix.starts_with(b".is_none()") || unequal)) != inner)
+    }
+
+    /// Whether the `name` of [`ENDS`] at `at` is for an edit that has ended (`true`) or for one in progress. A method, a
+    /// field or a path is for one that has ended. The name of a local counts by the value that the local gets, and
+    /// another name alone, such as that of a parameter, tells nothing.
+    fn tells_end(&self, at: usize, name: &str) -> Option<bool> {
+        let m = &self.m;
+        if is_member(&m[..at + name.len()], name) || m[..at].trim_ascii_end().ends_with(b"::") {
+            return Some(true);
+        }
+        let Some((_, Some(Source::Let(value)))) = binding(m, &self.all, name, at) else { return None };
+        [true, false].into_iter().find(|&when| self.end_condition(value, when, false))
     }
 
     /// Whether the name is inside a negated group or macro call.
@@ -457,13 +482,63 @@ impl Code<'_> {
         })
     }
 
-    /// The calls in the span, without the ones in the arguments of a function that applies an edit as a gesture.
+    /// The calls in the span, without the ones in the arguments of a function that applies an edit as a gesture, also
+    /// when the closure with them has a name ([`Code::is_held_back`]).
     fn calls_in(&self, (from, to): Span) -> Vec<Call> {
         let m = &self.m;
         let mut calls = calls_at(m, from, to);
-        let applied: Vec<Span> = calls.iter().filter(|(_, name, _)| gestures().contains(name)).flat_map(|(at, ..)| arguments(m, *at)).collect();
-        calls.retain(|(at, name, _)| !name.ends_with('!') && !is_declared(m, *at) && !applied.iter().any(|(from, to)| (*from..*to).contains(at)));
+        let applied = self.applied(&calls);
+        calls.retain(|(at, name, _)| {
+            !name.ends_with('!') && !is_declared(m, *at) && !applied.iter().any(|(from, to)| (*from..*to).contains(at)) && !self.is_held_back(*at)
+        });
         calls
+    }
+
+    /// The arguments of the calls that apply an edit as a gesture.
+    fn applied(&self, calls: &[Call]) -> Vec<Span> {
+        calls.iter().filter(|(_, name, _)| gestures().contains(name)).flat_map(|(at, ..)| arguments(&self.m, *at)).collect()
+    }
+
+    /// Whether the code at `at` is in a named closure, or in a function inside a function, that is only used in the
+    /// arguments of a function that applies an edit as a gesture, or in code that waits for the end of the edit.
+    fn is_held_back(&self, at: usize) -> bool {
+        self.held_back(at, &mut Vec::new())
+    }
+
+    /// [`Code::is_held_back`], where `around` has the callables whose uses are being checked.
+    fn held_back(&self, at: usize, around: &mut Vec<usize>) -> bool {
+        (0..self.all.len()).filter(|&own| self.all[own].body.0 <= at && at <= self.all[own].body.1).any(|own| {
+            let uses = self.local_uses(own);
+            if uses.is_empty() {
+                return false;
+            }
+            // A function that uses itself does not run because of that.
+            if around.contains(&own) {
+                return true;
+            }
+            around.push(own);
+            let held = uses.into_iter().all(|(at, applied)| applied || self.waits(at) || self.held_back(at, around));
+            around.pop();
+            held
+        })
+    }
+
+    /// Where the code uses the named closure, or the function inside a function, `own`, and whether that is in the
+    /// arguments of a function that applies an edit as a gesture. Empty for another function.
+    fn local_uses(&self, own: usize) -> Vec<(usize, bool)> {
+        let m = &self.m;
+        let Callable { name, span, scope, .. } = &self.all[own];
+        let nested = || self.all.iter().any(|c| c.body.0 < span.0 && span.1 < c.body.1);
+        let block = || enclosing_open(m, span.0).filter(|_| nested()).and_then(|open| Some((open + 1, matching(m, open)?)));
+        let Some((from, to)) = scope.or_else(block) else { return vec![] };
+        let applied = self.applied(&calls_at(m, from, to));
+        let is_use = |at: usize| {
+            let bound = binding(m, &self.all, name, at).map(|(from, _)| from);
+            let inside = span.0 <= at && at <= span.1;
+            !inside && !is_member(&m[..at + name.len()], name) && bound == scope.map(|_| span.0)
+        };
+        let uses = words(m, name.as_bytes(), from, to).into_iter().filter(|&at| is_use(at));
+        uses.map(|at| (at, applied.iter().any(|(from, to)| (*from..*to).contains(&at)))).collect()
     }
 
     /// The ID of the first command that the calls run, also through the functions and the closures of the file.
@@ -501,6 +576,25 @@ impl Code<'_> {
         let mut ids = first.filter_map(|argument| literal(self.file.src, &self.m, argument)).filter(|text| is_id(text));
         ids.find(|id| !OPTIONS.iter().any(|start| id.starts_with(start)))
     }
+}
+
+/// For a comparison with `true` or `false`, where the other side is, and the value of that side for which the comparison
+/// is true: `false` for `edit.ended() == false`.
+fn compared_with_bool(expr: &str) -> Option<(Span, bool)> {
+    let (at, equal) = match (top_level_at(expr, "==").as_slice(), top_level_at(expr, "!=").as_slice()) {
+        ([at], []) => (*at, true),
+        ([], [at]) => (*at, false),
+        _ => return None,
+    };
+    let (left, right) = ((0, at), (at + "==".len(), expr.len()));
+    [(left, right), (right, left)].into_iter().find_map(|(literal, other)| {
+        let value = match expr[literal.0..literal.1].trim() {
+            "true" => true,
+            "false" => false,
+            _ => return None,
+        };
+        Some((other, value == equal))
+    })
 }
 
 /// Whether the code ends with the field or the method `name`.
@@ -615,6 +709,17 @@ mod tests {
              fn set(app: &mut App, v: f64, done: bool) {\n    if done { RUN; }",
             "let edit = field.show(ui).edit; if edit.ended() && edit.value().is_none() {} else {\n    \
              if edit.ended() || live { run(app, \"stroke.set\", json!({})); }\n}",
+            // A comparison with a literal.
+            "let edit = field.show(ui).edit; if edit.ended() == false { if let Some(v) = edit.value() { RUN; } }",
+            "let edit = field.show(ui).edit; if edit.ended() != true { if let Some(v) = edit.value() { RUN; } }",
+            "let edit = field.show(ui).edit; if false == edit.ended() && let Some(v) = edit.value() { RUN; }",
+            "let edit = field.show(ui).edit; if !edit.ended() != false { if let Some(v) = edit.value() { RUN; } }",
+            // The name of a parameter or a local is no end test.
+            "let edit = field.show(ui).edit;\n    if let Some(v) = edit.value() { set(app, v, true); }\n}\n\n\
+             fn set(app: &mut App, v: f64, committed: bool) {\n    if committed { RUN; }",
+            "let edit = field.show(ui).edit; let committed = live; if committed && let Some(v) = edit.value() { RUN; }",
+            "let edit = field.show(ui).edit; let ended = !edit.ended(); if ended { if let Some(v) = edit.value() { RUN; } }",
+            "let edit = field.show(ui).edit; let done = edit.events.committed().is_none(); if done && let Some(v) = edit.value() { RUN; }",
         ] {
             assert_reported(code);
         }
@@ -630,6 +735,12 @@ mod tests {
             "if let Some(v) = gap(ui) { RUN; }\n}\n\nfn gap(ui: &mut Ui) -> Option<f64> {\n    \
              NumberField::new(tl!(\"Gap\"), Bind::given(None)).show(ui).value()",
             "set(app, field.show(ui).value());\n}\n\nfn set(app: &mut App, v: Option<f64>) {\n    if v.is_some() { RUN; }",
+            // Another function can run the closure for each value.
+            "if let Some(v) = field.show(ui).value() { let set = |app: &mut App, v: f64| RUN; set(app, v); }",
+            "if let Some(v) = field.show(ui).value() { let set = |app: &mut App| RUN; later(app, set); }",
+            "let edit = field.show(ui).edit;\n    if let Some(v) = edit.value() {\n        let set = |app: &mut App, v: f64| RUN;\n        \
+             apply_scoped_number(app, &edit.events, set);\n        set(app, v);\n    }",
+            "if let Some(v) = field.show(ui).value() { fn set(app: &mut App, v: f64) { RUN; } set(app, v); }",
         ] {
             assert_reported(code);
         }
@@ -640,6 +751,14 @@ mod tests {
         for code in [
             // The edit is applied as a gesture.
             "let edit = field.show(ui).edit;\n    if edit.value().is_some() { apply_scoped_number(app, &edit.events, |app, v| RUN); }",
+            "let edit = field.show(ui).edit;\n    if let Some(v) = edit.value() {\n        let apply = |app: &mut App, v: f64| RUN;\n        \
+             apply_scoped_number(app, &edit.events, apply);\n    }",
+            "let edit = field.show(ui).edit;\n    if let Some(v) = edit.value() {\n        let apply = |app: &mut App| RUN;\n        \
+             apply_scoped_number(app, &edit.events, apply);\n    }",
+            "let edit = field.show(ui).edit;\n    if let Some(v) = edit.value() {\n        let set = |app: &mut App, v: f64| RUN;\n        \
+             let apply = |app: &mut App, v: f64| set(app, v);\n        apply_scoped_number(app, &edit.events, apply);\n    }",
+            "let edit = field.show(ui).edit;\n    if let Some(v) = edit.value() {\n        fn apply(app: &mut App, v: f64) { RUN; }\n        \
+             apply_scoped_number(app, &edit.events, apply);\n    }",
             // One value for each click.
             "if let Some(v) = Checkbox::new(Bind::given(on)).show(ui).value() { RUN; }",
             "let link = link_toggle(tl!(\"Link\"), Bind::given(on));\n    let out = link.show(ui);\n    if let Some(v) = out.value() { RUN; }",
@@ -666,6 +785,17 @@ mod tests {
             "let edit = field.show(ui).edit; let Some(x) = edit.committed() else { return }; if let Some(v) = edit.value() { RUN; }",
             "let edit = field.show(ui).edit;\n    if let Some(v) = edit.value() { set(app, v, edit.events.committed().is_some()); }\n}\n\n\
              fn set(app: &mut App, v: f64, done: bool) {\n    if done { RUN; }",
+            "let edit = field.show(ui).edit; if edit.ended() != false { if let Some(v) = edit.value() { RUN; } }",
+            "let edit = field.show(ui).edit; if edit.ended() == true && let Some(v) = edit.value() { RUN; }",
+            "let edit = field.show(ui).edit; if true == edit.ended() { if let Some(v) = edit.value() { RUN; } }",
+            "let edit = field.show(ui).edit; if edit.ended() == false { return; } if let Some(v) = edit.value() { RUN; }",
+            "let edit = field.show(ui).edit;\n    if let Some(v) = edit.value() { set(app, v, edit.events.committed().is_some()); }\n}\n\n\
+             fn set(app: &mut App, v: f64, committed: bool) {\n    if committed { RUN; }",
+            "let edit = field.show(ui).edit; let committed = edit.events.committed(); if committed.is_some() && let Some(v) = edit.value() { RUN; }",
+            "let edit = field.show(ui).edit; let done = edit.ended(); if done && let Some(v) = edit.value() { RUN; }",
+            "let edit = field.show(ui).edit; let ended = !edit.ended(); if !ended { if let Some(v) = edit.value() { RUN; } }",
+            "let edit = field.show(ui).edit; let ended = matches!(edit.phase(), Some(GesturePhase::Commit) | None);\n    \
+             if let Some(v) = edit.value().filter(|_| ended) { RUN; }",
             // These commands record no undo step.
             "if let Some(v) = field.show(ui).value() { run(app, \"tool.setOption\", json!({ \"gap\": v })); }",
             "if let Some(v) = field.show(ui).value() { run(app, \"prefs.set\", json!({ \"value\": v })); }",

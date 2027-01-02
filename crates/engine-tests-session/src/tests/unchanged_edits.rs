@@ -417,6 +417,23 @@ fn a_whole_turn_records_nothing_without_a_copy() {
     assert_eq!(steps(&s), (count.0 + 1, 0), "Random turns the rectangle by a share of a whole turn");
 }
 
+/// With `absolute`, a multiple of 360° is the angle 0°: a turned rectangle turns back to it in one undo step, and then
+/// stands there already.
+#[test]
+fn a_multiple_of_360_as_the_new_angle_turns_a_box_back() {
+    for angle in [360, -720] {
+        let (mut s, id) = uneven_art("rectangle", 31);
+        let count = steps(&s);
+        let turned = |s: &Session| s.doc().unwrap().doc.node(id).unwrap().bbox_angle;
+        assert!((turned(&s) - 31.0).abs() < 1e-9, "{}", turned(&s));
+        for _ in 0..2 {
+            run(&mut s, "object.rotate", json!({"angle": angle, "absolute": true}));
+            assert!(turned(&s).abs() < 1e-9, "{angle}: {}", turned(&s));
+            assert_eq!(steps(&s), (count.0 + 1, 0), "{angle}");
+        }
+    }
+}
+
 /// An artboard that is given the position or the size that it has keeps its exact rectangle, the undo steps and the step
 /// that Redo brings back. Another value given with them changes that value alone.
 #[test]
@@ -1250,6 +1267,65 @@ fn edits_that_take_each_other_back_leave_no_step_beside_a_choice() {
     }
 }
 
+/// A batch hides the perspective grid as an edit and leaves isolation, which makes that edit an undo step. Showing the grid
+/// again records no step, so the batch leaves none and keeps the step to redo. A grid that stays hidden keeps the step.
+#[test]
+fn a_step_taken_back_by_a_command_that_records_none_is_dropped_from_a_batch() {
+    let hide = json!({"command": "perspective.grid.set", "params": {"visible": false}});
+    let leave = json!({"command": "object.exitIsolation", "params": {}});
+    let show = json!({"command": "perspective.grid.show", "params": {"visible": true}});
+    for (commands, shown) in [(json!([hide, leave, show]), true), (json!([hide, show, leave]), true), (json!([hide, leave]), false)] {
+        let (mut s, square) = isolated_square();
+        run(&mut s, "perspective.grid.preset", json!({"kind": 2}));
+        run(&mut s, "object.move", json!({"ids": [square.0], "dx": 1, "dy": 0}));
+        run(&mut s, "edit.undo", json!({}));
+        let (to_undo, to_redo) = steps(&s);
+        assert!(s.doc().unwrap().isolation.is_some() && to_redo == 1, "{commands}");
+        run(&mut s, "command.batch", json!({ "commands": commands }));
+        assert!(s.doc().unwrap().isolation.is_none(), "{commands}");
+        let visible = run(&mut s, "perspective.grid.get", json!({}))["grid"]["visible"].clone();
+        let left = if shown { (to_undo, 1) } else { (to_undo + 1, 0) };
+        assert_eq!((visible, steps(&s)), (json!(shown), left), "{commands}");
+        if shown {
+            run(&mut s, "edit.redo", json!({}));
+            assert_eq!(left_edge(&s, square), Some(11.0), "{commands}: Redo");
+        } else {
+            run(&mut s, "edit.undo", json!({}));
+            let visible = run(&mut s, "perspective.grid.get", json!({}))["grid"]["visible"].clone();
+            assert_eq!(visible, json!(true), "{commands}: Undo");
+        }
+    }
+}
+
+/// A batch takes back its own edits and then moves the square in an undo group that it leaves open. A cancel of the group
+/// brings back the step to redo from before the batch.
+#[test]
+fn canceling_a_group_after_edits_that_take_each_other_back_keeps_redo() {
+    let hide = json!({"command": "perspective.grid.set", "params": {"visible": false}});
+    let show = json!({"command": "perspective.grid.show", "params": {"visible": true}});
+    // The steps before an Undo step are undo steps of their own until the batch ends.
+    let grouped = [
+        json!({"command": "edit.undoGroup.begin", "params": {}}),
+        move_by(4),
+        json!({"command": "edit.undo", "params": {}}),
+        json!({"command": "edit.redo", "params": {}}),
+    ];
+    for edits in [[move_by(1), move_by(-1)], [hide, show]] {
+        let (mut s, square) = moved_square();
+        run(&mut s, "perspective.grid.preset", json!({"kind": 2}));
+        run(&mut s, "object.move", json!({"dx": 1, "dy": 0}));
+        run(&mut s, "edit.undo", json!({}));
+        let count = steps(&s);
+        let commands: Vec<&Value> = edits.iter().chain(&grouped).collect();
+        run(&mut s, "command.batch", json!({ "commands": commands }));
+        assert_eq!((left_edge(&s, square), steps(&s)), (Some(19.0), (count.0 + 1, 0)), "{edits:?}");
+        run(&mut s, "edit.undoGroup.end", json!({"cancel": true}));
+        assert_eq!((left_edge(&s, square), steps(&s)), (Some(15.0), count), "{edits:?}: canceled");
+        run(&mut s, "edit.redo", json!({}));
+        assert_eq!(left_edge(&s, square), Some(16.0), "{edits:?}: Redo");
+    }
+}
+
 /// A batch that changes the cell size of the perspective grid and hides the grid: Undo brings back the cell size and leaves
 /// the grid hidden.
 #[test]
@@ -1267,6 +1343,47 @@ fn undo_of_a_batch_brings_back_a_grid_that_the_batch_also_hides() {
     assert_eq!((grid(&mut s), steps(&s)), ((cell + 10.0, false), (count.0 + 1, 0)));
     run(&mut s, "edit.undo", json!({}));
     assert_eq!((grid(&mut s), steps(&s)), ((cell, false), (count.0, 1)));
+}
+
+/// A batch hides the perspective grid as an edit, takes that back and redoes it, and then shows the grid with the command
+/// that records no step. No undo step is left for the grid, and the step to redo from before the batch stays. Beside a
+/// move, Undo takes back the move alone and leaves a grid that was hidden after the batch as it is. Without the command
+/// that shows the grid, Undo and Redo of the batch show and hide it.
+#[test]
+fn a_step_redone_in_a_batch_and_then_taken_back_leaves_the_grid_out_of_undo() {
+    let hide = json!({"command": "perspective.grid.set", "params": {"visible": false}});
+    let show = json!({"command": "perspective.grid.show", "params": {"visible": true}});
+    let (undo, redo) = (json!({"command": "edit.undo", "params": {}}), json!({"command": "edit.redo", "params": {}}));
+    let shown = |s: &mut Session| run(s, "perspective.grid.get", json!({}))["grid"]["visible"] == json!(true);
+    // The commands, how far they move the square, and whether they leave the grid shown.
+    for (commands, dx, left_shown) in [
+        (json!([hide, undo, redo, show]), 0, true),
+        (json!([hide, undo, redo, show, move_by(1)]), 1, true),
+        (json!([move_by(1), hide, undo, redo, show]), 1, true),
+        (json!([hide, undo, redo, move_by(1)]), 1, false),
+    ] {
+        let (mut s, square) = moved_square();
+        run(&mut s, "perspective.grid.preset", json!({"kind": 2}));
+        run(&mut s, "object.move", json!({"dx": 3, "dy": 0}));
+        run(&mut s, "edit.undo", json!({}));
+        let count = steps(&s);
+        run(&mut s, "command.batch", json!({ "commands": commands }));
+        assert_eq!(shown(&mut s), left_shown, "{commands}");
+        if dx == 0 {
+            assert_eq!((left_edge(&s, square), steps(&s)), (Some(15.0), count), "{commands}");
+            run(&mut s, "edit.redo", json!({}));
+            assert_eq!(left_edge(&s, square), Some(18.0), "{commands}: Redo");
+            continue;
+        }
+        assert_eq!((left_edge(&s, square), steps(&s)), (Some(16.0), (count.0 + 1, 0)), "{commands}");
+        if left_shown {
+            run(&mut s, "perspective.grid.show", json!({"visible": false}));
+        }
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!((left_edge(&s, square), shown(&mut s)), (Some(15.0), !left_shown), "{commands}: Undo");
+        run(&mut s, "edit.redo", json!({}));
+        assert_eq!((left_edge(&s, square), shown(&mut s)), (Some(16.0), false), "{commands}: Redo");
+    }
 }
 
 /// An undo scope taken back leaves the document, the selection and the undo steps it began with. The document counts a

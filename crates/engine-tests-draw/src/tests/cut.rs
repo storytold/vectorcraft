@@ -452,6 +452,8 @@ fn a_cut_made_again_changes_nothing() {
         ("M20 30L180 120", "path.mirrorCut", json!({"axis": "vertical", "from": [90.3, 0]})),
         // Both ends are on the axis, so the first cut closes the path and the second one cuts a filled shape.
         ("M60 20C10 60 30 140 80 190", "path.mirrorCut", json!({"axis": "free", "from": [60, 20], "to": [80, 190]})),
+        // The second cut can leave a short segment along the axis at each end of the filled shape.
+        ("M50.5 0C49.5 0 49.5 100 50.5 100", "path.mirrorCut", json!({"axis": "vertical", "from": [50, 0], "keep": "left"})),
         (closed, "path.mirrorCut", json!({"axis": "free", "from": [60, 0], "to": [100, 200]})),
         (closed, "path.mirrorCut", json!({"axis": "free", "from": [10, 40], "to": [180, 110]})),
         (curve, "path.eraseSegments", json!({"points": drag, "width": 8})),

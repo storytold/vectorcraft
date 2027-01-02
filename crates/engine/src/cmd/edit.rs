@@ -905,6 +905,27 @@ impl Unrecorded {
         }
     }
 
+    /// This state, which a step left, for a document that came to `later` after it: a part that `later` has as in
+    /// `before`, the state before the step, is as in `before`, and the others stay.
+    pub(crate) fn settled(&self, before: &Self, later: &Self) -> Self {
+        fn pick<T: Clone + PartialEq>(before: &T, later: &T, left: &T) -> T {
+            if before == later { before.clone() } else { left.clone() }
+        }
+        Unrecorded {
+            grid: pick(&before.grid, &later.grid, &self.grid),
+            export_settings: pick(&before.export_settings, &later.export_settings, &self.export_settings),
+            brush: pick(&before.brush, &later.brush, &self.brush),
+            symbol: pick(&before.symbol, &later.symbol, &self.symbol),
+            perspective: match (before.perspective, later.perspective, self.perspective) {
+                (Some((before_options, before_plane)), Some((later_options, later_plane)), Some((left_options, left_plane))) => Some((
+                    std::array::from_fn(|i| pick(&before_options[i], &later_options[i], &left_options[i])),
+                    pick(&before_plane, &later_plane, &left_plane),
+                )),
+                _ => pick(&before.perspective, &later.perspective, &self.perspective),
+            },
+        }
+    }
+
     /// This state as `d` can have it: a current brush or symbol that `d` does not hold is as in `back`,
     /// the state that comes with `d`.
     /// An unreadable grid has no view state to carry over.
