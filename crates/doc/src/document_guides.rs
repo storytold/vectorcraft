@@ -1,3 +1,4 @@
+use super::dimension::{DimensionSource, Relink};
 use super::document_ext::free_id;
 use super::guides::Guide;
 use super::limits::MAX_NEXT_ID;
@@ -166,21 +167,36 @@ fn copied_ids(parts: &[Arc<Node>], copies: &[Node]) -> HashMap<NodeId, Option<No
 
 /// Sets the dimensions in `copy` to be linked to the copies of what those in `source` measure, once the
 /// copy is placed ([`Dimension::relink`](crate::dimension::Dimension::relink)). One that measures anything
-/// `renamed` has no copy of stays unlinked.
-fn restore_measured(source: &Node, copy: &mut Node, renamed: &HashMap<NodeId, Option<NodeId>>) {
+/// `renamed` has no copy of stays unlinked. A dimension of a whole path that `doc` holds as in `parts`
+/// also carries how far outside the path its line is ([`Relink::gap`](crate::dimension::Relink::gap)).
+fn restore_measured(doc: &Document, parts: &[Arc<Node>], source: &Node, copy: &mut Node, renamed: &HashMap<NodeId, Option<NodeId>>) {
     let copied = |id: NodeId| renamed.get(&id).copied().flatten();
-    if let Some(mut measured) = source.extras().dimension.as_ref().and_then(|d| d.source.clone())
+    if let Some(original) = source.extras().dimension.as_deref()
+        && let Some(mut measured) = original.source.clone()
         && measured.nodes().into_iter().all(|id| copied(id).is_some())
         && let Some(dimension) = copy.extras_if_any().and_then(|e| e.dimension.as_mut())
     {
+        let gap = match &measured {
+            DimensionSource::Extent { node, .. } if doc.node(*node).is_some_and(|n| holds(parts, n)) => original.gap(Some(doc)),
+            _ => None,
+        };
         measured.map_nodes(|id| copied(id).unwrap_or(id));
-        dimension.relink = Some(measured);
+        dimension.relink = Some(Relink { source: measured, gap });
     }
     if let (Some(a), Some(b)) = (source.children(), copy.children_mut()) {
         for (source, copy) in a.iter().zip(b) {
-            restore_measured(source, Arc::make_mut(copy), renamed);
+            restore_measured(doc, parts, source, Arc::make_mut(copy), renamed);
         }
     }
+}
+
+/// Whether `parts` hold a node with the id and content of `node`.
+fn holds(parts: &[Arc<Node>], node: &Node) -> bool {
+    let mut found = false;
+    for part in parts {
+        part.walk(&mut |n| found |= n.id == node.id && n == node);
+    }
+    found
 }
 
 fn restore_unique_connectors(source: &Node, copy: &mut Node, renamed: &HashMap<NodeId, Option<NodeId>>) -> bool {
@@ -1527,7 +1543,7 @@ impl Document {
         parts.iter().for_each(|part| part.walk(&mut |n| measured |= n.extras().dimension.as_ref().is_some_and(|d| d.source.is_some())));
         if measured {
             let renamed = copied_ids(parts, &copies);
-            parts.iter().zip(&mut copies).for_each(|(part, copy)| restore_measured(part, copy, &renamed));
+            parts.iter().zip(&mut copies).for_each(|(part, copy)| restore_measured(self, parts, part, copy, &renamed));
         }
         copies
     }

@@ -480,7 +480,13 @@ pub(crate) fn refresh(before: &Document, doc: &mut Document) -> Result<bool> {
             if let Some(linked) = next.relinked(link, doc) {
                 next = linked;
             }
-            replace(doc, id, next)?;
+            if replace(doc, id, next).is_err()
+                && let Some(n) = doc.node_mut(id)
+            {
+                // The transform left it nothing to draw (its ends met): the copied art stays, as a
+                // plain group.
+                n.extras_mut().dimension = None;
+            }
             changed = true;
             continue;
         }
