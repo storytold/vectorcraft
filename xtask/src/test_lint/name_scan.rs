@@ -135,7 +135,9 @@ fn counts_turns(m: &[u8], (mut at, mut end): Span) -> bool {
             return false;
         }
         if let Some(other) = m[..open].strip_suffix(b".min") {
-            let name = other.len() - other.iter().rev().take_while(|&&c| is_ident(c) || c == b':').count();
+            // `8` of `0..8`, and not the `0` of `window.0`.
+            let from = other.len() - other.iter().rev().take_while(|&&c| is_ident(c) || matches!(c, b':' | b'.')).count();
+            let name = (from..other.len()).rfind(|&i| other[i..].starts_with(b"..")).map_or(from, |range| range + "..".len());
             if is_fixed(&other[name..]) {
                 return false;
             }

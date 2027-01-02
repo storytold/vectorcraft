@@ -129,15 +129,23 @@ fn gives_name(path: &str, name: &str) -> bool {
 /// The paths that the `use`s of a file name, each with its [`import_scope`]. An import under another name is
 /// `a::b as name`.
 fn scoped_imports(m: &[u8]) -> Vec<(Range<usize>, String)> {
-    let spaced = |at: usize, path: String| {
-        let renamed = words(m, b"as", at, statement_end(m, at)).into_iter().find_map(|word| {
-            let (from, to) = plain_name(m, skip_ws(m, word + "as".len()));
-            let name = String::from_utf8_lossy(&m[from..to]);
-            path.strip_suffix(&*name)?.strip_suffix("as").map(|old| format!("{old} as {name}"))
-        });
-        renamed.unwrap_or(path)
+    import_leaves(m).filter_map(|(at, path)| Some((import_scope(m, at)?, path))).collect()
+}
+
+/// The offset and path of each leaf in the file's imports, with raw names without their `r#`: `a::b` or
+/// `a::b as name`.
+fn import_leaves(m: &[u8]) -> impl Iterator<Item = (usize, String)> + '_ {
+    let tree = move |at: usize| {
+        let (mut from, end) = (at + "use".len(), statement_end(m, at));
+        let mut tree = String::new();
+        for word in words(m, b"as", from, end) {
+            tree += &norm(&m[from..word]);
+            tree += " as ";
+            from = word + "as".len();
+        }
+        (tree + &norm(&m[from..end])).replace("r#", "")
     };
-    imports_at(m).filter_map(|(at, path)| Some((import_scope(m, at)?, spaced(at, path)))).collect()
+    words(m, b"use", 0, m.len()).into_iter().flat_map(move |at| use_leaves(&tree(at)).into_iter().map(move |path| (at, path)))
 }
 
 /// The block or the file in which the name that the `use` or the `type` at `at` declares can be used.
@@ -145,10 +153,9 @@ pub(super) fn import_scope(m: &[u8], at: usize) -> Option<Range<usize>> {
     enclosing_brace(m, at).map_or(Some(0..m.len()), |open| matching(m, open).map(|close| open + 1..close))
 }
 
-/// The offset and path of each leaf in the file's imports, with raw names without their `r#`.
+/// The [`import_leaves`] without spaces: `a::basname` for `a::b as name`.
 pub(super) fn imports_at(m: &[u8]) -> impl Iterator<Item = (usize, String)> + '_ {
-    let tree = move |at: usize| norm(&m[at + "use".len()..statement_end(m, at)]).replace("r#", "");
-    words(m, b"use", 0, m.len()).into_iter().flat_map(move |at| use_leaves(&tree(at)).into_iter().map(move |path| (at, path)))
+    import_leaves(m).map(|(at, path)| (at, path.replace(' ', "")))
 }
 
 /// The keys of what runs a command, which the file `path` names `run` where it can use `imports`. `None` when the
@@ -490,6 +497,7 @@ fn create(s: &mut Session, p: &Value) -> Result<Value> {
             // The import of another name that ends the same way.
             ("use super::a::create;\n", "use super::b::canvascreate;", Some("x")),
             (handler("z").as_str(), "use super::b::canvascreate;", Some("z")),
+            ("use super::a::create;\n", "use super::b::{canvascreate, make as created};", Some("x")),
             // Nothing is known of a function under another name, or of two imports in one block.
             ("use super::a::create;\n", "use super::b::make as create;", None),
             ("", "#[cfg(unix)] use super::a::create; #[cfg(windows)] use super::b::create;", None),
@@ -506,6 +514,15 @@ fn create(s: &mut Session, p: &Value) -> Result<Value> {
                 key.into_iter().map(|key| ("b.make".to_owned(), BTreeSet::from([key.to_owned()]))).collect();
             assert_eq!(needed(&files, &codes, &specs), wanted, "{src}");
         }
+    }
+
+    /// A rename in a list of imports belongs to its own entry.
+    #[test]
+    fn each_import_keeps_its_own_name() {
+        let imports = scoped_imports(&mask("use super::b::{canvascreate, make\n    as r#create, r#type::{self as kind}};"));
+        let mut paths: Vec<&str> = imports.iter().map(|(_, path)| path.as_str()).collect();
+        paths.sort_unstable();
+        assert_eq!(paths, ["super::b::canvascreate", "super::b::make as create", "super::b::type::self as kind"]);
     }
 
     /// A command in a module with a block uses the function of that module, and not the one of the file around it.

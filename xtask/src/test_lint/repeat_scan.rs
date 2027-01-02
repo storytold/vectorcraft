@@ -235,6 +235,8 @@ mod tests {
             ("0..ids.len()", 1),
             ("0..ids.len().min(n)", 1),
             ("0..n.min(ids.len())", 1),
+            ("0..window.0.min(ids.len())", 1),
+            ("0..sizes[0].min(ids.len())", 1),
             // The list does not change how many there can be.
             ("0..8", 0),
             ("0..ids.len().min(8)", 0),

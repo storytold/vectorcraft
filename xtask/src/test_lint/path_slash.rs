@@ -114,17 +114,19 @@ fn part_of(m: &[u8], mut value: Span, mut rest: Span) -> Option<Span> {
     }
 }
 
-/// The value that `part` of `value` has: the value of the local that it starts with, when a block in `value` binds that.
+/// The value that `part` of `value` has: what it reads of the local that it starts with ([`part_of`]), when a block in
+/// `value` binds that.
 fn in_block(m: &[u8], all: &[Callable], value: Span, mut part: Span) -> Span {
     while !of_path(m, part) {
-        let (start, end) = plain_name(m, bare(m, part).0);
+        let (from, to) = bare(m, part);
+        let (start, end) = plain_name(m, from);
         if start == end {
             break;
         }
-        match source(m, all, &String::from_utf8_lossy(&m[start..end]), start) {
-            Some(Source::Let(own)) if value.0 <= own.0 && own.1 <= start => part = own,
-            _ => break,
-        }
+        let local = source(m, all, &String::from_utf8_lossy(&m[start..end]), start);
+        let Some(Source::Let(own)) = local.filter(|own| matches!(own, Source::Let(own) if value.0 <= own.0 && own.1 <= start)) else { break };
+        let Some(read) = part_of(m, own, (end, to)) else { break };
+        part = read;
     }
     part
 }
@@ -283,6 +285,7 @@ mod tests {
             // A local of that block has the text.
             r#"    let pair = { let raw = dir.to_string_lossy(); (raw, 0) }; pair.0.replace('\\', "/")"#,
             r#"    let pair = { let raw = dir.to_string_lossy(); let own = raw.trim(); (own.to_owned(), 0) }; pair.0.replace('\\', "/")"#,
+            r#"    let pair = { let raw = (1, dir.to_string_lossy()); (raw.1, 0) }; pair.0.replace('\\', "/")"#,
             r#"    let link = { let text = dir.to_string_lossy(); Link { id: 1, text } }; link.text.replace('\\', "/")"#,
             r#"    let link = Link::new(dir.to_string_lossy()); link.text.replace('\\', "/")"#,
             r#"    let parts = split(dir.to_string_lossy()); parts.1.replace('\\', "/")"#,
@@ -319,6 +322,7 @@ mod tests {
             r#"    let link = Link { text: r"a\b", dir: dir.to_string_lossy() }; link.text.replace('\\', "/")"#,
             r#"    let link = { Link { text: r"a\b", dir: dir.to_string_lossy() } }; link.text.replace('\\', "/")"#,
             r#"    let pair = { (dir.to_string_lossy(), r"a\b") }; pair.1.replace('\\', "/")"#,
+            r#"    let pair = { let raw = (dir.to_string_lossy(), r"a\b"); (raw.1, 0) }; pair.0.replace('\\', "/")"#,
             r#"    let pair = { let raw = dir.to_string_lossy(); let own = r"a\b"; (raw, own) }; pair.1.replace('\\', "/")"#,
             r#"    let link = if own { Link { text: a, dir: dir.to_string_lossy() } } else { none() }; link.text.replace('\\', "/")"#,
             r#"    let text = if dir.to_str().is_some() { r"a\b" } else { r"c\d" }; text.replace('\\', "/")"#,

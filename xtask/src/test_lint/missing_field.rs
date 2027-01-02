@@ -114,7 +114,7 @@ fn on_main(root: &Path, main: &str) -> Result<Vec<Hit>, String> {
         let Some(old) = before.get(path) else { return true };
         let Some(line) = hunks.get(path).map_or(Some(line), |hunks| hunks.base_line(line)) else { return true };
         let lines = Lines::new(old);
-        !initializers(&mask(old), &grown.name).iter().any(|(at, _)| lines.of(*at) == line)
+        !initializers(path, &mask(old), &grown.name).iter().any(|(at, _)| lines.of(*at) == line)
     };
     let note = |grown: &Grown| format!("`{}` needs {} on {main} ({})", grown.name, listed(&grown.new), grown.path);
     lacking(root, &types, &read_all(root, &own)?, &note, &is_new)
@@ -196,7 +196,7 @@ fn lacking(
         }
         let m = mask(src);
         let given: Vec<(usize, usize, BTreeSet<String>)> =
-            named.into_iter().flat_map(|of| initializers(&m, &types[of].name).into_iter().map(move |(at, given)| (of, at, given))).collect();
+            named.into_iter().flat_map(|of| initializers(path, &m, &types[of].name).into_iter().map(move |(at, given)| (of, at, given))).collect();
         let lacks = |grown: &Grown, given: &BTreeSet<String>| {
             given.is_subset(&grown.known) && given.is_superset(&grown.kept) && grown.new.iter().any(|name| !given.contains(name))
         };
@@ -296,21 +296,19 @@ fn reaches(m: &[u8], imports: &[(usize, String)], (name, scope): (&str, &Range<u
         return module_around(m, path, at).is_some_and(|place| place < block && reaches(m, imports, (name, scope), place));
     }
     let brings_all = |(place, import): &(usize, String)| {
-        // The path of the file is not known here, so another path from the crate can be the file.
-        let file = |path: &str| path.split("::").next().filter(|first| *first == "crate").map(|_| 0);
-        let around = import.strip_suffix("::*").filter(|_| in_sight(*place).is_some());
-        let around = around.and_then(|path| module_around(m, path, at).or_else(|| file(path)));
+        let around = import.strip_suffix("::*").filter(|_| in_sight(*place).is_some()).and_then(|path| module_around(m, path, at));
         around.is_some_and(|place| place < start && reaches(m, imports, (name, scope), place))
     };
-    scope.start >= start || imports.iter().any(brings_all)
+    scope.contains(&at) && scope.start >= start || imports.iter().any(brings_all)
 }
 
-/// The start of the module that `path` leads to from `at`, when that module is around `at`. A path from the crate leads
-/// to an inline module by its last name.
+/// The start of the module that `path` leads to from `at`, when that module is around `at`.
 fn module_around(m: &[u8], path: &str, at: usize) -> Option<usize> {
-    if path.starts_with("crate::") {
-        let last = last_name(path);
-        return inline_modules(m, at).0.iter().rfind(|(_, name)| name == last).map(|(open, _)| open + 1);
+    if let Some(rest) = path.strip_prefix(THIS_FILE) {
+        let (modules, _) = inline_modules(m, at);
+        let names: Vec<&str> = rest.split("::").filter(|name| !name.is_empty()).collect();
+        let is_around = modules.len() >= names.len() && modules.iter().zip(&names).all(|((_, module), name)| module == name);
+        return is_around.then(|| names.len().checked_sub(1).map_or(0, |last| modules[last].0 + 1));
     }
     let path = path.strip_prefix("self").map_or(path, |rest| rest.strip_prefix("::").unwrap_or(rest));
     let mut start = module_start(m, at);
@@ -385,10 +383,27 @@ fn given_away(m: &[u8], imports: &[(usize, String)], name: &str) -> Vec<Range<us
     brought.chain(renamed).chain(aliased).filter_map(|at| import_scope(m, at)).collect()
 }
 
-/// Each `name { … }` of `m` that writes all its fields: where its name is, and the fields.
-fn initializers(m: &[u8], name: &str) -> Vec<(usize, BTreeSet<String>)> {
+/// The first name of a path in [`imports_of`] that starts at the file itself.
+const THIS_FILE: &str = "{file}";
+
+/// The imports of the file `path`, as [`imports_at`] gives them. A `*` of a module of this file by its path from the
+/// crate starts with [`THIS_FILE`]: in `src/a.rs`, `crate::a::b::*` is `{file}::b::*`.
+fn imports_of(path: &str, m: &[u8]) -> Vec<(usize, String)> {
+    let module = path.split_once("/src/").and_then(|(_, file)| file.strip_suffix(".rs")).map(|file| {
+        let folder = file.strip_suffix("/mod").unwrap_or(file);
+        if matches!(folder, "lib" | "main") { "crate".to_owned() } else { format!("crate::{}", folder.replace('/', "::")) }
+    });
+    let own = |import: &str| {
+        let rest = import.strip_prefix(module.as_deref()?)?;
+        (rest.starts_with("::") && rest.ends_with("::*")).then(|| format!("{THIS_FILE}{rest}"))
+    };
+    imports_at(m).map(|(at, import)| (at, own(&import).unwrap_or(import))).collect()
+}
+
+/// Each `name { … }` of `m`, the code of the file `path`, that writes all its fields: where its name is, and the fields.
+fn initializers(path: &str, m: &[u8], name: &str) -> Vec<(usize, BTreeSet<String>)> {
     let (last, of_enum) = (last_name(name), name.split_once("::").map(|(of_enum, _)| of_enum));
-    let (imports, of_file) = (imports_at(m).collect::<Vec<_>>(), of_enum.unwrap_or(last));
+    let (imports, of_file) = (imports_of(path, m), of_enum.unwrap_or(last));
     let given_away = given_away(m, &imports, of_file);
     let others = aliases(m, &imports, of_file, &given_away);
     let names = &Names { m, imports: &imports, name: of_file, given_away, others };
@@ -560,7 +575,7 @@ mod tests {
     #[test]
     fn the_initializers_and_the_patterns_of_a_type_are_read() {
         let fields = |src: &str, name: &str| {
-            let found = initializers(&mask(src), name);
+            let found = initializers(USES, &mask(src), name);
             found.into_iter().map(|(_, given)| given.into_iter().collect::<Vec<_>>().join(" ")).collect::<Vec<_>>()
         };
         for src in [
@@ -596,6 +611,9 @@ mod tests {
             "type Shape = Other; mod a { mod b { use super::*; fn f() { Shape { w, h } } } }",
             "type Shape = Other; mod a { use crate::shape::Shape; mod b { use super::*; fn f() { Shape { w, h } } } }",
             "type Shape = Other; fn f() { use crate::shape::Shape; Shape { w, h } }",
+            "type Shape = Other; mod a { use crate::real::*; fn f() { Shape { w, h } } }",
+            "mod parent { type Shape = Other; mod a { use crate::parent::*; fn f() { Shape { w, h } } } }",
+            "fn f() { type Shape = Other; { use self::Shape; Shape { w, h } } }",
             "impl CopyShape for crate::shape::Shape { fn copy(&self) -> Self { Self { w, h } } }",
             "mod r#other; use r#other::Shape; let a = Shape { w, h };",
         ] {
@@ -624,8 +642,8 @@ mod tests {
             "type Shape = Other; mod a { mod b { use super::super::*; fn f() { Shape { w, h } } } }",
             "type Shape = Other; fn f() { use self::Shape; Shape { w, h } }",
             "type Shape = Other; mod a { use super::Shape; fn f() { Shape { w, h } } }",
-            "type Shape = Other; mod a { use crate::parent::*; fn f() { Shape { w, h } } }",
-            "mod parent { type Shape = Other; mod a { use crate::parent::*; fn f() { Shape { w, h } } } }",
+            "type Shape = Other; mod a { use crate::tests::*; fn f() { Shape { w, h } } }",
+            "mod parent { type Shape = Other; mod a { use crate::tests::parent::*; fn f() { Shape { w, h } } } }",
             "use foreign::Shape; impl CopyShape for foreign::Shape { fn copy(&self) -> Self { Self { w, h } } }",
             "type Shape<T> = other::Shape<T>; let a = Shape { w, h };",
             "use other::Shape; impl Shape { fn f() -> Self { Self { w, h } } }",
