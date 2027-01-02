@@ -1549,7 +1549,7 @@ impl DocState {
         } else {
             None
         };
-        let mut e = HistoryEntry::kept(group_label.unwrap_or(label), doc, selection, &self.doc);
+        let mut e = self.history.step_of(group_label.unwrap_or(label), doc, selection, &self.doc);
         let back = &mut self.history.symbol_edit_return;
         if back.entry.is_none() && self.doc.symbol_edit.is_some() && back.before.as_ref().is_some_and(|before| Arc::ptr_eq(before, &e.doc)) {
             back.entry = Some(e.serial());

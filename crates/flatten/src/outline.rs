@@ -66,7 +66,7 @@ pub fn each_leaf(n: &Node, f: &mut impl FnMut(&Node)) {
 }
 
 /// Visits the same leaves as [`each_leaf`], stopping when a visitor finds a match.
-fn any_leaf(n: &Node, visit: &mut impl FnMut(&Node) -> bool) -> bool {
+pub fn any_leaf(n: &Node, visit: &mut impl FnMut(&Node) -> bool) -> bool {
     match &n.kind {
         NodeKind::Path { guide: true, .. } | NodeKind::Path { clipping: true, .. } => false,
         NodeKind::Path { .. } | NodeKind::Compound { .. } | NodeKind::Text(_) => visit(n),

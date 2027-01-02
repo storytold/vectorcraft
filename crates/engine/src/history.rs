@@ -8,6 +8,8 @@ use super::{Arc, Document, NodeId, Selection};
 thread_local! {
     /// Tests: how many undo steps were copied on this thread.
     pub(crate) static ENTRY_CLONES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Tests: how many times the memory of an undo step was counted on this thread ([`HistoryEntry::cost`]).
+    pub(crate) static STEP_COSTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Gives new art painted with `paint` the stroke weight `to` a step moves it to, while it has the weight `from` on the
@@ -624,8 +626,24 @@ fn before_nodes<'a>(before: &'a Document, ids: &[NodeId], paths: &[Vec<usize>]) 
 impl HistoryEntry {
     /// A step keeping `doc` and `selection`, as they were before the edit that made `next`.
     pub(crate) fn kept(label: String, doc: Arc<Document>, selection: Arc<Selection>, next: &Document) -> Self {
+        let mut entry = Self::uncosted(label, doc, selection, next);
+        entry.cost(next);
+        entry
+    }
+
+    /// Count the memory that this step keeps, its next state being `next`. This visits every object
+    /// that differs between the two documents.
+    fn cost(&mut self, next: &Document) {
+        #[cfg(test)]
+        STEP_COSTS.with(|n| n.set(n.get() + 1));
+        let (before, after) = self.doc.retained_bytes_each(next);
+        self.bytes = before.saturating_add(self.metadata_bytes);
+        self.next_bytes = after.saturating_add(self.metadata_bytes);
+    }
+
+    /// [`HistoryEntry::kept`] with no memory counted yet ([`HistoryEntry::cost`]).
+    fn uncosted(label: String, doc: Arc<Document>, selection: Arc<Selection>, next: &Document) -> Self {
         doc.drop_lookup_cache();
-        let (bytes, next_bytes) = doc.retained_bytes_each(next);
         let serial = next_serial();
         HistoryEntry {
             label,
@@ -634,8 +652,8 @@ impl HistoryEntry {
             studio_makers: vec![],
             doc,
             selection,
-            bytes,
-            next_bytes,
+            bytes: 0,
+            next_bytes: 0,
             next: std::ptr::from_ref(next) as usize,
             next_symbol_editing: next.symbol_edit.is_some(),
             edited_after_entry: false,
@@ -903,6 +921,9 @@ pub struct History {
     pub(crate) next_bookmark: u64,
     /// The last tracked current state, adjusted when old steps are trimmed.
     pub(crate) seen_now: Option<SeenNow>,
+    /// Between [`History::hold_costs`] and [`History::settle_costs`]: whether the memory of the newest
+    /// step is still to be counted.
+    cost_due: Option<bool>,
 }
 
 /// The [`HistoryEntry::origin`] of steps, as runs of numbers that follow one another: the last of each run
@@ -981,6 +1002,7 @@ impl Default for History {
             bookmarks: Vec::new(),
             next_bookmark: 1,
             seen_now: None,
+            cost_due: None,
         }
     }
 }
@@ -1550,13 +1572,46 @@ impl History {
     /// merged into it, or an undo group extended it). It takes a new number ([`History::step`]).
     pub(crate) fn recost_last(&mut self, now: &Document) {
         if let Some(e) = self.undo.last_mut() {
-            let (before, after) = e.doc.retained_bytes_each(now);
-            e.bytes = before.saturating_add(e.metadata_bytes);
-            e.next_bytes = after.saturating_add(e.metadata_bytes);
+            match &mut self.cost_due {
+                Some(due) => *due = true,
+                None => e.cost(now),
+            }
             e.next = std::ptr::from_ref(now) as usize;
             e.next_symbol_editing = now.symbol_edit.is_some();
             e.serial = next_serial();
             e.unrecorded = Arc::new(crate::cmd::Unrecorded::of(now));
+        }
+    }
+
+    /// The step of an edit that made `next` ([`HistoryEntry::kept`]). Its memory is counted now, or by
+    /// [`History::settle_costs`] while the costs are held.
+    pub(crate) fn step_of(&mut self, label: String, doc: Arc<Document>, selection: Arc<Selection>, next: &Document) -> HistoryEntry {
+        match &mut self.cost_due {
+            Some(due) => {
+                *due = true;
+                HistoryEntry::uncosted(label, doc, selection, next)
+            }
+            None => HistoryEntry::kept(label, doc, selection, next),
+        }
+    }
+
+    /// Count the memory of the newest step once, in [`History::settle_costs`], and not after each edit
+    /// that joins it. Only for a command whose edits all join one step of an open undo group. Returns
+    /// whether this call started the hold: its caller then settles it.
+    pub(crate) fn hold_costs(&mut self) -> bool {
+        let starts = self.cost_due.is_none();
+        if starts {
+            self.cost_due = Some(false);
+        }
+        starts
+    }
+
+    /// End [`History::hold_costs`], the document now being `now`.
+    pub(crate) fn settle_costs(&mut self, now: &Document) {
+        if self.cost_due.take() == Some(true)
+            && let Some(e) = self.undo.last_mut()
+        {
+            e.cost(now);
         }
     }
 }
