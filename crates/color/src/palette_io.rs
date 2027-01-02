@@ -85,6 +85,7 @@ struct NativeFile {
 }
 
 const NATIVE_FORMAT: &str = "vcswatches";
+/// What a `.gpl` file starts with.
 const GPL_HEADER: &str = "GIMP Palette";
 const ASE_SIGNATURE: &[u8] = b"ASEF";
 const ACB_SIGNATURE: &[u8] = b"8BCB";
@@ -347,10 +348,20 @@ fn write_css(lib: &SwatchLibrary, keep: impl Fn(&&Swatch) -> bool, limited: &mut
     out
 }
 
+/// `text` from its first character that is no byte order mark or white space.
+fn content(text: &str) -> &str {
+    text.trim_start_matches('\u{feff}').trim_start()
+}
+
+/// Does [`read`] take `text` for a `.gpl` palette?
+pub fn is_gpl(text: &str) -> bool {
+    content(text).starts_with(GPL_HEADER)
+}
+
 /// Read a `.vcswatches` or `.gpl` library (detected from its content). `name` names it when the
 /// file doesn't.
 pub fn read(text: &str, name: &str) -> Result<SwatchLibrary, String> {
-    let text = text.trim_start_matches('\u{feff}').trim_start();
+    let text = content(text);
     if text.starts_with(GPL_HEADER) {
         return cms_palette::read_palette_typed(text.as_bytes(), name).map(from_cms_palette).map_err(palette_error);
     }
@@ -370,7 +381,7 @@ pub fn read(text: &str, name: &str) -> Result<SwatchLibrary, String> {
 
 /// Is `text` a library [`read`] understands?
 pub fn sniff(text: &str) -> bool {
-    let t = text.trim_start_matches('\u{feff}').trim_start();
+    let t = content(text);
     t.starts_with(GPL_HEADER) || (t.starts_with('{') && t.contains(NATIVE_FORMAT))
 }
 

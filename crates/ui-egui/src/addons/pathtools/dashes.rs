@@ -54,6 +54,7 @@ pub(crate) fn open(app: &mut VectorcraftApp) -> Result<Value, String> {
 mod tests {
     use super::*;
     use crate::addons::dialogs::tests::{dialog_id, open_item, read};
+    use crate::testing::draw_dialogs as draw;
     use crate::tests::panel_harness::Panel;
     use craft::ui::contract::Role;
     use vectorcraft_engine::Session;
@@ -64,13 +65,6 @@ mod tests {
         let path = app.run("path.create", json!({"anchors": [{"x": 0, "y": 0}, {"x": 100, "y": 0}]})).unwrap();
         app.run("select.set", json!({"ids": [path["id"]]})).unwrap();
         app
-    }
-
-    fn draw(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
-        if let Some(dialogs) = app.dialogs() {
-            dialogs.with(|host| host.run(ui));
-        }
-        crate::dialogs::host::pump(app, ui.ctx());
     }
 
     fn spans(app: &VectorcraftApp) -> Vec<(f64, f64)> {

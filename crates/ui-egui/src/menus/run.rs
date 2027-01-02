@@ -1304,6 +1304,10 @@ fn run_ui_part9(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
         "window.graphicStyleLibrary" => crate::panels::graphic_styles::open_library(app, p),
         "ui.libraryPanel" => crate::panels::library_panel::command(app, p),
         "ui.libraryPanel.locate" => crate::panels::library_panel::locate(app, p),
+        "ui.libraryPanel.rename" | "ui.libraryPanel.delete" | "ui.libraryPanel.reveal" => crate::panels::library_panel::manage::command(app, id, p),
+        "window.swatchLibrary.manage" | "window.graphicStyleLibrary.manage" | "window.symbolLibrary.manage" | "window.brushLibrary.manage" => {
+            crate::panels::library_panel::manage::open(app, id)
+        }
         "window.graphicStyleLibrary.other" => crate::panels::graphic_styles::other_library(app, s("path")),
         "ui.saveGraphicStyleLibrary" => {
             let names = p.get("names").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect());

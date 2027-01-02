@@ -4,9 +4,11 @@
 //! Defined ones are the library files in the user library folder ([`Libraries`]), and Other
 //! Library… loads more from files. `swatch.library.add` copies swatches (and a pattern swatch's
 //! pattern) into the document; `swatch.library.save` writes the document's ([`palette_io`]).
-//! `swatch.library.copyToUser` copies a loaded library into the user library folder.
+//! `swatch.library.copyToUser` copies a loaded library into the user library folder, and
+//! `swatch.library.rename` and `swatch.library.delete` change the libraries there ([`user`]).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::io::Read as _;
 use std::sync::Arc;
 
 use serde_json::{Value, json};
@@ -21,7 +23,7 @@ use vectorcraft_color::{GradientStop, Paint, Swatch, SwatchGroup, SwatchLibrary,
 use vectorcraft_doc::inks;
 use vectorcraft_doc::links::path_separators;
 use vectorcraft_doc::pattern::pattern_paint;
-use vectorcraft_doc::source::Source;
+use vectorcraft_doc::source::{Source, SourceError};
 
 use super::clipboard::resources::{Imported, SwatchIndex, SwatchPlace, numbered_name};
 use super::colormgmt::doc_cms;
@@ -32,6 +34,22 @@ use super::patternlib;
 use super::swatch::{map_default_paints, map_default_paints_by, map_swatch_links, map_swatch_paints, relink_ramp, relink_ramps, swatch_json};
 use super::textwrap::AddedWrap;
 use super::{Color, CommandSpec, Result, Session, always, bad, cmd, has_doc, switch_or, text_param};
+
+mod user;
+
+pub use user::{CHANGED_OUTSIDE, CHANGED_SINCE_LOADED, CONTROL_CHARACTER, FILE_GONE, READ_ONLY, UserLibraries};
+pub(crate) use user::{Commands, has_folder, json_renamed};
+
+/// The commands for User Defined swatch libraries.
+const USER: Commands<SwatchLibrary> = Commands {
+    rename: "swatch.library.rename",
+    delete: "swatch.library.delete",
+    list: "swatch.library.list",
+    noun: "swatch library",
+    of: |s| &mut s.swatch_libraries,
+    all: libraries,
+    find: library,
+};
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
@@ -94,9 +112,27 @@ pub fn specs() -> Vec<CommandSpec> {
             "Copy to User Defined",
             ["Window", "Swatch Libraries"],
             None,
-            "{library: id or name of a loaded library (category \"loaded\", swatch.library.load)} copy it into the user library folder of the desktop app, whose libraries VectorCraft lists as User Defined every time it starts (a loaded library is listed until the app quits): a library file as it is, the swatches of a document or a library loaded from data as a .vcswatches file (a library with pattern swatches is refused). A name the folder already has gets a number (\"Brand 2.ase\") and no file is replaced; when the folder already holds the same file, that file is used. The library is then listed as User Defined only, and until the app quits commands given its loaded id use the copy; a User Defined library comes back as it is → {library: its User Defined id, name, count, path (left out when it is outside the read roots), copied: false when nothing was written}",
+            "{library: id or name of a loaded library (category \"loaded\", swatch.library.load)} copy it, unless its file changed since it was loaded, into the user library folder of the desktop app, whose libraries VectorCraft lists as User Defined every time it starts (a loaded library is listed until the app quits): a library file as it is, the swatches of a document or a library loaded from data as a .vcswatches file (a library with pattern swatches is refused). A name the folder already has gets a number (\"Brand 2.ase\") and no file is replaced; when the folder already holds the same file, that file is used. The library is then listed as User Defined only, and until the app quits commands given its loaded id use the copy; a User Defined library comes back as it is → {library: its User Defined id, name, count, path (left out when it is outside the read roots), copied: false when nothing was written}",
             has_user_folder,
             copy_to_user
+        ),
+        cmd!(
+            "swatch.library.rename",
+            "Rename Swatch Library",
+            ["Window", "Swatch Libraries"],
+            None,
+            "{library: id or name of a User Defined library, name: its new name (1 to 256 characters, without white space around it; another swatch library can't have it, compared without case)} rename a library in the user library folder → {library: its id now, name, renamed: false when it has that name already, path?}. Its file gets the name too, with `-` for characters a file name can't have, and never replaces another file. In a .vcswatches or .gpl file the name inside changes and nothing else; an .ase or .acb library is named after its file. Open panels and settings follow. An error, with the libraries listed again, when the file was changed since it was listed. Not an undo step",
+            has_user_folder,
+            |s, p| USER.rename(s, p)
+        ),
+        cmd!(
+            "swatch.library.delete",
+            "Delete Swatch Library",
+            ["Window", "Swatch Libraries"],
+            None,
+            "{library: id or name of a User Defined library, sha256?: the hexadecimal SHA-256 of the only version of its file to delete} delete a library and its file from the user library folder → {library, name, deleted: false when the file was gone already}. This can't be undone, and runs without asking. Swatches and art already in documents stay. Built-in and loaded libraries can't be deleted. An error, with the libraries listed again, when the file was changed since it was listed",
+            has_user_folder,
+            |s, p| USER.delete(s, p)
         ),
     ]
 }
@@ -166,6 +202,13 @@ pub struct Libraries<L = SwatchLibrary> {
     /// The documents loaded swatch libraries were read from, by library id, for those with pattern
     /// swatches: the patterns live there ([`Libraries::pattern_doc`]).
     pattern_docs: HashMap<String, Arc<vectorcraft_doc::Document>>,
+    /// The former id and the id now of each User Defined library renamed in this session, under which
+    /// [`Libraries::get`] still finds it.
+    renamed: Vec<(String, String)>,
+    /// The ids of the libraries deleted in this session ([`UserLibraries::was_deleted`]).
+    deleted: HashSet<String>,
+    /// The renames and deletions so far ([`UserLibraries::changes`]).
+    changes: u64,
 }
 
 /// A User Defined file this session wrote: the library's name, and the SHA-256
@@ -180,7 +223,8 @@ struct SavedAs {
 struct Extra<L> {
     info: LibraryInfo,
     path: Option<String>,
-    /// The hash of the bytes parsed from a User Defined file.
+    /// The hash of the bytes parsed from a User Defined file, and from a library file loaded from
+    /// elsewhere, which [`Libraries::copy_to_user`] copies.
     file_hash: Option<[u8; 32]>,
     lib: Arc<L>,
     /// What a User Defined file lost while it was read, for the commands that use its art. The reply
@@ -199,6 +243,12 @@ pub trait LibraryFile: Sized {
     /// library's name), with notes about what of the file could not be used.
     fn read(bytes: &[u8], stem: &str) -> std::result::Result<(Self, Vec<String>), String>;
     fn name(&self) -> &str;
+    /// The bytes of a library file with the library's name in it changed to `name` and every other
+    /// byte as it was. `None` for a format that keeps no name of its own to change: such a library is
+    /// named after its file.
+    fn renamed(_bytes: &[u8], _name: &str) -> Option<Vec<u8>> {
+        None
+    }
 }
 
 impl LibraryFile for SwatchLibrary {
@@ -208,6 +258,9 @@ impl LibraryFile for SwatchLibrary {
     }
     fn name(&self) -> &str {
         &self.name
+    }
+    fn renamed(bytes: &[u8], name: &str) -> Option<Vec<u8>> {
+        if palette_io::is_gpl(&String::from_utf8_lossy(bytes)) { Some(user::gpl_renamed(bytes, name)) } else { json_renamed(bytes, name) }
     }
 }
 
@@ -263,6 +316,8 @@ impl<L: LibraryFile> Libraries<L> {
     pub fn set_user_dir(&mut self, dir: Option<String>) {
         self.user_dir = dir;
         self.saved_as.clear();
+        self.renamed.clear();
+        self.deleted.clear();
         self.rescan();
     }
 
@@ -273,9 +328,7 @@ impl<L: LibraryFile> Libraries<L> {
     /// file this session saved, whose bytes are no longer the ones written, is forgotten
     /// ([`Libraries::write`]); a missing file is left remembered until it is back.
     pub fn rescan(&mut self) {
-        for (file, why) in self.rescan_files() {
-            log::warn!("Skipping library `{file}`: {why}");
-        }
+        log_skipped(&self.rescan_files());
     }
 
     /// [`Libraries::rescan`] → the name of each file that is skipped, with the reason. Neither says
@@ -328,6 +381,7 @@ impl<L: LibraryFile> Libraries<L> {
             let info = LibraryInfo { id: format!("user/{file}"), name: library_tab_name(&file, lib.name()), category: "user" };
             self.extra.push(Extra { info, path: Some(path), file_hash: Some(hash), lib, notes });
         }
+        self.drop_listed_ids();
         skipped
     }
 
@@ -343,10 +397,10 @@ impl<L: LibraryFile> Libraries<L> {
     }
 
     /// The User Defined or loaded library `id`. The id of a loaded library copied into the user
-    /// library folder finds the User Defined copy.
+    /// library folder finds the User Defined copy, and the former id of a renamed library finds it.
     pub fn get(&self, id: &str) -> Option<(LibraryInfo, Arc<L>)> {
         let find = |id: &str| self.extra.iter().find(|e| e.info.id == id).map(|e| (e.info.clone(), e.lib.clone()));
-        find(id).or_else(|| self.copied.iter().find(|(loaded, _)| loaded == id).and_then(|(_, user)| find(user)))
+        find(id).or_else(|| self.copied.iter().chain(&self.renamed).find(|(former, _)| former == id).and_then(|(_, now)| find(now)))
     }
 
     /// The file library `id` was read from.
@@ -531,17 +585,19 @@ impl<L: LibraryFile> Libraries<L> {
                 return Ok((e.info.clone(), e.lib.clone()));
             }
         }
+        let library_file = path.is_some_and(|p| L::EXTS.contains(&extension(p).as_str()));
+        let file_hash = if library_file { Some(source_sha256(held)?) } else { None };
         let info = LibraryInfo { id: format!("loaded/{}", path.unwrap_or(file)), name: library_tab_name(file, lib.name()), category: "loaded" };
         let lib = Arc::new(lib);
         self.extra.retain(|x| x.info.id != info.id);
-        self.extra.push(Extra { info: info.clone(), path: path.map(str::to_string), file_hash: None, lib: lib.clone(), notes: vec![] });
+        self.extra.push(Extra { info: info.clone(), path: path.map(str::to_string), file_hash, lib: lib.clone(), notes: vec![] });
         Ok((info, lib))
     }
 
     /// Copy loaded library `id` into the user library folder, where it is listed as User Defined in
     /// place of the loaded entry; `id` then finds the copy ([`Libraries::get`]). A library read
     /// from a library file (an extension of `L::EXTS`) is copied as that file's bytes under the
-    /// file's name; any other (the swatches of a document, a library loaded from data) is written
+    /// file's name, unless they changed since ([`CHANGED_SINCE_LOADED`]); any other (the swatches of a document, a library loaded from data) is written
     /// by `encode` as a `.{ext}` file named after the library. A name the folder already has,
     /// compared without case, gets a number ("Brand 2.ase"), and no file is replaced. When a file
     /// of the folder with the same extension holds the same bytes, its library is used and nothing
@@ -554,11 +610,11 @@ impl<L: LibraryFile> Libraries<L> {
         cmd: &str,
     ) -> Result<(LibraryInfo, Arc<L>, bool)> {
         let dir = self.user_dir().ok_or_else(|| bad(cmd, "no user library folder here"))?.to_string();
-        let (source, lib) = self
+        let (source, loaded_hash, lib) = self
             .extra
             .iter()
             .find(|e| e.info.id == id && e.info.category == "loaded")
-            .map(|e| (e.path.clone(), e.lib.clone()))
+            .map(|e| (e.path.clone(), e.file_hash, e.lib.clone()))
             .ok_or_else(|| bad(cmd, format!("`{id}` isn't a loaded library")))?;
         let (file, bytes) = match source.filter(|p| L::EXTS.contains(&extension(p).as_str())) {
             Some(p) => {
@@ -574,7 +630,11 @@ impl<L: LibraryFile> Libraries<L> {
                 // book title. A normal .acb path keeps its file name so the tab matches Illustrator
                 // (#3395).
                 let file = if temporary_library_file_name(&base) { library_file_name(lib.name(), &ext) } else { base };
-                (file, read_file(&p)?)
+                let bytes = read_file(&p)?;
+                if loaded_hash.is_some_and(|hash| <[u8; 32]>::from(Sha256::digest(&bytes)) != hash) {
+                    return Err(bad(cmd, CHANGED_SINCE_LOADED));
+                }
+                (file, bytes)
             }
             None => (library_file_name(lib.name(), ext), encode(&lib)?),
         };
@@ -602,6 +662,28 @@ impl<L: LibraryFile> Libraries<L> {
         self.copied.retain(|(loaded, _)| loaded != id);
         self.copied.push((id.to_string(), info.id.clone()));
         Ok((info, lib, written.is_some()))
+    }
+}
+
+/// The SHA-256 of `held`, which is not held whole for it. An error when it can't be read or changed.
+fn source_sha256(held: Source<'_>) -> Result<[u8; 32]> {
+    let (mut reader, mut sha) = (held.reader(0), Sha256::new());
+    let mut part = vec![0; 1 << 16];
+    loop {
+        let n = reader.read(&mut part).map_err(SourceError::from)?;
+        if n == 0 {
+            break;
+        }
+        sha.update(part.get(..n).unwrap_or_default());
+    }
+    held.finish()?;
+    Ok(sha.finalize().into())
+}
+
+/// Log the library files that [`Libraries::rescan_files`] skipped, each with the reason.
+fn log_skipped(skipped: &[(String, String)]) {
+    for (file, why) in skipped {
+        log::warn!("Skipping library `{file}`: {why}");
     }
 }
 
@@ -1112,10 +1194,7 @@ fn get(s: &mut Session, p: &Value) -> Result<Value> {
 
 /// There is a user library folder to copy libraries into (the desktop app sets one).
 fn has_user_folder(s: &Session) -> std::result::Result<(), String> {
-    match s.swatch_libraries.user_dir() {
-        Some(_) => Ok(()),
-        None => Err("no user library folder here".into()),
-    }
+    has_folder(&s.swatch_libraries)
 }
 
 fn copy_to_user(s: &mut Session, p: &Value) -> Result<Value> {

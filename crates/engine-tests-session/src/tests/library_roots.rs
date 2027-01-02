@@ -9,16 +9,16 @@ use serde_json::{Value, json};
 use crate::file_access::{AutomationRoots, confine};
 use crate::*;
 
-fn run(s: &mut Session, id: &str, p: Value) -> Value {
+pub(super) fn run(s: &mut Session, id: &str, p: Value) -> Value {
     s.execute(id, &p).unwrap_or_else(|e| panic!("{id} {p}: {e}"))
 }
 
-fn text(p: &Path) -> String {
+pub(super) fn text(p: &Path) -> String {
     p.to_string_lossy().to_string()
 }
 
 /// A fresh scratch folder for one test, with the folders `in`, `out`, `a`, `b` and `user`.
-fn folder(name: &str) -> PathBuf {
+pub(super) fn folder(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("vc-library-roots-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     for sub in ["in", "out", "a", "b", "user"] {
@@ -28,23 +28,23 @@ fn folder(name: &str) -> PathBuf {
 }
 
 /// One kind of library and its commands.
-struct Kind {
-    name: &'static str,
-    list: &'static str,
-    get: &'static str,
-    save: &'static str,
-    load: &'static str,
-    ext: &'static str,
+pub(super) struct Kind {
+    pub(super) name: &'static str,
+    pub(super) list: &'static str,
+    pub(super) get: &'static str,
+    pub(super) save: &'static str,
+    pub(super) load: &'static str,
+    pub(super) ext: &'static str,
     /// Adds an item named by the second argument to the document.
-    add: fn(&mut Session, &str),
-    set_user_dir: fn(&mut Session, Option<String>),
+    pub(super) add: fn(&mut Session, &str),
+    pub(super) set_user_dir: fn(&mut Session, Option<String>),
 }
 
 fn rectangle(s: &mut Session) -> u64 {
     run(s, "shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20}))["id"].as_u64().unwrap()
 }
 
-const SWATCHES: Kind = Kind {
+pub(super) const SWATCHES: Kind = Kind {
     name: "swatches",
     list: "swatch.library.list",
     get: "swatch.library.get",
@@ -57,7 +57,7 @@ const SWATCHES: Kind = Kind {
     set_user_dir: |s, dir| s.swatch_libraries.set_user_dir(dir),
 };
 
-const BRUSHES: Kind = Kind {
+pub(super) const BRUSHES: Kind = Kind {
     name: "brushes",
     list: "brush.libraries",
     get: "brush.library",
@@ -70,7 +70,7 @@ const BRUSHES: Kind = Kind {
     set_user_dir: |s, dir| s.brush_libraries.set_user_dir(dir),
 };
 
-const SYMBOLS: Kind = Kind {
+pub(super) const SYMBOLS: Kind = Kind {
     name: "symbols",
     list: "symbol.libraries",
     get: "symbol.library",
@@ -84,7 +84,7 @@ const SYMBOLS: Kind = Kind {
     set_user_dir: |s, dir| s.symbol_libraries.set_user_dir(dir),
 };
 
-const STYLES: Kind = Kind {
+pub(super) const STYLES: Kind = Kind {
     name: "styles",
     list: "graphicStyle.libraries",
     get: "graphicStyle.library",

@@ -100,6 +100,7 @@ mod unchanged_edits;
 mod undo_during_drag;
 mod units;
 mod unused_items;
+mod user_libraries;
 mod variables;
 
 #[test]

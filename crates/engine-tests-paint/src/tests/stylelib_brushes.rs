@@ -577,6 +577,12 @@ fn a_brush_whose_art_needs_other_resources_stays_out_of_libraries() {
         let mut target = session();
         let r = run(&mut target, "graphicStyle.loadLibrary", json!({"dataBase64": file, "name": "rich.vectorcraft"}));
         assert!(library_brushes(&target, r["library"].as_str().unwrap()).is_empty());
+        // Nor is the loaded library copied to User Defined, where the style would lose its brush.
+        let folder = vectorcraft_testkit::temp_dir("style-copy").join("user");
+        target.style_libraries.set_user_dir(Some(folder.to_string_lossy().into_owned()));
+        let error = target.execute("graphicStyle.copyLibraryToUser", &json!({"library": r["library"]})).unwrap_err().to_string();
+        assert!(error.contains("`Richly` uses brush `Rich`"), "{error}");
+        assert!(!folder.exists());
         let r = run(&mut target, "graphicStyle.addFromLibrary", json!({"library": r["library"], "name": "Richly"}));
         assert_eq!(r["added"], json!(["Richly"]));
         assert!(r["warning"].as_str().unwrap().contains("`Rich`"), "{r}");

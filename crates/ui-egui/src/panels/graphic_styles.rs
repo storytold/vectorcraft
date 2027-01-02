@@ -1303,6 +1303,11 @@ impl LibraryKind for GraphicStyleLibraries {
     const OPEN: &'static str = "window.graphicStyleLibrary";
     const LIST: &'static str = "graphicStyle.libraries";
     const LOAD: &'static str = "graphicStyle.loadLibrary";
+    const COPY: &'static str = "graphicStyle.copyLibraryToUser";
+    const RENAME: &'static str = "graphicStyle.renameLibrary";
+    const DELETE: &'static str = "graphicStyle.deleteLibrary";
+    const MANAGE: &'static str = "window.graphicStyleLibrary.manage";
+    const MANAGE_TITLE: &'static str = "Manage Graphic Style Libraries";
     const MENU: &'static str = "Graphic Style Libraries Menu";
     const ADD: &'static str = "Add to Graphic Styles";
     /// Styles need room to show their effects.
@@ -1324,6 +1329,9 @@ impl LibraryKind for GraphicStyleLibraries {
     }
     fn path(app: &VectorcraftApp, id: &str) -> Option<String> {
         app.session.style_libraries.path(id).map(str::to_string)
+    }
+    fn user(app: &VectorcraftApp) -> &dyn vectorcraft_engine::cmd::swatchlib::UserLibraries {
+        &app.session.style_libraries
     }
     fn same(a: &Self::Lib, b: &Self::Lib) -> bool {
         Arc::ptr_eq(a, b)
@@ -1422,6 +1430,7 @@ pub(crate) fn window_menu() -> Vec<crate::menus::Node> {
         Sep,
         c("Other Library…", "window.graphicStyleLibrary.other"),
         c("Save Graphic Style Library…", "ui.saveGraphicStyleLibrary"),
+        c("Manage Libraries…", GraphicStyleLibraries::MANAGE),
     ]);
     items
 }
