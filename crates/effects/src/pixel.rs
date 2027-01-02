@@ -1005,6 +1005,14 @@ impl PixelFx {
     /// [`Self::apply`] for art that covers `bounds` (document units) of the pixels, where a border of
     /// empty ones can lie around it: De-Interlace takes no line from outside them.
     pub fn apply_to(&self, data: &mut [u8], (w, h): (usize, usize), space: &PixelSpace, bounds: Option<ArtBounds>) {
+        self.apply_shown(data, (w, h), space, bounds, [0, 0, w, h]);
+    }
+
+    /// [`Self::apply_to`] where only the pixels between the sides `shown` (left, top, right and bottom) are
+    /// used afterwards. They get the same values, and a filter can leave the others as they are: Smart Blur's
+    /// Normal mode does. The column `right` and the row `bottom` are the first ones past the part, so
+    /// `[0, 0, w, h]` is the whole raster. What lies outside the raster is left out.
+    pub fn apply_shown(&self, data: &mut [u8], (w, h): (usize, usize), space: &PixelSpace, bounds: Option<ArtBounds>, shown: [usize; 4]) {
         if let PixelFx::Svg(f) = self {
             return f.apply(data, w, h, space);
         }
@@ -1038,7 +1046,7 @@ impl PixelFx {
             }
             PixelFx::RadialBlur { amount, zoom, passes, center } => blur::radial(px, w, h, space, amount, zoom, passes, center),
             PixelFx::SmartBlur { radius, threshold, samples, mode: SmartBlurMode::Normal } => {
-                blur::smart(px, w, h, space.px.max(1e-9), radius, threshold, samples)
+                blur::smart(px, (w, h), shown, space.px.max(1e-9), radius, threshold, samples)
             }
             PixelFx::SmartBlur { radius, threshold, samples, mode } => {
                 blur::smart_edges(px, w, h, space.px.max(1e-9), radius, threshold, samples, mode == SmartBlurMode::OverlayEdge)

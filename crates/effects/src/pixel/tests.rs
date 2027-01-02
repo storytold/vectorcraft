@@ -653,6 +653,66 @@ fn smart_blur_smooths_noise_and_keeps_edges() {
     assert_eq!(at(&all, w, 20, 10)[0], 255, "a 155-level step is still past 100");
 }
 
+/// Smart Blur for a part of the raster gives the pixels in it the values that they get in the whole raster,
+/// and leaves the others as they are. At four pixels a point it reads blocks of pixels, and it reads
+/// farther than the raster goes from every part.
+#[test]
+fn smart_blur_of_a_part_matches_the_whole_raster() {
+    let (w, h) = (60, 50);
+    let src = image(w, h, |x, y| {
+        let a = if x + y < 12 { 0 } else { 255 - (x % 3) as u8 * 40 };
+        [((x * 37 + y * 11) % 160) as u8, ((x / 9 + y / 7) * 20) as u8, ((x * y) % 97) as u8, a].map(|v| v.min(a))
+    });
+    let parts = [
+        ("all", [0, 0, w, h]),
+        ("the middle", [25, 20, 35, 30]),
+        ("the first corner", [0, 0, 14, 9]),
+        ("the last corner", [52, 42, 60, 50]),
+        ("a column", [30, 0, 31, 50]),
+        ("a row past both sides", [0, 24, 900, 25]),
+        ("past the last corner", [55, 45, 900, 900]),
+        ("no pixel", [30, 20, 30, 40]),
+        ("outside the raster", [70, 60, 80, 70]),
+    ];
+    for (px, p) in [
+        (1.0, json!({"radius": 3, "threshold": 25, "quality": "low"})),
+        (1.0, json!({"radius": 2, "threshold": 100, "quality": "high"})),
+        (0.25, json!({"radius": 12, "threshold": 60, "quality": "low"})),
+    ] {
+        let (filter, space) = (fx("blur.smart", p.clone()), PixelSpace { px, ..space(w, h) });
+        let mut whole = src.clone();
+        filter.apply(&mut whole, w, h, &space);
+        assert_ne!(whole, src, "{p} changes the raster");
+        for (name, shown) in parts {
+            let mut part = src.clone();
+            filter.apply_shown(&mut part, (w, h), &space, None, shown);
+            let [left, top, right, bottom] = shown;
+            let want = image(w, h, |x, y| {
+                let inside = (left..right).contains(&x) && (top..bottom).contains(&y);
+                at(if inside { &whole } else { &src }, w, x, y)
+            });
+            assert!(part == want, "{name} at {px}: {p}");
+        }
+    }
+}
+
+/// Radius 3 reads 3 pixels away in each of the four passes of the low quality, along the rows and the
+/// columns in turn. For a square of 10 pixels the last pass makes 10 × 10 values of each of the three
+/// colors, and the ones before it 10 × 16, 16 × 16 and 16 × 22.
+#[test]
+fn smart_blur_of_a_part_makes_only_the_values_it_reads() {
+    let (w, h) = (60, 50);
+    let filter = fx("blur.smart", json!({"radius": 3, "quality": "low"}));
+    let made = |shown: [usize; 4]| {
+        let before = blur::SMART_VALUES.get();
+        filter.apply_shown(&mut image(w, h, |x, _| grey(x as u8)), (w, h), &space(w, h), None, shown);
+        blur::SMART_VALUES.get() - before
+    };
+    assert_eq!(made([25, 20, 35, 30]), 3 * (10 * 10 + 10 * 16 + 16 * 16 + 16 * 22));
+    assert_eq!(made([0, 0, w, h]), 3 * 4 * w * h);
+    assert_eq!(made([30, 20, 30, 40]), 0);
+}
+
 #[test]
 fn smart_blur_normal_mode_keeps_its_pixels() {
     let (w, h) = (48, 40);

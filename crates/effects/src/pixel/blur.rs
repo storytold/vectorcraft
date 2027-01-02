@@ -345,6 +345,45 @@ impl SmartSteps {
         let block = if steps.iter().any(|(_, len, _)| *len > 1) { block } else { 1 };
         Self { block, steps }
     }
+
+    /// How far away the farthest pixel lies that they read.
+    fn reach(&self) -> usize {
+        self.steps.iter().map(|(first, len, _)| first + len - 1).max().unwrap_or(0)
+    }
+}
+
+/// A part of a raster: its columns and its rows.
+#[derive(Clone)]
+struct Part {
+    x: Range<usize>,
+    y: Range<usize>,
+}
+
+impl Part {
+    /// The part between the sides `left`, `top`, `right` and `bottom`, as far as it lies in a raster of
+    /// `w` × `h` pixels.
+    fn new([left, top, right, bottom]: [usize; 4], (w, h): (usize, usize)) -> Self {
+        let (right, bottom) = (right.min(w), bottom.min(h));
+        Self { x: left.min(right)..right, y: top.min(bottom)..bottom }
+    }
+
+    /// How many pixels it holds.
+    fn len(&self) -> usize {
+        self.x.len() * self.y.len()
+    }
+
+    /// What a pass along the rows, or the columns, reads to make this part: the pixels up to `reach` away
+    /// along them, in a raster of `w` × `h` pixels.
+    fn read_by_pass(&self, rows: bool, reach: usize, (w, h): (usize, usize)) -> Self {
+        let around = |r: &Range<usize>, most: usize| r.start.saturating_sub(reach)..(r.end + reach).min(most);
+        if rows { Self { x: around(&self.x, w), y: self.y.clone() } } else { Self { x: self.x.clone(), y: around(&self.y, h) } }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many values [`smart_pass`] has made on this thread.
+    pub(super) static SMART_VALUES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Joins `block` values (a power of two) starting at each position along its row or column.
@@ -366,31 +405,46 @@ fn smart_blocks(values: &[f32], w: usize, rows: bool, block: usize, join: impl F
     values
 }
 
-/// One pass of [`smart`] along the rows of `src` (`w` values each) or its columns: each value
-/// averaged with the values on both sides of it that `steps` names, weighted by their weights and by
-/// how close to it they (all values of a block) are, down to nothing `t` away. The walk each way keeps
-/// the smallest closeness it met, so nothing counts from beyond an edge.
-fn smart_pass(src: &[f32], out: &mut [f32], w: usize, rows: bool, SmartSteps { block, steps }: &SmartSteps, t: f32) {
+/// One pass of [`smart`] along the rows of `src` or its columns: each value averaged with the values on
+/// both sides of it that `steps` names, weighted by their weights and by how close to it they (all values
+/// of a block) are, down to nothing `t` away. The walk each way keeps the smallest closeness it met, so
+/// nothing counts from beyond an edge. `src` holds the part `read` of the raster, and `out` takes the part
+/// `made`, which reads no more than `read` ([`Part::read_by_pass`]).
+fn smart_pass(src: &[f32], out: &mut [f32], (read, made): (&Part, &Part), rows: bool, SmartSteps { block, steps }: &SmartSteps, t: f32) {
+    #[cfg(test)]
+    SMART_VALUES.set(SMART_VALUES.get() + out.len());
     let per_level = 1.0 / t;
+    let (w, h, wide) = (read.x.len(), read.y.len(), made.x.len());
+    // Where `made` begins in `read`.
+    let (left, top) = (made.x.start - read.x.start, made.y.start - read.y.start);
     let blocks = (*block > 1).then(|| {
         let of = |join: fn(f32, f32) -> f32| smart_blocks(src, w, rows, *block, join);
         [of(f32::min), of(f32::max), of(|a, b| 0.5 * (a + b))]
     });
     // For each value of a row: how close the values met so far on one side are, and the sum of the
     // weights. The weighted sum of the values builds up in `out`.
-    let (mut kept, mut total) = (vec![1.0f32; w], vec![1.0f32; w]);
-    let h = src.len() / w;
-    for (y, (line, out)) in src.chunks_exact(w).zip(out.chunks_exact_mut(w)).enumerate() {
+    let (mut kept, mut total) = (vec![1.0f32; wide], vec![1.0f32; wide]);
+    for ((y, line), out) in src.chunks_exact(w).enumerate().skip(top).zip(out.chunks_exact_mut(wide)) {
+        let Some(line) = line.get(left..left + wide) else { break };
         out.copy_from_slice(line);
         total.fill(1.0);
         for before in [true, false] {
             kept.fill(1.0);
             for (first, len, weight) in steps {
                 let last = first + len - 1;
+                // The first value that has the step's pixels on this side, and those pixels (the first of
+                // each block) for it and the values after it.
                 let (skip, from) = match (rows, before) {
-                    (true, _) if last >= w => break,
-                    (true, true) => (last, y * w..(y + 1) * w - last),
-                    (true, false) => (0, y * w + first..(y + 1) * w - (len - 1)),
+                    (true, true) if last >= left + wide => break,
+                    (true, true) => {
+                        let skip = last.saturating_sub(left);
+                        (skip, y * w + left + skip - last..y * w + left + wide - last)
+                    }
+                    (true, false) if left + last >= w => break,
+                    (true, false) => {
+                        let start = y * w + left + first;
+                        (0, start..start + wide.min(w - left - last))
+                    }
                     (false, true) if last > y => break,
                     (false, true) => (0, (y - last) * w..(y - last + 1) * w),
                     (false, false) if last >= h - y => break,
@@ -418,36 +472,56 @@ fn smart_pass(src: &[f32], out: &mut [f32], w: usize, rows: bool, SmartSteps { b
 /// object keeps its coverage, and `px` is a pixel's size in points.
 /// Above 25, the blur limit grows more slowly at 5 times the square root of `threshold`
 /// (50 levels at 100), while edge modes compare with the full `threshold`.
-pub(super) fn smart(data: &mut [[u8; 4]], w: usize, h: usize, px: f64, radius: f64, threshold: f64, samples: u32) {
+/// Only the pixels between the sides `shown` (left, top, right and bottom) are blurred, as they are in the
+/// whole raster, and the others stay as they are: each pass makes the values that the passes after it read.
+pub(super) fn smart(data: &mut [[u8; 4]], (w, h): (usize, usize), shown: [usize; 4], px: f64, radius: f64, threshold: f64, samples: u32) {
     let sigma = smart_sigma(radius) / px;
     let look = (SMART_TAIL * sigma).floor();
-    if w == 0 || look.is_nan() || look < 1.0 {
+    let shown = Part::new(shown, (w, h));
+    if shown.len() == 0 || look.is_nan() || look < 1.0 {
         return;
     }
     let steps = SmartSteps::new(look as usize, sigma, w.max(h));
+    // The part each pass makes, from the last one back to the source that the first one reads. The passes
+    // go along the rows and the columns in turn.
+    let passes = 2 * smart_passes(samples) as usize;
+    let mut source = shown.clone();
+    let mut parts = vec![source.clone()];
+    for pass in (0..passes).rev() {
+        source = source.read_by_pass(pass % 2 == 0, steps.reach(), (w, h));
+        parts.push(source.clone());
+    }
+    parts.reverse();
     // Past 25 levels the threshold lets in less and less of what lies farther off.
     let t = (if threshold <= 25.0 { threshold } else { 5.0 * threshold.sqrt() } / 255.0).max(1e-6) as f32;
-    let mut plane = vec![0.0f32; data.len()];
-    let mut next = vec![0.0f32; data.len()];
+    let mut plane: Vec<f32> = Vec::with_capacity(source.len());
+    let mut next: Vec<f32> = Vec::with_capacity(source.len());
     for k in 0..3 {
-        for (p, v) in data.iter().zip(&mut plane) {
-            let [_, _, _, a] = *p;
-            *v = match p.get(k) {
-                Some(&channel) if a > 0 => (f32::from(channel) / f32::from(a)).min(1.0),
-                _ => SMART_CLEAR,
-            };
+        plane.clear();
+        for row in data.chunks_exact(w).take(source.y.end).skip(source.y.start) {
+            plane.extend(row.iter().take(source.x.end).skip(source.x.start).map(|p| {
+                let [_, _, _, a] = *p;
+                match p.get(k) {
+                    Some(&channel) if a > 0 => (f32::from(channel) / f32::from(a)).min(1.0),
+                    _ => SMART_CLEAR,
+                }
+            }));
         }
-        for _ in 0..smart_passes(samples) {
-            smart_pass(&plane, &mut next, w, true, &steps, t);
-            smart_pass(&next, &mut plane, w, false, &steps, t);
+        for (pass, (read, made)) in parts.iter().zip(parts.iter().skip(1)).enumerate() {
+            next.resize(made.len(), 0.0);
+            smart_pass(&plane, &mut next, (read, made), pass % 2 == 0, &steps, t);
+            std::mem::swap(&mut plane, &mut next);
         }
-        for (p, &v) in data.iter_mut().zip(&plane) {
-            let [_, _, _, a] = *p;
-            if a > 0
-                && let Some(channel) = p.get_mut(k)
-            {
-                let a = f32::from(a);
-                *channel = (v.clamp(0.0, 1.0) * a).round().min(a) as u8;
+        let rows = data.chunks_exact_mut(w).take(shown.y.end).skip(shown.y.start);
+        for (row, values) in rows.zip(plane.chunks_exact(shown.x.len())) {
+            for (p, &v) in row.iter_mut().skip(shown.x.start).zip(values) {
+                let [_, _, _, a] = *p;
+                if a > 0
+                    && let Some(channel) = p.get_mut(k)
+                {
+                    let a = f32::from(a);
+                    *channel = (v.clamp(0.0, 1.0) * a).round().min(a) as u8;
+                }
             }
         }
     }
@@ -488,7 +562,7 @@ pub(super) fn smart_edges(data: &mut [[u8; 4]], w: usize, h: usize, px: f64, rad
         mark_copy_edges(&src, (w, h), prefilter, &wide, t, &mut edge);
     }
     if overlay {
-        smart(data, w, h, px, radius, threshold, samples);
+        smart(data, (w, h), [0, 0, w, h], px, radius, threshold, samples);
     }
     for ((p, c), on_edge) in data.iter_mut().zip(&src).zip(&edge) {
         let a = to8(c[3]);
