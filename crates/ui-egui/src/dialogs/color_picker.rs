@@ -105,7 +105,7 @@ pub(crate) enum Target {
         characters: Characters,
         index: usize,
         /// The document positions of each gradient's points when the picker opened, per object and run, used to detect
-        /// points shifting indices. Empty for paints without points.
+        /// points shifting indices. Only the new point of each for a point in `added`. Empty for paints without points.
         points: RunSnapshots<Point>,
         added: Option<(u64, Vec<NodeId>)>,
     },
@@ -189,11 +189,11 @@ impl Target {
             Self::GradientStop { index, stops, .. } => {
                 runs_replaced(stops, &stops_at(app, stroke, owner, !type_paths.is_empty(), on_characters, defaults_only, *index), stop_replaced)
             }
-            // A point added to several gradients at once can have another index in each, so any removal can be of that point.
             Self::FreeformPoint { index, points, added, .. } => {
-                runs_replaced(points, &points_at(app, stroke, owner, on_characters), |before, after| {
-                    (added.is_some() && before.len() != after.len()) || point_replaced(before, after, *index)
-                })
+                let tag = added.as_ref().map(|(tag, _)| *tag);
+                // The snapshot of a point added to several gradients at once has only that point of each.
+                let index = if tag.is_some() { 0 } else { *index };
+                runs_replaced(points, &points_at(app, stroke, owner, on_characters, tag), |before, after| point_replaced(before, after, index))
             }
             _ => false,
         };
@@ -577,13 +577,13 @@ fn proxy_target(app: &VectorcraftApp, stroke: bool, paint: Option<Paint>) -> (Ta
             if !f.points.is_empty() {
                 let index = app.session.selected_freeform_point().filter(|i| in_front && *i < f.points.len()).unwrap_or(0);
                 let color = f.points[index].color;
-                let points = points_at(app, stroke, owner, characters.is_some());
                 let objects = selected_objects(app);
                 let added = app
                     .session
                     .added_freeform_point_tag(index)
                     .filter(|_| in_front)
                     .zip(app.session.active().map(|doc| doc.selection.subjects().to_vec()));
+                let points = points_at(app, stroke, owner, characters.is_some(), added.as_ref().map(|(tag, _)| *tag));
                 return (
                     Target::FreeformPoint { document, reverts, stroke, owner, objects, type_paths, characters, index, points, added },
                     color,
@@ -1989,10 +1989,13 @@ fn stop_replaced(then: &[StopLook], now: &[StopLook]) -> bool {
 
 /// Where the points of each freeform gradient that the picker recolors are in the document: the one behind the fill or
 /// stroke proxy and those of the other selected objects. Empty for paints without points, and for an object of a symbol
-/// instance, whose points are in the symbol's coordinates.
-fn points_at(app: &VectorcraftApp, stroke: bool, owner: Option<(NodeId, Option<usize>)>, characters: bool) -> RunSnapshots<Point> {
-    let positions =
-        |freeform: Option<vectorcraft_color::Freeform>| freeform.map(|f| f.points.iter().map(|point| point.at).collect()).unwrap_or_default();
+/// instance, whose points are in the symbol's coordinates. With `tag`, only the point that one edit added to each gradient
+/// with that tag, which can have another index in each.
+fn points_at(app: &VectorcraftApp, stroke: bool, owner: Option<(NodeId, Option<usize>)>, characters: bool, tag: Option<u64>) -> RunSnapshots<Point> {
+    let positions = |freeform: Option<vectorcraft_color::Freeform>| -> Vec<Point> {
+        let points = freeform.map(|f| f.points).unwrap_or_default();
+        points.iter().filter(|point| tag.is_none_or(|tag| point.selection_tag == tag)).map(|point| point.at).collect()
+    };
     if characters {
         return app.session.proxy_character_freeforms(stroke).into_iter().map(|(id, byte, f)| ((id, byte), positions(f))).collect();
     }

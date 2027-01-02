@@ -347,7 +347,7 @@ impl Session {
         // its Live Paint group counts with the group, wherever it is in the selection. A targeted
         // layer stands for its selected editable art, which the paint commands edit
         // (ItemTarget::targets), not for a locked or hidden object in it. The art of a graph design is
-        // passed over for the next painted object, and the first of it is shown when there is none.
+        // passed over for the next object, and the first of it is shown when there is nothing else.
         let covered = st.selection_live_paint_covered(&st.selection.objects);
         let mut counts = super::graph::SeriesCounts::default();
         let mut design_art = None;
@@ -356,10 +356,7 @@ impl Session {
             let mut nodes = vec![];
             painted(n, true, stroke, &mut nodes);
             if nodes.is_empty() && !is_live_paint(n) && !drawn_from_design(&st.doc, n.id, &mut counts) {
-                if design_art.is_none() || gradient_tool {
-                    return None;
-                }
-                continue;
+                return None;
             }
             if let Some(n) = nodes.iter().copied().find(|n| !drawn_from_design(&st.doc, n.id, &mut counts)) {
                 return Some((Cow::Borrowed(n), None));

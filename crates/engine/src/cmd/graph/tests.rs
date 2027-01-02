@@ -229,6 +229,37 @@ fn contrast_measures_the_object_selected_with_a_graph_designs_art() {
     }
 }
 
+/// An empty group selected with the art of a graph design leaves the proxies at the paints for new art, in any order, and
+/// `color.contrast` measures the color they show.
+#[test]
+fn an_empty_group_beside_a_graph_designs_art_leaves_the_proxies_at_the_paints_for_new_art() {
+    let (mut s, _, _, art, _) = design_art();
+    let rect = painted_rect(&mut s, 10.0, "#00ff00", "#0000ff", 5.0);
+    let group = s
+        .edit("Add Group", |d, _| {
+            let layer = d.add_layer(None);
+            let id = d.alloc_id();
+            Ok(d.insert(Some(layer), 0, vectorcraft_doc::Node::group(id, vec![]))?)
+        })
+        .unwrap();
+    s.fill_active = true;
+    let want = s.execute("color.contrast", &json!({"color": "#ff0000", "against": "#ffffff"})).unwrap()["ratio"].as_f64().unwrap();
+    for (selected, only_art) in [(vec![art, group], true), (vec![group, art], true), (vec![art, group, rect], false), (vec![group, art, rect], false)]
+    {
+        s.execute("select.none", &json!({})).unwrap();
+        s.execute("paint.setFill", &json!({"color": "#ff0000"})).unwrap();
+        select(&mut s, &selected);
+        let what = format!("{selected:?}");
+        assert_eq!(s.active().unwrap().selection.objects, selected, "{what}");
+        assert_eq!([false, true].map(|stroke| s.proxy_source_id(stroke)), [None, None], "{what}");
+        assert_eq!(hex(&s.proxy_paints().0).as_deref(), Some("#ff0000"), "{what}");
+        if only_art {
+            let shown = s.execute("color.contrast", &json!({"against": "#ffffff"})).unwrap()["ratio"].as_f64().unwrap();
+            assert!((shown - want).abs() < 1e-6, "{what}: {shown}");
+        }
+    }
+}
+
 /// With the Shape Builder, which paints with the fill for new art, Swap Fill and Stroke gives that fill the stroke that the
 /// Stroke proxy shows, also when art of a graph design is selected before the object that the proxy shows.
 #[test]

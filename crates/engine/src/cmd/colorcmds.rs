@@ -2274,7 +2274,7 @@ fn proxy_color(s: &Session, given_opacity: bool, below: bool, targets_layer_row:
         let sources: Vec<_> = if characters {
             ranges.iter().filter_map(|(id, ..)| st.doc.node(*id)).filter(|n| shown(n.id)).map(|n| (n, None)).collect()
         } else {
-            shown_sources(st, active, stroke, shown)
+            shown_sources(s, st, active, stroke, shown)
         };
         for (n, item) in sources {
             let d = drawn_settings(s, n, item, stroke)?;
@@ -2423,8 +2423,10 @@ fn picked_opacities(n: &Node, points: &[(NodeId, Vec<usize>)]) -> Vec<f32> {
 /// that draws a selected one shows its equal row, else its topmost one of the kind. Without an active row,
 /// or when that object has no row of the kind, every painted object inside the selected one counts, or the
 /// compound a selected member is in ([`Session::proxy_source`] shows the first). The art of graph designs
-/// counts only when nothing else is selected ([`super::paint::counted_in_proxies`]).
+/// counts only when nothing else is selected ([`super::paint::counted_in_proxies`]), and not beside an
+/// object without paint, for which the proxy shows the default for new art.
 fn shown_sources<'a>(
+    s: &Session,
     st: &'a crate::DocState,
     active: Option<(&Appearance, usize)>,
     stroke: bool,
@@ -2443,6 +2445,9 @@ fn shown_sources<'a>(
         sources.extend(nodes.into_iter().map(|c| (n.id, c, None)));
     }
     let counted = super::paint::counted_in_proxies(&st.doc, sources, |(_, source, _)| source.id);
+    if counted.first().is_some_and(|(_, source, _)| st.doc.is_graph_design_art(source.id)) && s.proxy_source(stroke).is_none() {
+        return vec![];
+    }
     counted.into_iter().filter(|(selected, source, _)| shown(*selected) && shown(source.id)).map(|(_, source, item)| (source, item)).collect()
 }
 
@@ -2657,7 +2662,7 @@ fn color_below(
     let painted = match picked {
         Some(_) => vec![],
         None => {
-            let mut painted: Vec<_> = shown_sources(st, active, stroke, shown).into_iter().map(|(c, item)| (c.id, item)).collect();
+            let mut painted: Vec<_> = shown_sources(s, st, active, stroke, shown).into_iter().map(|(c, item)| (c.id, item)).collect();
             // Two selected paths of one compound show the compound's one row: listed once, its rows are hidden once.
             let mut seen = HashSet::new();
             painted.retain(|p| seen.insert(*p));

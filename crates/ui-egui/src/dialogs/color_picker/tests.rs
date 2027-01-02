@@ -708,26 +708,41 @@ fn a_freeform_point_picker_stops_when_a_point_of_another_selected_gradient_is_de
 }
 
 /// A point that was added to two freeform gradients at once has another index in each. When the second gradient loses it
-/// while the picker is open, the picker changes neither gradient.
+/// while the picker is open, the picker changes neither gradient, also when its new points are as many as before.
+/// When the second gradient loses a different point, the picker recolors the added point in both.
 #[test]
 fn a_picker_of_a_point_added_to_two_gradients_stops_when_one_of_them_loses_it() {
-    let (mut app, ctx, ids) = freeform_and_other_fills();
-    app.run("select.set", json!({"ids": [ids[0], ids[1]]})).unwrap();
-    app.run("paint.freeform.addPoint", json!({"at": [40, 70], "color": "#808000"})).unwrap();
-    assert_eq!(fill_colors(&app, &ids).iter().map(Vec::len).collect::<Vec<_>>(), [9, 5, 2, 1]);
-    app.run("ui.colorPicker", json!({"stroke": false})).unwrap();
-    frame(&mut app, &ctx);
-    let target = app.color_dialogs.pickers.last().unwrap().target.clone();
-    assert!(matches!(&target, Target::FreeformPoint { index: 8, added: Some(_), .. }), "{target:?}");
-    assert!(target.paint_row_problem(&app).is_none());
+    for (deleted, replaced, recolors) in [(4, false, false), (4, true, false), (0, false, true)] {
+        let what = format!("point {deleted} deleted, replaced: {replaced}");
+        let (mut app, ctx, ids) = freeform_and_other_fills();
+        app.run("select.set", json!({"ids": [ids[0], ids[1]]})).unwrap();
+        app.run("paint.freeform.addPoint", json!({"at": [40, 70], "color": "#808000"})).unwrap();
+        assert_eq!(fill_colors(&app, &ids).iter().map(Vec::len).collect::<Vec<_>>(), [9, 5, 2, 1]);
+        app.run("ui.colorPicker", json!({"stroke": false})).unwrap();
+        frame(&mut app, &ctx);
+        let target = app.color_dialogs.pickers.last().unwrap().target.clone();
+        assert!(matches!(&target, Target::FreeformPoint { index: 8, added: Some(_), .. }), "{target:?}");
+        assert!(target.paint_row_problem(&app).is_none());
 
-    app.run("paint.freeform.deletePoint", json!({"ids": [ids[1]], "index": 4, "stroke": false})).unwrap();
-    let (before, steps) = (fill_colors(&app, &ids), undo_len(&app));
-    assert_eq!(before[1].len(), 4);
-    set_hex(&mut app, &ctx, "#008000");
-    ok(&mut app, &ctx);
-    assert_eq!(fill_colors(&app, &ids), before);
-    assert_eq!(undo_len(&app), steps);
+        if replaced {
+            let points = [[0.1, 0.1], [0.9, 0.1], [0.9, 0.9], [0.1, 0.9], [0.5, 0.5]].map(|at| json!({"at": at, "color": "#000000"}));
+            let stops = json!([{"offset": 0, "color": "#ffffff"}, {"offset": 1, "color": "#000000"}]);
+            let gradient = json!({"kind": "freeform", "stops": stops, "freeform": {"points": points}});
+            app.run("paint.setFill", json!({"ids": [ids[1]], "gradient": gradient})).unwrap();
+        } else {
+            app.run("paint.freeform.deletePoint", json!({"ids": [ids[1]], "index": deleted, "stroke": false})).unwrap();
+        }
+        let (mut want, steps) = (fill_colors(&app, &ids), undo_len(&app));
+        assert_eq!(want[1].len(), if replaced { 5 } else { 4 }, "{what}");
+        if recolors {
+            want[0][8] = "#008000".to_string();
+            want[1][3] = "#008000".to_string();
+        }
+        set_hex(&mut app, &ctx, "#008000");
+        ok(&mut app, &ctx);
+        assert_eq!(fill_colors(&app, &ids), want, "{what}");
+        assert_eq!(undo_len(&app) - steps, usize::from(recolors), "{what}");
+    }
 }
 
 /// Recolors a white and black freeform default for the fill or stroke through the picker and checks that its first stop
