@@ -1578,8 +1578,9 @@ impl VectorcraftApp {
     fn holds_unwritten_copy(&mut self) -> Result<bool, String> {
         self.drop_replaced_copy();
         let holds = self.clipboard_publishing.holds_unwritten(&mut self.clipboard)?;
-        // Another app can copy the same text after the check above and before the read.
-        self.drop_replaced_copy();
+        // Another app can copy the same text after the check above and before the read. The list of formats can wait for
+        // the app that holds the clipboard, so it is asked for once.
+        self.drop_counted_copy();
         Ok(holds && self.clipboard_publishing.unwritten.is_some())
     }
 
@@ -2149,7 +2150,7 @@ impl VectorcraftApp {
                 if self.clipboard_publishing.pending || self.import_is_newest().map_err(|e| format!("Couldn't paste from the clipboard: {e}"))? {
                     return Ok(None);
                 }
-                self.drop_replaced_copy();
+                self.drop_counted_copy();
                 let publishing = &self.clipboard_publishing;
                 // After a Copy or Cut whose formats could not be written, with nothing copied
                 // since, what the clipboard still holds is older than the internal clipboard.
@@ -2158,6 +2159,7 @@ impl VectorcraftApp {
                 }
                 if defer && let Some(prepare) = &self.services.clipboard_read_later {
                     let Some(read) = prepare(&PASTE_ORDER) else { return Ok(None) };
+                    self.drop_replaced_copy();
                     let held = self.clipboard_publishing.unwritten.as_ref().map(|u| u.held.clone());
                     return Ok(Some(defer_system_flavour(read, held, self.clipboard_destination())));
                 }
