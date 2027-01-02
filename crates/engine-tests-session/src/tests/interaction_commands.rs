@@ -152,6 +152,132 @@ fn a_panel_fields_no_op_preview_reapplies_after_an_outside_style_change() {
     }
 }
 
+/// Begin the interaction of a panel field, which previews its value while it changes.
+fn begin_field(s: &mut Session) {
+    s.begin_interaction("Field").unwrap();
+    let it = s.doc_mut().unwrap().interaction.as_mut().unwrap();
+    it.dialog = true;
+    it.keep_on_switch = true;
+    it.field_preview = true;
+}
+
+/// A panel field's preview on the fills and strokes of selected type paths is applied again after a command from outside
+/// it. That command's reply has no warning, the type paths look as the field left them, and the field's step makes the same
+/// edit when it is played.
+#[test]
+fn a_panel_fields_preview_on_selected_type_paths_reapplies_after_an_outside_command() {
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{AppearanceItem, FillLayer, NodeKind, StrokeLayer};
+
+    let paint = |red| Paint::solid(Color::rgb8(red, 20, 30));
+    let fill = |red| AppearanceItem::Fill(FillLayer::new(paint(red)));
+    let stroke = |red| AppearanceItem::Stroke(StrokeLayer::new(paint(red), 1.0));
+    let (second, both) = (&[1][..], &[0, 1][..]);
+    for (frames, row, command, params) in [
+        (second, None, "paint.setFill", json!({"color": "#00ff00"})),
+        (second, None, "paint.setStroke", json!({"color": "#0000ff"})),
+        (second, None, "paint.setGradientGeom", json!({"start": [20, 160], "end": [120, 160]})),
+        (second, None, "paint.editGradient", json!({"kind": "radial"})),
+        (second, None, "paint.freeform.addPoint", json!({"at": [60, 160]})),
+        (second, None, "paint.freeform.setPoint", json!({"color": "#0000ff"})),
+        (second, None, "paint.freeform.deletePoint", json!({})),
+        (second, Some(1), "transparency.set", json!({"opacity": 50})),
+        (
+            second,
+            None,
+            "command.batch",
+            json!({"commands": [
+                {"command": "paint.setFill", "params": {"color": "#00ff00"}},
+                {"command": "paint.setStroke", "params": {"color": "#0000ff"}},
+            ]}),
+        ),
+        // Only the second frame shows the selected point.
+        (both, None, "paint.freeform.setPoint", json!({"color": "#0000ff"})),
+        (both, None, "paint.freeform.deletePoint", json!({})),
+        // The active row is the second fill of the first frame and the first fill of the second one.
+        (both, Some(1), "paint.setFill", json!({"aligned": true, "color": "#00ff00"})),
+        (both, Some(1), "paint.setGradientGeom", json!({"aligned": true, "start": [20, 160], "end": [120, 160]})),
+        (both, Some(1), "paint.editGradient", json!({"aligned": true, "kind": "radial"})),
+        (both, Some(2), "appearance.setItem", json!({"index": 2, "color": "#0000ff"})),
+        // The active row is a stroke, and the command sets the fills too.
+        (both, Some(2), "object.setOverprint", json!({"fill": true, "stroke": true})),
+        (both, Some(2), "attributes.set", json!({"overprintFill": true, "overprintStroke": true})),
+    ] {
+        let case = format!("{command} on {} type paths", frames.len());
+        let (mut s, other) = session(true);
+        let ids = [50, 140].map(|y| {
+            let area = json!({"x": 10, "y": y, "text": "Frame", "area": {"width": 180, "height": 60}});
+            s.execute("text.create", &area).unwrap()["id"].as_u64().unwrap()
+        });
+        let rows = [vec![fill(10), fill(40), stroke(70)], vec![stroke(80), fill(50), stroke(90)]];
+        s.edit("Frame rows", |doc, _| {
+            for (id, items) in ids.into_iter().zip(rows) {
+                let NodeKind::Text(text) = &mut doc.node_mut(NodeId(id)).unwrap().kind else { panic!("text frame") };
+                text.type_path_paint.get_or_insert_default().items = items;
+            }
+            Ok(())
+        })
+        .unwrap();
+        let freeform = command.starts_with("paint.freeform.");
+        if freeform {
+            s.execute("select.typePath", &json!({"ids": [ids[1]]})).unwrap();
+            s.execute("paint.editGradient", &json!({"kind": "freeform", "stroke": false})).unwrap();
+        }
+        let selected: Vec<u64> = frames.iter().map(|&frame| ids[frame]).collect();
+        s.execute("select.typePath", &json!({"ids": selected})).unwrap();
+        s.fill_active = true;
+        if freeform {
+            s.execute("paint.freeform.selectPoint", &json!({"typePath": ids[1], "index": 1})).unwrap();
+        }
+        if let Some(row) = row {
+            s.execute("appearance.setActiveItem", &json!({"index": row})).unwrap();
+        }
+        let paints = |s: &Session| {
+            ids.map(|id| {
+                let NodeKind::Text(text) = &s.doc().unwrap().doc.node(NodeId(id)).unwrap().kind else { panic!("text frame") };
+                text.type_path_paint.clone()
+            })
+        };
+        let before = paints(&s);
+
+        begin_field(&mut s);
+        s.preview(command, &params).unwrap();
+        let shown = paints(&s);
+        assert_ne!(shown, before, "{case}: the preview is on show");
+        let reply = s.execute("object.hide", &json!({"ids": [other.0]})).unwrap();
+        assert_eq!(reply.get("previewWarning"), None, "{case}: {reply}");
+        assert_eq!(paints(&s), shown, "{case}: the preview is on show again");
+        s.commit_interaction().unwrap();
+        assert_eq!(paints(&s), shown, "{case}: the field's step keeps the preview");
+        assert!(!visible(&s, other), "{case}: the outside command's edit stays");
+
+        let (kept, saved) = s.journal.last().unwrap().clone();
+        assert_eq!(kept, command, "{case}");
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(paints(&s), before, "{case}: Undo takes the field's step back");
+        s.replay(&kept, &saved).unwrap();
+        assert_eq!(paints(&s), shown, "{case}: the step makes the same edit when it is played");
+    }
+}
+
+/// A field's distortion that gives no box is applied again after a command from outside it, with the box measured again.
+#[test]
+fn a_panel_fields_distortion_reapplies_after_an_outside_command() {
+    let (mut s, target, other) = two_squares(true);
+    let shape = |s: &Session| s.doc().unwrap().doc.node(target).cloned();
+    let before = shape(&s);
+    begin_field(&mut s);
+    s.preview("object.distort", &json!({"corners": [[100, 100], [140, 110], [140, 150], [100, 140]]})).unwrap();
+    let shown = shape(&s);
+    assert_ne!(shown, before);
+    let reply = s.execute("object.hide", &json!({"ids": [other.0]})).unwrap();
+    assert_eq!(reply.get("previewWarning"), None, "{reply}");
+    assert_eq!(shape(&s), shown);
+    s.commit_interaction().unwrap();
+    assert_eq!(shape(&s), shown);
+    assert!(!visible(&s, other));
+}
+
 /// A command that switches documents keeps a panel field's preview as one undo step, as the document tabs do.
 #[test]
 fn activating_another_document_keeps_a_panel_fields_text_preview() {

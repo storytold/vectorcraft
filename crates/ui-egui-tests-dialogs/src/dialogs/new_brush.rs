@@ -85,6 +85,22 @@ mod tests {
         assert_eq!((&def["type"], &def["size"]), (&json!("calligraphic"), &json!(9.0)));
     }
 
+    /// OK of a new Pattern brush whose corner tile was chosen in the menu makes the brush with that tile.
+    #[test]
+    fn a_new_pattern_brush_takes_the_tile_chosen_in_its_options() {
+        let mut app = app();
+        app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 50, "height": 20})).unwrap();
+        let before = library(&mut app).len();
+        app.run("ui.newBrush", json!({})).unwrap();
+        press_ok(&mut app, json!({"type": "pattern"}));
+        press_ok(&mut app, json!({"outerCornerTile": "none", "scale": 50}));
+        assert!(!is_open(&app), "{}", app.ui.status);
+        assert_eq!(library(&mut app)[before..], [("New Pattern Brush".to_string(), "pattern".to_string())]);
+        let def = app.run("brush.get", json!({"name": "New Pattern Brush"})).unwrap();
+        assert_eq!((&def["scale"], def.get("outer_corner")), (&json!(50.0), None));
+        assert!(def["side"].is_object(), "{def}");
+    }
+
     #[test]
     fn the_new_brush_type_chooser_waits_for_its_source_drawing() {
         let mut app = app();

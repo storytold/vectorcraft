@@ -1131,6 +1131,57 @@ struct PatternOptions {
     colorization: Colorization,
 }
 
+/// The fields of a brush definition of type `type_id` ([`BrushKind::type_id`]), the optional ones included, without
+/// its `name` and `type`. None for an unknown type.
+pub fn definition_keys(type_id: &str) -> &'static [&'static str] {
+    match type_id {
+        "calligraphic" => &["angle", "roundness", "size", "variation", "modes"],
+        "scatter" => &[
+            "art",
+            "size",
+            "spacing",
+            "scatter",
+            "rotation",
+            "rotation_relative_to_path",
+            "colorization",
+            "hue_jitter",
+            "saturation_jitter",
+            "brightness_jitter",
+            "modes",
+        ],
+        "art" => &["art", "direction", "scale", "width", "width_mode", "width_max", "flip_along", "flip_across", "overlap", "colorization"],
+        "pattern" => &[
+            "side",
+            "side_frame",
+            "side_swatch",
+            "outer_corner",
+            "outer_corner_frame",
+            "outer_corner_swatch",
+            "inner_corner",
+            "inner_corner_frame",
+            "inner_corner_swatch",
+            "outer_source",
+            "inner_source",
+            "start",
+            "start_frame",
+            "start_swatch",
+            "end",
+            "end_frame",
+            "end_swatch",
+            "scale",
+            "scale_mode",
+            "scale_max",
+            "spacing",
+            "fit",
+            "flip_along",
+            "flip_across",
+            "colorization",
+        ],
+        "bristle" => &["shape", "size", "length", "density", "thickness", "opacity", "stiffness"],
+        _ => &[],
+    }
+}
+
 impl BrushKind {
     /// The definition fields, by their `brush.options` names, that the Brushes panel's Options of
     /// Selected Object sets for one stroke ([`StrokeLayer::brush_options`]). A Bristle brush has none.

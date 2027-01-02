@@ -652,8 +652,8 @@ fn release_splits_a_path_of_several_subpaths() {
     }
 }
 
-/// `object.align` without `horizontal` or `vertical` (an unknown key such as `align` counts as
-/// neither) returns an error: nothing moves, and the undo and redo stacks stay as they were.
+/// `object.align` without `horizontal` or `vertical`, or with a key it does not take such as
+/// `align`, returns an error: nothing moves, and the undo and redo stacks stay as they were.
 #[test]
 fn align_without_a_direction_is_refused() {
     let mut s = session();
@@ -664,10 +664,12 @@ fn align_without_a_direction_is_refused() {
     s.execute("edit.undo", &json!({})).unwrap();
     let stacks = |s: &Session| (s.doc().unwrap().history.undo.len(), s.doc().unwrap().history.redo.len());
     let before = stacks(&s);
-    for p in [json!({}), json!({"align": "left"}), json!({"to": "artboard"})] {
+    for p in [json!({}), json!({"to": "artboard"})] {
         let e = s.execute("object.align", &p).expect_err(&p.to_string());
         assert_eq!(e.to_string(), "invalid parameters for `object.align`: give horizontal or vertical", "{p}");
     }
+    let error = s.execute("object.align", &json!({"align": "left"})).unwrap_err().to_string();
+    assert!(error.contains("unknown parameter `align`"), "{error}");
     let error = s.execute("object.align", &json!({"horizontal": null, "vertical": null})).unwrap_err().to_string();
     assert!(error.contains("horizontal"), "{error}");
     assert_eq!(stacks(&s), before, "no undo step, and the redo step is kept");

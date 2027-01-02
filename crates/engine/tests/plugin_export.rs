@@ -239,6 +239,66 @@ fn export_for_screens_takes_an_exporter_s_format_and_params() {
     s.execute("document.exportForScreens", &settings).unwrap();
 }
 
+/// Export commands refuse undeclared plug-in parameters, suggest the nearest declared name, and write nothing.
+/// Serialization without a format uses the native format even when the path has a plug-in extension.
+/// Replayed steps and saved presets export without undeclared plug-in parameters.
+#[test]
+fn a_parameter_the_exporter_does_not_declare_is_refused() {
+    let dir = tmp_dir("undeclared");
+    let mut s = session();
+    let declared = r#"{"density":{"type":"number","min":0,"max":10,"default":4}}"#;
+    install(&mut s, &tpl::echo_exporter(&tpl::exporter("test.undeclared", r#"["tsu"]"#, declared), Echo::Params));
+    install(&mut s, &tpl::echo_exporter(&tpl::exporter("test.undeclared.none", r#"["tsun"]"#, "{}"), Echo::Params));
+    let format = "plugin.test.undeclared";
+    let params = json!({"density": 7, "densty": 2});
+    let row = json!({"format": format, "params": params});
+    let plain = json!({"format": format});
+    let out = path_of(&dir);
+    let file = path_of(&dir.join("Out.tsu"));
+    let calls = [
+        ("document.export", json!({"format": format, "params": params}), ""),
+        ("document.export", json!({"path": file, "params": params}), ""),
+        ("document.exportSelection", json!({"path": file, "params": params}), ""),
+        ("document.serialize", json!({"format": format, "params": params}), ""),
+        ("document.exportForScreens", json!({"folder": out, "formats": [plain, row]}), "formats[1]."),
+        (
+            "document.exportForScreens",
+            json!({"folder": out, "formats": [plain], "settings": {"plugin.test.undeclared": {"params": params}}}),
+            "settings.plugin.test.undeclared.",
+        ),
+        ("assets.settings.set", json!({"formats": [row]}), "formats[0]."),
+    ];
+    for (cmd, call, within) in &calls {
+        let e = s.execute(cmd, call).unwrap_err();
+        let want = format!("unknown parameter `{within}params.densty`; did you mean `{within}params.density`?");
+        assert!(matches!(e, EngineError::BadParams { .. }), "{cmd}: {e}");
+        assert!(e.to_string().contains(&want), "{cmd}: {e}");
+    }
+    s.execute("document.serialize", &json!({"path": file, "params": params})).unwrap();
+    // A name that is near no parameter is answered with the parameters there are.
+    for (format, why) in [(format, "`params` takes: density"), ("plugin.test.undeclared.none", "the plug-in takes no parameters")] {
+        let e = s.execute("document.export", &json!({"format": format, "params": {"zzzzzzzz": 1}})).unwrap_err();
+        assert!(e.to_string().contains(&format!("unknown parameter `params.zzzzzzzz`; {why}")), "{e}");
+    }
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0, "nothing is written");
+
+    let sent = |base64: &Value| -> Value {
+        let bytes = vectorcraft_format::base64_decode(base64.as_str().expect("the file in base64")).unwrap();
+        serde_json::from_slice(&bytes).unwrap()
+    };
+    let replayed = s.replay("document.export", &json!({"format": format, "params": params})).unwrap();
+    let replayed = sent(&replayed["dataBase64"]);
+    assert_eq!((&replayed["density"], replayed.get("densty")), (&json!(7.0), None));
+    let replayed = s.replay("document.exportForScreens", &json!({"formats": [row]})).unwrap();
+    assert_eq!(sent(&replayed["files"][0]["dataBase64"])["density"], json!(7.0));
+
+    let presets = json!({"format": "vcexportpresets", "presets": [{"name": "Old", "settings": {"formats": [row]}}]});
+    s.execute("document.exportPresets.import", &json!({"data": presets.to_string()})).unwrap();
+    let r = s.execute("document.exportForScreens", &json!({"exportPreset": "Old"})).unwrap();
+    assert_eq!(sent(&r["files"][0]["dataBase64"])["density"], json!(7.0));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Only the selected objects, with `selectedOnly`, as for the built-in formats.
 #[test]
 fn selected_only_hands_over_the_selection() {

@@ -373,6 +373,51 @@ fn the_place_dialog_lists_the_files_and_loads_the_cursor_with_several() {
     assert!(thumbs.contains(&"a.png") && thumbs.contains(&"b.png"), "{thumbs:?}");
 }
 
+/// `file.place` takes one file or a list of files: a list beside a file is refused, and a null list beside one is left out.
+#[test]
+fn place_takes_a_file_or_a_list_of_files() {
+    let mut app = app();
+    let dir = Folder::new("ui-place-file-or-list");
+    let bytes = png(30, 15, 72.0);
+    let path = dir.file("a.png", &bytes);
+    let given = [json!({"path": path}), json!({"name": "b.png", "dataBase64": vectorcraft_format::base64_encode(&bytes)})];
+    for (placed, file) in given.into_iter().enumerate() {
+        for paths in [json!([path]), json!([])] {
+            let mut both = file.clone();
+            both["paths"] = paths;
+            let error = app.run("file.place", both).unwrap_err();
+            assert_eq!(error, "give one file (`path` or `dataBase64`) or `paths`, not both", "{file}");
+            assert!(dialog_kind(&app).is_none() && images(&app, 0) == placed, "{file}");
+        }
+        let mut one = file.clone();
+        one["paths"] = json!(null);
+        app.run("file.place", one).unwrap();
+        assert_eq!(images(&app, 0), placed + 1, "{file}");
+    }
+}
+
+/// A misspelled key of `file.place` is refused before the app asks for a file, opens a dialog or places the file. A saved
+/// step with such a key still places its file when it is played.
+#[test]
+fn place_refuses_a_misspelled_key_before_a_dialog_opens() {
+    let mut app = app();
+    let picker = scripted(&mut app);
+    let dir = Folder::new("ui-place-misspelled-key");
+    let picture = dir.file("a.png", &png(30, 15, 72.0));
+    let notes = dir.file("notes.txt", b"Two lines\nof text");
+    for file in [json!({}), json!({"paths": [picture]}), json!({"path": notes}), json!({"path": picture})] {
+        let mut misspelled = file.clone();
+        misspelled["lnk"] = json!(false);
+        let error = app.run("file.place", misspelled).unwrap_err();
+        assert!(error.contains("`lnk`; did you mean `link`?"), "{file}: {error}");
+        assert_eq!((picker.requests().len(), dialog_kind(&app), images(&app, 0)), (0, None, 0), "{file}");
+    }
+    let mut saved = json!({"path": picture});
+    saved["lnk"] = json!(false);
+    app.replay("file.place", saved).unwrap();
+    assert_eq!(images(&app, 0), 1);
+}
+
 /// The centre of the Control bar's control whose accessible name starts with `name`, read from the accessibility tree
 /// of one Control bar frame.
 fn control_named(app: &mut VectorcraftApp, ctx: &egui::Context, name: &str) -> Pos2 {
