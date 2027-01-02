@@ -5256,16 +5256,17 @@ mod tests {
     }
 
     /// The steps of a blend show a placed file that is hidden in a group of the blend's keys, so the file
-    /// gets its images. The file does not draw without the blend, in a blend with one key, which makes no
-    /// steps, or beside a key of another kind, where each step is a copy of a key. An opacity mask in the keys
-    /// draws only what it shows.
+    /// gets its images. A path blends to a group as a group of one member, so the steps between them show the
+    /// file too. The file does not draw without the blend, in a blend with one key, which makes no steps, or
+    /// beside a symbol instance, where each step is a copy of a key. An opacity mask in the keys draws only
+    /// what it shows.
     #[test]
     fn a_file_hidden_in_the_groups_of_blend_keys_draws_in_the_steps() {
         use std::sync::Arc;
 
         use craft_geom::{Rect, shapes};
         use vectorcraft_doc::live::{BlendSpacing, BlendSpec};
-        use vectorcraft_doc::{Appearance, Document, Node, OpacityMask};
+        use vectorcraft_doc::{Appearance, Document, Node, OpacityMask, Symbol};
 
         let key = "engine-file-hidden-in-blend-keys";
         let (mut d, mut placed) = placing(key, 66, Document::new(100.0, 100.0), vec![]);
@@ -5284,12 +5285,15 @@ mod tests {
         };
         let [plain, masked] = [false, true].map(|in_mask| [group_of(&placed, in_mask), group_of(&placed, in_mask)]);
         let square = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0)), Appearance::default_art());
+        d.symbols.push(Symbol { dynamic: false, name: "S".into(), art: Arc::new(square.clone()) });
+        let beside_instance = [plain[0].clone(), instance_of(&mut d, "S")];
         let beside_path = [plain[0].clone(), square];
         for (case, keys, blended, draws) in [
             ("two groups", &plain[..], true, true),
             ("two groups without a blend", &plain[..], false, false),
             ("one group", &plain[..1], true, false),
-            ("a group and a path", &beside_path[..], true, false),
+            ("a group and a path", &beside_path[..], true, true),
+            ("a group and a symbol instance", &beside_instance[..], true, false),
             ("two groups with masks", &masked[..], true, false),
         ] {
             let mut doc = d.clone();
@@ -5468,7 +5472,7 @@ mod tests {
             report.warnings()
         };
         let shown = warnings(0);
-        assert!(matches!(&shown[..], [w] if w.contains("object 1000:") && w.contains("achieved 36.0 ppi")), "{shown:?}");
+        assert!(matches!(&shown[..], [w] if w.contains("object 1000 [effects.vectorcraft]:") && w.contains("achieved 36.0 ppi")), "{shown:?}");
         assert_eq!(warnings(1), Vec::<String>::new());
     }
 
@@ -6665,8 +6669,11 @@ mod tests {
             report.live_raster.images = room;
             let staged = super::staged(&mut doc, &repeat, &mut report).unwrap();
             let case = format!("room for {room} images, a hidden repeat in the cells: {beside_hidden}");
-            let images: Vec<usize> = staged.children().unwrap().iter().filter(|n| n.visible).map(|n| images_and_effects(n).0).collect();
-            assert!(matches!(images[..], [a, b, c, d] if (a, b) == (c, d) && a + b == each), "{case}: {images:?}");
+            // Each cell is a group of its members.
+            let members =
+                |cell: &Arc<Node>| -> Vec<usize> { cell.children().unwrap().iter().filter(|n| n.visible).map(|n| images_and_effects(n).0).collect() };
+            let cells: Vec<Vec<usize>> = staged.children().unwrap().iter().map(members).collect();
+            assert!(matches!(&cells[..], [a, b] if a == b && a.len() == 2 && a[0] + a[1] == each), "{case}: {cells:?}");
             assert_eq!((report.checkpoint().2 > 0, report.live_raster.images), (refused, left), "{case}");
         }
     }
@@ -6688,8 +6695,9 @@ mod tests {
         report.symbols = super::StagedSymbols::of(&doc, &Default::default());
         report.live_raster.images = 0;
         let staged = super::staged(&mut doc, &repeat, &mut report).unwrap();
-        let live = staged.children().unwrap().iter().map(|cell| match &cell.kind {
-            NodeKind::SymbolInstance { symbol, .. } => report.symbols.is_live_art(symbol),
+        // Each cell is a group of its members.
+        let live = staged.children().unwrap().iter().map(|cell| match cell.children().map(Vec::as_slice) {
+            Some([member]) => matches!(&member.kind, NodeKind::SymbolInstance { symbol, .. } if report.symbols.is_live_art(symbol)),
             _ => false,
         });
         assert_eq!(live.collect::<Vec<_>>(), [true, true]);

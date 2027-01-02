@@ -6517,6 +6517,41 @@ pub fn keeps_spot_blends_in_scope() -> bool {
     KEEP_SPOT_BLENDS.with(std::cell::Cell::get)
 }
 
+/// What the bake running on a thread may still generate and what it has made, which an operation carries to
+/// another thread that does part of its work ([`crate::carry`]). Outside a bake nothing is limited yet, and
+/// each bake there starts its own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Allowances {
+    repeaters: Option<usize>,
+    unwritten_masks: Option<usize>,
+    in_unwritten_mask: bool,
+    hidden_repeaters: usize,
+    discarded_steps: usize,
+    made: made::Counts,
+}
+
+/// The allowances of this thread ([`Allowances`]).
+pub(crate) fn allowances() -> Allowances {
+    Allowances {
+        repeaters: REPEATER_LEFT.get(),
+        unwritten_masks: UNWRITTEN_MASKS_LEFT.get(),
+        in_unwritten_mask: IN_UNWRITTEN_MASK.get(),
+        hidden_repeaters: HIDDEN_REPEATERS.get(),
+        discarded_steps: DISCARDED_STEPS_LEFT.get(),
+        made: made::Counts::now(),
+    }
+}
+
+/// Puts `allowances` on this thread ([`allowances`]).
+pub(crate) fn set_allowances(allowances: Allowances) {
+    REPEATER_LEFT.set(allowances.repeaters);
+    UNWRITTEN_MASKS_LEFT.set(allowances.unwritten_masks);
+    IN_UNWRITTEN_MASK.set(allowances.in_unwritten_mask);
+    HIDDEN_REPEATERS.set(allowances.hidden_repeaters);
+    DISCARDED_STEPS_LEFT.set(allowances.discarded_steps);
+    allowances.made.put_back();
+}
+
 /// The scopes of a thread that an operation carries to another thread that does part of its work
 /// ([`crate::carry`]): the ones its callers set around it, such as [`keeping_spot_blends`], and the limit
 /// that a test lowers.
