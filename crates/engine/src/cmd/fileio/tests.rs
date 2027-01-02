@@ -1770,6 +1770,105 @@ fn pdf_page_thumbnails_leave_out_template_sublayers() {
     }
 }
 
+/// A black page whose opacity mask is the layer of [`dressed_layer`].
+fn masked_page(look: &str, sublayer: Sublayer) -> vectorcraft_doc::Document {
+    use craft_geom::{Rect, shapes};
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{Appearance, LayerColor, Node, OpacityMask};
+
+    let mut doc = dressed_layer(look, sublayer).0;
+    let art = doc.layers.pop().unwrap();
+    let layer = Node::layer(doc.alloc_id(), "Masked", LayerColor::Preset(0));
+    let layer_id = layer.id;
+    doc.layers.push(std::sync::Arc::new(layer));
+    let page = shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 80.0));
+    let mut page = Node::path(doc.alloc_id(), page, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+    page.extras_mut().mask = Some(Box::new(OpacityMask::new((*art).clone(), true)));
+    doc.insert(Some(layer_id), 0, page).unwrap();
+    doc
+}
+
+/// Turns the template layers of `doc` into ordinary layers whose Print option is off.
+fn with_print_off(mut doc: vectorcraft_doc::Document) -> vectorcraft_doc::Document {
+    let is_template = |n: &vectorcraft_doc::Node| matches!(n.kind, NodeKind::Layer { template: true, .. });
+    assert!(doc.any_node(is_template), "a layer to change");
+    doc.edit_nodes_where(is_template, |n| {
+        if let NodeKind::Layer { template, printable, .. } = &mut n.kind {
+            (*template, *printable) = (false, false);
+        }
+    });
+    doc
+}
+
+/// The thumbnail of a PDF page leaves out a layer that does not print, also in the art of a symbol, a
+/// pattern tile and an opacity mask, as the page does. It shows the layer when the page has it, with
+/// Include Non-Printing Layers or Create Acrobat Layers on.
+#[test]
+fn pdf_page_thumbnails_leave_out_the_layers_that_do_not_print_in_art_the_page_uses() {
+    type Made = fn(&str, Sublayer) -> vectorcraft_doc::Document;
+    let places: [(&str, Made); 4] = [
+        ("a layer", |look, sublayer| dressed_layer(look, sublayer).0),
+        ("a symbol", |look, sublayer| dressed_instance(look, sublayer).0),
+        ("a pattern tile", |_, sublayer| patterned_doc(sublayer)),
+        ("an opacity mask", masked_page),
+    ];
+    let picture = |doc: &vectorcraft_doc::Document, params: &Value| {
+        let opts = super::pdf::options("document.export", doc, params).unwrap();
+        super::pdf::thumbnails(doc, &opts).unwrap().remove(0).rgb
+    };
+    let mut wrong = vec![];
+    for (place, made) in places {
+        for look in LOOKS {
+            let unprinted = with_print_off(made(look, Sublayer::Template));
+            let [all, none] = [Sublayer::Art, Sublayer::EmptyTemplate].map(|sublayer| picture(&made(look, sublayer), &json!({})));
+            assert_ne!(all, none, "{place}, {look}: an ordinary sublayer is drawn");
+            for (params, want) in [(json!({}), &none), (json!({"includeNonPrinting": true}), &all), (json!({"createLayers": true}), &all)] {
+                if picture(&unprinted, &params) != *want {
+                    wrong.push(format!("{place}, {look}, {params}"));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// A page shows an object with a raster effect as an image of all its art, with the layers that do not
+/// print. The thumbnail shows them in that image too, and leaves them out of an instance of the same
+/// symbol without the effect.
+#[test]
+fn a_pdf_page_thumbnail_shows_unprinted_layers_only_in_the_images_of_raster_effects() {
+    use vectorcraft_doc::{Effect, Node};
+
+    let mut doc = with_print_off(dressed_instance("fill", Sublayer::Template).0);
+    // The art has no fill of its own, so the square on the sublayer is blue.
+    std::sync::Arc::make_mut(&mut doc.symbols[0].art).appearance = Default::default();
+    doc.artboards[0].rect = craft_geom::Rect::new(0.0, 0.0, 200.0, 80.0);
+    let mut blurred = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "S".into(), xf: craft_geom::Affine::translate((100.0, 0.0)) });
+    blurred.appearance.effects.push(Effect { id: "blur.gaussian".into(), params: json!({"radius": 1}), visible: true });
+    let layer = doc.layers[0].id;
+    doc.insert(Some(layer), 0, blurred).unwrap();
+
+    let opts = super::pdf::options("document.export", &doc, &json!({})).unwrap();
+    let page = super::pdf::thumbnails(&doc, &opts).unwrap().remove(0);
+    // The color of the thumbnail at a point of the page.
+    let color = |x: f64, y: f64| {
+        let scale = f64::from(page.width) / 200.0;
+        let at = ((y * scale) as usize * page.width as usize + (x * scale) as usize) * 3;
+        let [r, g, b] = [page.rgb[at], page.rgb[at + 1], page.rgb[at + 2]];
+        if r > 200 && g > 200 && b > 200 {
+            "white"
+        } else if b > r.max(g) {
+            "blue"
+        } else if g > r.max(b) {
+            "green"
+        } else {
+            "another color"
+        }
+    };
+    let squares = [(20.0, 20.0), (70.0, 50.0), (120.0, 20.0), (170.0, 50.0)].map(|(x, y)| color(x, y));
+    assert_eq!(squares, ["green", "white", "green", "blue"]);
+}
+
 /// The document an EPS carries for editing keeps the art of its template sublayers.
 #[test]
 fn an_eps_carries_its_template_sublayers_for_editing() {

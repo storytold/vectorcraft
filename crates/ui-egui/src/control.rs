@@ -32,9 +32,9 @@
 //!   their files, the artboard's background color behind its art, and the temporary layer of symbol
 //!   or opacity mask editing left out; `warnings` as a PNG export gives them: type that doesn't fit
 //!   its frame, a stroke outline drawn with its inner lobes, an image that couldn't be decoded, a
-//!   Rasterize image made at the resolution of the drawing around it, a 3D object drawn with its
-//!   shaded faces instead of its image, type in a missing font or style, and linked files drawn from
-//!   their previews)
+//!   Rasterize image made at the resolution of the drawing around it, a live effect that could not be
+//!   applied in full, a 3D object drawn with its shaded faces instead of its image, type in a missing
+//!   font or style, and linked files drawn from their previews)
 //! - `app.open {path}` (any readable format) / `app.save {path?, svg?: {…SVG options}}` / `app.quit`
 //!   (`file.close`, `file.closeAll` and `app.quit` first open a `saveChanges` dialog for each
 //!   modified document: `ui.dialog.confirm` saves, set `choice: "dontSave"` then confirm to close

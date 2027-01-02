@@ -217,6 +217,7 @@ fn an_export_warns_once_of_live_objects_whose_effects_do_not_fit() {
 #[test]
 fn an_export_warns_once_of_an_effect_left_incomplete_in_the_art_it_holds() {
     use vectorcraft_doc::Effect;
+    use vectorcraft_engine::cmd::rasterfx::with_png_export_warnings;
     use vectorcraft_render::effects::INCOMPLETE_EFFECTS;
     let mut s = Session::new();
     s.execute("file.new", &json!({"width": 200, "height": 100})).unwrap();
@@ -261,6 +262,19 @@ fn an_export_warns_once_of_an_effect_left_incomplete_in_the_art_it_holds() {
             ("file.print", json!({"format": "pdf"})),
             ("file.print", json!({"format": "pdf", "settings": {"advanced": {"printAsBitmap": true}}})),
             ("file.print", json!({"format": "postscript"})),
+            ("document.export", json!({"format": "png", "artboard": 0})),
+            ("document.export", json!({"format": "png8", "artboard": 0})),
+            ("document.export", json!({"format": "jpg", "artboard": 0})),
+            ("document.export", json!({"format": "tiff", "artboard": 0})),
+            ("document.export", json!({"format": "psd", "artboard": 0})),
+            ("document.export", json!({"format": "gif", "artboard": 0})),
+            ("document.export", json!({"format": "webp", "artboard": 0})),
+            ("document.export", json!({"format": "bmp", "artboard": 0})),
+            ("document.export", json!({"format": "tga", "artboard": 0})),
+            ("document.exportForWeb", json!({"format": "png24"})),
+            ("document.exportForWeb.preview", json!({"format": "png24"})),
+            ("document.exportForWeb.saveColorTable", json!({"format": "png8"})),
+            ("webExport.optimizeToFileSize", json!({"format": "png24", "desiredK": 100})),
         ] {
             let out = s.execute(command, &params).unwrap();
             let warnings = ["warnings", "warningDetails"].iter().filter_map(|key| out[*key].as_array()).flatten();
@@ -269,8 +283,120 @@ fn an_export_warns_once_of_an_effect_left_incomplete_in_the_art_it_holds() {
                 wrong.push(format!("{state}, {command} {params}: {got}"));
             }
         }
+        // `ui.render`, `screenshot` and `render_preview` draw the artboard this way.
+        let doc = &s.doc().unwrap().doc;
+        let (_, warnings) = with_png_export_warnings(doc, Default::default(), 0, doc.artboards[0].rect, None, |_| ());
+        let got = warnings.iter().filter(|w| *w == INCOMPLETE_EFFECTS).count();
+        if got != want {
+            wrong.push(format!("{state}, a PNG of the artboard: {got}"));
+        }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// An image tells of an incomplete effect in the symbol, pattern tile, opacity mask or brush that its art draws
+/// with, and not when the object that uses it is off the artboard.
+#[test]
+fn an_image_warns_of_an_effect_left_incomplete_in_the_art_an_object_draws_with() {
+    use vectorcraft_brush::{Brush, BrushKind, Scatter};
+    use vectorcraft_doc::pattern::{PatternDef, pattern_paint};
+    use vectorcraft_doc::{Effect, OpacityMask, Symbol};
+    use vectorcraft_render::effects::INCOMPLETE_EFFECTS;
+
+    let square = |x: f64| {
+        let path = shapes::rectangle(Rect::new(x, 20.0, x + 20.0, 40.0));
+        Node::path(NodeId(0), path, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0))
+    };
+    let mut wrong = vec![];
+    for resource in ["symbol", "pattern", "mask", "brush"] {
+        for (x, incomplete, want) in [(40.0, true, 1), (400.0, true, 0), (40.0, false, 0)] {
+            let mut s = Session::new();
+            s.execute("file.new", &json!({"width": 200, "height": 100})).unwrap();
+            s.execute("shape.rectangle", &json!({"x": 100, "y": 20, "width": 20, "height": 20})).unwrap();
+            s.edit("Set Up", |d, _| {
+                let mut art = square(if resource == "mask" { x } else { 0.0 });
+                let id = if incomplete { "plugin.test.engine.exportabsent" } else { "path.offsetPath" };
+                art.appearance.effects = vec![Effect { id: id.into(), params: json!({}), visible: true }];
+                let mut user = square(x);
+                match resource {
+                    "symbol" => {
+                        d.symbols.push(Symbol { name: "Mark".into(), art: Arc::new(art), dynamic: false });
+                        user = Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: "Mark".into(), xf: Affine::translate((x, 0.0)) });
+                    }
+                    "pattern" => {
+                        d.patterns.push(PatternDef::new("Tile", vec![Arc::new(art)]));
+                        user.appearance = Appearance::basic(pattern_paint("Tile"), Paint::None, 0.0).into();
+                    }
+                    "mask" => user.extras_mut().mask = Some(Box::new(OpacityMask::new(art, true))),
+                    _ => {
+                        let kind = BrushKind::Scatter(Scatter { art, ..Default::default() });
+                        vectorcraft_brush::store(d, &[Brush { name: "Mark".into(), kind }]);
+                        user.appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0).into();
+                        user.appearance.stroke_mut().unwrap().brush = Some("Mark".into());
+                    }
+                }
+                user.id = d.alloc_id();
+                let layer = d.layers[0].id;
+                d.insert(Some(layer), 0, user)?;
+                Ok(())
+            })
+            .unwrap();
+            for (command, params) in [
+                ("document.export", json!({"format": "png", "artboard": 0})),
+                ("document.export", json!({"format": "psd", "artboard": 0})),
+                ("document.exportForWeb", json!({"format": "png24"})),
+            ] {
+                let out = s.execute(command, &params).unwrap();
+                let warnings = ["warnings", "warningDetails"].iter().filter_map(|key| out[*key].as_array()).flatten();
+                let got = warnings.filter(|w| **w == INCOMPLETE_EFFECTS).count();
+                if got != want {
+                    wrong.push(format!("{resource} at {x}, incomplete: {incomplete}, {command} {params}: {got}"));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Save for Web tells of an incomplete effect in the slices that it writes, and a PSD of one on a hidden layer that it
+/// keeps.
+#[test]
+fn an_image_warns_of_incomplete_effects_only_in_the_slices_and_layers_it_holds() {
+    use vectorcraft_render::effects::INCOMPLETE_EFFECTS;
+
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 200, "height": 100})).unwrap();
+    let object = super::rect(&mut s, 20.0, 20.0, 20.0, 20.0);
+    s.edit("Set Up", |d, _| {
+        let absent = vectorcraft_doc::Effect { id: "plugin.test.engine.exportabsent".into(), params: json!({}), visible: true };
+        d.node_mut(object).unwrap().appearance.effects = vec![absent];
+        Ok(())
+    })
+    .unwrap();
+    let warned = |s: &mut Session, command: &str, params: &Value| {
+        let out = s.execute(command, params).unwrap();
+        let warnings = ["warnings", "warningDetails"].iter().filter_map(|key| out[*key].as_array()).flatten();
+        warnings.filter(|w| **w == INCOMPLETE_EFFECTS).count()
+    };
+    // The slices are the two halves of the artboard, and the object is in the first.
+    let slices = [0, 100].map(|x| {
+        let made = s.execute("object.slice.create", &json!({"x": x, "y": 0, "width": 100, "height": 100})).unwrap();
+        made["id"].clone()
+    });
+    for (id, want) in slices.into_iter().zip([1, 0]) {
+        s.execute("object.slice.select", &json!({"slices": [id]})).unwrap();
+        assert_eq!(warned(&mut s, "document.exportForWeb", &json!({"format": "png24", "slices": "selected"})), want, "slice {id}");
+    }
+    let layer = s.doc().unwrap().doc.layers[0].id.0;
+    s.execute("layer.new", &json!({})).unwrap();
+    s.execute("layer.setProps", &json!({"id": layer, "visible": false})).unwrap();
+    for (params, want) in [
+        (json!({"format": "psd", "hiddenLayers": true}), 1),
+        (json!({"format": "psd", "hiddenLayers": true, "layers": false}), 0),
+        (json!({"format": "psd"}), 0),
+    ] {
+        assert_eq!(warned(&mut s, "document.export", &params), want, "{params}");
+    }
 }
 
 /// A document of 200 by 100 pt with a distorted Repeater at each of `places` across.

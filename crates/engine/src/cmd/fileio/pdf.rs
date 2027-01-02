@@ -1605,10 +1605,12 @@ fn flatten_for(
 
 /// The pages `opts` export of `doc` drawn on white, [`THUMBNAIL_SIZE`] pixels on their long side:
 /// the thumbnails Embed Page Thumbnails embeds. Layers the pages leave out ([`pdf_art`]) are left
-/// out of them too. A canceled export stops before the next page.
+/// out of them too, also those in symbols, pattern tiles and opacity masks ([`without_non_printing_in_art`]).
+/// A canceled export stops before the next page.
 pub(super) fn thumbnails(doc: &Document, opts: &PdfOptions) -> std::result::Result<Vec<Thumbnail>, PdfError> {
     let areas = vectorcraft_pdf::page_areas(doc, opts)?;
     let art = pdf_art(doc, &opts.settings);
+    let art = if keeps_non_printing(&opts.settings) { art } else { without_non_printing_in_art(art, &areas) };
     let doc = &*art;
     let mut r = vectorcraft_render::Renderer::for_pictures();
     let render_opts = RenderOptions {
@@ -1636,7 +1638,7 @@ pub(super) fn thumbnails(doc: &Document, opts: &PdfOptions) -> std::result::Resu
 /// option is off. A layer's own fills, strokes and effects read its sublayers, so this comes before
 /// they are evaluated.
 pub(crate) fn pdf_art<'a>(doc: &'a Document, set: &PdfSettings) -> Cow<'a, Document> {
-    match without_left_out(&doc.layers, set.include_non_printing || set.create_layers) {
+    match without_left_out(&doc.layers, keeps_non_printing(set)) {
         Some(layers) => {
             let mut d = doc.clone();
             d.layers = layers;
@@ -1644,6 +1646,33 @@ pub(crate) fn pdf_art<'a>(doc: &'a Document, set: &PdfSettings) -> Cow<'a, Docum
         }
         None => Cow::Borrowed(doc),
     }
+}
+
+/// Whether a PDF with the settings `set` holds the layers whose Print option is off.
+fn keeps_non_printing(set: &PdfSettings) -> bool {
+    set.include_non_printing || set.create_layers
+}
+
+/// `art`, whose own layers hold no art that does not print ([`pdf_art`]), as a picture of its pages over
+/// `areas` draws it: the layers that do not print in its symbols, pattern tiles and opacity masks become
+/// template layers. Pictures leave those out, and they keep their place in the box of a symbol. The image
+/// that a raster effect makes for a page shows such layers, so the raster effects become images first.
+fn without_non_printing_in_art<'a>(art: Cow<'a, Document>, areas: &[craft_geom::Rect]) -> Cow<'a, Document> {
+    let left_out = |n: &Node| matches!(&n.kind, NodeKind::Layer { children, template: false, printable: false, .. } if !children.is_empty());
+    if !art.any_node(left_out) {
+        return art;
+    }
+    // The pages give the warnings for the same images.
+    let imaged = vectorcraft_render::without_rasterize_band_fallbacks(|| {
+        vectorcraft_brush::without_counting_cuts(|| super::super::rasterfx::flatten_raster_effects(&super::export::raster_art_over_any(&art, areas)))
+    });
+    let mut art = imaged.map_or(art, Cow::Owned);
+    art.to_mut().edit_nodes_where(left_out, |n| {
+        if let NodeKind::Layer { template, .. } = &mut n.kind {
+            *template = true;
+        }
+    });
+    art
 }
 
 /// `nodes` with the template layers among them and, unless `non_printing`, the layers that do not

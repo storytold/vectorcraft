@@ -2239,10 +2239,11 @@ pub(super) fn encode_native_to(doc: &Document, f: &Format, p: &Value, base: Link
 
 /// Add to the warnings of `enc`, the files of `doc` in the format `format`, those for what baking its art
 /// left out since `before` ([`crate::cmd::rasterfx::left_out_warnings`]). An effect left incomplete
-/// counts in the art that the files hold: a writer bakes the whole document. 3D effects in that art that
-/// draw their shaded faces and not their image add the reason ([`super::export::note_shaded_faces`]),
-/// but not for a text file, which holds no art. The layer records of a PSD hold its hidden layers too
-/// ([`Encoded::layer_art`]). The encoders of `.ai` files give both warnings
+/// counts in the art that the files hold: a writer bakes the whole document. Pictures are drawn without a
+/// bake, so the art they hold is baked here ([`super::export::note_incomplete_effects`]). 3D effects in that
+/// art that draw their shaded faces and not their image add the reason
+/// ([`super::export::note_shaded_faces`]), but not for a text file, which holds no art. The layer records of
+/// a PSD hold its hidden layers too ([`Encoded::layer_art`]). The encoders of `.ai` files give both warnings
 /// themselves, for the pages and the editing copy they write. The art on the temporary layer of opacity mask
 /// or symbol editing is in none of the files. The document's links are looked for from `base`.
 pub(super) fn note_left_out_of_files(enc: &mut Encoded, doc: &Document, format: &str, base: LinkBase<'_>, before: crate::cmd::rasterfx::LeftOut) {
@@ -2262,7 +2263,11 @@ pub(super) fn note_left_out_of_files(enc: &mut Encoded, doc: &Document, format: 
     if !matches!(format, "ai" | "ait" | "txt") {
         // The layer records draw all of the shown art.
         let records = (!enc.layer_art.is_empty()).then(|| with_layers(doc, enc.layer_art.clone()));
-        super::export::note_shaded_faces(records.as_ref().unwrap_or(doc), enc.areas.as_deref(), enc.held, &mut enc.warnings);
+        let drawn = records.as_ref().unwrap_or(doc);
+        if super::format(format).is_some_and(|f| f.raster) {
+            super::export::note_incomplete_effects(drawn, enc.areas.as_deref().unwrap_or_default(), enc.held, &mut enc.warnings);
+        }
+        super::export::note_shaded_faces(drawn, enc.areas.as_deref(), enc.held, &mut enc.warnings);
     }
 }
 

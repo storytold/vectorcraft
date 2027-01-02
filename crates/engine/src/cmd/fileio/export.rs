@@ -1361,25 +1361,76 @@ pub(super) fn note_all_shaded_faces(doc: &Document, held: HeldArt, warnings: &mu
 /// Template layers are excluded. An empty region list checks the whole document.
 pub(crate) fn shows_incomplete_effect(doc: &Document, regions: &[craft_geom::Rect], held: HeldArt) -> bool {
     let scoped = vectorcraft_brush::with_placed_brushes(doc);
-    let over = raster_art_over_any(&scoped, regions);
-    let mut shown = shown_art(&over, &[], held.hidden);
+    loses_effect_in(&scoped, &held_art_over(&scoped, regions, held), held)
+}
+
+/// `doc` with the art that `held` lets a file hold over `regions`, including sources whose raster padding
+/// overlaps a region. Template layers are left out. An empty region list includes the whole document.
+fn held_art_over(doc: &Document, regions: &[craft_geom::Rect], held: HeldArt) -> Document {
+    let mut shown = shown_art(&raster_art_over_any(doc, regions), &[], held.hidden);
     if let Some(layers) = super::pdf::without_left_out(&shown.layers, held.non_printing) {
         shown.layers = layers;
     }
-    loses_effect_in(&scoped, &shown, held)
+    shown
+}
+
+/// Add [`INCOMPLETE_EFFECTS`](vectorcraft_render::effects::INCOMPLETE_EFFECTS) to `warnings`, once, when an
+/// effect in the art over `areas` that `held` lets a picture of `doc` hold could not be applied in full. The
+/// renderer applies effects as it draws and does not count those it leaves incomplete, so this bakes the art
+/// to find them. The art over the areas is looked at only when the whole document has such an effect. The art
+/// of a brush counts for the strokes that draw with it. An empty list shows no art.
+pub(crate) fn note_incomplete_effects(doc: &Document, areas: &[craft_geom::Rect], held: HeldArt, warnings: &mut Vec<String>) {
+    use vectorcraft_render::effects::INCOMPLETE_EFFECTS;
+
+    if areas.is_empty() || warnings.iter().any(|w| w == INCOMPLETE_EFFECTS) {
+        return;
+    }
+    let shows = || {
+        let doc = &*doc.without_template_sublayers();
+        let scoped = &*vectorcraft_brush::with_placed_brushes(doc);
+        let written = held.written_layers();
+        if !bakes_incomplete(scoped, written) && !brush_art_bakes_incomplete(scoped, held) {
+            return false;
+        }
+        let shown = held_art_over(scoped, areas, held);
+        loses_effect_in(scoped, &shown, held) || brush_art_bakes_incomplete(&shown, held)
+    };
+    if vectorcraft_brush::without_counting_cuts(shows) {
+        warnings.push(INCOMPLETE_EFFECTS.to_owned());
+    }
+}
+
+/// Whether baking the art of `doc` with the art of the brushes that its strokes draw with leaves an effect
+/// incomplete, in a file that holds `held`. `false` when no stroke draws with such a brush.
+fn brush_art_bakes_incomplete(doc: &Document, held: HeldArt) -> bool {
+    if !doc.unknown.contains_key(vectorcraft_brush::DOC_KEY) {
+        return false;
+    }
+    let brushes = resources_in_file(doc, held).brushes;
+    !brushes.is_empty() && bakes_incomplete(&with_brushes_as_symbols(doc.clone(), brushes), held.written_layers())
+}
+
+/// Whether baking the `written` art of `doc` leaves an effect incomplete. The counts of strokes that a
+/// halftone leaves uncut and of Rasterize images drawn at the resolution around them stay as they are.
+fn bakes_incomplete(doc: &Document, written: vectorcraft_render::effects::WrittenLayers) -> bool {
+    use vectorcraft_render::addons::halftone::{restore_uncut_strokes, uncut_strokes};
+
+    let count = uncut_strokes();
+    let incomplete = vectorcraft_render::without_rasterize_band_fallbacks(|| vectorcraft_render::effects::leaves_effect_incomplete(doc, written));
+    restore_uncut_strokes(count);
+    incomplete
 }
 
 /// [`shows_incomplete_effect`] for the art `shown` of `doc`, whose placed files have their brushes in it.
 pub(super) fn loses_effect_in(doc: &Document, shown: &Document, held: HeldArt) -> bool {
     use vectorcraft_render::addons::halftone::{restore_uncut_strokes, uncut_strokes};
-    use vectorcraft_render::effects::{WrittenLayers, leaves_effect_incomplete};
+    use vectorcraft_render::effects::WrittenLayers;
 
     let count = uncut_strokes();
-    let incomplete = |d: &Document, written| vectorcraft_render::without_rasterize_band_fallbacks(|| leaves_effect_incomplete(d, written));
     // `shown` has only the art to check, so all of it is baked, but for the layers that do not print in the
     // symbols of a file that leaves them out. The other art is baked as the file holds it.
     let all = WrittenLayers { hidden: true, non_printing: held.non_printing, hidden_objects: true, masks: held.masks, tiles: held.tiles };
-    let shows = incomplete(shown, all) || shows_incomplete_resource(doc, shown, held, all) || loses_effect_after_other_art(doc, shown, held);
+    let shows = bakes_incomplete(shown, all) || shows_incomplete_resource(doc, shown, held, all) || loses_effect_after_other_art(doc, shown, held);
     restore_uncut_strokes(count);
     shows
 }
