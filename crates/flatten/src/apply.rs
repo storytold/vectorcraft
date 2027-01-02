@@ -22,10 +22,11 @@ pub use vectorcraft_tools::builder::is_live_group;
 
 use super::analysis::{
     Clips, Faces, LiveClipWork, OutlineOutput, OutlinedInPlace, Scratch, TOO_MANY_GRAPHICS, TOO_MANY_LIVE_OBJECTS, TooManyLiveObjects, clear_shape,
-    clip_outline_path, clips_by, clips_nothing_shown, clips_unpainted_art, drop_hidden_art, effects_bounds, effects_grid, effects_mix_members,
-    effects_source, enclosing_transparency, finite, flatten_groups, fully_transparent, has_effects, holds_graphics, holds_live_type, masked,
-    members_beside_clip, outline_text_in_place, outlined_clipping_text, outlined_text_as_drawn, overlapping, painted, painted_clipping_piece,
-    painted_clips, reach, reads_source_kinds, region_unpainted, shows_nothing, shows_see_through_pixels, shows_transparent_tiles,
+    clip_outline_path, clips_by, clips_nothing_shown, clips_unpainted_art, depends_on_source_kinds, drop_hidden_art, effects_bounds, effects_grid,
+    effects_mix_members, effects_source, enclosing_transparency, finite, flatten_groups, fully_transparent, has_effects, holds_graphics,
+    holds_live_type, masked, members_beside_clip, outline_text_in_place, outlined_clipping_text, outlined_text_as_drawn, overlapping, painted,
+    painted_clipping_piece, painted_clips, reach, region_unpainted, shows_nothing, shows_see_through_pixels, shows_transparent_tiles,
+    source_kind_matters,
 };
 use super::clear_art::{DrawnDefinitions, drawn_root, draws_nothing, without_clear_art};
 use super::compose::{
@@ -4912,7 +4913,7 @@ struct BitmapReach {
     /// One of the brushes can paint see-through art ([`can_paint_see_through`]).
     see_through_brush: bool,
     /// A live object would make other art of its sources once they are replaced by their art
-    /// ([`reads_source_kinds`]).
+    /// ([`super::analysis::reads_source_kinds`]).
     source_kinds: bool,
     all_resources: bool,
     patterns: HashSet<String>,
@@ -4958,7 +4959,7 @@ fn bitmap_appearance_resources<'a>(
 /// Whether only the renderer can draw the coverage of `art` of `doc`: the art draws a transparent
 /// Bitmap ([`reaches_transparent_bitmap`]), a stroke in it names a brush that can paint
 /// see-through art, which [`opaque`] does not reach, or a blend or Repeat in it would make other
-/// shapes of outlined type ([`reads_source_kinds`]).
+/// shapes of outlined type ([`super::analysis::reads_source_kinds`]).
 fn needs_rendered_coverage(doc: &Document, art: &[Node]) -> bool {
     let mut seen = BitmapReach::default();
     reaches_transparent_bitmap(doc, doc, "", art.iter(), &mut seen, &BrushLookup::default()) || seen.see_through_brush || seen.source_kinds
@@ -4970,7 +4971,8 @@ fn uses_transparent_bitmap(doc: &Document, art: &[Node]) -> bool {
     reaches_transparent_bitmap(doc, doc, "", art.iter(), &mut BitmapReach::default(), &BrushLookup::default())
 }
 
-/// Walk a batch of art, collecting referenced brushes and placements for later traversal.
+/// Walks a batch of art and collects referenced brushes and placements for later traversal.
+/// Only child nodes inherit whether an ancestor reads its source kinds.
 fn walk_bitmap_nodes<'a>(
     doc: &'a Document,
     namespace: &str,
@@ -4980,22 +4982,22 @@ fn walk_bitmap_nodes<'a>(
     brushes: &mut Vec<Arc<Brush>>,
     placements: &mut Vec<vectorcraft_doc::PlacedDocument>,
 ) -> bool {
-    let mut pending: Vec<&'a Node> = roots.collect();
-    while let Some(n) = pending.pop() {
+    let mut pending: Vec<(&Node, bool)> = roots.map(|n| (n, false)).collect();
+    while let Some((n, has_source_reader)) = pending.pop() {
         if draws_bitmap_itself(n) {
             return true;
         }
-        seen.source_kinds = seen.source_kinds || reads_source_kinds(n);
+        seen.source_kinds = seen.source_kinds || (has_source_reader && source_kind_matters(n));
         if !seen.all_resources && can_paint_new_resources(n) {
             seen.all_resources = true;
             for p in &doc.patterns {
                 if seen.patterns.insert(p.name.clone()) {
-                    pending.extend(p.art.iter().map(Arc::as_ref));
+                    pending.extend(p.art.iter().map(|art| (art.as_ref(), false)));
                 }
             }
             for s in &doc.symbols {
                 if seen.symbols.insert(s.name.clone()) {
-                    pending.push(&s.art);
+                    pending.push((s.art.as_ref(), false));
                 }
             }
             for b in vectorcraft_brush::library(doc) {
@@ -5044,20 +5046,21 @@ fn walk_bitmap_nodes<'a>(
             if seen.patterns.insert(name.to_owned())
                 && let Some(p) = doc.pattern(name)
             {
-                pending.extend(p.art.iter().map(Arc::as_ref));
+                pending.extend(p.art.iter().map(|art| (art.as_ref(), false)));
             }
         }
         for name in symbols {
             if let Some(s) = doc.symbols.iter().find(|s| s.name == name)
                 && seen.symbols.insert(name)
             {
-                pending.push(&s.art);
+                pending.push((s.art.as_ref(), false));
             }
         }
         if let Some(mask) = &n.extras().mask {
-            pending.push(&mask.art);
+            pending.push((mask.art.as_ref(), false));
         }
-        pending.extend(n.children().into_iter().flatten().map(Arc::as_ref));
+        let children_are_sources = has_source_reader || depends_on_source_kinds(n);
+        pending.extend(n.children().into_iter().flatten().map(|child| (child.as_ref(), children_are_sources)));
     }
     false
 }
@@ -5067,7 +5070,7 @@ fn walk_bitmap_nodes<'a>(
 /// plug-in can reference any resource in its document. `top` holds the files of placed documents,
 /// with their local placement keys qualified by `namespace`. When it returns `false`, `seen` tells
 /// whether any of those brushes can paint see-through art, and whether any of that art is a live
-/// object that [`reads_source_kinds`].
+/// object that [`reads_source_kinds`](super::analysis::reads_source_kinds).
 fn reaches_transparent_bitmap<'a>(
     top: &Document,
     doc: &'a Document,

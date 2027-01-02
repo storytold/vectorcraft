@@ -2405,21 +2405,29 @@ fn clip_around_art(children: &mut [Arc<Node>], at: usize) {
     *clip = Arc::new(path);
 }
 
-/// Whether live object `n` makes other art of its sources once the type, symbol instances and placed
-/// documents in them are replaced by their art. The steps of a blend depend on what kind of object each
-/// key is: a shape and type have other steps than the shape and the outlines of the type. A Repeat
-/// other than a Mirror places its copies by the box of its source, which for type is the box of its lines.
-pub(super) fn reads_source_kinds(n: &Node) -> bool {
+/// Returns whether the live object can draw differently depending on the kinds of its sources.
+/// A blend uses the kinds of its keys. A Repeat other than a Mirror places copies by the bounds of its source.
+pub(super) fn depends_on_source_kinds(n: &Node) -> bool {
     use vectorcraft_doc::pattern::RepeatKind;
 
-    let reads = match &n.kind {
+    match &n.kind {
         NodeKind::Blend { .. } => true,
         NodeKind::Repeat(spec) => !matches!(spec.kind, RepeatKind::Mirror { .. }),
         _ => false,
-    };
-    let mut pending: Vec<&Node> = n.children().filter(|_| reads).into_iter().flatten().map(Arc::as_ref).collect();
+    }
+}
+
+/// Returns whether replacing the source with its art can change how a live object uses it.
+pub(super) fn source_kind_matters(n: &Node) -> bool {
+    matches!(n.kind, NodeKind::Text(_) | NodeKind::SymbolInstance { .. } | NodeKind::PlacedDocument(_))
+}
+
+/// Returns whether a live object has type, symbol instances, or placed documents in its sources
+/// and can draw differently when those sources are replaced by their art.
+pub(super) fn reads_source_kinds(n: &Node) -> bool {
+    let mut pending: Vec<&Node> = n.children().filter(|_| depends_on_source_kinds(n)).into_iter().flatten().map(Arc::as_ref).collect();
     while let Some(n) = pending.pop() {
-        if matches!(n.kind, NodeKind::Text(_) | NodeKind::SymbolInstance { .. } | NodeKind::PlacedDocument(_)) {
+        if source_kind_matters(n) {
             return true;
         }
         pending.extend(n.children().into_iter().flatten().map(Arc::as_ref));

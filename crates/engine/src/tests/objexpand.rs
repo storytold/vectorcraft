@@ -187,8 +187,9 @@ fn a_linked_path_keeps_one_link_and_one_id_when_it_becomes_parts() {
     }
 }
 
-/// Each command that turns a brushed stroke into its art keeps the stroke's overprint on that art. The art
-/// of a stroke that knocks out gets none.
+/// Each expansion command preserves the overprint setting of a translucent brushed stroke on its paints.
+/// Its overprinting paints have no isolated groups around them. Expand Brush isolates the group at
+/// 50 percent opacity when the stroke knocks out.
 #[test]
 fn the_art_of_an_overprinting_brushed_stroke_overprints_after_each_expand_command() {
     let commands = [
@@ -206,21 +207,37 @@ fn the_art_of_an_overprinting_brushed_stroke_overprints_after_each_expand_comman
             run(&mut s, "paint.setStroke", json!({"none": true}));
             run(&mut s, "brush.new", json!({"type": "art", "name": "Bar", "ids": [bar]}));
             run(&mut s, "edit.clear", json!({"ids": [bar]}));
-            let id = run(&mut s, "shape.rectangle", json!({"x": 40, "y": 40, "width": 80, "height": 60}))["id"].clone();
+            let id = NodeId(run(&mut s, "shape.rectangle", json!({"x": 40, "y": 40, "width": 80, "height": 60}))["id"].as_u64().unwrap());
             run(&mut s, "paint.setFill", json!({"none": true}));
-            run(&mut s, "brush.apply", json!({"name": "Bar", "ids": [id]}));
-            run(&mut s, "object.setOverprint", json!({"ids": [id], "stroke": overprint}));
-            run(&mut s, "select.set", json!({"ids": [id]}));
+            run(&mut s, "brush.apply", json!({"name": "Bar", "ids": [id.0]}));
+            run(&mut s, "object.setOverprint", json!({"ids": [id.0], "stroke": overprint}));
+            run(&mut s, "select.set", json!({"ids": [id.0]}));
+            let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+            d.node_mut(id).unwrap().appearance.stroke_mut().unwrap().opacity = 0.5;
 
             run(&mut s, command, params.clone());
 
             let mut marks = vec![];
+            let mut isolated_group = false;
+            let mut half_opacity_groups = vec![];
             s.doc().unwrap().doc.layers[0].walk(&mut |n| {
+                if matches!(n.kind, vectorcraft_doc::NodeKind::Group { .. }) {
+                    isolated_group |= n.isolate;
+                    if (n.opacity - 0.5).abs() < f32::EPSILON {
+                        half_opacity_groups.push(n.isolate);
+                    }
+                }
                 let drawn = n.appearance.items.iter().filter(|i| !i.paint().is_none());
                 marks.extend(drawn.map(|i| (matches!(i, vectorcraft_doc::AppearanceItem::Fill(_)), i.overprint())));
             });
             assert!(!marks.is_empty(), "{command}, overprint {overprint}");
             assert_eq!(marks, vec![(true, overprint); marks.len()], "{command}, overprint {overprint}");
+            if overprint {
+                assert!(!isolated_group, "{command} isolates overprinting paint");
+            }
+            if command == "object.expandBrush" {
+                assert_eq!(half_opacity_groups, [!overprint], "{command}, overprint {overprint}");
+            }
         }
     }
 }
