@@ -54,11 +54,11 @@ pub const MAX_DECODED_TEXTURE_PIXELS: usize = 512 << 20;
 /// parameters that effect does not take. All checks in a result share the remaining decoded texture
 /// pixels. The plug-in crate checks the record's form; which effects
 /// exist and what they take is the host's to say.
-pub type CheckEffect = fn(&Effect, bool, &std::cell::Cell<usize>) -> std::result::Result<(), String>;
+pub type CheckEffect = fn(&Effect, bool, &std::cell::Cell<usize>) -> Result<()>;
 
 /// The [`CheckEffect`] of a host that lets no effect record in.
-pub fn no_effects(_: &Effect, _: bool, _: &std::cell::Cell<usize>) -> std::result::Result<(), String> {
-    Err("this host takes no effects here".into())
+pub fn no_effects(_: &Effect, _: bool, _: &std::cell::Cell<usize>) -> Result<()> {
+    Err(Error::Output("this host takes no effects here".into()))
 }
 
 /// The host's [`CheckEffect`], set once ([`set_effect_check`]).
@@ -314,7 +314,10 @@ fn look(o: &Map<String, Value>, at: &str, row: bool, counts: &mut Counts) -> Res
         }
         only_keys(r, &at, &EFFECT_KEYS)?;
         let e = crate::objects::decode_effect(r, &at)?;
-        check(&e, row, &counts.texture_pixels).map_err(|why| out_err(&at, why))?;
+        check(&e, row, &counts.texture_pixels).map_err(|why| match why {
+            Error::Output(why) => out_err(&at, why),
+            other => other,
+        })?;
         effects.push(e);
     }
     Ok(Look { opacity, blend, effects })
