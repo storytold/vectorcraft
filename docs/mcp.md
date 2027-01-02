@@ -26011,7 +26011,10 @@ that paints:
 - The document holds an opacity mask, and the job converts colors with another profile or intent than the document.
 - The document holds an RGB or grayscale image, and the document's RGB space is not sRGB or the CMYK space of the job is
   Device CMYK.
-- The document holds an RGB or grayscale image with fully clear pixels and no partly transparent ones.
+- The document holds an RGB or grayscale image with fully clear pixels and no partly transparent ones, or a 16-bit one
+  whose only transparency is so slight that it rounds to opaque at 8 bits.
+- The document holds a CMYK image whose ink amounts the job has to convert and can't read, or an opaque RGB or grayscale
+  image that can be read but has too many pixels to store in ink amounts.
 - The preset preserves alpha, or flattening makes an image that can't be stored in ink amounts.
 
 A preset with `preserveOverprints: false` drops the overprints of the art, that of brushes included;

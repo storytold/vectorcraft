@@ -215,8 +215,8 @@ fn holds_no_pixels(doc: &Document, key: &str, blob: &ImageBlob) -> bool {
 
 /// Gives image `blob` the ink amounts that the process plates print. A file without pixels keeps its bytes.
 /// An RGB image keeps its bytes when it fails to decode or has partly transparent pixels that cause
-/// flattening to composite the whole image. Returns false for a CMYK image that fails to decode, an image
-/// with too many pixels, or an RGB image with fully clear pixels that flattening can leave partly intact.
+/// flattening to composite the whole image. Returns false for a CMYK image to convert that can't be read, and
+/// for an RGB image that decodes but has too many pixels or has alpha that is only clear or opaque at 8 bits.
 fn take_amounts(separator: &Separator<'_>, key: &str, blob: &mut ImageBlob) -> bool {
     if holds_no_pixels(separator.doc, key, blob) {
         return true;
