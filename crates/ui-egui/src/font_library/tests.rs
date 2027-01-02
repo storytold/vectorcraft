@@ -305,7 +305,7 @@ fn a_floating_window_makes_the_app_the_active_one() {
         let window = egui::ViewportInfo { focused: Some(floating), ..Default::default() };
         input.viewports.insert(egui::ViewportId::from_hash_of("floating panel"), window);
         let mut focused = false;
-        ctx.run_ui(input, |ui| focused = reading::app_focused(ui.ctx())).drop_without_applying_deltas();
+        ctx.run_ui(input, |ui| focused = super::app_focused(ui.ctx())).drop_without_applying_deltas();
         focused
     };
     assert_eq!([focused(false, false), focused(true, false), focused(false, true)], [false, true, true]);

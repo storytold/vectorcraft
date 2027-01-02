@@ -23,7 +23,8 @@ use presentation::{escape_resets_rotation, rotation_escape, take_rotation_escape
 pub(crate) use switches::end as end_held_switches;
 
 /// The commands that the repeats of a held key do not run again.
-const ONCE_PER_PRESS: [&str; 3] = [crate::panels::actions::PLAY_ACTION, switches::TOGGLE, crate::scripts_menu::COMMAND];
+const ONCE_PER_PRESS: [&str; 4] =
+    [crate::panels::actions::PLAY_ACTION, switches::TOGGLE, crate::scripts_menu::COMMAND, crate::shortcut_halo::CMD_OPEN];
 
 /// Runs one command the key stage fired. A tool key chooses its tool (and starts or ends a hold), `Select All`
 /// with the Artboard tool selects artboards, Paste, Select All, Copy and Cut act on an open value box, and every other
@@ -45,10 +46,7 @@ pub(crate) fn run_fired(app: &mut VectorcraftApp, ctx: &egui::Context, fired: &F
     // Paste while a drawing tool's on-canvas value box has the keys types in its value instead of pasting objects
     // ([`crate::canvas::value_box::paste_command`]); Select All, Copy and Cut act on its value instead of on the
     // document ([`crate::canvas::value_box::edit_command`]).
-    if switches::run_held(app, ctx, fired)
-        || crate::canvas::value_box::paste_command(app, ctx, fired)
-        || crate::canvas::value_box::edit_command(app, ctx, fired)
-    {
+    if switches::run_held(app, ctx, fired) || intercept_halo_pick(app, ctx, fired) || handle_value_box(app, ctx, fired) {
         return;
     }
     // A menu's Select All (the macOS menu bar's, or the window's menu that gave the keys back) selects the text of the
@@ -224,6 +222,7 @@ pub(crate) fn run_fired(app: &mut VectorcraftApp, ctx: &egui::Context, fired: &F
         Some((id, params)) => crate::menus::invoke(app, &id, params),
         None => crate::menus::invoke(app, &command.id, shortcut_params(command)),
     }
+    note_halo_key_open(app, ctx, command, fired);
     #[cfg(windows)]
     if let Some(original_read) = original_read {
         app.services.clipboard_read_later = original_read;
@@ -232,6 +231,72 @@ pub(crate) fn run_fired(app: &mut VectorcraftApp, ctx: &egui::Context, fired: &F
         crate::palette::record_pick(app, command);
         crate::palette::say_state(app, ctx, command, status_sets);
     }
+}
+
+/// Returns true when the current pass opens a toolbar flyout via right-click or the Menu key / Shift+F10.
+fn is_flyout_context_open(ctx: &egui::Context) -> bool {
+    ctx.input(|i| {
+        i.pointer.button_pressed(egui::PointerButton::Secondary)
+            || i.pointer.button_released(egui::PointerButton::Secondary)
+            || i.pointer.button_down(egui::PointerButton::Secondary)
+            || i.events.iter().any(|e| match e {
+                egui::Event::PointerButton { button: egui::PointerButton::Secondary, .. } => true,
+                egui::Event::Key { key, pressed: true, modifiers, .. } => {
+                    let is_shift_f10 = *key == egui::Key::F10 && modifiers.shift && !modifiers.alt && !modifiers.ctrl && !modifiers.command;
+                    let is_menu_key =
+                        !cfg!(target_os = "macos") && modifiers.is_none() && craft::keymap::Key::from_egui(*key) == Some(craft::keymap::Key::Menu);
+                    is_shift_f10 || is_menu_key
+                }
+                _ => false,
+            })
+            || (cfg!(target_os = "macos")
+                && i.modifiers.ctrl
+                && i.events.iter().any(|e| matches!(e, egui::Event::PointerButton { button: egui::PointerButton::Primary, .. })))
+    })
+}
+
+fn clicked_row_label(app: &VectorcraftApp, c: &CommandRef) -> Option<String> {
+    let row = crate::menus::menu_entries(app)
+        .into_iter()
+        .chain(crate::menus::context_entries(app))
+        .find(|e| e.command.as_deref() == Some(c.id.as_str()) && e.params == c.params)?;
+    let label = row.label.trim().trim_end_matches('…').trim();
+    (!label.is_empty()).then(|| label.to_owned())
+}
+
+/// Intercepts a menu click or toolbar pointer tool pick while Shortcut Halo pick mode is active, resolving the
+/// normalized menu action first so rows like Clean Up capture their options dialog action instead of raw defaults.
+fn intercept_halo_pick(app: &mut VectorcraftApp, ctx: &egui::Context, fired: &Fired) -> bool {
+    if !crate::shortcut_halo::is_picking(app) {
+        return false;
+    }
+    if fired.source == FireSource::Pointer
+        && let Some(tool) = fired.command.id.strip_prefix("tool:")
+    {
+        if is_flyout_context_open(ctx) {
+            return true;
+        }
+        return crate::shortcut_halo::intercept_pick_tool(app, tool);
+    }
+    if fired.source != FireSource::Menu {
+        return false;
+    }
+    let row_label = clicked_row_label(app, &fired.command);
+    let (pick_id, pick_params) = menu_target(&fired.command)
+        .or_else(|| clicked_row(app, fired.source, &fired.command))
+        .unwrap_or_else(|| (fired.command.id.clone(), shortcut_params(&fired.command)));
+    crate::shortcut_halo::intercept_pick_command(app, &pick_id, &pick_params, row_label.as_deref())
+}
+
+/// Records the activation chord when Shortcut Halo opens via a key press so Flick-to-Fire tracks that binding.
+fn note_halo_key_open(app: &mut VectorcraftApp, ctx: &egui::Context, command: &CommandRef, fired: &Fired) {
+    if command.id == crate::shortcut_halo::CMD_OPEN && fired.source == FireSource::Key && fired.phase == FirePhase::Press {
+        crate::shortcut_halo::note_key_open(app, ctx, fired.mods, fired.shortcut_chord);
+    }
+}
+
+fn handle_value_box(app: &mut VectorcraftApp, ctx: &egui::Context, fired: &Fired) -> bool {
+    crate::canvas::value_box::paste_command(app, ctx, fired) || crate::canvas::value_box::edit_command(app, ctx, fired)
 }
 
 /// A menu's Cut, Copy or Paste that no framework part took, while an egui text field has the keys, goes to that
@@ -435,6 +500,10 @@ fn window_escape(app: &mut VectorcraftApp, ctx: &egui::Context, first_escape: Op
     }
     if app.ui.screen_mode == 3 {
         let _ = app.run("view.presentation", json!({}));
+        return;
+    }
+    // Shortcut Halo pick mode, open sub-folder fan, or overlay closes on Escape even when Home covers a document.
+    if crate::shortcut_halo::escape(app) {
         return;
     }
     if crate::menus::home_covers_document(app) {

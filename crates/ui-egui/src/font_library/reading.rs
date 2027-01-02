@@ -162,12 +162,7 @@ pub(crate) fn poll(app: &mut VectorcraftApp, ctx: &egui::Context, now: f64) {
     if !app.font_library.reading.active() {
         return;
     }
-    app.font_library.advance(ctx, now, app_focused(ctx), FontDb::global().catalog());
-}
-
-/// Whether the main window or another window of the app, such as a floating panel's, is the active one.
-pub(super) fn app_focused(ctx: &egui::Context) -> bool {
-    ctx.input(|i| i.focused || i.raw.viewports.values().any(|window| window.focused == Some(true)))
+    app.font_library.advance(ctx, now, super::app_focused(ctx), FontDb::global().catalog());
 }
 
 /// Has the main window draw a frame for the next look while a menu is open in the window `ctx` draws: [`poll`] sees

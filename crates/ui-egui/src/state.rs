@@ -432,6 +432,7 @@ pub const ICON_PANELS: &[(&str, &str, &str)] = &[
     (crate::panels::concept_vector::ID, "Concept to Vector", "sparkles"),
     ("magicWand", "Magic Wand", "dc-magic-wand"),
     (crate::panels::search_replace::ID, "Advanced Search & Replace", "dc-find-replace-art"),
+    (crate::shortcut_halo::PANEL_ID, "Shortcut Halo Settings", "dc-shortcut-halo"),
     (crate::panels::mockup::ID, "Mockup", "image"),
     (crate::panels::flattener_preview::ID, "Flattener Preview", "eye"),
     ("attributes", "Attributes", "settings"),
@@ -880,6 +881,9 @@ pub struct UiState {
     /// The toolbars made with New Toolbar, in the order they were made.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub custom_toolbars: Vec<CustomToolbar>,
+    /// Shortcut Halo profiles, layout, and behavior settings.
+    #[serde(default)]
+    pub shortcut_halo: crate::shortcut_halo::ShortcutHaloConfig,
     /// The Properties panel's Quick Actions as the user arranged them, by kind of selection
     /// ([`crate::panels::properties::quick_actions`]): a kind that is not listed shows the default ones.
     #[serde(
@@ -1845,6 +1849,7 @@ impl UiState {
         self.tools_drawer = false;
         self.drawer_toolbar = None;
         crate::custom_toolbars::sanitize(&mut self.custom_toolbars);
+        self.shortcut_halo.sanitize();
         self.palette_open = false;
         self.status.clear();
         self.open_panel = None;
@@ -1991,6 +1996,7 @@ impl Default for UiState {
             toolbar_show: ToolbarShow::default(),
             tools_drawer: false,
             custom_toolbars: vec![],
+            shortcut_halo: Default::default(),
             quick_actions: Default::default(),
             drawer_toolbar: None,
             docking_hidden_groups: Vec::new(),

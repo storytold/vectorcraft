@@ -16,6 +16,7 @@ use craft::ui::primitives::{AppIcons, register_app_icons};
 /// other button here shows it.
 pub(crate) const ICONS: &[(&str, &str)] = &[
     ("art.replace", "dc-find-replace-art"),
+    ("ui.shortcutHalo", "dc-shortcut-halo"),
     // File
     ("file.newDialog", "file-plus"),
     ("file.newFromTemplate", "dc-new-from-template"),

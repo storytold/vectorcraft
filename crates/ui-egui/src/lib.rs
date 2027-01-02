@@ -127,6 +127,7 @@ pub mod script_runs;
 pub mod scripts_menu;
 mod settings;
 pub mod shortcut_editor;
+pub mod shortcut_halo;
 pub mod shortcut_sheet;
 pub mod shortcuts;
 pub mod start_notices;
@@ -415,6 +416,8 @@ pub struct VectorcraftApp {
     /// The bindings the active shortcut set changes, as the key stage takes them: rebuilt from
     /// [`UiState::shortcut_sets`] when the set changes.
     pub(crate) shortcut_overrides: Arc<craft::keymap::Overrides>,
+    /// Transient Shortcut Halo overlay and settings panel state.
+    pub(crate) shortcut_halo: shortcut_halo::Runtime,
     /// The set Keyboard Shortcuts last migrated to the newer defaults, so a repaint does not repeat it.
     pub(crate) shortcuts_pinned: Option<String>,
     /// Messages waiting for the dialog that shows them.

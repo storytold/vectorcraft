@@ -712,7 +712,9 @@ pub(crate) fn drawer(app: &mut VectorcraftApp, ui: &mut Ui, rail_out: &ToolRailO
     if let Some(name) = toggled {
         run(app, "toolbar.show", json!({ "control": name }));
     }
-    if let Some(id) = out.select.as_deref().and_then(tool_info).map(|t| t.id) {
+    if let Some(id) = out.select.as_deref().and_then(tool_info).map(|t| t.id)
+        && !crate::shortcut_halo::intercept_pick_tool(app, id)
+    {
         app.select_tool(id);
     }
     if out.closed || out.select.is_some() {
