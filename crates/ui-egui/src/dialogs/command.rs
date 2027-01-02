@@ -239,7 +239,7 @@ fn open_with_spacing(
     let options = HeldOptions { cancel: Some(Box::new(move |app: &mut VectorcraftApp| cancel(app, &cancel_token))), ..Default::default() };
     let fixed_scope = (!fixed.is_empty()).then(ScopeHandle::capture_roots);
     let ok_scope = fixed_scope.clone();
-    let id = if command == ROTATE_BOUNDING_BOX {
+    let id = if command == ROTATE_BOUNDING_BOX && params.len() == 1 && params.get("angle").is_some_and(Value::is_number) {
         let opening_angle = params.get("angle").and_then(Value::as_f64).unwrap_or(0.0);
         let dialog = RotateBoundingBoxDialog::new(command, heading_label(label), opening_angle);
         open_held_with(
@@ -969,12 +969,13 @@ struct RotateBoundingBoxDialog {
     command: String,
     heading: String,
     angle: f64,
+    scope: Option<egui::Id>,
     held: HeldAnswer<f64>,
 }
 
 impl RotateBoundingBoxDialog {
     fn new(command: &str, heading: String, angle: f64) -> Self {
-        Self { command: command.to_owned(), heading, angle, held: HeldAnswer::new() }
+        Self { command: command.to_owned(), heading, angle, scope: None, held: HeldAnswer::new() }
     }
 }
 
@@ -1014,6 +1015,7 @@ impl StackDialog for RotateBoundingBoxDialog {
         let ok_label = common.ok.clone();
         let cancel_label = common.cancel.clone();
         let mut angle = Some(self.angle);
+        let mut scope = self.scope;
         let dialog = Dialog::new(self.heading.clone())
             .automation_key(self.command.as_str())
             .close_on_enter(false)
@@ -1042,11 +1044,13 @@ impl StackDialog for RotateBoundingBoxDialog {
                 }
             });
         let shown = dialog.show(ui, |ui, cx| {
+            scope = craft::ui::runtime::focus::open_scope(ui.ctx());
             if finish && !measure::active(ui.ctx()) {
                 cx.request_close_as(CloseReason::Activated);
             }
             let _ = NumberField::new(tl!("Angle:"), Bind::bound(&mut angle)).step(1.0).commit_decimals(3).scrub_by_label().show(ui);
         });
+        self.scope = scope;
         if let Some(value) = angle.filter(|v| v.is_finite()) {
             self.angle = value;
         }
@@ -1061,9 +1065,12 @@ impl StackDialog for RotateBoundingBoxDialog {
         }
     }
 
-    fn confirm(&mut self, _: &egui::Context) -> Option<()> {
+    fn confirm(&mut self, ctx: &egui::Context) -> Option<()> {
         if self.held.is_accepted() {
             return self.held.finish().map(drop);
+        }
+        if self.scope.is_some_and(|scope| !craft::ui::contract::drafts_parse(ctx, scope)) {
+            return None;
         }
         if !self.held.is_waiting() {
             self.held.file(self.angle);
@@ -1079,7 +1086,7 @@ impl StackDialog for RotateBoundingBoxDialog {
         Some(serde_json::json!({ "angle": self.angle }))
     }
 
-    fn set_json_field(&mut self, _: &egui::Context, field: &str, value: Value) -> Result<(), String> {
+    fn set_json_field(&mut self, ctx: &egui::Context, field: &str, value: Value) -> Result<(), String> {
         if field != "angle" {
             return Err(FieldRefusal::Unknown.message(field));
         }
@@ -1087,6 +1094,9 @@ impl StackDialog for RotateBoundingBoxDialog {
             return Err(FieldRefusal::Rejects(&value).message(field));
         };
         self.angle = angle;
+        if let Some(scope) = self.scope {
+            craft::ui::contract::retire_drafts(ctx, scope, None);
+        }
         Ok(())
     }
 }
