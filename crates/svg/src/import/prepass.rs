@@ -650,9 +650,10 @@ fn mark_in_symbol(svg: &str, g: XNode, mask: Entry<'_, KnockoutMark, String>, ed
     id
 }
 
-/// Do the style sheets have an attribute selector, which what is written here may match?
+/// May the style sheets have an attribute selector, which what is written here may match? A `[` in a CSS comment is none.
 pub(super) fn has_attribute_selectors(xml: &roxmltree::Document) -> bool {
-    xml.descendants().filter(|n| n.is_element() && n.tag_name().name() == "style").filter_map(|n| n.text()).any(|text| text.contains('['))
+    let sheets = xml.descendants().filter(|n| n.is_element() && n.tag_name().name() == "style").filter_map(|n| n.text());
+    sheets.filter(|text| text.contains('[')).any(|text| !text.contains("/*") || css::strip_comments(text).contains('['))
 }
 
 /// Do style rules have to go in the elements' `style` attributes ([`id_styles::preserve_matches`]) for

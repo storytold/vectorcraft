@@ -5034,20 +5034,63 @@ fn is_shown(item: &AppearanceItem) -> bool {
     item.visible() && item.opacity() > 0.0
 }
 
-/// The drawn look `n` without the objects, fills and strokes that don't show. A clipping path stays.
+/// The drawn look `n` without the objects, fills and strokes that don't show. A clipping path stays. Of an object at
+/// 0% opacity in a group with paint of its own, the shape stays, which that paint follows ([`bare_shape`]).
 fn shown_art(n: &Node) -> Node {
+    shown_member(n, false)
+}
+
+/// [`shown_art`] of `n`, `painted` when a group around it has fills or strokes that show.
+fn shown_member(n: &Node, painted: bool) -> Node {
     let mut n = n.clone();
     if !n.appearance.items.iter().all(is_shown) {
         n.appearance.items.retain(is_shown);
     }
+    let painted = painted || n.appearance.items.iter().any(|item| !item.paint().is_none());
     if let NodeKind::Group { children, clip } = &mut n.kind {
         let clipping = if *clip { vectorcraft_doc::clipping_path_in(children) } else { None };
-        let shown = children.iter().enumerate().filter(|(i, c)| clipping == Some(*i) || (c.visible && c.opacity > 0.0));
-        // The objects of a group that clips shape what shows also at 0% opacity.
-        let whole = |i: usize, c: &Node| clipping == Some(i) && matches!(c.kind, NodeKind::Group { .. });
-        *children = shown.map(|(i, c)| if whole(i, c) { c.clone() } else { Arc::new(shown_art(c)) }).collect();
+        let shown = |(i, c): (usize, &Arc<Node>)| {
+            let clips = clipping == Some(i);
+            if clips && matches!(c.kind, NodeKind::Group { .. }) {
+                // The objects of a group that clips shape what shows also at 0% opacity.
+                Some(c.clone())
+            } else if clips || (c.visible && c.opacity > 0.0) {
+                Some(Arc::new(shown_member(c, painted)))
+            } else if painted {
+                bare_shape(c).map(Arc::new)
+            } else {
+                None
+            }
+        };
+        *children = children.iter().enumerate().filter_map(shown).collect();
     }
     n
+}
+
+/// What the paint of a group follows of its member `n` when `n` itself doesn't show: `n` without its own fills and
+/// strokes and those of its members. `None` for an object that such paint doesn't cover: a hidden one, a guide, an
+/// image and a symbol instance.
+fn bare_shape(n: &Node) -> Option<Node> {
+    let covered = !matches!(n.kind, NodeKind::Image(_) | NodeKind::SymbolInstance { .. }) && !n.extras().operand_instance;
+    if !n.visible || n.is_guide() || !covered {
+        return None;
+    }
+    let mut n = n.clone();
+    n.appearance.items.clear();
+    match &mut n.kind {
+        NodeKind::Group { children, clip: false } => *children = children.iter().filter_map(|c| bare_shape(c).map(Arc::new)).collect(),
+        NodeKind::Text(t) => {
+            for run in &mut t.runs {
+                (run.style.fill, run.style.stroke) = (Paint::None, Paint::None);
+            }
+        }
+        _ => {
+            for c in n.children_mut().into_iter().flatten() {
+                Arc::make_mut(c).appearance.items.clear();
+            }
+        }
+    }
+    Some(n)
 }
 
 /// `appearance` (on `object`, whose drawn look is `look`, in a space `space` takes to the
@@ -7341,6 +7384,49 @@ mod tests {
         let checks = &mut OutlineChecks::new();
         let placed = heads_placed(&object, &look, appearance, Affine::IDENTITY, checks).expect("the heads fit the look");
         assert!(placed.items.iter().any(|i| matches!(i, AppearanceItem::Stroke(s) if s.arrow_align == ArrowAlign::Tip)));
+    }
+
+    /// The paint of a group follows its members at 0% opacity, whose own paint doesn't show: arrowheads fit a look that
+    /// the group paints around such a member. They don't fit one without paint on the group or with a hidden member.
+    #[test]
+    fn heads_fit_what_a_group_paints_around_a_member_at_no_opacity() {
+        use craft_geom::{Point, SubPath};
+        let black = || Paint::solid(vectorcraft_doc::color::Color::BLACK);
+        let wedge = PathData::single(SubPath::polyline(&[Point::new(0.0, 0.0), Point::new(3.0, 2.0), Point::new(3.0, -1.0)], true));
+        let mut stroke = StrokeLayer::new(black(), 2.0);
+        stroke.end_arrow = Some(Arrowhead::Custom(Arc::new(CustomArrowhead::new("Wedge".into(), wedge))));
+        stroke.arrow_align = ArrowAlign::Tip;
+        let appearance = Appearance { items: vec![AppearanceItem::Stroke(stroke)], ..Appearance::default() };
+        let line = PathData::single(SubPath::polyline(&[Point::new(0.0, 50.0), Point::new(100.0, 50.0)], false));
+        let object = Node::path(NodeId(1), line, appearance.clone());
+        let drawn = painted_bounds(&object, &appearance).expect("the line and its head are drawn");
+        // The stroke of the group is 2 points wide. That of the member reaches farther and doesn't show.
+        let member = |opacity| {
+            let own = Appearance::basic(black(), black(), 30.0);
+            Node { opacity, ..Node::path(NodeId(2), shapes::rectangle(drawn.inflate(-1.0, -1.0)), own) }
+        };
+        let painted = |children: Vec<Node>, paint: Paint| {
+            let mut group = Node::group(NodeId(3), children.into_iter().map(Arc::new).collect());
+            group.appearance = Appearance::basic(Paint::None, paint, 2.0);
+            group
+        };
+        let nested = |opacity, inner| Node { opacity, ..Node::group(NodeId(4), vec![Arc::new(member(inner))]) };
+        // The paint of a group doesn't cover an instance, here one below the line.
+        let placed = NodeKind::SymbolInstance { symbol: "Mark".into(), xf: Affine::translate((50.0, 300.0)) };
+        let instance = Node { opacity: 0.0, ..Node::new(NodeId(5), placed) };
+        for (what, look, fits) in [
+            ("a member at 0%", painted(vec![member(0.0)], black()), true),
+            ("a member of a group at 0%", painted(vec![nested(0.0, 1.0)], black()), true),
+            ("a member at 0% of a group that shows", painted(vec![nested(1.0, 0.0)], black()), true),
+            ("a symbol instance at 0% beside it", painted(vec![member(0.0), instance], black()), true),
+            ("a group without paint", painted(vec![member(0.0)], Paint::None), false),
+            ("a hidden member", painted(vec![Node { visible: false, ..member(0.0) }], black()), false),
+        ] {
+            let placed = heads_placed(&object, &look, appearance.clone(), Affine::IDENTITY, &mut OutlineChecks::new());
+            let at_tip = |i: &AppearanceItem| matches!(i, AppearanceItem::Stroke(s) if s.arrow_align == ArrowAlign::Tip);
+            let tips = placed.map(|a| a.items.iter().filter(|i| at_tip(i)).count());
+            assert_eq!(tips, fits.then_some(1), "{what}");
+        }
     }
 
     /// Art at 0% opacity is left out of the art that shows, but not out of a group that clips, whose objects shape it.

@@ -715,6 +715,19 @@ fn a_changed_symbol_keeps_the_outlined_effect_of_its_instance() {
     }
 }
 
+/// A comment in a style sheet does not keep an effect from reopening live, whatever it holds. An attribute selector
+/// beside it does.
+#[test]
+fn a_style_sheet_comment_does_not_keep_an_outlined_effect_from_reopening() {
+    for effect in [feather(12.0), glow(12.0, "edge", "normal")] {
+        let svg = export(&doc(square(StrokeAlign::Center, vec![effect.clone()])), &ExportOptions::default());
+        for (sheet, reopens) in [("/* [ */", true), ("/* g[id] */ .other { fill: none }", true), ("/* [ */ .other[id] { fill: none }", false)] {
+            let (back, _) = import_with_report(&svg.replace("</defs>", &format!("</defs><style>{sheet}</style>"))).unwrap();
+            assert_eq!(has_live_effect(&back), reopens, "{}: {sheet}", effect.id);
+        }
+    }
+}
+
 /// A transform or a filter on other art in the file does not keep an effect from reopening live.
 #[test]
 fn other_art_does_not_keep_an_outlined_effect_from_reopening() {

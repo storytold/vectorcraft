@@ -125,6 +125,15 @@ pub(super) fn stop_names(stops: &[GradientStop]) -> usize {
     stops.iter().filter_map(|s| s.swatch.as_ref()).map(String::len).sum()
 }
 
+/// The clips made on the null device that weren't kept. What a program reads of the clip leaves them out.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct LostClips {
+    /// Some were nested deeper than [`MAX_NEST`].
+    pub deep: bool,
+    /// Which of the characters whose outlines they are made of may differ from the file's.
+    pub unsure: Unsure,
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct GState {
     /// What this copy counts for: all of it when it is a graphics state object's
@@ -151,8 +160,9 @@ pub(crate) struct GState {
     pub cur: Option<Point>,
     pub start: Option<Point>,
     pub clips: Vec<Arc<Clip>>,
+    pub lost_clips: LostClips,
     /// The clips `clipsave` saved, for `cliprestore`.
-    pub saved_clips: Vec<Rc<[Arc<Clip>]>>,
+    pub saved_clips: Vec<(Rc<[Arc<Clip>]>, LostClips)>,
     pub overprint: bool,
     /// The transfer functions set last. `None` for the device's own.
     pub transfer: Option<Rc<Transfer>>,
@@ -189,6 +199,7 @@ impl Default for GState {
             cur: None,
             start: None,
             clips: vec![],
+            lost_clips: LostClips::default(),
             saved_clips: vec![],
             overprint: false,
             transfer: None,

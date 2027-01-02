@@ -61,11 +61,27 @@ pub(crate) fn composed(cluster: &str, rules: ShaperRules, has: impl Fn(char) -> 
     composed_in_steps(cluster, rules, has, &mut vec![])
 }
 
-/// The composed letters that a font which has them draws in place of characters of the grapheme cluster `cluster`: `é`
-/// for `e` and U+0301. Empty for a single character.
-pub fn composed_letters(cluster: &str) -> Vec<char> {
-    let typed: HashSet<char> = cluster.chars().collect();
-    if typed.len() < 2 { vec![] } else { cluster.nfc().filter(|c| !typed.contains(c)).collect() }
+/// The letters to leave out of a font without layout tables, beside the characters `left_out`, so that it never draws
+/// the grapheme cluster `cluster` with composed letters, also once it has more characters than now (`has`): `é` for `e`
+/// and U+0301. They are letters that the font doesn't have: for `e`, U+0323 and U+0302 in a font with `ệ` it is `ẹ`,
+/// without which the shaper never gets to `ệ`. Empty when the font can't draw the cluster whatever it gets, and `None`
+/// when it draws the cluster now.
+pub fn letters_to_leave_out(cluster: &str, left_out: &HashSet<char>, has: impl Fn(char) -> bool) -> Option<Vec<char>> {
+    let parts: HashSet<char> = cluster.nfd().collect();
+    let mut letters: Vec<char> = vec![];
+    // The shaper takes a typed letter apart only in a font with its parts, so the cluster is looked at both ways.
+    for whole in [true, false] {
+        loop {
+            let free = |c: char| !left_out.contains(&c) && !letters.contains(&c) && !(whole && parts.contains(&c));
+            let mut steps = vec![];
+            if composed_in_steps(cluster, ShaperRules::WITHOUT_TABLES, free, &mut steps).is_none() || steps.is_empty() {
+                break;
+            }
+            let letter = steps.into_iter().rev().find(|&c| free(c) && !has(c))?;
+            letters.push(letter);
+        }
+    }
+    Some(letters)
 }
 
 /// The most marks after one letter that the shaper puts in canonical order.
@@ -259,21 +275,45 @@ mod tests {
         composed(cluster, ShaperRules::default(), |c| font.contains(c)).map(|drawn| drawn.into_iter().collect())
     }
 
-    /// A letter and marks have a composed letter, whatever the order of the marks. A single character has none, nor do
-    /// characters that stay apart when text is composed.
+    /// A font that lacks a letter and its marks is kept from drawing them composed by a letter it doesn't have, one on
+    /// the way to the composed letter when it has that one. Nothing is left out for characters that no font draws
+    /// composed, and nothing helps when the font has each letter on the way.
     #[test]
-    fn composed_letters_are_those_of_a_letter_with_marks() {
-        for (cluster, letters) in [
-            ("e\u{301}", "é"),
-            ("ê\u{301}", "ế"),
-            ("e\u{302}\u{323}", "ệ"),
-            ("\u{1112}\u{1161}\u{11AB}", "한"),
-            ("é", ""),
-            ("\u{212B}", ""),
-            ("\u{915}\u{93C}", ""),
+    fn letters_left_out_keep_a_font_from_composing_a_cluster() {
+        for (font, cluster, letters) in [
+            ("B", "e\u{301}", Some("é")),
+            ("Bé", "e\u{301}", None),
+            ("B", "ê\u{301}", Some("ế")),
+            ("B", "e\u{302}\u{323}", Some("ệ")),
+            // Without ẹ, the font never gets to its ệ.
+            ("Bệ", "e\u{323}\u{302}", Some("ẹ")),
+            ("Bẹ", "e\u{323}\u{302}", Some("ệ")),
+            ("Bẹệ", "e\u{323}\u{302}", None),
+            // The letter typed is not one that the font needs.
+            ("Bệ", "ẹ\u{302}", None),
+            // The mark below stays apart from é, and the font lacks it.
+            ("Bé", "e\u{331}\u{301}", Some("")),
+            ("B", "\u{1112}\u{1161}\u{11AB}", Some("한")),
+            ("한", "\u{1112}\u{1161}\u{11AB}", None),
+            ("B", "\u{5D1}\u{5BC}", Some("\u{FB31}")),
+            ("B", "é", Some("")),
+            ("B", "\u{915}\u{93C}", Some("")),
         ] {
-            assert_eq!(composed_letters(cluster).into_iter().collect::<String>(), letters, "{cluster}");
+            let left_out: HashSet<char> = cluster.chars().collect();
+            let found = letters_to_leave_out(cluster, &left_out, |c| font.contains(c));
+            assert_eq!(found.map(|found| found.into_iter().collect::<String>()).as_deref(), letters, "{cluster:?} in a font with {font:?}");
         }
+    }
+
+    /// A letter typed in composed form is also drawn by its parts, in a font that has them.
+    #[test]
+    fn letters_left_out_count_the_parts_of_a_typed_letter() {
+        let (cluster, left_out) = ("ẹ\u{302}", HashSet::from(['ẹ', '\u{302}']));
+        let letters = letters_to_leave_out(cluster, &left_out, |_| false).expect("the font is empty");
+        // A font with `e` and U+0323 takes ẹ apart and draws ê with the mark below.
+        assert_eq!(letters, ['ệ', 'ê']);
+        let without: HashSet<char> = left_out.iter().copied().chain(letters).collect();
+        assert_eq!(composed(cluster, ShaperRules::WITHOUT_TABLES, |c| !without.contains(&c)), None);
     }
 
     #[test]
