@@ -2490,6 +2490,19 @@ fn same_curve_shifted(a: &SubPath, b: &SubPath) -> bool {
     })
 }
 
+/// A handle this short counts as ending at its anchor when testing whether two handles are in line,
+/// matching the path edits' coincidence tolerance.
+const IN_LINE_TOL: f64 = 0.002;
+
+/// Whether an anchor's two handles point opposite ways along one line, or one has no length.
+/// Imported and scripted paths can carry a `Smooth` anchor whose handles are not in line; the plain
+/// blend leaves such an anchor's given handles alone rather than bending them towards each other.
+fn handles_in_line(an: &Anchor) -> bool {
+    let (u, v) = (an.h_in - an.p, an.h_out - an.p);
+    let (lu, lv) = (u.hypot(), v.hypot());
+    lu.min(lv) <= IN_LINE_TOL || (u.cross(v).abs() <= 2.0 * IN_LINE_TOL * lu.max(lv) && u.dot(v) < 0.0)
+}
+
 /// The plain affine blend of two subpaths' control points. It is exact at the keys, and exact when
 /// the keys are the same curve, and at a corner the corner key's zero handles let the other key's
 /// handles through, so the corner rounds. Used when either key has a true corner, where the
@@ -2514,7 +2527,11 @@ fn lerp_anchors(a: &SubPath, b: &SubPath, t: f64, align_smooth: bool) -> SubPath
     if align_smooth && !sp.closed {
         let n = sp.anchors.len();
         for i in 1..n.saturating_sub(1) {
-            if a.anchors[i].kind != AnchorKind::Smooth || b.anchors[i].kind != AnchorKind::Smooth {
+            if a.anchors[i].kind != AnchorKind::Smooth
+                || b.anchors[i].kind != AnchorKind::Smooth
+                || !handles_in_line(&a.anchors[i])
+                || !handles_in_line(&b.anchors[i])
+            {
                 continue;
             }
             let an = &mut sp.anchors[i];
@@ -13401,10 +13418,55 @@ mod tests {
         let pair = PathPair::new(&cubic, &curve, (None, None));
         assert!(pair.poor_refinement[0], "the pair is the plain blend because refinement was too poor");
         assert!(!pair.aligned[0], "the pair has no shared station list");
+        let near = pair.at(1e-6);
+        let drift = sample_distance(&near.subpaths[0], &cubic.subpaths[0]);
+        assert!(drift <= 0.01, "the step next to the first key is {drift} pt away");
         for t in [0.25, 0.5, 0.75] {
             let sp = &pair.at(t).subpaths[0];
             let turn = worst_handle_turn_deg(sp);
             assert!(turn <= 1.0, "the step at {t} turns by {turn} deg at its smooth anchors");
+            let plain = lerp_anchors(&pair.a[0], &pair.b[0], t, false);
+            let (an, raw) = (&sp.anchors[1], &plain.anchors[1]);
+            let (u, v) = (an.h_in - an.p, an.h_out - an.p);
+            assert!((u.hypot() - (raw.h_in - raw.p).hypot()).abs() <= 1e-9, "the in handle at {t} keeps its length");
+            assert!((v.hypot() - (raw.h_out - raw.p).hypot()).abs() <= 1e-9, "the out handle at {t} keeps its length");
+            let forward = (raw.h_out - raw.p) - (raw.h_in - raw.p);
+            let dir = forward / forward.hypot();
+            assert!((v / v.hypot() - dir).hypot() <= 1e-9, "the out handle at {t} follows the blended tangent");
+            assert!((-u / u.hypot() - dir).hypot() <= 1e-9, "the in handle at {t} follows it backward");
+        }
+    }
+
+    /// A path can carry a `Smooth` anchor whose handles are not in line; the poor-refinement
+    /// fallback must leave its given handles alone instead of bending them near a key.
+    #[test]
+    fn poor_refinement_fallback_leaves_a_non_collinear_smooth_anchor_alone() {
+        let (start, end) = (Point::ZERO, Point::new(1000.0, 0.0));
+        let curve = PathData::single(SubPath::new(
+            vec![
+                Anchor { p: start, h_in: start, h_out: Point::new(0.0, 0.001), kind: AnchorKind::Smooth },
+                Anchor { p: end, h_in: Point::new(1000.0, 0.001), h_out: end, kind: AnchorKind::Smooth },
+            ],
+            false,
+        ));
+        let other = PathData::single(SubPath::new(
+            vec![
+                Anchor { p: Point::new(0.0, 100.0), h_in: Point::new(0.0, 100.0), h_out: Point::new(200.0, 100.0), kind: AnchorKind::Smooth },
+                Anchor { p: Point::new(500.0, 100.0), h_in: Point::new(490.0, 90.0), h_out: Point::new(510.0, 100.0), kind: AnchorKind::Smooth },
+                Anchor { p: Point::new(1000.0, 100.0), h_in: Point::new(800.0, 100.0), h_out: Point::new(1000.0, 100.0), kind: AnchorKind::Smooth },
+            ],
+            false,
+        ));
+        assert!(!handles_in_line(&other.subpaths[0].anchors[1]), "the middle anchor's handles are not in line");
+        let pair = PathPair::new(&curve, &other, (None, None));
+        assert!(pair.poor_refinement[0], "the pair is the plain blend because refinement was too poor");
+        for t in [0.25, 0.5, 0.999] {
+            let sp = &pair.at(t).subpaths[0];
+            let plain = lerp_anchors(&pair.a[0], &pair.b[0], t, false);
+            assert!(
+                sp.anchors.iter().zip(&plain.anchors).all(|(a, b)| a.h_in.distance(b.h_in) <= 1e-9 && a.h_out.distance(b.h_out) <= 1e-9),
+                "the step at {t} changed the non-collinear smooth anchor's handles"
+            );
         }
     }
 
