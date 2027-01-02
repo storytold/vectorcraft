@@ -889,6 +889,7 @@ impl window::Contents<'_> {
                 heights.title = self.region(ui, "import-title", Self::import_title);
                 self.region(ui, "import-glyphs", |contents, ui| contents.import_glyphs(ui, room));
                 heights.foot = self.region(ui, "import-foot", |contents, ui| contents.import_foot(ui, true));
+                self.show_new_message(ui);
                 self.reveal_import(ui);
             })
         } else {
@@ -917,7 +918,7 @@ impl window::Contents<'_> {
     /// glyph under the pointer has to stay there until the release.
     fn reveal_import(&mut self, ui: &mut egui::Ui) {
         if !pointer_in_use(ui) {
-            reveal_focused(ui, &mut self.s.reveal);
+            reveal_focused(ui, self.s);
         }
     }
 

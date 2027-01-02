@@ -433,7 +433,8 @@ pub(crate) struct StrokeSelectionSnapshot {
 /// What the steps of a batch so far left selected, and saved, of the stroke.
 struct StrokePick {
     selection: StrokeSelection,
-    /// Whether no step replaced the selection the batch started with.
+    /// Whether the batch started with the stroke or nothing selected and no step replaced that selection. Playback
+    /// starts with the stroke selected, without any other object that was selected when the batch started.
     carried: bool,
     /// Whether a step other than a selection command ran, which may have changed what is in the stroke's groups.
     edited: bool,
@@ -499,7 +500,8 @@ impl StrokeSelectionSnapshot {
     fn targeted_by(&self, command: &str, params: &Value) -> bool {
         if command == "command.batch" {
             let (selection, saved) = (self.selection.clone(), self.saved.clone());
-            let mut pick = StrokePick { selection, carried: true, edited: false, unfollowed: false, saved };
+            let carried = selection.objects.is_empty() || self.is_held(&selection);
+            let mut pick = StrokePick { selection, carried, edited: false, unfollowed: false, saved };
             self.batch_runs_on(params, &mut pick)
         } else {
             self.runs_on(params, self.is_held(&self.selection))
@@ -653,7 +655,14 @@ impl StrokeSelectionSnapshot {
             if self.picks(command, params, pick) {
                 return false;
             }
-            // A step that merges only with the selection may merge with the other objects a step before it picked.
+            // A command that selects the objects given to it leaves them selected for the steps after it.
+            if crate::command_sets::SELECTS_GIVEN_IDS.contains(&command)
+                && let Some(ids) = named_ids(params)
+            {
+                pick.replace(StrokeSelection::of(ids));
+            }
+            // A step that merges only with the selection may merge with the other objects that a step before it picked,
+            // or that were selected without the stroke when the batch started.
             let merges_with_others = !pick.carried && pick.selection.has_others(self.art) && merges_only_with_selection(command, params);
             let runs_on_stroke = !merges_with_others && self.runs_on(params, self.is_held(&pick.selection));
             if !command.starts_with("select.") {
