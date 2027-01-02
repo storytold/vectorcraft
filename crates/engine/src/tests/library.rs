@@ -834,16 +834,17 @@ fn a_library_file_too_large_to_build_for_want_of_memory_is_not_deleted() {
     assert!(s.libraries.get("Brand").is_some());
 }
 
-/// Sequential allowance outcomes never delete a valid library: refused for want of memory on one try and read
-/// fine after a transient failure on the next, its bytes stay exactly as they were both times. Only bytes that
-/// hold no library let the deletion go ahead.
+/// One deletion whose memory allowance passes and then refuses, as free memory goes away between two checks of
+/// one classification, keeps a valid library: the refusal is never taken for bytes that hold no library, and the
+/// bytes stay exactly as they were. Bytes that hold no library are covered by
+/// `a_library_whose_first_read_fails_is_kept_unless_its_file_is_not_a_library`.
 #[cfg(not(target_family = "wasm"))]
 #[test]
-fn sequential_memory_refusal_and_success_preserve_a_valid_library() {
-    use crate::cmd::library::{FAILING_READS, MAX_FILE_IN_TEST};
+fn a_memory_check_that_passes_then_refuses_in_one_delete_keeps_a_valid_library() {
+    use crate::cmd::library::{FAILING_READS, MAX_FILE_IN_TEST, PARSES_PASSES};
     use vectorcraft_doc::source::{SPARE_MEMORY, with_free};
 
-    let dir = vectorcraft_testkit::TempDir::new("library-sequential-delete");
+    let dir = vectorcraft_testkit::TempDir::new("library-pass-then-refuse-delete");
     let mut s = session();
     s.libraries.set_dir(Some(dir.to_string_lossy().into_owned()));
     run(&mut s, "library.create", json!({"name": "Brand"}));
@@ -853,16 +854,15 @@ fn sequential_memory_refusal_and_success_preserve_a_valid_library() {
     std::fs::write(&file, &bytes).unwrap();
     let len = bytes.len() as u64;
     let usual = MAX_FILE_IN_TEST.replace(1);
-    // Room to read the file, and not to build the library its values make: refused, bytes preserved.
-    let refused = with_free(Some(SPARE_MEMORY + 2 * len), None, || s.execute("library.delete", &json!({"library": "Brand"})));
-    assert!(refused.unwrap_err().to_string().contains("its file stays"));
-    assert_eq!(std::fs::read(&file).unwrap(), bytes);
-    // Ample room, but the first read fails for a moment: the valid library is read on the check and preserved.
+    // The first read fails for a moment, so the deletion checks the file again: that check's allowance passes
+    // once and would refuse a second time, which a classification that checks twice would take for no library.
     FAILING_READS.with(|n| n.set(1));
-    let transient = s.execute("library.delete", &json!({"library": "Brand"}));
+    PARSES_PASSES.with(|n| n.set(Some(1)));
+    let deleted = with_free(Some(SPARE_MEMORY + 100 * len), None, || s.execute("library.delete", &json!({"library": "Brand"})));
+    PARSES_PASSES.with(|n| n.set(None));
     FAILING_READS.with(|n| n.set(0));
     MAX_FILE_IN_TEST.set(usual);
-    assert!(transient.unwrap_err().to_string().contains("its file stays"));
+    assert!(deleted.unwrap_err().to_string().contains("its file stays"));
     assert_eq!(std::fs::read(&file).unwrap(), bytes);
     assert!(s.libraries.get("Brand").is_some());
 }

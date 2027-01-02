@@ -1043,6 +1043,9 @@ thread_local! {
     pub(crate) static MAX_FILE_IN_TEST: std::cell::Cell<u64> = const { std::cell::Cell::new(MAX_FILE) };
     /// How many of the next library reads on this thread fail, as a read that fails for a moment does ([`library_bytes`]).
     pub(crate) static FAILING_READS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    /// How many of the next [`parses`] checks on this thread pass before they refuse, when set: free memory that
+    /// goes away between two checks of one classification.
+    pub(crate) static PARSES_PASSES: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
     /// How many times a library's text was built.
     pub(crate) static FILE_TEXT_BUILDS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// What another window does before the next turn on this thread: that of a save, which then looks at the file it
@@ -1067,6 +1070,11 @@ fn fits(len: u64) -> bool {
 /// Can the library's file `text`, now in memory, be parsed? One that [`fits`] only with a look at the
 /// free memory also needs room for its values: a long list of small ones takes many times its text.
 fn parses(text: &[u8]) -> bool {
+    #[cfg(test)]
+    if let Some(left) = PARSES_PASSES.get() {
+        PARSES_PASSES.set(Some(left.saturating_sub(1)));
+        return left > 0;
+    }
     text.len() as u64 <= max_file() || (!cfg!(target_family = "wasm") && need_memory(values_memory(text)).is_ok())
 }
 

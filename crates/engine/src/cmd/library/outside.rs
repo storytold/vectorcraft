@@ -134,7 +134,7 @@ pub(super) fn still_known(path: &str, known: Option<FileHash>, turn: &OnceCell<O
 /// though it can't be read. `None` when it can be: another program has put a library there by then.
 pub(super) fn damaged_hash(path: &str) -> Option<FileHash> {
     let bytes = library_bytes(path)?;
-    parse_library(path, &bytes).is_none().then(|| Sha256::digest(&bytes).into())
+    matches!(parse_library_typed(path, &bytes), ParsedLibrary::Invalid).then(|| Sha256::digest(&bytes).into())
 }
 
 /// Takes over what changed in the file of library `id` ([`Libraries::take_changes`]); `None` when nothing did.

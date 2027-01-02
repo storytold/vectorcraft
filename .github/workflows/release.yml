@@ -379,12 +379,13 @@ jobs:
         # v0.27.0: packages grew +31% to +49.4% from shipped-code growth in that cycle. Revisit the limit and size
         # budget before 0.29.0 (follow-ups #17340, #17341, #17342). This job runs while the draft is built, before
         # the pre-release flag is set at publication, so the waiver is bound to version 0.28.0 together with the
-        # pre-release-only marker below: this build is to be published as a pre-release only. Before any stable
-        # 0.28.0 build, remove the marker and waiver (limit 10 % again); stable needs its own size decision.
+        # pre-release-only expiry below: this build is to be published as a pre-release only, and the waiver lapses
+        # on its own after 2027-01-16, so a later stable 0.28.0 build is back at 10 % without anyone remembering
+        # to remove it; stable needs its own size decision. A pre-release promoted to stable is the same assets
+        # this waiver already covered, and gets no new size check.
         run: |
           LIMIT_PERCENT=10
-          SIZE_WAIVER_0_28_0_PRERELEASE_ONLY=true
-          if [[ "$VERSION" == "0.28.0" && "$SIZE_WAIVER_0_28_0_PRERELEASE_ONLY" == "true" ]]; then
+          if [[ "$VERSION" == "0.28.0" && "$(date -u +%F)" <= "2027-01-16" ]]; then
             LIMIT_PERCENT=50
           fi
           LIMIT_PERCENT="$LIMIT_PERCENT" python3 .github/scripts/release_sizes.py

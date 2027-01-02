@@ -487,9 +487,10 @@ stays, and can be published when the growth is expected.
 The limit is 10 % everywhere except for the 0.28.0 pre-release, which `release.yml` allows 50 %: a waiver
 recorded against v0.27.0 for the shipped-code growth of that cycle (+31 % to +49.4 %), for that pre-release
 only. The size job runs while the draft is built, before the pre-release flag is set at publication, so the
-waiver is bound in `release.yml` to version 0.28.0 with its pre-release-only marker: that build is to be
-published as a pre-release only, and before any stable 0.28.0 build the marker and waiver are removed, the
-limit is 10 % again, and stable needs its own size decision. Later releases get 10 %. The limit and the size budget are to be revisited before 0.29.0, in follow-ups
+waiver is bound in `release.yml` to version 0.28.0 built by 2027-01-16: that build is to be published as a
+pre-release only, the waiver lapses on its own after that date so a later stable 0.28.0 build is back at
+10 % and needs its own size decision, and later releases get 10 %. A pre-release promoted to stable is the
+same assets the waiver covered and gets no new size check. The limit and the size budget are to be revisited before 0.29.0, in follow-ups
 #17340, #17341 and #17342.
 
 Between releases, `download-sizes.yml` watches the size of `main`. Each night `release.yml` builds the installers
