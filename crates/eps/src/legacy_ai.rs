@@ -957,6 +957,38 @@ fn hides_clipped(clip: &Node) -> bool {
     vectorcraft_effects::clip_outline(clip).is_none_or(|(outline, _)| outline.elements().is_empty())
 }
 
+/// What the file has of `clip`, a clipping path that hides the art it clips ([`hides_clipped`]): the path, or of
+/// a group of a clipping path's pieces those that show ([`pieces_shown`]). With `hidden`, hidden pieces are
+/// written too. `None` when the file has nothing of it.
+fn written_of_empty_clip(clip: &Arc<Node>, hidden: bool) -> Option<Arc<Node>> {
+    if matches!(clip.kind, NodeKind::Group { .. }) && !clip.extras().clip_pieces {
+        return None;
+    }
+    // Without a region, the strokes of a group of pieces do not show ([`Node::strokes_over_clip`]).
+    pieces_shown(clip, vectorcraft_effects::clip_outline(clip).is_some(), hidden)
+}
+
+/// `n`, a clipping path or a piece of one, when its type frame, its Crop Marks or, with `strokes`, a stroke along
+/// its outline shows. Stroked type with characters counts also when they are all blank, as it is written as type. A
+/// group keeps only the pieces that count, and is left without any when its own Crop Marks alone show. Hidden
+/// pieces count with `hidden`. `None` when nothing of it does.
+fn pieces_shown(n: &Arc<Node>, strokes: bool, hidden: bool) -> Option<Arc<Node>> {
+    let NodeKind::Group { children, clip: false } = &n.kind else {
+        let marked = || n.clip_crop_marks().is_some() && n.visual_bounds().is_some();
+        let has_characters = || matches!(&n.kind, NodeKind::Text(t) if t.runs.iter().any(|r| !r.text.is_empty()));
+        let stroked = || strokes && n.strokes_as_clip() && (has_characters() || !hides_clipped(n));
+        return (n.clip_paint().background.is_some() || marked() || stroked()).then(|| n.clone());
+    };
+    let shown = children.iter().filter(|c| c.visible || hidden);
+    let pieces: Vec<_> = shown.filter_map(|c| pieces_shown(c, strokes, hidden)).collect();
+    if pieces.is_empty() && !(vectorcraft_effects::has_crop_marks(n) && n.visual_bounds().is_some()) {
+        return None;
+    }
+    let mut group = Node::clone(n);
+    *group.children_mut()? = pieces;
+    Some(Arc::new(group))
+}
+
 /// Can `n` use the outlines of members that clipping or opacity hides? Effects and live objects
 /// can use them, as can visible fills and strokes that paint a layer or group.
 fn uses_members(n: &Node) -> bool {
@@ -2525,10 +2557,8 @@ impl WrittenObjects<'_> {
             if let Some(clip) = n.clipping_path().filter(|clip| hides(clip)) {
                 // Nothing to clip by hides the clipped art. The path that the type is in still paints, and so do the
                 // strokes and Crop Marks over the clipped art.
-                let paint = vectorcraft_effects::shown_clip_paint(clip);
-                if paint.background.is_some() || paint.stroke.is_some() {
-                    self.left.push((clip.clone(), Around { only_clips: true, ..around }, false));
-                }
+                let shown = written_of_empty_clip(clip, around.with_hidden);
+                self.left.extend(shown.map(|clip| (clip, Around { only_clips: true, ..around }, false)));
             } else if !matches!(n.kind, NodeKind::Compound { .. }) {
                 let clip = n.unpainted_clip_index();
                 let children = n.children().into_iter().flatten().enumerate();

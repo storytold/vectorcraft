@@ -8680,34 +8680,91 @@ fn data_of_objects_that_a_clip_without_an_outline_hides_gives_no_warning() {
     }
 }
 
-/// The file has the Crop Marks of a clipping path that is type without characters, or a group of such type, so data
-/// on that path gives the warning. Without the marks the file has nothing of the path, and it never has the art that
-/// the path hides.
+/// The file has the Crop Marks and strokes of a clipping path without an outline, so data on that path, or on the
+/// pieces of it that they belong to, gives the warning. Data on a path or piece that the file has nothing of gives
+/// none, and neither does data on the art that the path hides.
 #[test]
-fn data_of_clipping_type_without_characters_gives_a_warning_where_its_crop_marks_show() {
-    for (marked, grouped, noted, warned) in [
-        (true, false, "clip", true),
-        (true, true, "clip", true),
-        (true, false, "art", false),
-        (false, false, "clip", false),
-        (false, true, "clip", false),
-    ] {
-        let what = format!("marks: {marked}, a group: {grouped}, the {noted} has a note");
-        let mut doc = Document::new(100.0, 100.0);
-        let mut text = TextObject::point(Point::ZERO, "", CharStyle::default());
+fn data_of_a_clip_without_an_outline_gives_a_warning_where_its_marks_or_strokes_show() {
+    type Make = fn(&mut Document) -> Node;
+    fn noted(mut n: Node) -> Node {
+        n.edit_attrs(|a| a.note = "Cut twice".into());
+        n
+    }
+    fn marked(mut n: Node) -> Node {
+        n.appearance.effects.push(effect("cropMarks", serde_json::json!({})));
+        n
+    }
+    fn type_of(doc: &mut Document, text: &str, stroke: Paint) -> Node {
+        let style = CharStyle { stroke, stroke_width: 2.0, ..CharStyle::default() };
+        let mut text = TextObject::point(Point::ZERO, text, style);
         text.kind = vectorcraft_doc::TextKind::Area { frame: shapes::rectangle(Rect::new(10.0, 10.0, 30.0, 30.0)) };
-        let mut clip = Node::new(doc.alloc_id(), NodeKind::Text(Box::new(text)));
-        if grouped {
-            clip = Node::group(doc.alloc_id(), vec![Arc::new(clip)]);
-            clip.extras_mut().clip_pieces = true;
-        }
-        if marked {
-            clip.appearance.effects.push(effect("cropMarks", serde_json::json!({})));
-        }
+        Node::new(doc.alloc_id(), NodeKind::Text(Box::new(text)))
+    }
+    fn square(doc: &mut Document, x: f64) -> Node {
+        shape(doc, shapes::rectangle(Rect::new(x, 10.0, x + 10.0, 20.0)), Paint::None, red())
+    }
+    fn line(doc: &mut Document, y: f64) -> Node {
+        shape(doc, shapes::line(Point::new(10.0, y), Point::new(30.0, y)), Paint::None, red())
+    }
+    fn pieces(doc: &mut Document, members: Vec<Node>, overlap: bool) -> Node {
+        let mut group = Node::group(doc.alloc_id(), members.into_iter().map(Arc::new).collect());
+        group.extras_mut().clip_pieces = true;
+        group.extras_mut().clip_intersect = overlap;
+        group
+    }
+    // Each makes the clipping path. Then: whether the file has something of it, and whether the warning is given.
+    let cases: [(&str, Make, bool, bool); _] = [
+        ("empty type with marks", |doc| noted(marked(type_of(doc, "", Paint::None))), true, true),
+        ("empty type", |doc| noted(type_of(doc, "", Paint::None)), false, false),
+        ("empty type with a stroke", |doc| noted(type_of(doc, "", red())), false, false),
+        ("a space with a stroke", |doc| noted(type_of(doc, " ", red())), true, true),
+        (
+            "a group with marks around empty type",
+            |doc| {
+                let text = type_of(doc, "", Paint::None);
+                noted(marked(pieces(doc, vec![text], false)))
+            },
+            true,
+            true,
+        ),
+        (
+            "a piece with marks beside one that it does not overlap",
+            |doc| {
+                let members = vec![noted(marked(square(doc, 10.0))), square(doc, 40.0)];
+                pieces(doc, members, true)
+            },
+            true,
+            true,
+        ),
+        (
+            "a piece that one with marks does not overlap",
+            |doc| {
+                let members = vec![marked(square(doc, 10.0)), noted(square(doc, 40.0))];
+                pieces(doc, members, true)
+            },
+            true,
+            false,
+        ),
+        (
+            "a stroked line in a group of two",
+            |doc| {
+                let members = vec![noted(line(doc, 10.0)), line(doc, 20.0)];
+                pieces(doc, members, false)
+            },
+            true,
+            true,
+        ),
+        ("empty type with marks that hides art with a note", |doc| marked(type_of(doc, "", Paint::None)), true, false),
+    ];
+    for (what, make, written, warned) in cases {
+        let mut doc = Document::new(100.0, 100.0);
+        let mut clip = make(&mut doc);
         clip.set_clipping_path(true);
         assert!(super::hides_clipped(&clip), "{what}");
         let mut art = shape(&mut doc, shapes::rectangle(Rect::new(5.0, 5.0, 50.0, 50.0)), red(), Paint::None);
-        (if noted == "art" { &mut art } else { &mut clip }).edit_attrs(|a| a.note = "Cut twice".into());
+        if what.ends_with("hides art with a note") {
+            art = noted(art);
+        }
         let group = Node::new(doc.alloc_id(), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(art)], clip: true });
         doc.insert(doc.default_layer(), 0, group).unwrap();
         let out = export_legacy_ai(&doc, &LegacyAiOptions::default()).unwrap();
@@ -8716,7 +8773,9 @@ fn data_of_clipping_type_without_characters_gives_a_warning_where_its_crop_marks
         for layer in &crate::import(&out.bytes).unwrap().document.layers {
             layer.walk(&mut |n| paths += usize::from(matches!(n.kind, NodeKind::Path { .. })));
         }
-        assert_eq!(paths > 0, marked, "{what}: {paths} paths in the file");
+        // A text object starts with `To`.
+        let texts = out.bytes.windows(4).filter(|w| w == b" To\n").count();
+        assert_eq!(paths + texts > 0, written, "{what}: {paths} paths and {texts} text objects in the file");
     }
 }
 
