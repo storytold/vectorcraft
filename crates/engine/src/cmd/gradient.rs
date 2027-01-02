@@ -235,6 +235,12 @@ impl GradientMarks {
         })
     }
 
+    /// Whether one of these marks was made in an open document, which it names by its uid.
+    #[cfg(feature = "test-access")]
+    pub(crate) fn names_a_document(self) -> bool {
+        self.map(|mark| mark.filter(|(_, o)| o.doc.is_none())) != self
+    }
+
     /// Clear marks on art in the document being restored, keeping default-paint marks.
     pub(crate) fn without_art_in(self, doc: u64) -> Self {
         self.map(|mark| mark.filter(|(_, o)| !o.restored_with(doc, false)))

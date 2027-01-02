@@ -31,6 +31,8 @@ craft-objects = ["dep:craft-objects", "dep:md-5"]
 # embedder can supply its own randomness backend and use non-archive material formats. The reader of
 # editable font sources (UFOZ archives) uses the same ZIP crate, so it comes with this feature.
 material-archives = ["dep:craft-zip", "dep:craft-font-source", "dep:craft-plist"]
+# Copies of a session for tests (`Session::fork`). vectorcraft-testkit turns it on.
+test-access = ["vectorcraft-tools/test-access"]
 
 [dependencies]
 # Which paths stored in documents may be opened.

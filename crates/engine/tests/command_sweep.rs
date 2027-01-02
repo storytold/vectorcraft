@@ -8,8 +8,8 @@ use serde_json::{Value, json};
 use vectorcraft_engine::cmd::{Location, ParamsPlace};
 use vectorcraft_engine::{Session, command_specs};
 use vectorcraft_testkit::catch_quiet;
-use vectorcraft_testkit::fixtures::Fixture;
-use vectorcraft_testkit::invariants::{check_all, check_session, doc_json};
+use vectorcraft_testkit::fixtures::{Fixture, FixtureStart};
+use vectorcraft_testkit::invariants::{StartChecked, check_all, check_session, doc_json};
 use vectorcraft_testkit::strategies::{command_param_keys, junk_params_for_command, junk_values, param_keys, safe_value_for_command};
 
 /// Commands that replace/close the active document or touch the filesystem are fine to call, but
@@ -30,13 +30,13 @@ fn no_panic(r: Result<Value, vectorcraft_engine::EngineError>) -> Result<Value, 
 
 /// Run one call; returns a failure description or None.
 fn probe(fx: Fixture, id: &str, params: &Value) -> Option<String> {
-    probe_and_compare(fx, id, params, false).0
+    probe_and_compare(fx.session(), fx, id, params, false).0
 }
 
-/// Run one call as [`probe`] does, returning its failure description, and with `compare`, also
-/// `id params [fixture]` when the call changed the session's [`tool_edit_state`], panic or not.
-fn probe_and_compare(fx: Fixture, id: &str, params: &Value, compare: bool) -> (Option<String>, Option<String>) {
-    let mut s = fx.session();
+/// Run one call as [`probe`] does in `s`, a session in the state of `fx`, returning its failure
+/// description, and with `compare`, also `id params [fixture]` when the call changed the session's
+/// [`tool_edit_state`], panic or not.
+fn probe_and_compare(mut s: Session, fx: Fixture, id: &str, params: &Value, compare: bool) -> (Option<String>, Option<String>) {
     let before = compare.then(|| tool_edit_state(&s));
     let r = catch_quiet(|| no_panic(s.execute(id, params)));
     let changed = before.filter(|b| tool_edit_state(&s) != *b).map(|_| format!("{id} {params} [{fx:?}]"));
@@ -75,10 +75,9 @@ fn registry_is_well_formed() {
 fn every_command_with_empty_params_in_every_fixture() {
     let mut failures = vec![];
     for fx in Fixture::ALL {
+        let mut start = FixtureStart::new(fx);
         for c in command_specs() {
-            if let Some(f) = probe(fx, c.id, &json!({})) {
-                failures.push(f);
-            }
+            failures.extend(probe_and_compare(start.session(), fx, c.id, &json!({}), false).0);
         }
     }
     assert!(failures.is_empty(), "{} failures:\n{}", failures.len(), failures.join("\n"));
@@ -234,31 +233,30 @@ fn junk_cases(c: &vectorcraft_engine::CommandSpec, path: &str) -> Vec<Value> {
     cases
 }
 
-/// Every command with every junk case in every fixture: no panic, no interaction left open and no
-/// broken invariant ([`probe`]). In `Single` and `Multi`, every command that runs at once while the
-/// active tool computes an edit on another thread (it does not `waits_for_tool_edit`) also leaves
-/// the documents' revisions and selections, the active document and the current paint as they were
+/// Every command with every junk case in `fx`: no panic, no interaction left open and no broken
+/// invariant ([`probe`]). In `Single` and `Multi`, every command that runs at once while the active
+/// tool computes an edit on another thread (it does not `waits_for_tool_edit`) also leaves the
+/// documents' revisions and selections, the active document and the current paint as they were
 /// ([`tool_edit_state`]), as `commands_that_do_not_wait_for_a_tool_edit_change_no_document` checks
-/// for the cases that turn each option on and off.
-#[test]
-fn every_command_with_junk_params() {
+/// for the cases that turn each option on and off. Each fixture has a test of its own, so they run
+/// side by side.
+fn every_command_with_junk_params(fx: Fixture) {
     let dir = vectorcraft_testkit::TempDir::new("sweep");
     let path = safe_path(&dir);
     let mut failures = vec![];
     let mut changed = vec![];
     let mut calls = 0usize;
-    for fx in Fixture::ALL {
-        for c in command_specs() {
-            let compare = matches!(fx, Fixture::Single | Fixture::Multi) && !vectorcraft_engine::waits_for_tool_edit(c.id);
-            let cases = junk_cases(c, &path);
-            for p in &cases {
-                calls += 1;
-                let (failure, change) = probe_and_compare(fx, c.id, p, compare);
-                failures.extend(failure);
-                changed.extend(change);
-            }
+    let mut start = FixtureStart::new(fx);
+    for c in command_specs() {
+        let compare = matches!(fx, Fixture::Single | Fixture::Multi) && !vectorcraft_engine::waits_for_tool_edit(c.id);
+        for p in &junk_cases(c, &path) {
+            calls += 1;
+            let (failure, change) = probe_and_compare(start.session(), fx, c.id, p, compare);
+            failures.extend(failure);
+            changed.extend(change);
         }
     }
+    println!("{fx:?}: {calls} calls, the start session was built {} times", start.builds());
     assert!(calls > 5_000, "only {calls} calls");
     failures.sort();
     failures.dedup();
@@ -272,6 +270,33 @@ fn every_command_with_junk_params() {
         changed.len(),
         changed.join("\n")
     );
+}
+
+/// Another color profile under a name that is in use is another input of the process, so a start
+/// session is built and checked again after it.
+#[test]
+fn a_color_profile_loaded_again_changes_the_process_inputs() {
+    use vectorcraft_color::cms::{DISPLAY_P3, PROPHOTO_RGB, icc_bytes, register_icc};
+    let load = |from: &str| {
+        register_icc(&icc_bytes(from).unwrap(), Some("Sweep profile".into())).unwrap();
+        vectorcraft_engine::ProcessInputs::now()
+    };
+    assert_ne!(load(DISPLAY_P3), load(PROPHOTO_RGB));
+}
+
+#[test]
+fn every_command_with_junk_params_in_an_empty_document() {
+    every_command_with_junk_params(Fixture::Empty);
+}
+
+#[test]
+fn every_command_with_junk_params_on_one_object() {
+    every_command_with_junk_params(Fixture::Single);
+}
+
+#[test]
+fn every_command_with_junk_params_on_several_objects() {
+    every_command_with_junk_params(Fixture::Multi);
 }
 
 /// Each document's uid, revision and selected ids, the active document and the current paint.
@@ -534,10 +559,11 @@ fn commands_that_do_not_wait_for_a_tool_edit_change_no_document() {
     let path = safe_path(&dir);
     let mut failures = vec![];
     for fx in [Fixture::Single, Fixture::Multi] {
+        let mut start = FixtureStart::new(fx);
         for c in command_specs().iter().filter(|c| !vectorcraft_engine::waits_for_tool_edit(c.id)) {
             let cases = option_cases(c, &path);
             for p in &cases {
-                let mut s = fx.session();
+                let mut s = start.session();
                 let before = tool_edit_state(&s);
                 let _ = catch_quiet(|| no_panic(s.execute(c.id, p)));
                 if tool_edit_state(&s) != before {
@@ -1445,21 +1471,30 @@ fn serializable_cases(c: &vectorcraft_engine::CommandSpec, path: &str) -> Vec<Va
     cases
 }
 
-/// After a successful fuzzed call, the document still round-trips and exports.
+/// After a successful fuzzed call, the document still round-trips and exports. A call that leaves
+/// the start document in place has it checked in the files once ([`StartChecked`]).
 #[test]
 fn fuzzed_calls_keep_documents_serializable() {
     let dir = vectorcraft_testkit::TempDir::new("sweep");
     let path = safe_path(&dir);
     let mut failures = vec![];
+    let mut start = FixtureStart::new(Fixture::Multi);
+    let mut checked = StartChecked::default();
+    let mut passed = 0usize;
     for c in command_specs() {
         for p in serializable_cases(c, &path) {
-            let mut s = Fixture::Multi.session();
+            let mut s = start.session();
+            let document = start.document(&s);
             let ok = catch_quiet(|| s.execute(c.id, &p)).map(|r| r.is_ok()).unwrap_or(false);
-            if ok && let Err(e) = catch_quiet(|| check_all(&mut s)).unwrap_or_else(|m| Err(format!("panic in checks: {m}"))) {
+            passed += usize::from(ok);
+            if ok
+                && let Err(e) = catch_quiet(|| checked.check_all(&mut s, document.as_ref())).unwrap_or_else(|m| Err(format!("panic in checks: {m}")))
+            {
                 failures.push(format!("{} {p}: {e}", c.id));
             }
         }
     }
+    println!("{passed} calls succeeded, {} documents made the round trips, the start session was built {} times", checked.checks(), start.builds());
     failures.sort();
     failures.dedup();
     assert!(failures.is_empty(), "{} failures:\n{}", failures.len(), failures.iter().take(40).cloned().collect::<Vec<_>>().join("\n"));

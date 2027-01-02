@@ -80,6 +80,30 @@ fn drawing_steps_refuse_unknown_arguments() {
     assert_eq!(count(&mut s), before);
 }
 
+/// Checking arguments builds the tool definitions at most once, whichever tools are called. An
+/// argument is refused by the schema of the tool it is given to, and a tool without a definition has
+/// no arguments to check.
+#[test]
+fn argument_checks_do_not_build_the_definitions_again() {
+    use crate::tools::{DEFINITION_BUILDS, check_tool_arguments};
+    let check = |tool: &str, args: Value| check_tool_arguments(tool, args.as_object().unwrap());
+    check("draw_shape", json!({})).unwrap();
+    let before = DEFINITION_BUILDS.with(std::cell::Cell::get);
+    for (tool, args, unknown) in [
+        ("draw_shape", json!({"shape": "rectangle", "x": 1}), None),
+        ("draw_shape", json!({"shape": "rectangle", "steps": []}), Some("steps")),
+        ("command_batch", json!({"steps": []}), None),
+        ("command_batch", json!({"shape": "rectangle"}), Some("shape")),
+        ("ui_inspect", json!({}), None),
+        ("ui_inspect", json!({"x": 1}), Some("x")),
+        ("no_such_tool", json!({"x": 1}), None),
+    ] {
+        let expected = unknown.map_or(Ok(()), |k| Err(format!("unknown argument `{k}` for `{tool}`")));
+        assert_eq!(check(tool, args.clone()), expected, "{tool} {args}");
+    }
+    assert_eq!(DEFINITION_BUILDS.with(std::cell::Cell::get), before);
+}
+
 /// A drawing step's arguments can come from an earlier step's result.
 #[test]
 fn drawing_steps_take_earlier_results() {

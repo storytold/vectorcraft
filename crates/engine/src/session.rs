@@ -15,6 +15,8 @@ mod documents;
 mod edit;
 pub(crate) mod effect_watch;
 mod execute;
+#[cfg(feature = "test-access")]
+pub(crate) mod fork;
 mod plugin_art;
 mod undo;
 

@@ -13,7 +13,7 @@ workspace = true
 craft-geom = { workspace = true }
 vectorcraft-testkit-core = { workspace = true }
 vectorcraft-doc = { workspace = true }
-vectorcraft-engine = { workspace = true, features = ["bundled-fonts"] }
+vectorcraft-engine = { workspace = true, features = ["bundled-fonts", "test-access"] }
 vectorcraft-format = { workspace = true }
 serde_json = { workspace = true }
 proptest = { workspace = true }

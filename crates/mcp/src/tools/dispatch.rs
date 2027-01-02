@@ -1,3 +1,6 @@
+use std::collections::{HashMap, HashSet};
+use std::sync::LazyLock;
+
 use super::definitions::{INSPECT_KEYS, SAVE_FILE_OPTIONS, tool_definitions};
 use super::handlers::{
     Args, absolute_path, add_text, answer_dialog, apply_paint, draw_path, draw_shape, exec, image_result, max_side, need_ui, opt_path, req_str,
@@ -319,12 +322,20 @@ pub(crate) const MAX_COMMAND_BATCH_STEPS: usize = 256;
 
 pub(crate) const MAX_COMMAND_BATCH_BYTES: usize = 8 * 1024 * 1024;
 
+/// The arguments that each tool's schema lists, by the tool's name. The definitions are the same for
+/// as long as the process runs, so the first call reads them for all calls.
+static TOOL_ARGUMENTS: LazyLock<HashMap<String, HashSet<String>>> = LazyLock::new(|| {
+    let arguments = |tool: &Value| {
+        let name = tool.get("name")?.as_str()?;
+        let listed = tool.get("inputSchema")?.get("properties")?.as_object()?;
+        Some((name.to_owned(), listed.keys().cloned().collect()))
+    };
+    tool_definitions().iter().filter_map(arguments).collect()
+});
+
 /// Refuses an argument the tool's schema doesn't list, as `tools/call` does (#713).
 pub(crate) fn check_tool_arguments(name: &str, args: &Args) -> Result<(), String> {
-    let defs = tool_definitions();
-    let props =
-        defs.iter().find(|t| t.get("name").and_then(Value::as_str) == Some(name)).and_then(|t| t.get("inputSchema")?.get("properties")?.as_object());
-    match props.and_then(|p| args.keys().find(|k| !p.contains_key(*k))) {
+    match TOOL_ARGUMENTS.get(name).and_then(|listed| args.keys().find(|k| !listed.contains(*k))) {
         Some(key) => Err(format!("unknown argument `{key}` for `{name}`")),
         None => Ok(()),
     }

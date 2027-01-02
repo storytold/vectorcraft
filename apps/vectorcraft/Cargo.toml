@@ -192,7 +192,7 @@ vectorcraft-addons = { workspace = true, features = ["test-access"] }
 vectorcraft-affinity = { workspace = true, features = ["synth"] }
 vectorcraft-doc = { workspace = true, features = ["generated-limit", "image-room", "locked-artboard-count", "spine-count", "swatch-scans", "symbol-read-count", "visual-box-count"] }
 # `default` is the feature Cargo turns on for a crate that is itself selected.
-vectorcraft-engine = { workspace = true, features = ["default"] }
+vectorcraft-engine = { workspace = true, features = ["default", "test-access"] }
 vectorcraft-engine-art = { workspace = true, features = ["test-counts"] }
 vectorcraft-effects = { workspace = true, features = ["work-count"] }
 vectorcraft-eps = { workspace = true, features = ["work-count"] }
@@ -209,7 +209,7 @@ vectorcraft-script = { workspace = true, features = ["test-access"] }
 vectorcraft-text = { workspace = true, features = ["default", "test-fonts"] }
 vectorcraft-text-import = { workspace = true, features = ["test-access"] }
 vectorcraft-zip = { workspace = true, features = ["test-access"] }
-vectorcraft-tools = { workspace = true, features = ["testing"] }
+vectorcraft-tools = { workspace = true, features = ["test-access", "testing"] }
 vectorcraft-ui-egui = { workspace = true, features = ["testing"] }
 
 # The compositor in the Caps Lock tests' process (src/caps_lock.rs). MIT, already in the build through xcap.
