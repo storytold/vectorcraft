@@ -763,17 +763,64 @@ pub(super) fn writes<'a>(m: &'a [u8], all: &'a [Callable], name: &'a str, (from,
     })
 }
 
-/// The places before `pos` that borrow the local `name`, which is bound at `from`, with `&mut`. What gets the borrow can
-/// change the value.
+/// The methods of the standard library that change the text or the path they are called on.
+const CHANGES_TEXT: &[&str] = &[
+    "as_mut",
+    "as_mut_os_string",
+    "as_mut_str",
+    "clear",
+    "clone_from",
+    "drain",
+    "extend",
+    "get_mut",
+    "insert",
+    "insert_str",
+    "make_ascii_lowercase",
+    "make_ascii_uppercase",
+    "pop",
+    "push",
+    "push_str",
+    "remove",
+    "replace_range",
+    "retain",
+    "set_extension",
+    "set_file_name",
+    "split_off",
+    "truncate",
+    "write_char",
+    "write_str",
+];
+
+/// Whether the code borrows the local that ends at `end` to change it, without a `&mut`: as the receiver of one of
+/// [`CHANGES_TEXT`], or as what a `write!` writes to. `before` is the code before the local.
+fn is_changed_in_place(m: &[u8], before: &[u8], end: usize) -> bool {
+    let written = || {
+        let name = before.strip_suffix(b"(").and_then(|head| head.trim_ascii_end().strip_suffix(b"!")).map(<[u8]>::trim_ascii_end);
+        name.is_some_and(|name| ["write", "writeln"].iter().any(|own| ends_with_word(name, own)))
+    };
+    let dot = skip_ws(m, end);
+    if m.get(dot) != Some(&b'.') {
+        return m.get(dot) == Some(&b',') && written();
+    }
+    // `other.tag` is a field, and `..tag` is the end of a range.
+    let member = before.ends_with(b".") && !before.ends_with(b"..") || before.ends_with(b"::");
+    let method = skip_ws(m, dot + 1);
+    let method_end = method + m[method..].iter().take_while(|&&c| is_ident(c)).count();
+    !member && m.get(skip_ws(m, method_end)) == Some(&b'(') && CHANGES_TEXT.iter().any(|name| name.as_bytes() == &m[method..method_end])
+}
+
+/// The places before `pos` that borrow the local `name`, which is bound at `from`, to change it: with `&mut`, or with a
+/// call that borrows it by itself, as `name.push_str("b")` does. What gets the borrow can change the value.
 pub(super) fn lent<'a>(m: &'a [u8], all: &'a [Callable], name: &'a str, (from, pos): Span) -> impl Iterator<Item = usize> + 'a {
     words(m, name.as_bytes(), from, pos).into_iter().filter(move |&at| {
-        let mut head = before_name(m, at);
+        let before = before_name(m, at);
+        let mut head = before;
         while let Some(before) = head.strip_suffix(b"(") {
             head = before.trim_ascii_end();
         }
         let borrowed = head.strip_suffix(b"mut").map(<[u8]>::trim_ascii_end);
         let borrowed = borrowed.map(|head| head.strip_suffix(b"raw").map_or(head, <[u8]>::trim_ascii_end));
-        borrowed.is_some_and(|head| head.ends_with(b"&"))
+        (borrowed.is_some_and(|head| head.ends_with(b"&")) || is_changed_in_place(m, before, at + name.len()))
             && !binds(m, at)
             && binder(m, all, name, at).is_some_and(|(own, _)| own == from)
             && changes(m, all, at, pos)
