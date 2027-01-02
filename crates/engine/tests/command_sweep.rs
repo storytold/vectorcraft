@@ -6,9 +6,9 @@
 
 use serde_json::{Value, json};
 use vectorcraft_engine::cmd::{Location, ParamsPlace};
-use vectorcraft_engine::{Session, command_specs};
+use vectorcraft_engine::{Session, check_params, command_specs, find_command};
 use vectorcraft_testkit::catch_quiet;
-use vectorcraft_testkit::fixtures::Fixture;
+use vectorcraft_testkit::fixtures::{self, Fixture};
 use vectorcraft_testkit::invariants::{check_all, check_session, doc_json};
 use vectorcraft_testkit::strategies::{command_param_keys, junk_params_for_command, junk_values, param_keys, safe_value_for_command};
 
@@ -20,7 +20,8 @@ fn safe_path(dir: &std::path::Path) -> String {
 }
 
 /// `r`, after failing the case if the command panicked. The engine's guard reports a panic as
-/// `EngineError::Internal`.
+/// `EngineError::Internal`. The refusal of a key passes, unlike in `vectorcraft_testkit::fixtures::no_panic`:
+/// the sweeps send keys that a command does not take.
 fn no_panic(r: Result<Value, vectorcraft_engine::EngineError>) -> Result<Value, vectorcraft_engine::EngineError> {
     if let Err(vectorcraft_engine::EngineError::Internal { cmd, msg }) = &r {
         panic!("{cmd} panicked: {msg}");
@@ -28,17 +29,22 @@ fn no_panic(r: Result<Value, vectorcraft_engine::EngineError>) -> Result<Value, 
     r
 }
 
+/// A function that gives back the answer of a run, or panics: [`no_panic`], or the one in
+/// `vectorcraft_testkit::fixtures`, which also panics when the run has an unknown id or an unknown key.
+type Checked = fn(Result<Value, vectorcraft_engine::EngineError>) -> Result<Value, vectorcraft_engine::EngineError>;
+
 /// Run one call; returns a failure description or None.
 fn probe(fx: Fixture, id: &str, params: &Value) -> Option<String> {
-    probe_and_compare(fx, id, params, false).0
+    probe_and_compare(fx, id, params, no_panic, false).0
 }
 
-/// Run one call as [`probe`] does, returning its failure description, and with `compare`, also
-/// `id params [fixture]` when the call changed the session's [`tool_edit_state`], panic or not.
-fn probe_and_compare(fx: Fixture, id: &str, params: &Value, compare: bool) -> (Option<String>, Option<String>) {
+/// Run one call as [`probe`] does, with `checked` for its answer, returning its failure description, and
+/// with `compare`, also `id params [fixture]` when the call changed the session's [`tool_edit_state`], panic
+/// or not.
+fn probe_and_compare(fx: Fixture, id: &str, params: &Value, checked: Checked, compare: bool) -> (Option<String>, Option<String>) {
     let mut s = fx.session();
     let before = compare.then(|| tool_edit_state(&s));
-    let r = catch_quiet(|| no_panic(s.execute(id, params)));
+    let r = catch_quiet(|| checked(s.execute(id, params)));
     let changed = before.filter(|b| tool_edit_state(&s) != *b).map(|_| format!("{id} {params} [{fx:?}]"));
     let failure = match r {
         Err(msg) => Some(format!("PANIC {id} {params} [{fx:?}]: {msg}")),
@@ -253,7 +259,7 @@ fn every_command_with_junk_params() {
             let cases = junk_cases(c, &path);
             for p in &cases {
                 calls += 1;
-                let (failure, change) = probe_and_compare(fx, c.id, p, compare);
+                let (failure, change) = probe_and_compare(fx, c.id, p, no_panic, compare);
                 failures.extend(failure);
                 changed.extend(change);
             }
@@ -580,7 +586,7 @@ fn structured_junk() {
         ("addon.select.byLinkStatus", json!({"status": ["modified", "embedded"], "ids": [], "add": true, "zoom": true})),
         ("addon.select.byLinkStatus", json!({"status": [[["linked"]]], "ids": null})),
         ("addon.select.editPointsOnly", json!({"segmentEnds": "yes"})),
-        ("addon.select.editPointsOnly", json!({"segmentEnds": [true], "ids": [2, u64::MAX]})),
+        ("addon.select.editPointsOnly", json!({"segmentEnds": [true]})),
         ("links.relink", json!({"scope": "each", "paths": [{"ids": [2, u64::MAX, -1, "x"], "path": ""}, null, 7, {"path": [1]}]})),
         ("links.relink", json!({"scope": ["all"], "path": "/no/such/file.png", "ids": {"a": 1}})),
         ("links.relink", json!({"scope": "missingInFolder", "path": "", "folder": [], "paths": "x"})),
@@ -775,13 +781,13 @@ fn structured_junk() {
             json!({"effect": "texture.texturizer", "params": {"texture": {}, "scaling": -1e308, "relief": 1e308, "lightDirection": 3, "invert": "yes"}}),
         ),
         ("effect.apply", json!({"effect": "video.deinterlace", "params": {"eliminate": 7, "create": ["x"]}})),
-        ("effect.apply", json!({"effect": "video.ntscColors", "params": {"junk": 1e308}})),
+        ("effect.apply", json!({"effect": "video.ntscColors", "params": {}})),
         ("effect.apply", json!({"effect": "distort.diffuseGlow", "params": {"graininess": "x", "glowAmount": 1e308, "clearAmount": -1e308}})),
         ("effect.apply", json!({"effect": "distort.glass", "params": {"distortion": 1e308, "smoothness": "NaN", "texture": 3, "scaling": -1}})),
         ("effect.apply", json!({"effect": "distort.oceanRipple", "params": {"rippleSize": [1], "rippleMagnitude": 1e308}})),
         ("effect.apply", json!({"effect": "addon.color.halftone", "params": {"frequency": 1e308, "angle": -1e308, "shape": "star", "mode": "rgb"}})),
         ("effect.apply", json!({"effect": "addon.color.halftone", "params": {"frequency": 300, "invert": true, "clip": false, "fromArt": true}})),
-        ("effect.apply", json!({"effect": "addon.color.halftone", "params": {"frequency": -1e308, "mode": "cmyk", "color": "#123456", "target": 3}})),
+        ("effect.apply", json!({"effect": "addon.color.halftone", "params": {"frequency": -1e308, "mode": "cmyk", "color": "#123456"}})),
         (
             "effect.apply",
             json!({"effect": "addon.color.halftone", "params": {"screening": "scattered", "spread": 100, "seed": 999_999, "frequency": 300, "invert": true, "clip": false, "fromArt": true}}),
@@ -1069,9 +1075,8 @@ fn structured_junk() {
         ("addon.arrange.match", json!({"source": "bottom", "size": "width", "patterns": true})),
         ("addon.arrange.match", json!({"source": "key", "rotate": true})),
         ("addon.arrange.match", json!({"source": "nope", "size": 3, "rotate": "x", "reference": u64::MAX})),
-        ("addon.arrange.groupOverlapping", json!({"ids": "x", "junk": f64::MAX})),
         ("addon.arrange.groupRows", json!({"direction": "column"})),
-        ("addon.arrange.groupRows", json!({"direction": "diagonal", "junk": f64::MAX})),
+        ("addon.arrange.groupRows", json!({"direction": "diagonal"})),
         ("addon.arrange.randomizeOpacity", json!({"min": 0, "max": 100, "seed": u64::MAX})),
         ("addon.arrange.randomizeOpacity", json!({"min": f64::MAX, "max": -1e308, "seed": -1, "ids": [u64::MAX]})),
         ("addon.arrange.randomizeOpacity", json!({"min": 100, "max": 0, "seed": 1e308, "ids": []})),
@@ -1093,10 +1098,10 @@ fn structured_junk() {
         ("addon.pathtools.commonTangents", json!({"tangents": ["external"], "ids": "all"})),
         ("addon.pathtools.expandDashes", json!({})),
         ("addon.pathtools.expandDashes", json!({"ids": [0, 1, 2, 3, u64::MAX]})),
-        ("addon.pathtools.expandDashes", json!({"ids": "x", "junk": f64::MAX})),
+        ("addon.pathtools.expandDashes", json!({"ids": "x"})),
         ("addon.pathtools.bridge", json!({"radius": 1e-308, "keepOriginals": "x"})),
         ("addon.pathtools.bridge", json!({"radius": 1000, "keepOriginals": true, "ids": [0, 1, 2, 3, u64::MAX]})),
-        ("addon.pathtools.bridge", json!({"radius": f64::MAX, "ids": [1, 1], "junk": [0]})),
+        ("addon.pathtools.bridge", json!({"radius": f64::MAX, "ids": [1, 1]})),
         ("addon.pathtools.bridge", json!({"gap": -1e308, "reach": f64::MAX, "ids": [0, 1, 2]})),
         ("addon.pathtools.bridge", json!({"gap": 1000, "reach": 10000, "radius": null, "keepOriginals": true})),
         // Refused before anything is written: no format of that name, a time that is no time.
@@ -1133,7 +1138,6 @@ fn structured_junk() {
         ("addon.pen.reshape", json!({"id": 2, "segment": 0, "t": 0.0, "dx": 9.9e8, "dy": -9.9e8, "mode": "keepAngles"})),
         ("addon.pen.reshape", json!({"id": 2, "segment": 0, "t": "x", "dx": 1, "dy": 1, "mode": "symmetric"})),
         ("addon.pen.nextSegment", json!({"curved": "yes"})),
-        ("addon.pen.closeJoin", json!({"ids": [u64::MAX]})),
         // Cutting Tools add-on.
         ("addon.cutting.weed", json!({"margin": 1e5, "count": 1000, "gap": 1e5, "direction": "both"})),
         ("addon.cutting.weed", json!({"margin": -1, "count": 1.5, "spacing": 0, "gap": f64::MAX, "weight": 1e308})),
@@ -1167,7 +1171,6 @@ fn structured_junk() {
         ("addon.units.convert", json!({"value": "1e308m*1e308", "unit": "q"})),
         ("addon.units.convert", json!({"value": "-2p6/0", "unit": ["mm"]})),
         ("addon.units.convert", json!({"value": [1], "unit": 5})),
-        ("addon.units.selectionSize", json!({"ids": [u64::MAX]})),
         // Cutting Tools add-on: Stencil Bridges.
         ("addon.cutting.bridges", json!({"width": 0.01, "count": 16, "direction": "shortest", "keepOriginal": true})),
         ("addon.cutting.bridges", json!({"width": 1000, "count": 1, "direction": "horizontal", "keepOriginal": false})),
@@ -1185,7 +1188,6 @@ fn structured_junk() {
         ("addon.cleanup.removeBreaks", json!({"kind": "paragraph", "ids": [1, 2, 3, 4, 5, 6, 7, 8, u64::MAX]})),
         ("addon.cleanup.removeBreaks", json!({"kind": 3})),
         ("addon.cleanup.removeBreaks", json!({"kind": "line", "ids": null})),
-        ("addon.cleanup.splitText", json!({"at": 1e308})),
         ("addon.cleanup.alignInPlace", json!({"align": "right", "ids": [1, 2, 3, 4, 5, 6, 7, 8]})),
         ("addon.cleanup.alignInPlace", json!({"align": null, "ids": [-1]})),
         ("addon.cleanup.resetTextTransform", json!({"scale": "yes"})),
@@ -1194,12 +1196,18 @@ fn structured_junk() {
         ("addon.cleanup.replaceFonts", json!({"font": ["Source Sans 3"]})),
         ("addon.cleanup.replaceFonts", json!({"font": "\u{0}"})),
     ];
+    // A key that the command, its effect or an object in its parameters does not take is refused before the
+    // command reads the others. Every other refusal is about a value.
+    for (id, p) in &cases {
+        assert!(find_command(id).is_some(), "no command {id}");
+        let refusal = check_params(id, p).err().map(|e| e.to_string()).filter(|e| e.contains("unknown parameter `"));
+        assert_eq!(refusal, None, "{id} {p} checks nothing");
+    }
     let mut failures = vec![];
     for fx in Fixture::ALL {
         for (id, p) in &cases {
-            if let Some(f) = probe(fx, id, p) {
-                failures.push(f);
-            }
+            // `perspective.draw` refuses a key of its shape only when it runs.
+            failures.extend(probe_and_compare(fx, id, p, fixtures::no_panic, false).0);
         }
     }
     assert!(failures.is_empty(), "{} failures:\n{}", failures.len(), failures.join("\n"));

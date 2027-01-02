@@ -5061,7 +5061,8 @@ fn glyphs_turned_along_a_curve_become_type_on_a_path() {
         a -= adv / 1000.0 * 18.0 / 100.0;
     }
     content.push_str("ET");
-    let t = texts(&open(&one_page(&content, HELVETICA, &[])));
+    let d = open(&one_page(&content, HELVETICA, &[]));
+    let t = texts(&d);
     assert_eq!(t.len(), 1, "one text object: {t:?}");
     let text: String = t[0].runs.iter().map(|r| r.text.as_str()).collect();
     assert_eq!(text, "ARCHING");

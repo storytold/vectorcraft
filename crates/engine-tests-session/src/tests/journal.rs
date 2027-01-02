@@ -1351,7 +1351,8 @@ fn artboard_switch_orientation_records_whether_locked_art_goes_along() {
     t.prefs.move_locked_with_artboard = true;
     t.execute("artboard.switchOrientation", &json!({"scaleArt": true, "lockedAndHidden": false})).unwrap();
     assert_eq!(t.journal.last().unwrap().1["lockedAndHidden"], json!(false));
-    assert!(t.execute("artboard.switchOrientation", &json!({"strokes": "yes"})).is_err());
+    let err = t.execute("artboard.switchOrientation", &json!({"lockedAndHidden": "yes"})).unwrap_err().to_string();
+    assert!(err.contains("`lockedAndHidden` must be true or false"), "{err}");
 }
 
 /// `artboard.convertToArtboards` records the offset it used, so a replay makes the same artboards whatever the
