@@ -500,15 +500,28 @@ impl PatternDef {
     /// instances only where `region` and a whole [period](Self::period) both fit the limits on
     /// positions and on copies of the art ([`Self::copies_fit`]).
     pub fn offsets_reaching(&self, region: Rect, painted: &[Rect]) -> Vec<Vec2> {
-        if painted.iter().any(|b| b.is_finite() && !self.tile.contains_rect(*b))
-            && let Some(offsets) = self.offsets_with_painted(region, painted)
-        {
+        self.offsets_as_drawn(region, painted).unwrap_or_else(|| self.offsets_of_art(region))
+    }
+
+    /// The instances that show in `region` where the canvas draws a whole [period](Self::period)
+    /// with the instances of [`Self::offsets_reaching`] and repeats it: these instances too, or
+    /// those of [`Self::offsets_covering`] when a whole period with the `painted` boxes is past a
+    /// limit. `None` when the period fits the limits and `region` does not.
+    pub fn offsets_as_drawn(&self, region: Rect, painted: &[Rect]) -> Option<Vec<Vec2>> {
+        if painted.iter().any(|b| b.is_finite() && !self.tile.contains_rect(*b)) {
             let (w, h) = self.period();
             let period = Rect::new(0.0, 0.0, w, h);
-            if region == period || self.offsets_with_painted(period, painted).is_some() {
+            let offsets = self.offsets_with_painted(region, painted);
+            let period_fits = if region == period { offsets.is_some() } else { self.offsets_with_painted(period, painted).is_some() };
+            if period_fits {
                 return offsets;
             }
         }
+        Some(self.offsets_of_art(region))
+    }
+
+    /// The offsets at which the box of the art or the tile touches `region`.
+    fn offsets_of_art(&self, region: Rect) -> Vec<Vec2> {
         self.covering_ranges(region).map(|(boxes, ranges)| self.offsets_in(region, &boxes, &ranges)).unwrap_or_default()
     }
 
@@ -652,15 +665,15 @@ impl PatternDef {
     /// `paint_xf` (pattern space → document), fresh-id-less (id 0). The pattern paints of the art
     /// move with it, as the canvas draws them, and its strokes keep their weight: a writer draws the
     /// art of a scaled pattern under [`Self::instance_xf`] instead, and Expand uses
-    /// [`Self::instances_in_with`].
+    /// [`Self::instances_at`].
     pub fn instances_in(&self, paint_xf: Affine, region: Rect) -> Vec<Node> {
-        self.instances_in_with(paint_xf, region, Scaling { patterns: true, ..Default::default() })
-    }
-    /// [`Self::instances_in`], each instance placed with `scaling` (what scales with `paint_xf`
-    /// besides geometry).
-    pub fn instances_in_with(&self, paint_xf: Affine, region: Rect, scaling: impl Into<Scaling>) -> Vec<Node> {
         let offsets = self.offsets_covering(paint_xf.inverse().transform_rect_bbox(region));
-        self.place_tiles(&self.art, &offsets, paint_xf, scaling.into())
+        self.instances_at(&offsets, paint_xf, Scaling { patterns: true, ..Default::default() })
+    }
+    /// The instances at `offsets` under `paint_xf` as plain nodes, without ids (id 0), each placed
+    /// with `scaling` (what scales with `paint_xf` besides geometry).
+    pub fn instances_at(&self, offsets: &[Vec2], paint_xf: Affine, scaling: impl Into<Scaling>) -> Vec<Node> {
+        self.place_tiles(&self.art, offsets, paint_xf, scaling.into())
     }
 
     /// The tile's art where it is stored, without ids (id 0), for a writer that places it itself:
@@ -8385,6 +8398,14 @@ mod tests {
         assert_eq!(rows.offsets_reaching(period, &[wide]), rows.offsets_covering(period));
         let narrower = Rect::new(0.0, 0.0, 200.0, 200.0);
         assert!(rows.offsets_reaching(period, &[narrower]).len() > rows.offsets_covering(period).len());
+        // Where the box is too much for the period, the canvas draws the instances that cover each
+        // region. Where only the region is too large for it, the instances cannot be listed.
+        assert_eq!(rows.offsets_as_drawn(region, &[wide]), Some(rows.offsets_covering(region)));
+        assert_eq!(rows.offsets_as_drawn(period, &[wide]), Some(rows.offsets_covering(period)));
+        let tall = Rect::new(0.0, 0.0, 10.0, h * 5.0);
+        assert!(!rows.offsets_covering(tall).is_empty());
+        assert_eq!(rows.offsets_as_drawn(tall, &[narrower]), None);
+        assert_eq!(rows.offsets_reaching(tall, &[narrower]), rows.offsets_covering(tall));
         let (w, h) = small.period();
         let period = Rect::new(0.0, 0.0, w, h);
         assert!(small.offsets_reaching(period, &[painted]).len() > small.offsets_covering(period).len());

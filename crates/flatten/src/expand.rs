@@ -746,6 +746,13 @@ fn collect_fills(d: &Document, n: &Node, left_out: &dyn Fn(&Node, &AppearanceIte
     }
 }
 
+/// The box of what each visible object in the art of pattern `def` paints in document `d`, by which the
+/// canvas chooses the tiles ([`PatternDef::offsets_as_drawn`]).
+fn painted_boxes(d: &Document, def: &PatternDef) -> Vec<Rect> {
+    let art: Vec<&Node> = def.art.iter().filter(|a| a.visible).map(|a| &**a).collect();
+    vectorcraft_render::painted_art_boxes(&d.symbol_boxes().quick(), &art)
+}
+
 /// Which pattern fills a writer draws as their tiles. It draws the others in one paint, with a warning.
 #[derive(Clone, Copy)]
 pub(crate) enum TilesWritten<'a> {
@@ -774,11 +781,13 @@ fn lays_tiles(d: &Document, l: &Node, item: &AppearanceItem, written: TilesWritt
     let (Some((_, def, xf)), Some(bounds)) = (pattern_fill(d, item), bounds) else { return false };
     let too_many = def.exceeds_tile_limit(xf, bounds);
     let TilesWritten::WithinLimits(pages) = written else {
+        // The tile itself counts here, so a shape that shows art of the tiles beside it has tiles too.
         return too_many || !def.offsets_covering(xf.inverse().transform_rect_bbox(bounds)).is_empty();
     };
     if too_many {
         return false;
     }
+    let painted = painted_boxes(d, def);
     let mut work = TileWork::default();
     let room = work.left();
     let copied = def.art.iter().filter_map(|a| without_undrawn(a)).map(|a| copied_size(&a)).fold(0, usize::saturating_add);
@@ -799,7 +808,9 @@ fn lays_tiles(d: &Document, l: &Node, item: &AppearanceItem, written: TilesWritt
         Some(if *left == 0 { pieces } else { effects.measure(d, pieces) })
     };
     let mut fit = |area: Rect| {
-        let count = def.offsets_covering(xf.inverse().transform_rect_bbox(area)).len();
+        // Without offsets the tiles are past a limit.
+        let Some(offsets) = def.offsets_as_drawn(xf.inverse().transform_rect_bbox(area), &painted) else { return false };
+        let count = offsets.len();
         count > 0 && copied.saturating_mul(count) <= room && work.reserve(d, def, count, writer, &mut brush_art)
     };
     fit(bounds) || pages.iter().map(|page| bounds.intersect(*page)).any(|area| area.area() > 0.0 && fit(area))
@@ -1263,7 +1274,8 @@ struct Tiles {
 }
 
 /// The tiles pattern `def` placed by `xf` lays over `bounds` in document `d`, as the canvas draws
-/// them: their stroke weights and effects scale with the pattern, and when it also turns, flips,
+/// them. They include the tiles outside `bounds` whose art an effect or a symbol puts into it.
+/// Their stroke weights and effects scale with the pattern, and when it also turns, flips,
 /// stretches or shears them, the strokes (brushed ones included) and geometry effects of their
 /// paths and opacity masks become filled art and their live shapes become plain paths first. The
 /// same happens when it scales art with geometry effects (Roughen's detail, for one, is per inch
@@ -1277,7 +1289,8 @@ struct Tiles {
 /// are drawn in one paint for their depth keep it ([`tile_depth::keep_depth`](crate::tile_depth::keep_depth)).
 /// [`NoTiles::Budget`] when the tiles would hold more than `budget` objects, and [`NoTiles::Limit`]
 /// when the tile positions exceed their limit or the tiles would hold more than [`MAX_TILE_WORK`] objects
-/// and points. An empty result is valid, for example when `xf` can't be inverted.
+/// and points, the tiles outside `bounds` included ([`PatternDef::offsets_as_drawn`]). An empty
+/// result is valid, for example when `xf` can't be inverted.
 fn pattern_tiles(d: &mut Document, def: &PatternDef, xf: Affine, bounds: Rect, budget: usize) -> std::result::Result<Tiles, NoTiles> {
     if !xf.inverse().is_finite() {
         return Ok(Tiles::default());
@@ -1291,7 +1304,8 @@ fn pattern_tiles(d: &mut Document, def: &PatternDef, xf: Affine, bounds: Rect, b
     let def = random_brushes_baked(d, &brushes, def).ok_or_else(|| no_art(stored, xf, bounds))?;
     let def = &*def;
     let per_tile = def.art.iter().map(|a| a.count_with_masks()).sum::<usize>();
-    let count = def.offsets_covering(xf.inverse().transform_rect_bbox(bounds)).len();
+    let Some(offsets) = def.offsets_as_drawn(xf.inverse().transform_rect_bbox(bounds), &painted_boxes(d, def)) else { return Err(NoTiles::Limit) };
+    let count = offsets.len();
     if count.saturating_mul(per_tile) > budget {
         return Err(NoTiles::Budget);
     }
@@ -1306,7 +1320,7 @@ fn pattern_tiles(d: &mut Document, def: &PatternDef, xf: Affine, bounds: Rect, b
         ..Scaling::default()
     };
     if scales_evenly(xf) && (moves_only(xf) || !def.art.iter().any(|a| has_geometry_effects(a))) {
-        let mut nodes = def.instances_in_with(xf, bounds, scaling);
+        let mut nodes = def.instances_at(&offsets, xf, scaling);
         keep_depth(d, &mut nodes);
         return Ok(Tiles { nodes, art: def.art.clone() });
     }
@@ -1314,7 +1328,7 @@ fn pattern_tiles(d: &mut Document, def: &PatternDef, xf: Affine, bounds: Rect, b
         return Err(NoTiles::Art);
     }
     let placed = Scaling { patterns: true, ..Scaling::default() };
-    let mut tiles = def.instances_in_with(Affine::IDENTITY, xf.inverse().transform_rect_bbox(bounds), placed);
+    let mut tiles = def.instances_at(&offsets, Affine::IDENTITY, placed);
     // Outlined strokes and effects can make more objects than the art had.
     let (mut left, mut work) = (budget, MAX_TILE_WORK);
     for t in &mut tiles {

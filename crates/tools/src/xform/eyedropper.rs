@@ -1325,8 +1325,14 @@ fn tiles_color_at(s: &mut Sampler, levels: &mut [Option<Document>], def: &vector
     s.spend(1 + art_nodes + if instances { s.symbol_nodes } else { 0 })?;
     let symbols = doc.symbol_boxes();
     // Geometry effects can move the art, except in Outline mode, which samples it without them.
-    let measure = |a: &Node| if s.opts.outline { a.visual_bounds_with(&symbols) } else { vectorcraft_effects::preview::visual_bounds(&symbols, a) };
-    let bounds: Vec<Option<Rect>> = def.art.iter().filter(|a| a.visible).map(|a| measure(a)).collect();
+    let measure = |a: &Node| {
+        if s.opts.outline {
+            return (a.visual_bounds_with(&symbols), None);
+        }
+        let boxes = vectorcraft_effects::preview::art_and_painted_bounds(&symbols, a);
+        (boxes.art, boxes.painted)
+    };
+    let (bounds, painted): (Vec<Option<Rect>>, Vec<Option<Rect>>) = def.art.iter().filter(|a| a.visible).map(|a| measure(a)).unzip();
     let reaches = |m: Affine| bounds.iter().any(|b| b.is_none_or(|b| m.transform_rect_bbox(b).inflate(1e-6, 1e-6).contains(q)));
     let scaling = vectorcraft_doc::Scaling { patterns: true, ..Default::default() };
     let own = def.art_bounds();
@@ -1337,15 +1343,7 @@ fn tiles_color_at(s: &mut Sampler, levels: &mut [Option<Document>], def: &vector
     let painted: Vec<Rect> = if s.opts.outline {
         bounds.iter().flatten().copied().filter(Rect::is_finite).reduce(|a, b| a.union(b)).filter(outside).into_iter().collect()
     } else {
-        use vectorcraft_effects::preview::{Measure, bounds_in_with};
-        let measure = Measure { preview: true, glyphs: false };
-        def.art
-            .iter()
-            .filter(|a| a.visible)
-            .filter_map(|a| bounds_in_with(&symbols, a, Affine::IDENTITY, measure))
-            .filter(Rect::is_finite)
-            .filter(outside)
-            .collect()
+        painted.into_iter().flatten().filter(Rect::is_finite).filter(outside).collect()
     };
     // Listing the tiles looks at every tile position near the point widened by the box around the
     // tile and its art, at most 250,000. A hundred positions count as one unit, counted first. So do

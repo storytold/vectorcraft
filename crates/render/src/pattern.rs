@@ -682,7 +682,7 @@ fn own_view_can_change<'a>(art: &'a [Arc<Node>], show: &mut dyn FnMut((ArtKind, 
 /// Measures each visible object with its effects, symbols, and placed files.
 fn painted_boxes(r: &mut Renderer, symbols: &SymbolBoxes, def: &PatternDef) -> Vec<Rect> {
     let mut boxes = Vec::new();
-    let mut exact = Vec::new();
+    let mut exact: Vec<&Node> = Vec::new();
     for a in def.art.iter().filter(|a| a.visible) {
         // Cached bounds leave room on all sides. Use them when they fit inside the tile.
         if let Some(b) = r.bounds_of(symbols, a).filter(|b| b.is_finite() && def.tile.contains_rect(*b)) {
@@ -691,12 +691,17 @@ fn painted_boxes(r: &mut Renderer, symbols: &SymbolBoxes, def: &PatternDef) -> V
             exact.push(a);
         }
     }
-    if !exact.is_empty() {
-        crate::drawn_bounds_with_brush_art_each(symbols, |measure| {
-            boxes.extend(exact.into_iter().filter_map(|a| measure(a)).filter(Rect::is_finite));
-        });
-    }
+    boxes.extend(painted_art_boxes(symbols, &exact));
     boxes
+}
+
+/// The box of what each object of `art` paints with its effects, symbols, placed files and brush art,
+/// for [`PatternDef::offsets_as_drawn`]. A box that is not finite is left out.
+pub fn painted_art_boxes(symbols: &SymbolBoxes, art: &[&Node]) -> Vec<Rect> {
+    if art.is_empty() {
+        return Vec::new();
+    }
+    crate::drawn_bounds_with_brush_art_each(symbols, |measure| art.iter().filter_map(|a| measure(a)).filter(Rect::is_finite).collect())
 }
 
 /// How a tile's images are drawn: (marked when undecoded, smoothed ([`RenderOptions::image_smoothing`]),
