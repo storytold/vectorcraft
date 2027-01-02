@@ -3937,7 +3937,7 @@ fn bake_shown_or_hidden(d: &mut Document, n: &Node) -> Option<Node> {
     }
     // Whether the color adjustments of `n` recolor the art its effects make, rather than `n` itself.
     // Shaded faces that take the place of a rendered image take them as shaded faces do.
-    let forced_faces = faces && own_three_d && has_adjustment(n) && !crate::addons::halftone::dots_take_the_place(Some(d), n);
+    let forced_faces = faces && own_three_d && has_adjustment(n);
     let recolors = forced_faces || adjusts_evaluated_art(Some(d), n);
     if let ControlFlow::Break(baked) = bake_generated_art(d, n, place.0, (faces, own_three_d), blend_steps_refused, recolors) {
         return baked;
@@ -4023,7 +4023,8 @@ fn bake_made(d: &mut Document, n: &Node, make: impl FnOnce(&Document) -> Option<
 /// [`bake_object`] for `n` with color adjustments that recolor it before its other effects
 /// ([`bake_adjustment`]), or with Crop Marks, a Vector Bevel, a Vector Halftone or a 3D effect, whose art takes
 /// its place. When `recolors` is set, the adjustments recolor the shaded paths of a Vector Bevel or 3D effect
-/// ([`adjusts_evaluated_art`]), or `n` itself when that effect makes none. `place`, `faces` and `steps_refused`
+/// ([`adjusts_evaluated_art`]), or `n` itself when that effect makes none. The dots of a Vector Halftone are made
+/// from `n` with its adjustments, as on the canvas. `place`, `faces` and `steps_refused`
 /// are as in [`bake_evaluated`], and `own_three_d` tells whether `n` has a 3D effect of its own. Breaks with
 /// what `n` becomes.
 #[inline(never)]
@@ -4049,8 +4050,15 @@ fn bake_generated_art(
         return ControlFlow::Break(Some(bake_crop_marks(d, n, m, place)));
     }
     // Vector Bevel or Vector Halftone: the object as generated vector art.
-    if let Some(m) = made::made(d, n, || crate::vector_bevel_art(d, n).or_else(|| crate::addons::halftone::halftone_art(d, n))) {
-        let m = if recolors { recolored_art(d, n, m) } else { m };
+    let mut dots = false;
+    let made = made::made(d, n, || {
+        crate::vector_bevel_art(d, n).or_else(|| {
+            dots = true;
+            crate::addons::halftone::halftone_art(d, n)
+        })
+    });
+    if let Some(m) = made {
+        let m = if recolors && !dots { recolored_art(d, n, m) } else { m };
         return ControlFlow::Break(Some(bake_pieces(d, m)));
     }
     let build = if faces { crate::solids::Build::Vector } else { crate::solids::Build::Draw };

@@ -218,6 +218,7 @@ fn an_adjustment_shows_beside_a_halftone_too_fine_to_draw() {
         ("group", None, &hue, 300.0),
         ("path", Some(&solid), &hue, 300.0),
         ("path", Some(&solid), &invert, 300.0),
+        ("path", Some(&solid), &invert, 10.0),
         ("path", Some(&bevel), &hue, 300.0),
         ("path", Some(&bevel), &invert, 300.0),
         ("path", Some(&bevel), &invert, 10.0),
@@ -263,7 +264,8 @@ fn an_adjustment_shows_beside_a_halftone_too_fine_to_draw() {
         }
         let n = differ(&canvas, &drawn(&baked));
         assert!(n < shown / 10, "{case}: exported, {n} of {shown} channels differ");
-        // Expand Appearance leaves a beveled object with a halftone as it is.
+        // A screen too fine for dots leaves a beveled object as it is when expanded, and a coarser one gives
+        // dots that the canvas does not draw (#17335), so neither is compared.
         if matches!(faces, Some((effects::VECTOR_BEVEL, _))) {
             continue;
         }

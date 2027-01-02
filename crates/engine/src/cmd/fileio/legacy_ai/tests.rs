@@ -486,11 +486,10 @@ fn instances_past_the_render_limits_stay_instances() {
     }
 }
 
-/// Telling whether a color adjustment recolors shaded 3D faces or the object under the dots samples it for the
-/// dots, which counts too. An instance expands with exactly the images and pixels taken, and stays an instance
-/// with fewer.
+/// Shaded 3D faces with a color adjustment are sampled once for the dots of a Vector Halftone, as without the
+/// adjustment. An instance expands with exactly the images and pixels taken, and stays an instance with fewer.
 #[test]
-fn the_sample_that_orders_an_adjustment_and_a_halftone_counts() {
+fn an_adjusted_object_is_sampled_once_for_its_halftone() {
     // As a session does.
     vectorcraft_render::effects::addons::halftone::set_art(vectorcraft_render::addons::halftone::art);
     let run = |adjusted: bool, (images, pixels): (u32, u64)| {
@@ -514,7 +513,7 @@ fn the_sample_that_orders_an_adjustment_and_a_halftone_counts() {
     const ROOM: (u32, u64) = (1_000, 100_000_000);
     let (plain, adjusted) = (run(false, ROOM), run(true, ROOM));
     assert!(plain.0 > 0 && plain.2 && adjusted.2, "{plain:?} {adjusted:?}");
-    assert_eq!((adjusted.0, adjusted.1), (2 * plain.0, 2 * plain.1), "sampled to tell the order, and for the dots");
+    assert_eq!((adjusted.0, adjusted.1), (plain.0, plain.1), "one sample");
     assert_eq!(run(true, (adjusted.0, adjusted.1)), adjusted);
     assert!(!run(true, (adjusted.0 - 1, adjusted.1)).2 && !run(true, (adjusted.0, adjusted.1 - 1)).2, "one short");
     assert_eq!(run(true, (0, 0)), (0, 0, false), "nothing is sampled past the limit");

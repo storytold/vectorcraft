@@ -149,14 +149,6 @@ pub fn has_halftone(n: &Node) -> bool {
     n.appearance.effects.iter().any(|e| e.visible && e.id == HALFTONE)
 }
 
-/// Do the dots of a visible Vector Halftone take the place of the art that the other effects of `n` make? They
-/// don't when there are none ([`halftone_art`]), as with a screen too fine for the object, nor when a Vector
-/// Bevel makes facets, which are drawn instead of them: it is drawn as without the halftone. This can sample
-/// the object.
-pub(crate) fn dots_take_the_place(doc: Option<&Document>, n: &Node) -> bool {
-    has_halftone(n) && doc.is_none_or(|d| crate::vector_bevel_art(d, n).is_none() && halftone_art(d, n).is_some())
-}
-
 /// The shape of a halftone dot.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum DotShape {

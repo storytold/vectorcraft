@@ -3224,7 +3224,7 @@ fn copies_carrying_raster(
         raster.files_joined += 1;
     }
     let joined = (raster.files_joined != joins).then(|| vectorcraft_brush::library(d));
-    let recolors = raster.with_render_allowance(|| effects::adjusts_evaluated_art(Some(d), n))?;
+    let recolors = effects::adjusts_evaluated_art(Some(d), n);
     let mut m = recolored_art(d, n, m, raster, recolors)?;
     let brushes = joined.as_deref().unwrap_or(brushes);
     let mut seen = std::collections::HashSet::from([n.id]);
@@ -4046,6 +4046,8 @@ fn expanded_effects(
     let parts_knock_out = parts_can_knock_out(&n);
     // What `out` held before `n`: an object left as it is lists nothing.
     let listed_before = out.len();
+    // Color adjustments apply to the object or to the art its other effects make.
+    let mut recolors = effects::adjusts_evaluated_art(Some(d), &n);
     let mut changed = false;
     // Is `n` in `out` yet?
     let mut listed_n = false;
@@ -4068,12 +4070,6 @@ fn expanded_effects(
         unexpanded.restore(d, raster);
         raster.leave_parent(left_before);
         raster.note_refused(id, refusals);
-    };
-    // Color adjustments apply to the object or to the art its other effects make. Telling which can sample
-    // the object for the dots of a Vector Halftone.
-    let Some(mut recolors) = raster.try_render(|| effects::adjusts_evaluated_art(Some(d), &n)) else {
-        leave(d, out, raster);
-        return None;
     };
     if effects::has_adjustment(&n) && !recolors {
         let Some(adjusted) = adjust_first(d, &mut n, out, raster) else {
