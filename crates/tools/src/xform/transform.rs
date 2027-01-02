@@ -916,7 +916,10 @@ impl TransformTool {
     /// Whether the kept post-release bounding box belongs to the current selection (objects, anchors and guides).
     fn shown_box_matches(&self, cx: &ToolContext) -> bool {
         self.shown_box.as_ref().is_some_and(|shown| {
-            !shown.objects.is_empty() && shown.objects == box_ids(cx) && shown.anchors == cx.selection.anchors && shown.guides == cx.selection.guides
+            !box_ids(cx).is_empty()
+                && shown.objects == cx.selection.objects
+                && shown.anchors == cx.selection.anchors
+                && shown.guides == cx.selection.guides
         })
     }
 
@@ -970,7 +973,11 @@ impl TransformTool {
         } else if d.began && d.box_only {
             // Alt makes no copy of a bounding box, and a box that did not turn records no undo step.
             if d.turned.abs() > NO_TURN {
-                self.shown_box = Some(ShownBox { objects: box_ids(cx), anchors: cx.selection.anchors.clone(), guides: cx.selection.guides.clone() });
+                self.shown_box = Some(ShownBox {
+                    objects: cx.selection.objects.clone(),
+                    anchors: cx.selection.anchors.clone(),
+                    guides: cx.selection.guides.clone(),
+                });
                 vec![preview_box(cx, d.turned), Action::Commit]
             } else {
                 vec![Action::Cancel]
@@ -4328,6 +4335,29 @@ mod tests {
         assert!(
             t.overlays(&after_cx).iter().all(|o| !matches!(o, Overlay::Path { dashed: true, .. })),
             "removing the guide from the selection does not bring the box back"
+        );
+
+        // Adding a descendant of a selected group counts as a selection change even when box_ids stays the same.
+        let mut gd = vectorcraft_doc::Document::new(500.0, 500.0);
+        let child_id = gd.alloc_id();
+        let group_id = gd.alloc_id();
+        let child = Node::path(child_id, craft_geom::shapes::rectangle(Rect::new(100.0, 100.0, 200.0, 200.0)), Appearance::default_art());
+        let group = Node::group(group_id, vec![child.into()]);
+        gd.insert(Some(gd.layers[0].id), 0, group).unwrap();
+        let mut only_group = Selection::default();
+        only_group.add(group_id);
+        let mut with_child = only_group.clone();
+        with_child.add(child_id);
+        let group_cx = cx(&gd, &only_group, &p);
+        let with_child_cx = cx(&gd, &with_child, &p);
+        assert_eq!(box_ids(&group_cx), vec![group_id]);
+        assert_eq!(box_ids(&with_child_cx), vec![group_id]);
+        t.shown_box = Some(ShownBox { objects: vec![group_id], anchors: BTreeMap::new(), guides: vec![] });
+        assert!(t.overlays(&with_child_cx).iter().all(|o| !matches!(o, Overlay::Path { dashed: true, .. })), "adding a descendant hides the box");
+        t.after_command(&with_child_cx);
+        assert!(
+            t.overlays(&group_cx).iter().all(|o| !matches!(o, Overlay::Path { dashed: true, .. })),
+            "removing the descendant does not bring the box back"
         );
 
         // Deactivate also clears it.
