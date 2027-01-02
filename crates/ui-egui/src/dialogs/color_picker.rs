@@ -189,8 +189,11 @@ impl Target {
             Self::GradientStop { index, stops, .. } => {
                 runs_replaced(stops, &stops_at(app, stroke, owner, !type_paths.is_empty(), on_characters, defaults_only, *index), stop_replaced)
             }
-            Self::FreeformPoint { index, points, .. } => {
-                runs_replaced(points, &points_at(app, stroke, owner, on_characters), |before, after| point_replaced(before, after, *index))
+            // A point added to several gradients at once can have another index in each, so any removal can be of that point.
+            Self::FreeformPoint { index, points, added, .. } => {
+                runs_replaced(points, &points_at(app, stroke, owner, on_characters), |before, after| {
+                    (added.is_some() && before.len() != after.len()) || point_replaced(before, after, *index)
+                })
             }
             _ => false,
         };

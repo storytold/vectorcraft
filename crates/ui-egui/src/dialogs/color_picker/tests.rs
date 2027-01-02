@@ -707,6 +707,29 @@ fn a_freeform_point_picker_stops_when_a_point_of_another_selected_gradient_is_de
     assert_eq!(undo_len(&app), steps);
 }
 
+/// A point that was added to two freeform gradients at once has another index in each. When the second gradient loses it
+/// while the picker is open, the picker changes neither gradient.
+#[test]
+fn a_picker_of_a_point_added_to_two_gradients_stops_when_one_of_them_loses_it() {
+    let (mut app, ctx, ids) = freeform_and_other_fills();
+    app.run("select.set", json!({"ids": [ids[0], ids[1]]})).unwrap();
+    app.run("paint.freeform.addPoint", json!({"at": [40, 70], "color": "#808000"})).unwrap();
+    assert_eq!(fill_colors(&app, &ids).iter().map(Vec::len).collect::<Vec<_>>(), [9, 5, 2, 1]);
+    app.run("ui.colorPicker", json!({"stroke": false})).unwrap();
+    frame(&mut app, &ctx);
+    let target = app.color_dialogs.pickers.last().unwrap().target.clone();
+    assert!(matches!(&target, Target::FreeformPoint { index: 8, added: Some(_), .. }), "{target:?}");
+    assert!(target.paint_row_problem(&app).is_none());
+
+    app.run("paint.freeform.deletePoint", json!({"ids": [ids[1]], "index": 4, "stroke": false})).unwrap();
+    let (before, steps) = (fill_colors(&app, &ids), undo_len(&app));
+    assert_eq!(before[1].len(), 4);
+    set_hex(&mut app, &ctx, "#008000");
+    ok(&mut app, &ctx);
+    assert_eq!(fill_colors(&app, &ids), before);
+    assert_eq!(undo_len(&app), steps);
+}
+
 /// Recolors a white and black freeform default for the fill or stroke through the picker and checks that its first stop
 /// takes the color.
 fn recolor_freeform_default(app: &mut VectorcraftApp, ctx: &egui::Context, stroke: bool) {
