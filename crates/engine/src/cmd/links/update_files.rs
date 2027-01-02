@@ -114,8 +114,8 @@ impl FileToUpdate {
         };
         match read.map(Read::with_plate_names) {
             Ok(Ok(read)) => Ok(Updated::Read(Box::new(read))),
+            Ok(Err(EngineError::Cancelled)) | Err(EngineError::Cancelled) => Err(EngineError::Cancelled),
             Ok(Err(e)) => Ok(Updated::Refused(e.to_string())),
-            Err(EngineError::Cancelled) => Err(EngineError::Cancelled),
             Err(e) => Ok(Updated::Unreadable(reason(e))),
         }
     }

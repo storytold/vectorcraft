@@ -1029,12 +1029,45 @@ fn reembedding_a_preview_reports_spots_left_out_of_the_changed_psd() {
     assert!(result["warnings"][0].as_str().is_some_and(|w| w.contains("spots.psd") && w.contains("PSD spot channels were left out")), "{result}");
 }
 
+/// Gives the plate TestBlue of linked image `id` another name in its link.
+fn rename_linked_plate(s: &mut Session, id: NodeId) {
+    s.edit("Stored plate name", |d, _| {
+        let NodeKind::Image(im) = &mut d.node_mut(id).unwrap().kind else { panic!("a linked image") };
+        im.link.as_mut().unwrap().plate_names.insert("TestBlue".into(), "Renamed".into());
+        Ok(())
+    })
+    .unwrap();
+}
+
+/// What `run` gives with a cancel at plate `at`, and how many plates it read and wrote. A thread keeps the plates of
+/// the image that it read last, so those of another image are read first: each call then reads all of its plates.
+fn canceled_at_plate<T>(at: Option<usize>, run: impl FnOnce() -> T) -> (T, usize) {
+    use vectorcraft_doc::cancel::{CancelToken, ProgressSink, scope};
+    use vectorcraft_doc::separated::{InkPlate, Separated};
+
+    let plate = InkPlate { name: "Other".into(), cmyk: [0.0, 1.0, 0.0, 0.0], data: vec![7] };
+    let other = Separated::new(1, 1, vec![plate]).unwrap();
+    assert_eq!(ImageBlob::separated_tiff(&other, None, &[]).unwrap().separated().as_deref(), Some(&other));
+
+    let token = CancelToken::new();
+    let plates = std::rc::Rc::new(std::cell::Cell::new(0));
+    let (stop, seen) = (token.clone(), plates.clone());
+    let sink: ProgressSink = std::rc::Rc::new(move |_, _, what| {
+        if what == "Reading image plates" {
+            seen.set(seen.get() + 1);
+            if Some(seen.get()) == at {
+                stop.cancel();
+            }
+        }
+    });
+    let result = scope(&token, Some(sink), run);
+    (result, plates.get())
+}
+
 /// Embed reads the files of two images that show their preview, and writes the plates of the second one with the
 /// name that its link gives one of them. A cancel at any plate, read or written, leaves both images linked.
 #[test]
 fn canceling_an_embed_at_any_plate_leaves_every_image_linked() {
-    use vectorcraft_doc::cancel::{CancelToken, ProgressSink, scope};
-
     let dir = vectorcraft_testkit::TempDir::new("psd-cancel-embed");
     let files = [("one.psd", [127, 255]), ("two.psd", [0, 255])].map(|(name, blue)| {
         let bytes = wide_spot_psd(blue);
@@ -1044,32 +1077,12 @@ fn canceling_an_embed_at_any_plate_leaves_every_image_linked() {
         let mut s = Session::new();
         s.execute("file.new", &json!({"width": 400, "height": 40})).unwrap();
         let ids = files.each_ref().map(|(path, bytes)| with_an_older_preview(path, bytes, &mut s));
-        s.edit("Stored plate name", |d, _| {
-            let NodeKind::Image(im) = &mut d.node_mut(ids[1]).unwrap().kind else { panic!("a linked image") };
-            if renamed {
-                im.link.as_mut().unwrap().plate_names.insert("TestBlue".into(), "Renamed".into());
-            }
-            Ok(())
-        })
-        .unwrap();
+        if renamed {
+            rename_linked_plate(&mut s, ids[1]);
+        }
         (s, ids.map(|id| id.0))
     };
-    // Embeds both images, with a cancel at plate `at` → the reply and how many plates were read and written.
-    let embed = |s: &mut Session, ids: [u64; 2], at: Option<usize>| {
-        let token = CancelToken::new();
-        let plates = std::rc::Rc::new(std::cell::Cell::new(0));
-        let (stop, seen) = (token.clone(), plates.clone());
-        let sink: ProgressSink = std::rc::Rc::new(move |_, _, what| {
-            if what == "Reading image plates" {
-                seen.set(seen.get() + 1);
-                if Some(seen.get()) == at {
-                    stop.cancel();
-                }
-            }
-        });
-        let reply = scope(&token, Some(sink), || s.execute("links.embed", &json!({"ids": ids})));
-        (reply, plates.get())
-    };
+    let embed = |s: &mut Session, ids: [u64; 2], at: Option<usize>| canceled_at_plate(at, || s.execute("links.embed", &json!({"ids": ids})));
     let all_plates = |renamed: bool| {
         let (mut s, ids) = linked(renamed);
         let (reply, plates) = embed(&mut s, ids, None);
@@ -1083,9 +1096,42 @@ fn canceling_an_embed_at_any_plate_leaves_every_image_linked() {
     let (mut s, ids) = linked(true);
     let before = s.doc().unwrap().doc.clone();
     for at in 1..=plates {
-        let (reply, _) = embed(&mut s, ids, Some(at));
+        let (reply, seen) = embed(&mut s, ids, Some(at));
         assert!(matches!(reply, Err(crate::EngineError::Cancelled)), "plate {at} of {plates}: {reply:?}");
+        assert_eq!(seen, at, "the last plate before the embed stopped, of {plates}");
         assert!(std::sync::Arc::ptr_eq(&before, &s.doc().unwrap().doc), "plate {at} of {plates}: the document changed");
+    }
+}
+
+/// The file of an image is read ahead of Update Link, and its plates are written again with the name that its link
+/// gives one of them. A cancel at any plate, read or written, ends the read with the cancel: it gives no files to the
+/// command, and no warning that the names can't be used.
+#[test]
+fn canceling_an_update_read_ahead_at_any_plate_gives_no_files() {
+    let dir = vectorcraft_testkit::TempDir::new("psd-cancel-update");
+    let bytes = wide_spot_psd([0, 255]);
+    let path = write_file(&dir, "spots.psd", &bytes);
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 400, "height": 40})).unwrap();
+    let id = with_an_older_preview(&path, &bytes, &mut s);
+    let read = |s: &Session, at: Option<usize>| {
+        let job = s.prepare_update(&json!({"ids": [id.0]})).unwrap();
+        canceled_at_plate(at, || job.read())
+    };
+    let all_plates = |s: &Session| {
+        let (read, plates) = read(s, None);
+        assert!(read.unwrap().has_targets(s.doc().unwrap()));
+        plates
+    };
+    let first = all_plates(&s);
+    rename_linked_plate(&mut s, id);
+    let plates = all_plates(&s);
+    assert!(plates > first, "the plates are written again with the new name");
+
+    for at in 1..=plates {
+        let (read, seen) = read(&s, Some(at));
+        assert!(matches!(read, Err(crate::EngineError::Cancelled)), "plate {at} of {plates}");
+        assert_eq!(seen, at, "the last plate before the read stopped, of {plates}");
     }
 }
 
