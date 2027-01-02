@@ -5205,6 +5205,16 @@ fn a_group_s_own_white_knocks_out_for_the_whole_brush() {
         t.type_path_paint = Some(Box::new(Appearance::basic(black.clone(), Paint::None, 0.0)));
         Node::new(NodeId(12), NodeKind::Text(Box::new(t)))
     };
+    // The same type in a frame without paint that only Crop Marks draw around.
+    let marked_spaces = || {
+        let mut n = framed_spaces();
+        let NodeKind::Text(t) = &mut n.kind else { panic!("type") };
+        let mut frame = Appearance::default();
+        frame.items.clear();
+        frame.effects = vec![Effect { id: vectorcraft_doc::marks::CROP_MARKS.into(), params: json!({}), visible: true }];
+        t.type_path_paint = Some(Box::new(frame));
+        n
+    };
     // A clip group's white fill paints the region of its clipping path, which type gives by its glyphs without underlines
     // and strikethroughs.
     let masks = [
@@ -5276,7 +5286,11 @@ fn a_group_s_own_white_knocks_out_for_the_whole_brush() {
         ("a repeat of an image", grid(image()), false),
         ("a repeat of spaces in a painted frame", grid(framed_spaces()), true),
         ("bent spaces in a painted frame", bent(framed_spaces()), true),
+        ("bent spaces in a frame with Crop Marks alone", bent(marked_spaces()), false),
         ("a clipped Repeater of an image", repeater(image(), true), true),
+        ("a clipped Repeater of a repeat of an image", repeater(grid(image()), true), true),
+        ("a clipped Repeater of a repeat of a path without points", repeater(grid(empty()), true), false),
+        ("a clipped Repeater of spaces", repeater(text("  "), true), true),
         ("a Repeater of an image", repeater(image(), false), false),
         ("a clipped Repeater of a path without points", repeater(empty(), true), false),
         ("a Repeater of a path without points", repeater(empty(), false), false),

@@ -2090,17 +2090,17 @@ impl Node {
         use std::ops::ControlFlow;
 
         /// Whether type `n` in a live object gives a shape by what it draws: its characters, underlines and
-        /// strikethroughs, or its painted frame or path.
+        /// strikethroughs, or its painted frame or path. Crop Marks alone do not paint the frame.
         fn live_type_draws(n: &Node, text: &crate::TextObject) -> bool {
+            let _frames = crate::marks::MarkedFramesLeftOut::enter();
             crate::blend::has_letter_shapes(text, true) || n.type_path_shape().is_some()
         }
-        /// Whether the steps between the blended objects `keys` can have a shape. Steps draw the hidden objects and
-        /// guides in them. Type counts by all that it draws, and with `clips` by its glyphs alone.
-        fn steps_have_shape(keys: &[Arc<Node>], clips: bool) -> bool {
+        /// Whether `nodes` hold an object with a shape at any depth, hidden objects and guides included. `type_counts`
+        /// answers it for type.
+        fn hold_shape(nodes: &[Arc<Node>], type_counts: &dyn Fn(&Node, &crate::TextObject) -> bool) -> bool {
             let has_shape = |n: &Node| match &n.kind {
                 NodeKind::Path { path, .. } => !path.is_empty(),
-                NodeKind::Text(text) if clips => crate::blend::has_letter_shapes(text, false),
-                NodeKind::Text(text) => live_type_draws(n, text),
+                NodeKind::Text(text) => type_counts(n, text),
                 // The walk visits the objects in these.
                 NodeKind::Group { .. }
                 | NodeKind::Layer { .. }
@@ -2111,20 +2111,25 @@ impl Node {
                 _ => true,
             };
             let mut stop = |n: &Node| if has_shape(n) { ControlFlow::Break(()) } else { ControlFlow::Continue(()) };
-            keys.iter().any(|key| key.try_walk(&mut stop).is_break())
+            nodes.iter().any(|n| n.try_walk(&mut stop).is_break())
         }
-        /// Whether live object `n` gives a shape, where `gives` answers it for an object in it. `clips` is that of
-        /// [`steps_have_shape`].
+        /// Whether live object `n` gives a shape, where `gives` answers it for an object in it. The steps of a blend
+        /// draw the hidden objects and guides in it. Type in them counts by all that it draws, and with `clips` by its
+        /// glyphs alone.
         fn live_gives(n: &Node, clips: bool, gives: &dyn Fn(&Node) -> bool) -> bool {
             let shown = |nodes: &[Arc<Node>]| nodes.iter().any(|c| c.visible && gives(c));
             match &n.kind {
-                NodeKind::Blend { children, .. } if children.len() > 1 => steps_have_shape(children, clips),
+                NodeKind::Blend { children, .. } if children.len() > 1 && clips => {
+                    hold_shape(children, &|_, text| crate::blend::has_letter_shapes(text, false))
+                }
+                NodeKind::Blend { children, .. } if children.len() > 1 => hold_shape(children, &live_type_draws),
                 NodeKind::Blend { children, .. } | NodeKind::Envelope { content: children, .. } => shown(children),
                 NodeKind::Intertwine { children } => {
                     shown(children) || children.iter().any(|c| c.visible && crate::intertwine::tier_areas(c).next().is_some())
                 }
-                // A clipped Repeater clips to its boundary. Art without bounds makes no copies to clip.
-                NodeKind::Repeat(r) => shown(r.repeated()) || (r.clip_bounds().is_some() && r.source_bounds().is_some()),
+                // A clipped Repeater clips to its boundary. Art without a shape makes no copies to clip, and type has a box
+                // to copy even when it holds only spaces.
+                NodeKind::Repeat(r) => shown(r.repeated()) || (r.clip_bounds().is_some() && hold_shape(r.repeated(), &|_, _| true)),
                 _ => n.has_clip_shapes(),
             }
         }
