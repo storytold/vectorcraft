@@ -742,6 +742,17 @@ fn clickable() -> (std::rc::Rc<std::cell::RefCell<VectorcraftApp>>, craft::ui::t
     (app, fixture)
 }
 
+#[test]
+fn the_preview_shows_with_and_without_the_cutter_panel_rows() {
+    let (app, mut fixture) = clickable();
+    for (machine, panel) in [("generic-hpgl", false), ("gcc-jaguar-v-61", true), ("generic-hpgl", false)] {
+        put(&mut app.borrow_mut(), "machine", json!(machine));
+        fixture.idle(1).settle();
+        assert_eq!(fixture.by_label("Write Panel Settings").is_some(), panel, "{machine}");
+        assert!(fixture.by_label("Toolpaths on the media").is_some(), "{machine}: the preview is drawn");
+    }
+}
+
 /// Clicks the footer button labeled `label`.
 fn click(fixture: &mut craft::ui::testing::Fixture, label: &str) {
     let at = fixture.by_label(label).unwrap_or_else(|| panic!("the {label} button")).center();
@@ -804,7 +815,8 @@ fn the_send_footer_keeps_focus_as_its_action_changes() {
     fixture.key(egui::Key::Space, egui::Modifiers::NONE).settle();
     drop(release);
     wait_for_send(&mut app.borrow_mut());
-    fixture.settle();
+    // The dialog draws before the pump of its frame takes the result, so the frame after that one shows it.
+    fixture.idle(1).settle();
     assert_eq!(reply(&app.borrow(), SENT)["end"], "missing", "Stop Waiting abandons the end of the job");
     let send = fixture.by_label("Send").unwrap();
     assert_eq!(fixture.platform_tree().focused_key(), send.node);
@@ -1109,8 +1121,12 @@ fn quit_cancels_the_send_and_waits_for_its_end() {
     assert!(app.left_cut_send.as_ref().unwrap().control.canceled());
     drop(release);
     wait_for_left(&app);
+    // A close waits while the frame before it showed a dialog. The first frame here draws the window without Cut.
     frame(&mut app);
-    assert!(!app.close_waits.any(), "the quit went on");
+    assert!(!app.quits(), "Cut was still on the last frame");
+    frame(&mut app);
+    assert!(app.quits(), "the quit went on: {}", app.ui.status);
+    assert!(!app.close_waits.any());
     assert!(app.left_cut_send.is_none());
 }
 
@@ -2273,7 +2289,7 @@ fn an_earlier_panel_write_keeps_its_destination_stop_control_and_result() {
 
         click(&mut fixture, "Stop Waiting");
         wait_for_left(&app.borrow());
-        fixture.settle();
+        fixture.idle(1).settle();
         let state = reply(&app.borrow(), EARLIER_PANEL);
         assert_eq!(state["confirmed"], false, "{change}: {state}");
         assert_eq!(state["to"], destination, "{change}: {state}");
