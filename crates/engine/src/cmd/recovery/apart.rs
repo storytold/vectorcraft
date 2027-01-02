@@ -6,6 +6,7 @@
 //! ([`CopyWorkDone::finish`]). The same work names the saved files in the details of the copies that are kept for
 //! a save ([`kept`]). In any other session (the command line, a script, a test, the browser) a copy goes at once.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
@@ -75,8 +76,13 @@ impl Recovery {
 /// What is done to a copy.
 enum Work {
     Remove,
-    /// Its details name the saved files.
-    Name(Vec<FileVersion>),
+    /// Its details name the saved files, unless a later save changed them since the work was taken: `generation`
+    /// ([`Kept::generation`]) is then no longer `taken`.
+    Name {
+        files: Vec<FileVersion>,
+        generation: Arc<AtomicU64>,
+        taken: u64,
+    },
 }
 
 /// Whose area a copy is in.
@@ -104,7 +110,15 @@ impl Task {
                 }
                 Ok(())
             }
-            Work::Name(files) => self.holding(store, || kept::name_files(store, &self.file, files, || Ok(turn(store)))),
+            Work::Name { files, generation, taken } => self.holding(store, || {
+                kept::name_files(store, &self.file, files, || {
+                    let turn = turn(store);
+                    if generation.load(Ordering::SeqCst) != *taken {
+                        return Err("a later save changed the files".into());
+                    }
+                    Ok(turn)
+                })
+            }),
         }
     }
 
@@ -172,7 +186,7 @@ impl CopyWorkDone {
                     s.recovery.apart.going.iter_mut().filter(|copy| copy.is(store.as_ref(), &file)).for_each(|copy| copy.due = true);
                 }
                 (Ok(()), Work::Remove) => s.recovery.apart.going.retain(|copy| !copy.is(store.as_ref(), &file)),
-                (Ok(()), Work::Name(files)) => kept::named(s, store.as_ref(), &file, &files),
+                (Ok(()), Work::Name { files, .. }) => kept::named(s, store.as_ref(), &file, &files),
                 (Err(e), _) => log::warn!("Could not clean up recovery copy {file}: {e}"),
             }
         }
@@ -198,7 +212,11 @@ fn take(s: &mut Session, all: bool) -> Vec<CopyWork> {
     let found: Vec<(Kept, Work)> = {
         let apart = &s.recovery.apart;
         let free = |copy: &Kept| all || copy.due && !apart.busy.iter().any(|(location, _)| *location == copy.store.location());
-        let names = kept::unnamed(s).filter(|(copy, _)| free(copy)).map(|(copy, files)| (copy.clone(), Work::Name(files.to_vec())));
+        let names = kept::unnamed(s).filter(|(copy, _)| free(copy)).map(|(copy, files)| {
+            let generation = copy.generation.clone();
+            let taken = generation.load(Ordering::SeqCst);
+            (copy.clone(), Work::Name { files: files.to_vec(), generation, taken })
+        });
         let going = apart.going.iter().filter(|copy| free(copy) && slot_of(s, copy.store.as_ref(), &copy.file).is_none());
         names.chain(going.map(|copy| (copy.clone(), Work::Remove))).collect()
     };
@@ -354,6 +372,16 @@ pub(super) mod tests {
 
     pub(in crate::cmd::recovery) fn draw(s: &mut Session) {
         run(s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 5, "height": 5}));
+    }
+
+    /// Names the saved files in the only copy that waits for it, also while another thread has older work on it.
+    #[cfg(unix)]
+    pub(in crate::cmd::recovery) fn finish_all_naming_work(s: &mut Session) {
+        let mut work = take(s, true);
+        assert_eq!(work.len(), 1);
+        let done = work.remove(0).run();
+        assert!(matches!(done.results.as_slice(), [(Ok(()), Task { work: Work::Name { .. }, .. })]));
+        done.finish(s);
     }
 
     /// An app with its copies in `store` and one document, which has a file in `folder` and a change since that its

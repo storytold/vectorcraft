@@ -7,7 +7,7 @@
 //! disk as they were saved, the copy has nothing to recover, so it is not offered as one that a crash left.
 
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -135,13 +135,15 @@ pub(super) struct Kept {
     pub(super) file: String,
     /// Its details name the saved files.
     noted: bool,
+    /// How many later saves changed the saved files that its details are to name. All clones share it.
+    pub(super) generation: Arc<AtomicU64>,
     /// Work on it was not handed out since the last heartbeat ([`super::apart`]).
     pub(super) due: bool,
 }
 
 impl Kept {
     pub(super) fn new(store: &Arc<dyn RecoveryStore>, file: &str) -> Self {
-        Self { store: store.clone(), file: file.to_string(), noted: false, due: true }
+        Self { store: store.clone(), file: file.to_string(), noted: false, generation: Arc::new(AtomicU64::new(0)), due: true }
     }
 
     pub(super) fn is(&self, store: &dyn RecoveryStore, file: &str) -> bool {
@@ -225,6 +227,7 @@ pub(crate) fn saved(s: &mut Session, uid: u64, path: &str, item: Option<&EditedI
             save.writes.clone_from(&writes);
             save.files.clone_from(&files);
             if let Some(copy) = &mut save.copy {
+                copy.generation.fetch_add(1, Ordering::SeqCst);
                 (copy.noted, copy.due) = (false, true);
             }
         }
@@ -394,7 +397,7 @@ mod tests {
     use vectorcraft_testkit::TempDir;
 
     use super::*;
-    use crate::cmd::recovery::apart::tests::{draw, run};
+    use crate::cmd::recovery::apart::tests::{draw, finish_all_naming_work, run};
     use crate::cmd::recovery::{self, DOC_EXT, FolderStore, RecoveryJob, forget_all, heartbeat};
 
     /// An app that keeps its copies in the folder `recovery`, with nothing open.
@@ -518,6 +521,32 @@ mod tests {
             assert!(copies(&recovery).is_empty(), "{case}: the folder has answered");
             assert_eq!(std::fs::read_dir(&*recovery).unwrap().next().is_none(), quits, "{case}: the area of an app that is gone");
         }
+    }
+
+    /// Two threads name the saved files in one copy. The older work ends last and leaves the files of the later save.
+    #[test]
+    fn stale_naming_work_leaves_the_newer_saved_files_in_the_copy_details() {
+        let (recovery, files) = (TempDir::new("kept-stale"), TempDir::new("kept-stale-files"));
+        let (mut s, path) = app_with_change(&recovery, &files, "doc.vectorcraft");
+        let copy = copies(&recovery).remove(0);
+        s.recovery.work_apart(Duration::from_secs(600));
+        let folder = HeldFolder::new(&files).unwrap();
+        let version = || FileVersion::holding(path.to_str().unwrap(), &std::fs::read(&path).unwrap());
+        run(&mut s, "document.save", json!({}));
+        let first = version();
+        let older = recovery::copy_work(&mut s).remove(0);
+
+        draw(&mut s);
+        run(&mut s, "document.save", json!({}));
+        let latest = version();
+        assert_ne!(first, latest);
+        finish_all_naming_work(&mut s);
+        older.run().finish(&mut s);
+
+        let details = recovery::read_meta(&FolderStore::new(&*recovery), &copy);
+        assert_eq!(details.saved_files, vec![latest]);
+        assert!(s.recovery.unflushed[0].copy.as_ref().unwrap().noted);
+        folder.answer(true);
     }
 
     /// An app without a heartbeat removes the copies of a folder that has been flushed when it runs a command for
