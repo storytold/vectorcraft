@@ -15,18 +15,19 @@
 //!
 //! It leaves out a block that also assigns `h_in` and `h_out`, or that assigns `h_in` and calls `pop` to
 //! join ends that meet. It leaves out the subpaths of a path that `from_bezpath` makes, which has no such
-//! handles. It does not report `closed` set on one subpath
+//! handles. For `SubPath { closed: true, ..other }` it leaves out the value only when the handles are those of
+//! `other` or of the new subpath, directly or through one local. It does not report `closed` set on one subpath
 //! without a measure: Close Path and Join keep the handles, which the artist can see. It does not follow
 //! `subpaths` through a local, or a measure that a local holds. It reads the condition of the innermost
 //! block alone. It does not check which anchors get the handles, or whether an assignment puts a subpath of
 //! another path into the one from `from_bezpath`.
 
-use super::flow::{Callable, Source, Span, arguments, bare, callables, plain_let, receiver, source, unborrowed, whole_call};
+use super::flow::{Callable, Source, Span, arguments, bare, binding, callables, plain_let, receiver, source, unborrowed, whole_call};
 use super::loops::{loops, shipped};
 use super::os_paths::grouping_paren;
 use super::{
     File, Hit, Rule, arm_end, calls_at, closure_body_end, closure_body_start, closure_param_patterns, closure_params_end, contains, enclosing_block,
-    enclosing_open, is_assignment, is_ident, matching, name_at, name_byte, norm, skip_ws, split_args, words,
+    enclosing_open, is_assignment, is_ident, matching, name_at, name_byte, norm, skip_ws, split_args, statement_start, words,
 };
 
 /// What tells whether a fill covers anything.
@@ -156,7 +157,7 @@ fn closes_for_fill(m: &[u8], all: &[Callable], passes: &[Pass], at: usize) -> bo
     // `if`, `else if` and `let changed = if`.
     let checked = || words(m, b"if", head, open).first().is_some_and(|&from| measures(m, (from, open)));
     if measures(m, value) || shut && checked() {
-        return !sets_handles(m, block);
+        return !sets_handles(m, block, &|_| true);
     }
     // In the body itself, or in its `if !sp.closed`. Another block can have another reason to close the subpath.
     let direct = |pass: &Pass| {
@@ -165,7 +166,7 @@ fn closes_for_fill(m: &[u8], all: &[Callable], passes: &[Pass], at: usize) -> bo
         let around = if let Some(&from) = still_open { enclosing_block(m, from).map(|(open, _)| open) } else { Some(open) };
         around.is_some_and(|open| open < pass.body.0)
     };
-    shut && pass.is_some_and(|pass| direct(pass) && !sets_handles(m, pass.body))
+    shut && pass.is_some_and(|pass| direct(pass) && !sets_handles(m, pass.body, &|_| true))
 }
 
 /// Whether the code measures an area.
@@ -175,9 +176,10 @@ fn measures(m: &[u8], (from, to): Span) -> bool {
 
 /// Whether the code takes care of both handles itself: it assigns them to close the subpath with a straight
 /// line, or it joins ends that meet, where it takes the last anchor away and gives its `h_in` to the first.
-fn sets_handles(m: &[u8], (from, to): Span) -> bool {
-    let sets = |name: &[u8]| words(m, name, from, to).into_iter().any(|at| is_assignment(m, skip_ws(m, at + name.len())));
-    sets(b"h_in") && (sets(b"h_out") || calls_at(m, from, to).iter().any(|(_, name, method)| *method && name == "pop"))
+/// Only a handle or a `pop` at an offset that `counts` takes is one.
+fn sets_handles(m: &[u8], (from, to): Span, counts: &dyn Fn(usize) -> bool) -> bool {
+    let sets = |name: &[u8]| words(m, name, from, to).into_iter().any(|at| is_assignment(m, skip_ws(m, at + name.len())) && counts(at));
+    sets(b"h_in") && (sets(b"h_out") || calls_at(m, from, to).iter().any(|(at, name, method)| *method && name == "pop" && counts(*at)))
 }
 
 /// Whether the `SubPath` at `at` starts a value that is closed and takes its anchors from another subpath.
@@ -198,23 +200,31 @@ fn copies_closed(m: &[u8], all: &[Callable], at: usize) -> bool {
     let base = fields.iter().find(|&&(from, to)| m[from..to].strip_prefix(b"..").is_some_and(|base| !base.trim_ascii().is_empty()));
     let copies = base.is_some_and(|&(from, to)| !is_from_bezpath(m, all, (from + "..".len(), to)));
     let closed = named(b"closed").is_some_and(|value| m[value.0..value.1].trim_ascii() == b"true" || measures(m, value));
-    closed && copies && named(b"anchors").is_none() && !base.is_some_and(|&(from, _)| straightens(m, at, from + "..".len()))
+    closed && copies && named(b"anchors").is_none() && !base.is_some_and(|&(from, _)| straightens(m, all, at, from + "..".len()))
 }
 
 /// Whether the block around the `SubPath` at `at` sets the handles of the subpath that it copies, which starts at
 /// `base`, or those of the copy.
-fn straightens(m: &[u8], at: usize, base: usize) -> bool {
+fn straightens(m: &[u8], all: &[Callable], at: usize, base: usize) -> bool {
     let Some((open, _)) = enclosing_block(m, at) else { return false };
     let block = (open + 1, matching(m, open).unwrap_or(m.len()));
     let copy = words(m, b"let", block.0, at).pop().and_then(|bound| plain_let(m, bound)).filter(|(_, value)| value.0 <= at && at < value.1);
     let base = skip_ws(m, base);
     let copied = String::from_utf8_lossy(&m[base..name_at(m, base).1]).into_owned();
-    let of_either = |anchors: usize| {
-        let place = receiver(m, anchors).0;
-        let root = &m[place..name_at(m, place).1];
-        root == copied.as_bytes() || copy.as_ref().is_some_and(|(copy, _)| root == copy.as_bytes())
+    let root = |at: usize| name_at(m, receiver(m, at).0);
+    let is_either = |at: usize| {
+        let (from, to) = root(at);
+        m[from..to] == *copied.as_bytes() || copy.as_ref().is_some_and(|(copy, _)| m[from..to] == *copy.as_bytes())
     };
-    sets_handles(m, block) && words(m, b"anchors", block.0, block.1).into_iter().any(of_either)
+    // The `a` of `if let Some(a) = s.anchors.last_mut()` is an anchor of `s`.
+    let is_anchor = |at: usize| {
+        let (from, to) = root(at);
+        binding(m, all, &String::from_utf8_lossy(&m[from..to]), from).is_some_and(|(bound, _)| {
+            let end = m[bound..].iter().position(|c| b";{".contains(c)).map_or(m.len(), |len| bound + len);
+            words(m, b"anchors", statement_start(m, 0, bound), end).into_iter().any(is_either)
+        })
+    };
+    sets_handles(m, block, &|at| is_either(at) || is_anchor(at))
 }
 
 #[cfg(test)]
@@ -284,6 +294,20 @@ mod tests {
         let both = straight.replace("HOUT", "if let Some(a) = s.anchors.last_mut() { a.h_out = a.p; }");
         assert_eq!(lines(&both), [0; 0], "both handles are on their anchors");
         assert_eq!(lines(&both.replace("..s }", "..other.clone() }")), [2], "the handles of another subpath");
+        for (last, found) in [
+            ("s.anchors[n].h_out = s.anchors[n].p;", 0),
+            ("let last = &mut s.anchors[n]; last.h_out = last.p;", 0),
+            ("for a in &mut s.anchors { a.h_out = a.p; }", 0),
+            ("s.anchors.iter_mut().for_each(|a| a.h_out = a.p);", 0),
+            ("s.anchors.pop();", 0),
+            // The last handle of `s` still bends the edge.
+            ("other.anchors[n].h_out = other.anchors[n].p;", 1),
+            ("if let Some(a) = other.anchors.last_mut() { a.h_out = a.p; }", 1),
+            ("for a in &mut other.anchors { a.h_out = a.p; }", 1),
+            ("other.anchors.pop();", 1),
+        ] {
+            assert_eq!(lines(&straight.replace("HOUT", last)).len(), found, "{last}");
+        }
         let copy = "let mut shut = SubPath { closed: true, ..s.clone() };\nlet last = shut.anchors.len() - 1;\n\
                     shut.anchors[0].h_in = shut.anchors[0].p;\nshut.anchors[last].h_out = shut.anchors[last].p;";
         assert_eq!(lines(copy), [0; 0], "the handles of the copy");

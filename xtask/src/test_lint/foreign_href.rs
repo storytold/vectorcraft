@@ -59,6 +59,8 @@ mod tests {
         assert_eq!(lines("n.attribute(\n\"href\",\n)"), [(2, 3)]);
         assert_eq!(lines("n.attribute(r\"href\")"), [(2, 2)]);
         assert_eq!(lines("n.attribute((\"href\"))"), [(2, 2)]);
+        assert_eq!(lines("n.r#attribute(\"href\")"), [(2, 2)]);
+        assert_eq!(lines("n\n.r#attribute(\"href\")"), [(3, 3)]);
     }
 
     #[test]
@@ -69,6 +71,7 @@ mod tests {
             "n.attribute(\"id\")",
             "n.attribute(\"data-href\")",
             "attribute(n, \"href\")",
+            "r#attribute(n, \"href\")",
             "// n.attribute(\"href\")\nlink_of(n)",
         ] {
             assert_eq!(lines(body), NONE, "{body}");

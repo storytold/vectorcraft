@@ -14,9 +14,8 @@ const LIST: &str = "crates/ui-egui/src/whats_new/features.rs";
 const PICTURES: &str = "assets/whats-new";
 /// The start of the comment in an entry with the pull requests it covers.
 const PULLS: &str = "// Pull requests:";
-/// The first bytes of every PNG file, and the last: the type and the checksum of the chunk that ends it.
+/// The first bytes of every PNG file.
 const PNG_START: &[u8] = b"\x89PNG\r\n\x1a\n";
-const PNG_END: &[u8] = b"IEND\xaeB`\x82";
 
 const USAGE: &str = "usage: cargo xtask whats-new [--dry-run | --version X.Y.Z[-pre]]\n       cargo xtask whats-new uncovered <pull requests file>";
 
@@ -74,9 +73,46 @@ fn check(root: &Path, version: &str) -> Result<(), String> {
     Err(format!("What's New is not ready for {version} (docs/releasing.md):\n  {}", problems.join("\n  ")))
 }
 
-/// Whether the file at `path` is a PNG file with its last chunk, so not one that was cut short.
+/// Whether the file at `path` is a PNG file with a picture in it.
 fn is_png(path: &Path) -> bool {
-    std::fs::read(path).is_ok_and(|bytes| bytes.starts_with(PNG_START) && bytes.ends_with(PNG_END))
+    std::fs::read(path).is_ok_and(|bytes| has_picture(&bytes))
+}
+
+/// Whether `bytes` are a whole PNG file: a header with a size, image data and the end, where each chunk has its length and
+/// its checksum. It does not unpack the image data.
+fn has_picture(bytes: &[u8]) -> bool {
+    let Some(mut rest) = bytes.strip_prefix(PNG_START) else { return false };
+    let (mut has_header, mut has_data) = (false, false);
+    while let Some((length, after)) = rest.split_first_chunk::<4>() {
+        // The length is the one of the data, after the four bytes of the type.
+        let length = usize::try_from(u32::from_be_bytes(*length)).unwrap_or(usize::MAX).saturating_add(4);
+        let Some((chunk, after)) = after.split_at_checked(length) else { return false };
+        let Some((checksum, after)) = after.split_first_chunk::<4>() else { return false };
+        if crc32(chunk) != u32::from_be_bytes(*checksum) {
+            return false;
+        }
+        let (kind, data) = chunk.split_at(4);
+        match kind {
+            b"IHDR" if !has_header => {
+                if data.len() != 13 || data[..4] == [0; 4] || data[4..8] == [0; 4] {
+                    return false;
+                }
+                has_header = true;
+            }
+            _ if !has_header => return false,
+            b"IDAT" => has_data |= !data.is_empty(),
+            b"IEND" => return has_data && after.is_empty(),
+            _ => {}
+        }
+        rest = after;
+    }
+    false
+}
+
+/// The CRC-32 of `bytes` that a PNG chunk ends with.
+fn crc32(bytes: &[u8]) -> u32 {
+    let step = |crc: u32| if crc & 1 == 1 { (crc >> 1) ^ 0xedb8_8320 } else { crc >> 1 };
+    !bytes.iter().fold(u32::MAX, |crc, &byte| (0..8).fold(crc ^ u32::from(byte), |crc, _| step(crc)))
 }
 
 /// The list as its source file has it.
@@ -94,6 +130,8 @@ struct Entry {
     picture: Option<String>,
     /// The `When` variant that says when the app shows it; none for an entry it always shows.
     when: Option<String>,
+    /// The predicate of the `#[cfg(…)]` above it; none for an entry that every build has.
+    cfg: Option<String>,
     /// Whether it is about a feature of an earlier version, so without a New mark.
     known: bool,
     /// The pull requests it covers.
@@ -109,9 +147,16 @@ fn parse(source: &str) -> Result<List, String> {
     }
 
     let mut entries: Vec<Entry> = vec![];
+    // The predicate of the last `#[cfg(…)]`, until a line that is not an attribute or a comment.
+    let mut cfg = None;
     for (number, line) in source.lines().enumerate().map(|(i, line)| (i + 1, line.trim())) {
+        if let Some(predicate) = line.strip_prefix("#[cfg(").and_then(|rest| rest.strip_suffix(")]")) {
+            cfg = Some(predicate.to_owned());
+        } else if !line.starts_with("#[") && !line.starts_with("//") && line != "Feature {" {
+            cfg = None;
+        }
         if line == "Feature {" {
-            entries.push(Entry::default());
+            entries.push(Entry { cfg: cfg.take(), ..Entry::default() });
         } else if let Some(entry) = entries.last_mut() {
             if let Some(numbers) = line.strip_prefix(PULLS) {
                 let numbers = pull_numbers(numbers).ok_or_else(|| format!("{LIST}:{number}: write the pull requests as `{PULLS} #1, #2.`"))?;
@@ -164,9 +209,14 @@ fn outdated(list: &List, version: &str) -> Result<Option<String>, String> {
     }))
 }
 
-/// Whether two entries can have one id, as `When` in [`LIST`] says: they are never in the list together, so one has the
-/// variant `Name` and the other `NoName`.
+/// Whether two entries can have one id: no build has both, as with `#[cfg(unix)]` and `#[cfg(not(unix))]`, or they are
+/// never in the list together, as `When` in [`LIST`] says, so one has the variant `Name` and the other `NoName`.
 fn can_share_an_id(one: &Entry, other: &Entry) -> bool {
+    if let (Some(cfg), Some(other_cfg)) = (one.cfg.as_deref(), other.cfg.as_deref())
+        && (*cfg == format!("not({other_cfg})") || *other_cfg == format!("not({cfg})"))
+    {
+        return true;
+    }
     let (Some(when), Some(other_when)) = (one.when.as_deref(), other.when.as_deref()) else { return false };
     let take_turns = when.strip_prefix("No") == Some(other_when) || other_when.strip_prefix("No") == Some(when);
     // The app keeps a drawn picture under the id, and screen colors can come and go while it runs.
@@ -274,10 +324,42 @@ const DRAWING: &[Feature] = &[
     #[test]
     fn reads_the_release_and_the_entries() {
         let entries = vec![
-            Entry { id: "0.28.hexGrid".into(), picture: Some("hex-grid".into()), when: None, known: false, pulls: vec![12, 34] },
-            Entry { id: "0.28.avif".into(), picture: Some("avif".into()), when: Some("Avif".into()), known: true, pulls: vec![] },
+            Entry { id: "0.28.hexGrid".into(), picture: Some("hex-grid".into()), when: None, cfg: None, known: false, pulls: vec![12, 34] },
+            Entry { id: "0.28.avif".into(), picture: Some("avif".into()), when: Some("Avif".into()), cfg: None, known: true, pulls: vec![] },
         ];
         assert_eq!(list(), List { release: "0.28".into(), entries });
+    }
+
+    #[test]
+    fn an_entry_keeps_the_cfg_above_it() {
+        let cfgs = |source: &str| parse(source).unwrap().entries.into_iter().map(|entry| entry.cfg).collect::<Vec<_>>();
+        for above in ["#[cfg(unix)]\n", "#[cfg(unix)]\n    // The window has it.\n", "#[cfg(unix)]\n    #[rustfmt::skip]\n"] {
+            let source = SOURCE.replace("    Feature {\n        id: AVIF", &format!("    {above}    Feature {{\n        id: AVIF"));
+            assert_eq!(cfgs(&source), [None, Some("unix".to_owned())], "{above}");
+        }
+        // One in an entry is for the line below it.
+        let inside = SOURCE.replace("        shows:", "        #[cfg(unix)]\n        shows:");
+        assert_ne!(inside, SOURCE);
+        assert_eq!(cfgs(&inside), [None, None]);
+    }
+
+    #[test]
+    fn entries_that_no_build_has_together_share_an_id() {
+        let wasm = "target_arch = \"wasm32\"";
+        for (one, other, shares) in [
+            (format!("not({wasm})"), wasm.to_owned(), true),
+            (wasm.to_owned(), format!("not({wasm})"), true),
+            (wasm.to_owned(), wasm.to_owned(), false),
+            (wasm.to_owned(), "not(unix)".to_owned(), false),
+        ] {
+            let feature = |cfg: &str| {
+                format!("    #[cfg({cfg})]\n    Feature {{\n        id: \"0.28.open\",\n        pictures: pictures!(\"open\"),\n    }},\n")
+            };
+            let source = format!("const RELEASE: &str = \"0.28\";\n{}{}", feature(&one), feature(&other));
+            assert_eq!(problems_for(&parse(&source).unwrap(), "0.28.0").len(), usize::from(!shares), "{one} and {other}");
+        }
+        let only_one = Entry { cfg: Some("unix".into()), ..Entry::default() };
+        assert!(!can_share_an_id(&only_one, &Entry::default()), "every build has the other one");
     }
 
     #[test]
@@ -331,7 +413,7 @@ const DRAWING: &[Feature] = &[
         write("Cargo.toml", b"[workspace.package]\nversion = \"0.29.0-dev\"\n");
         write(LIST, SOURCE.as_bytes());
         for picture in ["hex-grid-light", "hex-grid-dark", "avif-light", "avif-dark"] {
-            write(&format!("{PICTURES}/{picture}.png"), b"\x89PNG\r\n\x1a\n...IEND\xaeB`\x82");
+            write(&format!("{PICTURES}/{picture}.png"), DOT);
         }
         assert!(run(dir.path(), &["--version", "0.29.0-dev"]).unwrap_err().contains("0.29.0-dev is the version of main between releases"));
         assert!(run(dir.path(), &[]).unwrap_err().contains("set RELEASE to \"0.29\""), "the release that 0.29.0-dev comes before");
@@ -385,7 +467,7 @@ const DRAWING: &[Feature] = &[
 
     /// An entry with the id every other one of this function has.
     fn shown_when(when: &str, picture: &str, known: bool) -> Entry {
-        Entry { id: "0.28.images".into(), picture: Some(picture.into()), when: Some(when.into()), known, pulls: vec![] }
+        Entry { id: "0.28.images".into(), picture: Some(picture.into()), when: Some(when.into()), cfg: None, known, pulls: vec![] }
     }
 
     #[test]
@@ -427,12 +509,31 @@ const DRAWING: &[Feature] = &[
             std::fs::write(&path, bytes).unwrap();
             path
         };
-        assert!(is_png(&written("picture", b"\x89PNG\r\n\x1a\n...IEND\xaeB`\x82")));
-        assert!(!is_png(&written("cut short", b"\x89PNG\r\n\x1a\n...")));
-        assert!(!is_png(&written("text", b"not a picture")));
-        assert!(!is_png(&written("empty", b"")));
+        assert!(is_png(&written("picture", DOT)));
+        let (header, data, end) = (&DOT[8..33], &DOT[33..58], &DOT[58..]);
+        for (name, chunks) in [
+            ("no image data", [PNG_START, header, end].concat()),
+            ("no header", [PNG_START, data, end].concat()),
+            ("no end", [PNG_START, header, data].concat()),
+            ("data after the end", [DOT, b"\0"].concat()),
+            ("nothing but its start and its end", b"\x89PNG\r\n\x1a\n...IEND\xaeB`\x82".to_vec()),
+            ("cut short", DOT[..50].to_vec()),
+            ("text", b"not a picture".to_vec()),
+            ("empty", vec![]),
+        ] {
+            assert!(!is_png(&written(name, &chunks)), "{name}");
+        }
+        let mut damaged = DOT.to_vec();
+        damaged[45] ^= 1;
+        assert!(!is_png(&written("damaged", &damaged)), "the checksum is another one");
         assert!(!is_png(&dir.path().join("missing")));
+        // The check value that the definition of the checksum gives.
+        assert_eq!(crc32(b"123456789"), 0xcbf4_3926);
     }
+
+    /// A picture of one gray dot: the header from byte 8, the image data from byte 33 and the end from byte 58.
+    const DOT: &[u8] = b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x00\x00\x00\x00\x3a\x7e\x9b\x55\
+        \x00\x00\x00\x0dIDAT\x78\x01\x01\x02\x00\xfd\xff\x00\x7f\x00\x81\x00\x80\x7c\x4b\x6c\xa3\x00\x00\x00\x00IEND\xaeB`\x82";
 
     #[test]
     fn setting_another_release_brings_the_reminder() {
