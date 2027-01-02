@@ -22,6 +22,8 @@ thread_local! {
     /// How many swatches and color groups [`Document::swatch`], [`Document::swatches_named`] and
     /// [`Document::swatch_name_taken`] have compared by name on this thread.
     static SWATCH_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// How many times [`Document::swatch_places`] was asked for on this thread.
+    static SWATCH_PASSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// How many swatches and color groups [`Document::swatch`], [`Document::swatches_named`] and
@@ -34,10 +36,26 @@ pub fn swatch_scans() -> usize {
     SWATCH_SCANS.with(std::cell::Cell::get)
 }
 
+/// How many times [`Document::swatch_places`] was asked for on this thread, for other crates' tests that count how
+/// often the swatches of a document are indexed (the `swatch-scans` feature, dev-dependencies only).
+#[cfg(any(test, feature = "swatch-scans"))]
+#[doc(hidden)]
+pub fn swatch_passes() -> usize {
+    SWATCH_PASSES.with(std::cell::Cell::get)
+}
+
 impl Document {
     /// Every swatch: the ungrouped ones first, then each colour group's in order.
     pub fn swatches_iter(&self) -> impl Iterator<Item = &Swatch> {
         self.swatches.iter().chain(self.swatch_groups.iter().flat_map(|g| g.swatches.iter()))
+    }
+    /// [`Document::swatches_iter`] with the place of each swatch, for an index of them: the color group it is in,
+    /// counted from 1 (0: none), and its place there.
+    pub fn swatch_places(&self) -> impl Iterator<Item = ((usize, usize), &Swatch)> {
+        #[cfg(any(test, feature = "swatch-scans"))]
+        SWATCH_PASSES.with(|c| c.set(c.get() + 1));
+        let lists = std::iter::once(self.swatches.as_slice()).chain(self.swatch_groups.iter().map(|g| g.swatches.as_slice()));
+        lists.enumerate().flat_map(|(group, list)| list.iter().enumerate().map(move |(i, w)| ((group, i), w)))
     }
     pub fn swatches_iter_mut(&mut self) -> impl Iterator<Item = &mut Swatch> {
         self.swatches.iter_mut().chain(self.swatch_groups.iter_mut().flat_map(|g| g.swatches.iter_mut()))
@@ -1121,6 +1139,20 @@ mod tests {
         assert!(d.swatch_name_taken("Mine") && d.swatch_name_taken("Brand") && !d.swatch_name_taken("Nope"));
         assert_eq!(d.remove_swatch("Brand").map(|s| s.name), Some("Brand".into()));
         assert!(d.swatch("Brand").is_none() && d.remove_swatch("Brand").is_none());
+    }
+
+    /// The places count the color groups from 1 and the swatches of each list from 0, in the order of
+    /// [`Document::swatches_iter`]. An empty group keeps its number.
+    #[test]
+    fn swatch_places_follow_the_order_of_the_swatches() {
+        let swatch = |name: &str| Swatch { name: name.into(), paint: Paint::solid(Color::BLACK), global: false, spot: false };
+        let group = |name: &str, held: &[&str]| SwatchGroup { name: name.into(), swatches: held.iter().map(|name| swatch(name)).collect() };
+        let mut d = Document::new(100.0, 100.0);
+        d.swatches = vec![swatch("A"), swatch("B")].into();
+        d.swatch_groups = vec![group("One", &["C"]), group("None", &[]), group("Two", &["D", "A"])].into();
+        let places: Vec<_> = d.swatch_places().map(|(place, w)| (place, w.name.as_str())).collect();
+        assert_eq!(places, [((0, 0), "A"), ((0, 1), "B"), ((1, 0), "C"), ((3, 0), "D"), ((3, 1), "A")]);
+        assert!(d.swatch_places().map(|(_, w)| w).eq(d.swatches_iter()));
     }
 
     /// Several names at once give what [`Document::swatch`] gives for each: the first swatch of a

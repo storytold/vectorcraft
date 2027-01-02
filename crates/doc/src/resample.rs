@@ -7,7 +7,8 @@
 //! pixel's color by its alpha while scaling, as the streaming shrink in the renderer does.
 
 use image::imageops::FilterType;
-use image::{DynamicImage, RgbaImage};
+use image::{DynamicImage, ImageBuffer, Pixel, Primitive, RgbaImage};
+use std::ops::Range;
 
 /// How [`resized`] makes each new pixel from the old ones.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -34,7 +35,7 @@ pub fn resized(img: DynamicImage, w: u32, h: u32, how: Resample) -> DynamicImage
         Resample::Filter(f) => f,
     };
     if f == FilterType::Nearest || opaque(&img) {
-        return img.resize_exact(w, h, f);
+        return filtered(&img, w, h, f);
     }
     let mut rgba = img.into_rgba8();
     for p in rgba.pixels_mut() {
@@ -43,7 +44,7 @@ pub fn resized(img: DynamicImage, w: u32, h: u32, how: Resample) -> DynamicImage
             *c = times_alpha(*c, *a);
         }
     }
-    let mut out = image::imageops::resize(&rgba, w, h, f);
+    let mut out = filtered(&DynamicImage::ImageRgba8(rgba), w, h, f).into_rgba8();
     for p in out.pixels_mut() {
         let [r, g, b, a] = &mut p.0;
         for c in [r, g, b] {
@@ -51,6 +52,133 @@ pub fn resized(img: DynamicImage, w: u32, h: u32, how: Resample) -> DynamicImage
         }
     }
     DynamicImage::ImageRgba8(out)
+}
+
+/// `img` scaled to `w` × `h` pixels with filter `f` as `image` scales it: each channel on its own,
+/// in the image's own pixel format. The triangle filter scales an image a row at a time
+/// ([`by_rows`]).
+fn filtered(img: &DynamicImage, w: u32, h: u32, f: FilterType) -> DynamicImage {
+    use DynamicImage as D;
+    let scaled = match img {
+        _ if f != FilterType::Triangle => None,
+        D::ImageLuma8(b) => by_rows::<_, _, 1>(b, w, h, byte).map(D::ImageLuma8),
+        D::ImageLumaA8(b) => by_rows::<_, _, 2>(b, w, h, byte).map(D::ImageLumaA8),
+        D::ImageRgb8(b) => by_rows::<_, _, 3>(b, w, h, byte).map(D::ImageRgb8),
+        D::ImageRgba8(b) => by_rows::<_, _, 4>(b, w, h, byte).map(D::ImageRgba8),
+        D::ImageLuma16(b) => by_rows::<_, _, 1>(b, w, h, word).map(D::ImageLuma16),
+        D::ImageLumaA16(b) => by_rows::<_, _, 2>(b, w, h, word).map(D::ImageLumaA16),
+        D::ImageRgb16(b) => by_rows::<_, _, 3>(b, w, h, word).map(D::ImageRgb16),
+        D::ImageRgba16(b) => by_rows::<_, _, 4>(b, w, h, word).map(D::ImageRgba16),
+        D::ImageRgb32F(b) => by_rows::<_, _, 3>(b, w, h, unit).map(D::ImageRgb32F),
+        D::ImageRgba32F(b) => by_rows::<_, _, 4>(b, w, h, unit).map(D::ImageRgba32F),
+        _ => None,
+    };
+    scaled.unwrap_or_else(|| img.resize_exact(w, h, f))
+}
+
+/// How many columns of an image [`by_rows`] mixes at a time.
+const COLUMNS: usize = 4096;
+
+/// `img`, of `N` samples a pixel, scaled to `w` × `h` pixels with the triangle filter to the pixels
+/// that `image` gives. `image` first makes a picture of 32-bit floats as wide as `img` and `h` pixels
+/// high. Here each new row is made by itself, from [`COLUMNS`] columns of `img` at a time. That holds
+/// less than 4 MB beside the two images for rows of up to 65,535 new pixels, however wide `img` is.
+/// `sample` makes a sample of a value. `None` when either size has no pixels.
+fn by_rows<P, S, const N: usize>(img: &ImageBuffer<P, Vec<S>>, w: u32, h: u32, sample: impl Fn(f32) -> S) -> Option<ImageBuffer<P, Vec<S>>>
+where
+    P: Pixel<Subpixel = S>,
+    S: Primitive + Into<f32>,
+{
+    let (sw, sh) = img.dimensions();
+    if w == 0 || h == 0 || sw == 0 || sh == 0 {
+        return None;
+    }
+    let (wide, pixels) = (sw as usize, img.as_raw().as_chunks::<N>().0);
+    let across: Vec<Mix> = (0..w).map(|x| Mix::of(x, w, sw)).collect();
+    let mut row = vec![[0f32; N]; across.len()];
+    let mut mixed = vec![[0f32; N]; wide.min(COLUMNS)];
+    let mut out = Vec::with_capacity(w as usize * h as usize * N);
+    for y in 0..h {
+        let down = Mix::of(y, h, sh);
+        row.fill([0.0; N]);
+        for from in (0..wide).step_by(COLUMNS) {
+            let to = wide.min(from + COLUMNS);
+            // Each of these columns, mixed from the rows that the new row is made of.
+            mixed.fill([0.0; N]);
+            for (i, line) in pixels.chunks_exact(wide).enumerate().take(down.pixels.end).skip(down.pixels.start) {
+                let weight = down.weight(i);
+                for (sums, pixel) in mixed.iter_mut().zip(&line[from..to]) {
+                    add_weighted(sums, pixel.map(Into::into), weight);
+                }
+            }
+            // Every new pixel takes what these columns add to it. Its columns come in order, also
+            // when they lie in two parts.
+            let first = across.partition_point(|mix| mix.pixels.end <= from);
+            for (sums, mix) in row[first..].iter_mut().zip(&across[first..]).take_while(|(_, mix)| mix.pixels.start < to) {
+                for i in mix.pixels.start.max(from)..mix.pixels.end.min(to) {
+                    add_weighted(sums, mixed[i - from], mix.weight(i));
+                }
+            }
+        }
+        out.extend(row.iter().flat_map(|sums| sums.map(&sample)));
+    }
+    let mut scaled = ImageBuffer::from_raw(w, h, out)?;
+    scaled.set_color_space(img.color_space()).ok()?;
+    Some(scaled)
+}
+
+/// The pixels along a side that one new pixel is mixed from with the triangle filter.
+struct Mix {
+    pixels: Range<usize>,
+    /// The middle of the new pixel, measured between the middles of pixels.
+    middle: f32,
+    /// How many pixels the filter reaches to each side of it.
+    reach: f32,
+    /// What the weights add up to before they are divided by it.
+    sum: f32,
+}
+
+impl Mix {
+    /// New pixel `t` of `tn` along a side of `n` pixels. The steps are those `image` takes, in single
+    /// precision too, so the weights come out the same.
+    fn of(t: u32, tn: u32, n: u32) -> Self {
+        let ratio = n as f32 / tn as f32;
+        let reach = ratio.max(1.0);
+        let middle = (t as f32 + 0.5) * ratio;
+        let n = i64::from(n);
+        let first = ((middle - reach).floor() as i64).clamp(0, n - 1);
+        let end = ((middle + reach).ceil() as i64).clamp(first + 1, n);
+        let mut mix = Self { pixels: first as usize..end as usize, middle: middle - 0.5, reach, sum: 1.0 };
+        mix.sum = mix.pixels.clone().map(|i| mix.weight(i)).sum();
+        mix
+    }
+
+    /// The weight of pixel `i` in the new one.
+    fn weight(&self, i: usize) -> f32 {
+        (1.0 - ((i as f32 - self.middle) / self.reach).abs()).max(0.0) / self.sum
+    }
+}
+
+/// Adds `pixel` times `weight` to `sums`, a channel at a time.
+fn add_weighted<const N: usize>(sums: &mut [f32; N], pixel: [f32; N], weight: f32) {
+    for (sum, v) in sums.iter_mut().zip(pixel) {
+        *sum += v * weight;
+    }
+}
+
+/// `v` as the nearest 8-bit sample.
+fn byte(v: f32) -> u8 {
+    v.clamp(0.0, 255.0).round() as u8
+}
+
+/// `v` as the nearest 16-bit sample.
+fn word(v: f32) -> u16 {
+    v.clamp(0.0, 65_535.0).round() as u16
+}
+
+/// `v` as a float sample, from 0 to 1.
+fn unit(v: f32) -> f32 {
+    v.clamp(0.0, 1.0)
 }
 
 /// [`resized`] to the largest size that fits `w` × `h` pixels and keeps `img`'s proportions, the
@@ -238,6 +366,65 @@ mod tests {
         assert_eq!(ours, rgb.resize_exact(2, 2, FilterType::Triangle));
         let opaque = DynamicImage::ImageRgba8(rgb.to_rgba8());
         assert_eq!(resized(opaque.clone(), 2, 2, Resample::Average), opaque.thumbnail_exact(2, 2));
+    }
+
+    /// `n` samples with no pattern that a mistake in the weights could hide in.
+    fn scattered(n: u32) -> Vec<u16> {
+        (0..n).map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u16).collect()
+    }
+
+    /// Scaled a row at a time with the triangle filter, an image of each format has the pixels that
+    /// `image` gives it: shrunk, shrunk on one side and enlarged on the other, and down to a pixel.
+    /// Float samples outside 0 to 1 are brought into that range.
+    #[test]
+    fn the_triangle_filter_gives_the_pixels_of_the_image_crate() {
+        use DynamicImage as D;
+        let (w, h) = (37, 23);
+        let words = |channels: u32| scattered(w * h * channels);
+        let bytes = |channels: u32| words(channels).into_iter().map(|v| (v >> 5) as u8).collect::<Vec<u8>>();
+        let floats = |channels: u32| words(channels).into_iter().map(|v| f32::from(v) / 50_000.0 - 0.1).collect::<Vec<f32>>();
+        let images = [
+            D::ImageLuma8(ImageBuffer::from_raw(w, h, bytes(1)).unwrap()),
+            D::ImageLumaA8(ImageBuffer::from_raw(w, h, bytes(2)).unwrap()),
+            D::ImageRgb8(ImageBuffer::from_raw(w, h, bytes(3)).unwrap()),
+            D::ImageRgba8(ImageBuffer::from_raw(w, h, bytes(4)).unwrap()),
+            D::ImageLuma16(ImageBuffer::from_raw(w, h, words(1)).unwrap()),
+            D::ImageLumaA16(ImageBuffer::from_raw(w, h, words(2)).unwrap()),
+            D::ImageRgb16(ImageBuffer::from_raw(w, h, words(3)).unwrap()),
+            D::ImageRgba16(ImageBuffer::from_raw(w, h, words(4)).unwrap()),
+            D::ImageRgb32F(ImageBuffer::from_raw(w, h, floats(3)).unwrap()),
+            D::ImageRgba32F(ImageBuffer::from_raw(w, h, floats(4)).unwrap()),
+        ];
+        for img in images {
+            for (nw, nh) in [(36, 22), (11, 7), (1, 1), (60, 5), (5, 60)] {
+                let ours = filtered(&img, nw, nh, FilterType::Triangle);
+                let theirs = img.resize_exact(nw, nh, FilterType::Triangle);
+                assert!(ours == theirs, "{:?} to {nw} × {nh}", img.color());
+                assert!(theirs.as_bytes().iter().any(|&v| v != 0), "{:?} to {nw} × {nh} has pixels", img.color());
+            }
+        }
+    }
+
+    /// An image without pixels is left to `image`, which gives clear ones.
+    #[test]
+    fn the_triangle_filter_takes_an_image_without_pixels() {
+        let empty = DynamicImage::ImageRgb8(image::RgbImage::new(0, 0));
+        let out = resized(empty, 3, 2, Resample::Filter(FilterType::Triangle));
+        assert_eq!((out.width(), out.height()), (3, 2));
+        assert_eq!(out.as_bytes(), [0; 18]);
+    }
+
+    /// An image with more columns than are mixed at a time has the pixels that `image` gives it too:
+    /// those whose columns lie in two parts, those of the last, shorter part, and one made of them all.
+    #[test]
+    fn the_triangle_filter_mixes_a_wide_image_in_parts() {
+        let wide = COLUMNS as u32 * 2 + 9;
+        let img = DynamicImage::ImageLuma16(ImageBuffer::from_raw(wide, 2, scattered(wide * 2)).unwrap());
+        for (nw, nh) in [(wide - 1, 1), (700, 2), (3, 1), (1, 1)] {
+            let theirs = img.resize_exact(nw, nh, FilterType::Triangle);
+            assert!(filtered(&img, nw, nh, FilterType::Triangle) == theirs, "to {nw} × {nh}");
+            assert!(theirs.as_bytes().iter().any(|&v| v != 0), "{nw} × {nh} has pixels");
+        }
     }
 
     #[test]

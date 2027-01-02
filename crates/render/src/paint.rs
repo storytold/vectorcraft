@@ -245,8 +245,9 @@ fn decode_as(format: craft_image_codecs::Format, bytes: &[u8], allowance: u64) -
 /// `bytes` decoded within [`allowance_for`] them, counted as RGBA: the image's size is read from its
 /// header first, and an image of more than that as RGBA gets a limit error before anything is
 /// decoded (#1717). Beside the images paints hold, everything held at once until it is a pixmap
-/// counts ([`vectorcraft_doc::decode::drawn_layout`]), for an image larger than `fit` until it is
-/// shrunk to that size. A failure comes with why the image gave no pixels ([`room_for`]).
+/// counts ([`vectorcraft_doc::decode::drawn_layout`]), with what shrinking it holds when it is larger
+/// than `fit` or than a pixmap ([`shrunk_size`]). A failure comes with why the image gave no pixels
+/// ([`room_for`]).
 fn decode_in_room(bytes: &[u8], fit: Option<(u16, u16)>) -> Result<image::DynamicImage, (DecodeError, Undecoded)> {
     let allowance = allowance_for(bytes);
     let unreadable = |e: String| (DecodeError::Unreadable(e), Undecoded::Unreadable);
@@ -269,8 +270,7 @@ fn decode_in_room(bytes: &[u8], fit: Option<(u16, u16)>) -> Result<image::Dynami
     // The decoder refuses samples past the allowance itself, before it holds them.
     let layout = vectorcraft_doc::decode::drawn_layout(bytes, format).filter(|l| pixels.saturating_mul(l.samples) <= allowance);
     // The samples and the pixmap are each within the allowance, so with nothing painted both fit.
-    let shrinks = fit.is_some_and(|fit| larger_than((w, h), fit));
-    if let Some(held) = layout.map(|l| pixels.saturating_mul(if shrinks { l.shrunk } else { l.held }))
+    if let Some(held) = layout.map(|l| l.held_for((w, h), shrunk_size((w, h), fit)))
         && !fits_beside_pinned(held)
     {
         return Err(limit(held, Undecoded::NoRoom));
@@ -283,9 +283,13 @@ fn decode_in_room(bytes: &[u8], fit: Option<(u16, u16)>) -> Result<image::Dynami
     })
 }
 
-/// Whether an image of `size` is larger than `fit` on either side: [`decode_pixmap_fit`] shrinks it.
-fn larger_than(size: (u32, u32), fit: (u16, u16)) -> bool {
-    size.0 > u32::from(fit.0) || size.1 > u32::from(fit.1)
+/// The size that an image of `size` is shrunk to before it is a pixmap: `fit` when it is larger than
+/// that on either side ([`decode_pixmap_fit`]), and without one the size that [`fit_pixmap`] gives it.
+/// `None` when it keeps its size.
+fn shrunk_size(size: (u32, u32), fit: Option<(u16, u16)>) -> Option<(u32, u32)> {
+    let Some(fit) = fit else { return pixmap_size(size) };
+    let fit = (u32::from(fit.0), u32::from(fit.1));
+    (size.0 > fit.0 || size.1 > fit.1).then_some(fit)
 }
 
 /// Whether an image of `held` bytes may be decoded while the images being painted hold `pinned`
@@ -1525,16 +1529,27 @@ impl Shrink {
     }
 }
 
-/// `img` shrunk, keeping its proportions, to fit a pixmap's sides (at most `u16::MAX` pixels).
-fn fit_pixmap(img: image::DynamicImage) -> image::DynamicImage {
-    let (w, h) = (img.width(), img.height());
+/// The size of `w`×`h` pixels shrunk, keeping its proportions, to fit a pixmap's sides (at most
+/// `u16::MAX` pixels). `None` when it fits them.
+fn pixmap_size((w, h): (u32, u32)) -> Option<(u32, u32)> {
     let max = u16::MAX as u32;
     if w <= max && h <= max {
-        return img;
+        return None;
     }
     let s = max as f64 / w.max(h) as f64;
-    let (nw, nh) = (((w as f64 * s).round() as u32).clamp(1, max), ((h as f64 * s).round() as u32).clamp(1, max));
-    resized(img, nw, nh, Resample::Filter(image::imageops::FilterType::Triangle))
+    let side = |n: u32| ((n as f64 * s).round() as u32).clamp(1, max);
+    Some((side(w), side(h)))
+}
+
+/// `img` shrunk to its [`pixmap_size`].
+fn fit_pixmap(img: image::DynamicImage) -> image::DynamicImage {
+    shrunk_to(pixmap_size((img.width(), img.height())), img)
+}
+
+/// `img` scaled to `size`, or as it is without one ([`shrunk_size`]).
+fn shrunk_to(size: Option<(u32, u32)>, img: image::DynamicImage) -> image::DynamicImage {
+    let Some((w, h)) = size else { return img };
+    resized(img, w, h, Resample::Filter(image::imageops::FilterType::Triangle))
 }
 
 /// [`decode_pixmap_or_why`]'s pixels.
@@ -1575,29 +1590,27 @@ fn counted(pm: Result<vello_cpu::Pixmap, Undecoded>) -> Result<vello_cpu::Pixmap
     pm
 }
 
-/// [`decode_pixmap_or_why`] shrunk to `w`×`h` pixels when the image is larger (never enlarged). An
-/// image past the decode allowance is decoded straight at `w`×`h` when that is no larger on either
-/// side and fits the allowance, otherwise at [`reduced_size`].
-pub fn decode_pixmap_fit(bytes: &[u8], w: u16, h: u16) -> Option<vello_cpu::Pixmap> {
-    let img = match decode_or_reduction(bytes, Some((w, h))) {
-        Ok(img) => img,
-        Err(r) => {
-            return counted(r.and_then(|mut r| {
-                let fit = (u32::from(w).max(1), u32::from(h).max(1));
-                if fit.0 <= r.to.0 && fit.1 <= r.to.1 {
-                    r.to = fit;
-                }
-                reduced_pixmap(bytes, &r)
-            }))
-            .ok();
+/// [`decode_pixmap_or_why`] for a picture of `w`×`h` pixels. An image that is larger on either side is
+/// scaled to those sides, also when its other side is smaller, and another keeps its size. An image past
+/// the decode allowance is decoded straight at `w`×`h` when that is no larger on either side and fits the
+/// allowance, otherwise at [`reduced_size`]. There are no pixels for a side of 0.
+pub(crate) fn decode_pixmap_fit(bytes: &[u8], w: u16, h: u16) -> Result<vello_cpu::Pixmap, Undecoded> {
+    if w == 0 || h == 0 {
+        return counted(Err(Undecoded::Unreadable));
+    }
+    counted(match decode_or_reduction(bytes, Some((w, h))) {
+        Ok(img) => {
+            let to = shrunk_size((img.width(), img.height()), Some((w, h)));
+            image_pixmap(shrunk_to(to, img)).ok_or(Undecoded::Unreadable)
         }
-    };
-    let img = if larger_than((img.width(), img.height()), (w, h)) {
-        resized(img, w as u32, h as u32, Resample::Filter(image::imageops::FilterType::Triangle))
-    } else {
-        img
-    };
-    image_pixmap(img)
+        Err(r) => r.and_then(|mut r| {
+            let fit = (u32::from(w), u32::from(h));
+            if fit.0 <= r.to.0 && fit.1 <= r.to.1 {
+                r.to = fit;
+            }
+            reduced_pixmap(bytes, &r)
+        }),
+    })
 }
 
 /// The decoding state of this thread that [`crate::carry`] carries to another thread of the same
@@ -1720,6 +1733,40 @@ pub struct DecodeFailures {
     unread: bool,
 }
 
+/// Whether images left out of something for want of room may be drawn now: there is more than `room` bytes
+/// for them, or `memory_needed` bytes of free memory, or the shared store holds the pixels of one of the
+/// sorted ids `missing` ([`crate::images::ImageKey::id`]).
+fn may_be_drawn(room: Option<u64>, memory_needed: Option<u64>, missing: &[u64]) -> bool {
+    room.is_some_and(|room| decode_room() > room)
+        || memory_needed.is_some_and(|bytes| vectorcraft_doc::source::need_memory(bytes).is_ok())
+        || crate::images::store().holds_any(missing)
+}
+
+/// What there was for the images left out of something drawn and kept.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct LeftOut {
+    /// The least room, in bytes, beside the images other draws held.
+    pub(crate) room: Option<u64>,
+    /// The fewest bytes of free memory that one of them needs.
+    pub(crate) memory_needed: Option<u64>,
+    /// The sorted [`crate::images::ImageKey::id`]s of their pixels.
+    pub(crate) missing: Arc<[u64]>,
+}
+
+impl LeftOut {
+    /// Whether one of the images may be drawn now ([`may_be_drawn`]).
+    pub(crate) fn has_more_room(&self) -> bool {
+        may_be_drawn(self.room, self.memory_needed, &self.missing)
+    }
+
+    /// Whether one of the images may fit once other draws let go of their images, or once more memory is
+    /// free. One that there is no room for with nothing else held, or that the images drawn with it leave
+    /// none for, doesn't.
+    pub(crate) fn may_fit_later(&self) -> bool {
+        self.memory_needed.is_some() || self.room.is_some_and(|room| room < painted_room())
+    }
+}
+
 impl DecodeFailures {
     /// The failures counted on this thread since [`decode_failures`] was `before`.
     pub fn since(before: u64) -> Self {
@@ -1741,11 +1788,7 @@ impl DecodeFailures {
     /// an image in it, and there is more room, enough free memory, or a copy of the missing pixels
     /// in the shared store. A raster missing inks it could not read is always drawn again ([`refuse_inks`]).
     pub(crate) fn has_more_room(&self) -> bool {
-        self.unread
-            || (self.any_no_room()
-                && (self.room.is_some_and(|room| decode_room() > room)
-                    || self.memory_needed.is_some_and(|bytes| vectorcraft_doc::source::need_memory(bytes).is_ok())
-                    || crate::images::store().holds_any(&self.missing)))
+        self.unread || (self.any_no_room() && may_be_drawn(self.room, self.memory_needed, &self.missing))
     }
 
     /// Whether an image failed to decode.
@@ -1762,6 +1805,13 @@ impl DecodeFailures {
     /// plates: the draw can succeed once there is.
     pub fn no_memory_for_inks(&self) -> bool {
         self.inks
+    }
+
+    /// What there was for the images that a raster has no room for ([`Self::in_raster`]). `None` when it
+    /// leaves none out for that.
+    pub(crate) fn left_out(&self) -> Option<LeftOut> {
+        let left_out = || LeftOut { room: self.room, memory_needed: self.memory_needed, missing: self.missing.as_slice().into() };
+        self.any_no_room().then(left_out)
     }
 
     /// Whether there was no room to decode `blob`.
@@ -1999,11 +2049,10 @@ pub(crate) fn decoded_pixmap(img: image::DynamicImage) -> Option<vello_cpu::Pixm
 }
 
 /// Whether decoded image `img` and the pixmap [`decoded_pixmap`] makes of it fit beside the images
-/// paints hold ([`fits_beside_pinned`]): 8-bit RGBA becomes the pixmap in its own buffer.
+/// paints hold ([`fits_beside_pinned`]): 8-bit RGBA becomes the pixmap in its own buffer. An image that
+/// is shrunk first ([`pixmap_size`]) is held beside the shrunk one.
 pub(crate) fn pixmap_fits(img: &image::DynamicImage) -> bool {
-    let rgba = (u64::from(img.width()) * u64::from(img.height())).saturating_mul(4);
-    let samples = if matches!(img, image::DynamicImage::ImageRgba8(_)) { 0 } else { img.as_bytes().len() as u64 };
-    fits_beside_pinned(samples.saturating_add(rgba))
+    fits_beside_pinned(vectorcraft_doc::decode::held_to_draw(img, pixmap_size((img.width(), img.height()))))
 }
 
 /// The substitution highlights' pink: Preferences › Highlight Substituted Fonts and Highlight
@@ -2244,7 +2293,8 @@ mod tests {
 
     /// An image needs room for its decoded samples and the RGBA made of them: 12 bytes a pixel in
     /// 16-bit RGBA, 7 in 8-bit RGB and 5 in gray. Without that room it isn't noted as one that can't be
-    /// read. Shrunk to a smaller size first, an opaque image needs no RGBA at its own size.
+    /// read. Shrunk to a smaller size first, an opaque image needs no RGBA at its own size, but room for
+    /// both sizes of its samples.
     #[test]
     fn an_image_needs_room_for_its_samples_and_the_pixels_made_of_them() {
         use craft_image_codecs::{ChannelLayout, EncodeOptions, Format, Image, SampleType, encode};
@@ -2259,9 +2309,76 @@ mod tests {
                 assert!(read(needed).is_ok(), "{format:?}, {needed} bytes");
             }
             let fit = |room, w| with_decode_room(room, || decode_pixmap_fit(&rgb, w, 1)).map(|pm| pm.width());
-            assert_eq!([fit(100 * 4 - 1, 50), fit(100 * 4, 50)], [None, Some(50)], "{format:?}, shrunk");
-            assert_eq!([fit(100 * 7 - 1, 100), fit(100 * 7, 100)], [None, Some(100)], "{format:?}, at its own size");
+            let shrunk = (100 + 50) * 3;
+            assert_eq!([fit(shrunk - 1, 50), fit(shrunk, 50)], [Err(Undecoded::NoRoom), Ok(50)], "{format:?}, shrunk");
+            assert_eq!([fit(100 * 7 - 1, 100), fit(100 * 7, 100)], [Err(Undecoded::NoRoom), Ok(100)], "{format:?}, at its own size");
         }
+    }
+
+    /// An image decoded whole takes both requested sides if either side exceeds the request.
+    /// A smaller image keeps its size, and a request with a zero side has no picture.
+    /// Past the allowance, the requested sides are used when both fit the reduced size.
+    #[test]
+    fn an_image_larger_than_a_picture_on_one_side_takes_the_pictures_size() {
+        use craft_image_codecs::{ChannelLayout, EncodeOptions, Format, Image, encode};
+        let image = Image::from_u8(80, 60, ChannelLayout::Rgb, [30, 120, 200].repeat(80 * 60)).unwrap();
+        let jpeg = encode(&image, Format::Jpeg, &EncodeOptions::default()).unwrap();
+        let fit = |w, h| decode_pixmap_fit(&jpeg, w, h).map(|pm| (pm.width(), pm.height()));
+        assert_eq!([fit(20, 70), fit(80, 60), fit(90, 70)], [Ok((20, 70)), Ok((80, 60)), Ok((80, 60))]);
+        let before = decode_failures();
+        assert_eq!([fit(0, 2), fit(2, 0)], [Err(Undecoded::Unreadable); 2]);
+        assert_eq!(decode_failures() - before, 2);
+        // Its RGB samples are within this allowance, and its RGBA is past it.
+        TEST_ALLOWANCE.set(Some(16_000));
+        let past = fit(20, 15);
+        TEST_ALLOWANCE.set(None);
+        assert_eq!(past, Ok((20, 15)));
+    }
+
+    /// A request past the allowance that exceeds one reduced side uses the reduced size for both sides.
+    #[test]
+    fn a_mixed_axis_fit_past_the_allowance_uses_the_reduced_size() {
+        use craft_image_codecs::{ChannelLayout, EncodeOptions, Format, Image, encode};
+
+        let image = Image::from_u8(80, 60, ChannelLayout::Rgb, [30, 120, 200].repeat(80 * 60)).unwrap();
+        let jpeg = encode(&image, Format::Jpeg, &EncodeOptions::default()).unwrap();
+        // The JPEG's samples fit the allowance, but its full RGBA pixels do not.
+        let previous = TEST_ALLOWANCE.replace(Some(16_000));
+        let reduced = reduced_size(&jpeg).unwrap();
+        let fitted = with_decode_room(1 << 20, || decode_pixmap_fit(&jpeg, 20, 70).map(|pm| (u32::from(pm.width()), u32::from(pm.height()))));
+        TEST_ALLOWANCE.set(previous);
+        assert!(20 < reduced.0 && 70 > reduced.1);
+        assert_eq!(fitted, Ok(reduced));
+    }
+
+    /// An image with a side too long for a pixmap is shrunk to fit one, and needs room for both of its
+    /// sizes, decoded from its file and decoded already.
+    #[test]
+    fn an_image_too_long_for_a_pixmap_needs_room_for_both_sizes() {
+        let (long, max) = (u32::from(u16::MAX) + 5, u32::from(u16::MAX));
+        let rgba = image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(long, 1, image::Rgba([12, 188, 73, 255])));
+        let mut png = vec![];
+        rgba.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+        let needed = u64::from(long + max) * 4;
+        let read = |room| with_decode_room(room, || decode_pixmap_or_why(&png)).map(|pm| pm.width());
+        assert_eq!([read(needed - 1), read(needed)], [Err(Undecoded::NoRoom), Ok(u16::MAX)]);
+        assert_eq!([needed - 1, needed].map(|room| pixmap_room(&rgba, room)), [false, true]);
+    }
+
+    /// With nothing else painted, an image whose RGBA takes all that one image may take has room to be
+    /// shrunk, even by a single pixel.
+    #[test]
+    fn an_image_as_large_as_one_may_be_is_shrunk_with_nothing_painted() {
+        let mut png = vec![];
+        image::RgbaImage::from_pixel(100, 1, image::Rgba([41, 188, 73, 255]))
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        let fit = || decode_pixmap_fit(&png, 99, 1).map(|pm| pm.width());
+        // What the decoder takes for itself doesn't matter here.
+        TEST_ALLOWANCE.set(Some(1 << 20));
+        let fitted = vectorcraft_doc::with_max_raster_alloc(100 * 4, || [(100 + 99) * 4 - 1, painted_room()].map(|room| with_decode_room(room, fit)));
+        TEST_ALLOWANCE.set(None);
+        assert_eq!(fitted, [Err(Undecoded::NoRoom), Ok(99)]);
     }
 
     /// Pixels decoded elsewhere are kept only while they and the RGBA made of them fit.
@@ -2318,6 +2435,25 @@ mod tests {
         });
         assert!(failed.no_room_for(&blob));
         assert_eq!([10, 11].map(|room| with_decode_room(room, || failed.has_more_room())), [false, true]);
+    }
+
+    /// An image left out of a raster may fit later when other draws took room, or when free memory was
+    /// short, but not when the raster's own images take all the room there is.
+    #[test]
+    fn an_image_the_rasters_own_images_leave_no_room_for_does_not_fit_later() {
+        let left_out = |room, memory_needed| {
+            let failed = DecodeFailures { count: 1, no_room: vec!["photo".into()], missing: vec![3], room, memory_needed, ..Default::default() };
+            failed.left_out().filter(LeftOut::may_fit_later)
+        };
+        let may_fit = |room, memory_needed| Some(LeftOut { room, memory_needed, missing: [3].into() });
+        let most = painted_room();
+        assert_eq!(left_out(Some(most - 1), None), may_fit(Some(most - 1), None), "other draws held images");
+        assert_eq!(left_out(None, Some(9)), may_fit(None, Some(9)), "there wasn't enough free memory");
+        assert_eq!(left_out(Some(most), None), None, "its own images take the room");
+        let unreadable = DecodeFailures { count: 1, room: Some(0), ..Default::default() };
+        assert_eq!(unreadable.left_out(), None, "an image that can't be read");
+        let refused = LeftOut { room: Some(10), ..LeftOut::default() };
+        assert_eq!([10, 11].map(|room| with_decode_room(room, || refused.has_more_room())), [false, true]);
     }
 
     /// A raster without a CMYK image there was no room for is drawn again only when there is more

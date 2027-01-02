@@ -138,7 +138,9 @@ pub(crate) fn read(bytes: &[u8], path: Option<&str>) -> Result<DcsArt> {
     let dcs = vectorcraft_eps::dcs::read(bytes).ok_or_else(|| EngineError::Other("not a DCS file".into()))?;
     let mut files = vec![];
     let mut file = |name: &str| plate_file(path, name, &mut files);
-    let p = vectorcraft_eps::dcs::place(bytes, &dcs, &mut file).map_err(EngineError::Other)?;
+    let p = vectorcraft_eps::dcs::place(bytes, &dcs, &mut file);
+    vectorcraft_doc::cancel::check()?;
+    let p = p.map_err(EngineError::Other)?;
     // The clipping path in the image's pixel space, where the Links commands put it again; the
     // image keeps it, so they know a clip group of that path as the file's.
     let to_pixels = (p.xf.determinant().abs() > 1e-12).then(|| p.xf.inverse());
@@ -146,7 +148,7 @@ pub(crate) fn read(bytes: &[u8], path: Option<&str>) -> Result<DcsArt> {
         (Some(Node { kind: NodeKind::Path { path, .. }, .. }), Some(inv)) => Some(path.transformed(inv)),
         _ => None,
     };
-    let blob = ImageBlob::separated_tiff_clipped(&p.separated, p.ppi, &files, clip.as_ref())
+    let blob = ImageBlob::separated_tiff_cancellable(&p.separated, p.ppi, &files, clip.as_ref())?
         .ok_or_else(|| EngineError::Other("the plates can't be kept".into()))?;
     let clip = clip.map(|path| (path, craft_geom::FillRule::NonZero));
     let (width, height) = (p.separated.width, p.separated.height);
@@ -162,6 +164,7 @@ pub(crate) fn read(bytes: &[u8], path: Option<&str>) -> Result<DcsArt> {
         untagged: false,
         embedded_profile: None,
         gray: false,
+        spot_swatches: true,
     };
     let spots = p.separated.spots().map(|s| (s.name.clone(), s.cmyk)).collect();
     Ok(DcsArt { img, xf: p.xf, page: p.page, clip: p.clip, spots, warnings: p.warnings })

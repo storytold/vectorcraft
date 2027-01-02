@@ -45,7 +45,7 @@ pub use flavours::{ImageRead, ImageWork, ImportedImage, read_image, read_pixels}
 pub use flavours::{MadeFlavour, put_metafile_after_picture};
 pub use private::PRIVATE;
 pub(crate) use resources::SwatchChoices;
-pub use resources::{ArtResources, SymbolOptions, art_resources};
+pub use resources::{ArtLookup, ArtResources, SymbolOptions, art_resources};
 
 use super::links::LinkPaths;
 use super::{CommandSpec, Result, Session, always, bad, cmd, has_doc, optional_point, recorded_number_or, str_param};

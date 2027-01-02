@@ -585,6 +585,57 @@ fn spot_resources(names: &[u8]) -> Vec<u8> {
     [resource(1077, b"", &display), resource(1006, b"", names)].concat()
 }
 
+/// [`spot_psd`] with its two pixels repeated to a width of 400, for which a linked image has a preview.
+pub(super) fn wide_spot_psd(blue: [u8; 2]) -> Vec<u8> {
+    let resources = spot_resources(b"\x0dTestUnderbase\x09Selection\x08TestBlue");
+    let planes = [[255; 2], [255; 2], [255; 2], [0, 64], [255, 0], blue].map(|pair| pair.repeat(200));
+    psd(1, 6, (400, 1), 8, 3, &[], &resources, &[], &raw(&planes.each_ref().map(Vec::as_slice)))
+}
+
+/// A spot PSD with the channels of [`spot_psd`], 400 pixels wide, each with one of `samples` throughout. Its
+/// `resources` follow those of the channels.
+fn even_spot_psd(samples: [u8; 6], resources: &[u8]) -> Vec<u8> {
+    let resources = [&spot_resources(b"\x0dTestUnderbase\x09Selection\x08TestBlue")[..], resources].concat();
+    let planes = samples.map(|sample| [sample; 400]);
+    psd(1, 6, (400, 1), 8, 3, &[], &resources, &[], &raw(&planes.each_ref().map(<[u8; 400]>::as_slice)))
+}
+
+/// Whether each spot ink of [`spot_psd`] has a swatch in `d`, and whether that is a spot swatch.
+pub(super) fn spot_inks(d: &Document) -> [Option<bool>; 2] {
+    ["TestUnderbase", "TestBlue"].map(|name| d.swatch(name).map(|swatch| swatch.spot))
+}
+
+/// A document with a linked image of the spot PSD `file` at `path`, as a version of the app that read only
+/// the merged image of such a file saved it: with the preview of that image, and without spot swatches.
+pub(super) fn with_an_older_preview(path: &str, file: &[u8], s: &mut Session) -> NodeId {
+    with_an_older_image(path, psd_composite(file).unwrap().blob, s)
+}
+
+/// [`with_an_older_preview`] of a file whose merged image that version stored as `merged`.
+fn with_an_older_image(path: &str, merged: ImageBlob, s: &mut Session) -> NodeId {
+    let placed = s.execute("file.place", &json!({"path": path, "link": true})).unwrap();
+    let id = NodeId(placed["ids"][0].as_u64().unwrap());
+    assert!(!merged.is_separated());
+    s.edit("Earlier version", |d, _| {
+        store_an_unmarked_preview(d, id, merged);
+        d.swatches.retain(|swatch| !swatch.spot);
+        Ok(())
+    })
+    .unwrap();
+    id
+}
+
+/// Linked image `id` of `d` shows `image` as earlier versions of the app stored it: by its preview, which
+/// doesn't tell whether the image had spot plates.
+fn store_an_unmarked_preview(d: &mut Document, id: NodeId, image: ImageBlob) {
+    let key = image.content_key();
+    let preview = ImageBlob { proxy: None, ..image }.with_proxy().proxy.unwrap();
+    assert!(!preview_had_spot_plates(&preview));
+    d.images.insert(key.clone(), ImageBlob { bytes: preview.clone(), proxy: Some(preview), ..ImageBlob::png(vec![]) });
+    let NodeKind::Image(im) = &mut d.node_mut(id).unwrap().kind else { panic!("a linked image") };
+    im.key = key;
+}
+
 /// Canceling a read of the spot planes stops a flattened open.
 #[test]
 fn canceling_the_spot_planes_stops_a_flattened_open() {
@@ -607,6 +658,38 @@ fn canceling_the_spot_planes_stops_a_flattened_open() {
     let opened = scope(&token, Some(sink), || s.execute("document.open", &json!({"path": path, "layers": false})));
     assert_eq!(opened.unwrap_err().to_string(), crate::EngineError::Cancelled.to_string());
     assert_eq!(s.documents().len(), 0);
+}
+
+/// Canceling while the plates of a spot PSD are stored stops before the next plate, and the file doesn't
+/// come in as its merged image.
+#[test]
+fn canceling_the_plates_of_a_spot_psd_stops_open_and_place() {
+    use vectorcraft_doc::cancel::{CancelToken, ProgressSink, scope};
+
+    let dir = vectorcraft_testkit::TempDir::new("psd-cancel-plates");
+    let path = write_file(&dir, "spots.psd", &spot_psd([127, 255]));
+    for (command, params) in [
+        ("document.open", json!({"path": path, "layers": false})),
+        ("document.open", json!({"path": path, "layers": true})),
+        ("file.place", json!({"path": path, "link": true})),
+        ("file.place", json!({"path": path, "layers": true})),
+    ] {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 24, "height": 24})).unwrap();
+        let token = CancelToken::new();
+        let plates = std::rc::Rc::new(std::cell::Cell::new(0));
+        let (stop, stored) = (token.clone(), plates.clone());
+        let sink: ProgressSink = std::rc::Rc::new(move |_, _, what| {
+            if what == "Reading image plates" {
+                stored.set(stored.get() + 1);
+                stop.cancel();
+            }
+        });
+        let read = scope(&token, Some(sink), || s.execute(command, &params));
+        assert!(matches!(read, Err(crate::EngineError::Cancelled)), "{command} {params}: {read:?}");
+        assert_eq!(plates.get(), 1, "{command} {params}");
+        assert_eq!((s.documents().len(), s.doc().unwrap().doc.images.len()), (1, 0), "{command} {params}");
+    }
 }
 
 #[test]
@@ -757,6 +840,38 @@ fn short_psd_packbits_spot_row_leaves_out_spots_with_a_warning() {
         let result = s.execute(command, &params).unwrap();
         assert!(result["warnings"].as_array().unwrap().iter().any(|w| w.as_str().unwrap().contains("PSD spot channels were left out")), "{result}");
         assert!(!s.doc().unwrap().doc.swatches_iter().any(|swatch| swatch.name == "TestBlue" && swatch.spot));
+    }
+}
+
+/// A PSD file with a color row that ends early comes in with a warning, blank where the row has no samples,
+/// and isn't written over without a choice.
+#[test]
+fn a_psd_with_a_short_color_row_warns_and_is_not_written_over() {
+    let short = super::psdread::MERGED_ROWS_SHORT;
+    let dir = vectorcraft_testkit::TempDir::new("psd-short-color-row");
+    // The literal packet of the red row gives one sample of two. The other rows are runs of two.
+    let rgb = psd(1, 3, (2, 1), 8, 3, &[], &[], &[], &[0, 1, 0, 2, 0, 2, 0, 2, 0, 7, 255, 7, 255, 7]);
+    let spots = [0, 1, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 7, 255, 7, 255, 7, 255, 255, 255, 255, 255, 255];
+    let spots = psd(1, 6, (2, 1), 8, 3, &[], &spot_resources(b"\x0dTestUnderbase\x09Selection\x08TestBlue"), &[], &spots);
+    for (name, file, has_spots) in [("rgb.psd", rgb, false), ("spots.psd", spots, true)] {
+        let path = write_file(&dir, name, &file);
+        let mut s = Session::new();
+        for (command, params) in [("file.place", json!({"path": path, "link": true})), ("document.open", json!({"path": path, "layers": true}))] {
+            if command == "file.place" {
+                s.execute("file.new", &json!({"width": 24, "height": 24})).unwrap();
+            }
+            let reply = s.execute(command, &params).unwrap();
+            let said = reply["warnings"].as_array().unwrap().iter().map(|w| w.as_str().unwrap()).collect::<Vec<_>>().join(". ");
+            assert!(said.contains(short), "{command} {name}: {said}");
+            assert_eq!(said.contains(super::psdread::PSD_SPOTS_LEFT_OUT), has_spots, "{command} {name}: {said}");
+            let d = &s.doc().unwrap().doc;
+            let image = d.images.values().next().unwrap();
+            assert_eq!(tagged_png(image).1.into_raw(), [7, 7, 7, 255, 255, 7, 7, 255], "{command} {name}");
+        }
+        let over = json!({"path": path, "format": "psd"});
+        let refused = s.execute("document.export", &over).unwrap_err().to_string();
+        assert!(refused.contains(short) && refused.contains("acknowledgeLoss"), "{refused}");
+        assert_eq!(std::fs::read(&path).unwrap(), file);
     }
 }
 
@@ -914,6 +1029,112 @@ fn reembedding_a_preview_reports_spots_left_out_of_the_changed_psd() {
     assert!(result["warnings"][0].as_str().is_some_and(|w| w.contains("spots.psd") && w.contains("PSD spot channels were left out")), "{result}");
 }
 
+/// Gives the plate TestBlue of linked image `id` another name in its link.
+fn rename_linked_plate(s: &mut Session, id: NodeId) {
+    s.edit("Stored plate name", |d, _| {
+        let NodeKind::Image(im) = &mut d.node_mut(id).unwrap().kind else { panic!("a linked image") };
+        im.link.as_mut().unwrap().plate_names.insert("TestBlue".into(), "Renamed".into());
+        Ok(())
+    })
+    .unwrap();
+}
+
+/// What `run` gives with a cancel at plate `at`, and how many plates it read and wrote. A thread keeps the plates of
+/// the image that it read last, so those of another image are read first: each call then reads all of its plates.
+fn canceled_at_plate<T>(at: Option<usize>, run: impl FnOnce() -> T) -> (T, usize) {
+    use vectorcraft_doc::cancel::{CancelToken, ProgressSink, scope};
+    use vectorcraft_doc::separated::{InkPlate, Separated};
+
+    let plate = InkPlate { name: "Other".into(), cmyk: [0.0, 1.0, 0.0, 0.0], data: vec![7] };
+    let other = Separated::new(1, 1, vec![plate]).unwrap();
+    assert_eq!(ImageBlob::separated_tiff(&other, None, &[]).unwrap().separated().as_deref(), Some(&other));
+
+    let token = CancelToken::new();
+    let plates = std::rc::Rc::new(std::cell::Cell::new(0));
+    let (stop, seen) = (token.clone(), plates.clone());
+    let sink: ProgressSink = std::rc::Rc::new(move |_, _, what| {
+        if what == "Reading image plates" {
+            seen.set(seen.get() + 1);
+            if Some(seen.get()) == at {
+                stop.cancel();
+            }
+        }
+    });
+    let result = scope(&token, Some(sink), run);
+    (result, plates.get())
+}
+
+/// Embed reads the files of two images that show their preview, and writes the plates of the second one with the
+/// name that its link gives one of them. A cancel at any plate, read or written, leaves both images linked.
+#[test]
+fn canceling_an_embed_at_any_plate_leaves_every_image_linked() {
+    let dir = vectorcraft_testkit::TempDir::new("psd-cancel-embed");
+    let files = [("one.psd", [127, 255]), ("two.psd", [0, 255])].map(|(name, blue)| {
+        let bytes = wide_spot_psd(blue);
+        (write_file(&dir, name, &bytes), bytes)
+    });
+    let linked = |renamed: bool| {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 400, "height": 40})).unwrap();
+        let ids = files.each_ref().map(|(path, bytes)| with_an_older_preview(path, bytes, &mut s));
+        if renamed {
+            rename_linked_plate(&mut s, ids[1]);
+        }
+        (s, ids.map(|id| id.0))
+    };
+    let embed = |s: &mut Session, ids: [u64; 2], at: Option<usize>| canceled_at_plate(at, || s.execute("links.embed", &json!({"ids": ids})));
+    let all_plates = |renamed: bool| {
+        let (mut s, ids) = linked(renamed);
+        let (reply, plates) = embed(&mut s, ids, None);
+        let reply = reply.unwrap();
+        assert_eq!((&reply["embedded"], &reply["missing"]), (&json!(ids), &json!([])), "{reply}");
+        plates
+    };
+    let plates = all_plates(true);
+    assert!(plates > all_plates(false), "the plates are written again with the new name");
+
+    let (mut s, ids) = linked(true);
+    let before = s.doc().unwrap().doc.clone();
+    for at in 1..=plates {
+        let (reply, seen) = embed(&mut s, ids, Some(at));
+        assert!(matches!(reply, Err(crate::EngineError::Cancelled)), "plate {at} of {plates}: {reply:?}");
+        assert_eq!(seen, at, "the last plate before the embed stopped, of {plates}");
+        assert!(std::sync::Arc::ptr_eq(&before, &s.doc().unwrap().doc), "plate {at} of {plates}: the document changed");
+    }
+}
+
+/// The file of an image is read ahead of Update Link, and its plates are written again with the name that its link
+/// gives one of them. A cancel at any plate, read or written, ends the read with the cancel: it gives no files to the
+/// command, and no warning that the names can't be used.
+#[test]
+fn canceling_an_update_read_ahead_at_any_plate_gives_no_files() {
+    let dir = vectorcraft_testkit::TempDir::new("psd-cancel-update");
+    let bytes = wide_spot_psd([0, 255]);
+    let path = write_file(&dir, "spots.psd", &bytes);
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 400, "height": 40})).unwrap();
+    let id = with_an_older_preview(&path, &bytes, &mut s);
+    let read = |s: &Session, at: Option<usize>| {
+        let job = s.prepare_update(&json!({"ids": [id.0]})).unwrap();
+        canceled_at_plate(at, || job.read())
+    };
+    let all_plates = |s: &Session| {
+        let (read, plates) = read(s, None);
+        assert!(read.unwrap().has_targets(s.doc().unwrap()));
+        plates
+    };
+    let first = all_plates(&s);
+    rename_linked_plate(&mut s, id);
+    let plates = all_plates(&s);
+    assert!(plates > first, "the plates are written again with the new name");
+
+    for at in 1..=plates {
+        let (read, seen) = read(&s, Some(at));
+        assert!(matches!(read, Err(crate::EngineError::Cancelled)), "plate {at} of {plates}");
+        assert_eq!(seen, at, "the last plate before the read stopped, of {plates}");
+    }
+}
+
 #[test]
 fn automatic_psd_link_updates_and_embed_report_conflicting_swatches() {
     let dir = vectorcraft_testkit::TempDir::new("psd-auto-update-conflict");
@@ -940,6 +1161,279 @@ fn automatic_psd_link_updates_and_embed_report_conflicting_swatches() {
     assert_eq!(result["embedded"], placed["ids"]);
     assert!(result["warnings"].as_array().unwrap().iter().any(|w| w.as_str().unwrap().contains("TestBlue")), "{result}");
     assert!(!s.doc().unwrap().doc.swatch("TestBlue").unwrap().spot);
+}
+
+#[test]
+fn a_document_that_read_a_spot_psd_without_its_plates_gets_their_swatches_once() {
+    let dir = vectorcraft_testkit::TempDir::new("psd-older-preview");
+    let bytes = wide_spot_psd([127, 255]);
+    let path = write_file(&dir, "spots.psd", &bytes);
+    let (older, saved) = (dir.join("older.vectorcraft"), dir.join("saved.vectorcraft"));
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 400, "height": 40})).unwrap();
+    let id = with_an_older_preview(&path, &bytes, &mut s);
+    s.execute("document.save", &json!({"path": older})).unwrap();
+
+    s.execute("document.open", &json!({"path": older})).unwrap();
+    let d = &s.doc().unwrap().doc;
+    assert_eq!(spot_inks(d), [Some(true); 2]);
+    let NodeKind::Image(im) = &d.node(id).unwrap().kind else { panic!("a linked image") };
+    assert_eq!(d.image_blob(im).unwrap().separated().unwrap().coverage("TestBlue", &|_| true), [128, 0].repeat(200));
+    let pdf = exported(&mut s, json!({"format": "pdf", "preserveEditing": false}));
+    assert_eq!(spot_inks(&vectorcraft_pdf::import(&pdf).unwrap()), [Some(true); 2]);
+
+    // The swatch of a plate that the document has had stays deleted.
+    s.execute("swatch.delete", &json!({"name": "TestBlue"})).unwrap();
+    s.execute("document.save", &json!({"path": saved})).unwrap();
+    s.execute("document.open", &json!({"path": saved})).unwrap();
+    let d = &s.doc().unwrap().doc;
+    let NodeKind::Image(im) = &d.node(id).unwrap().kind else { panic!("a linked image") };
+    assert!(d.image_blob(im).unwrap().is_psd_separated());
+    assert_eq!(spot_inks(d), [Some(true), None]);
+
+    // The file was gone when the document opened, and is back for the export.
+    let away = dir.join("away.psd");
+    std::fs::rename(&path, &away).unwrap();
+    let opened = s.execute("document.open", &json!({"path": older})).unwrap();
+    assert_eq!(opened["missingLinks"][0]["ids"], json!([id.0]));
+    std::fs::rename(&away, &path).unwrap();
+    let pdf = exported(&mut s, json!({"format": "pdf", "preserveEditing": false}));
+    assert_eq!(spot_inks(&vectorcraft_pdf::import(&pdf).unwrap()), [Some(true); 2]);
+    assert_eq!(spot_inks(&s.doc().unwrap().doc), [None; 2]);
+}
+
+/// Another working CMYK space gives the pixels of a linked RGB file other process inks. The swatch of a
+/// plate that the document has had stays deleted then too, in the document and in an export of it. The
+/// document can also come from an earlier version of the app: from one that read only the merged image of
+/// the file, or from one whose preview of the plates doesn't tell of them.
+#[test]
+fn a_deleted_spot_swatch_stays_deleted_in_another_working_cmyk_space() {
+    if !crate::tests::in_own_process("cmd::fileio::tests_psdread::a_deleted_spot_swatch_stays_deleted_in_another_working_cmyk_space") {
+        return;
+    }
+    use vectorcraft_color::cms;
+
+    let dir = vectorcraft_testkit::TempDir::new("psd-recolored-plates");
+    let bytes = even_spot_psd([35, 132, 203, 127, 255, 64], &[]);
+    let path = write_file(&dir, "spots.psd", &bytes);
+    let (saved, away) = (dir.join("saved.vectorcraft"), dir.join("away.psd"));
+    let shown = |d: &Document, id: NodeId| {
+        let NodeKind::Image(im) = &d.node(id).unwrap().kind else { panic!("a linked image") };
+        d.image_blob(im).unwrap().clone()
+    };
+    let plates = |s: &Session, id: NodeId| shown(&s.doc().unwrap().doc, id).separated().unwrap();
+    let previews = [("of this version", false, false), ("made without the plates", true, false), ("that doesn't tell of its plates", false, true)];
+    for (preview, merged_only, unmarked) in previews {
+        let mut s = Session::new();
+        s.execute("edit.colorSettings", &json!({"cmyk": cms::GENERIC_CMYK})).unwrap();
+        s.execute("file.new", &json!({"width": 400, "height": 40})).unwrap();
+        let id = if merged_only {
+            let id = with_an_older_preview(&path, &bytes, &mut s);
+            s.execute("document.save", &json!({"path": saved})).unwrap();
+            s.execute("document.open", &json!({"path": saved})).unwrap();
+            id
+        } else {
+            NodeId(s.execute("file.place", &json!({"path": path, "link": true})).unwrap()["ids"][0].as_u64().unwrap())
+        };
+        assert_eq!(spot_inks(&s.doc().unwrap().doc), [Some(true); 2], "a preview {preview}");
+        s.execute("swatch.delete", &json!({"name": "TestBlue"})).unwrap();
+        let before = plates(&s, id);
+        if unmarked {
+            s.edit("Earlier version", |d, _| {
+                let image = shown(d, id);
+                store_an_unmarked_preview(d, id, image);
+                Ok(())
+            })
+            .unwrap();
+        }
+        s.execute("document.save", &json!({"path": saved})).unwrap();
+
+        s.execute("edit.colorSettings", &json!({"cmyk": cms::DEVICE_CMYK})).unwrap();
+        s.execute("document.open", &json!({"path": saved})).unwrap();
+        assert_ne!(plates(&s, id), before, "the other space gives other process inks");
+        assert_eq!(spot_inks(&s.doc().unwrap().doc), [Some(true), None], "a preview {preview}");
+
+        // The file was gone when the document opened, and is back for the export.
+        std::fs::rename(&path, &away).unwrap();
+        s.execute("document.open", &json!({"path": saved})).unwrap();
+        assert!(shown(&s.doc().unwrap().doc, id).is_proxy(), "a preview {preview}");
+        std::fs::rename(&away, &path).unwrap();
+        let pdf = exported(&mut s, json!({"format": "pdf", "preserveEditing": false}));
+        assert_eq!(spot_inks(&vectorcraft_pdf::import(&pdf).unwrap()), [Some(true), None], "an export, a preview {preview}");
+    }
+}
+
+/// Versions of the app up to 0.27 stored the merged image of a linked spot PSD without the profile of the
+/// file. A document that has that image gets the swatches of the plates when it opens, also when other
+/// links show the same file with its plates.
+#[test]
+fn a_spot_psd_stored_without_its_profile_gets_its_swatches() {
+    let dir = vectorcraft_testkit::TempDir::new("psd-older-untagged");
+    let bytes = even_spot_psd([200, 40, 90, 127, 255, 64], &icc_resource(&swapped_rgb_profile()));
+    let path = write_file(&dir, "spots.psd", &bytes);
+    let saved = dir.join("older.vectorcraft");
+    let mut untagged = vec![];
+    image::RgbaImage::from_pixel(400, 1, image::Rgba([200, 40, 90, 255]))
+        .write_with_encoder(image::codecs::png::PngEncoder::new(&mut untagged))
+        .unwrap();
+    let untagged = ImageBlob::png(untagged);
+    assert_ne!(untagged.content_key(), psd_composite(&bytes).unwrap().key, "the merged image has the profile now");
+    for beside_others in [false, true] {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 400, "height": 40})).unwrap();
+        // One link below the older image and one above it, so that a link with the plates is read first.
+        if beside_others {
+            s.execute("file.place", &json!({"path": path, "link": true})).unwrap();
+        }
+        let id = with_an_older_image(&path, untagged.clone(), &mut s);
+        if beside_others {
+            s.execute("file.place", &json!({"path": path, "link": true})).unwrap();
+        }
+        s.edit("Earlier version", |d, _| {
+            d.swatches.retain(|swatch| !swatch.spot);
+            Ok(())
+        })
+        .unwrap();
+        s.execute("document.save", &json!({"path": saved})).unwrap();
+
+        s.execute("document.open", &json!({"path": saved})).unwrap();
+        let d = &s.doc().unwrap().doc;
+        let NodeKind::Image(im) = &d.node(id).unwrap().kind else { panic!("a linked image") };
+        assert!(d.image_blob(im).unwrap().is_psd_separated(), "beside others: {beside_others}");
+        assert_eq!(spot_inks(d), [Some(true); 2], "beside others: {beside_others}");
+    }
+}
+
+#[test]
+fn a_process_swatch_named_like_a_plate_stays_when_an_older_preview_is_read_again() {
+    let dir = vectorcraft_testkit::TempDir::new("psd-older-preview-conflict");
+    let bytes = wide_spot_psd([127, 255]);
+    let path = write_file(&dir, "spots.psd", &bytes);
+    let saved = dir.join("older.vectorcraft");
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 400, "height": 40})).unwrap();
+    s.execute("swatch.new", &json!({"name": "TestBlue", "color": "#ff00ff"})).unwrap();
+    with_an_older_preview(&path, &bytes, &mut s);
+    s.execute("document.save", &json!({"path": saved})).unwrap();
+
+    let opened = s.execute("document.open", &json!({"path": saved})).unwrap();
+    let warnings = opened["warnings"].as_array().unwrap();
+    assert_eq!(warnings.iter().filter(|w| w.as_str().unwrap().contains("`TestBlue` is kept")).count(), 1, "{warnings:?}");
+    assert_eq!(spot_inks(&s.doc().unwrap().doc), [Some(true), Some(false)]);
+}
+
+/// The plate names of a link can give two plates one name. When the document opens, the image keeps its
+/// preview then, and a warning names the file and the reason, also when the file has changed.
+#[test]
+fn reopening_an_older_psd_preview_warns_when_plate_names_conflict() {
+    use crate::cmd::links::{LinkBase, resolve};
+
+    let dir = vectorcraft_testkit::TempDir::new("psd-older-preview-rename");
+    let bytes = wide_spot_psd([127, 255]);
+    let path = write_file(&dir, "spots.psd", &bytes);
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 400, "height": 40})).unwrap();
+    let id = with_an_older_preview(&path, &bytes, &mut s);
+    s.edit("Stored plate name", |d, _| {
+        let NodeKind::Image(im) = &mut d.node_mut(id).unwrap().kind else { panic!("a linked image") };
+        im.link.as_mut().unwrap().plate_names.insert("TestBlue".into(), "TestUnderbase".into());
+        Ok(())
+    })
+    .unwrap();
+
+    for modified in [false, true] {
+        if modified {
+            std::fs::write(&path, wide_spot_psd([0, 255])).unwrap();
+            std::fs::File::options().write(true).open(&path).unwrap().set_modified(std::time::UNIX_EPOCH).unwrap();
+        }
+        let mut doc = s.doc().unwrap().doc.as_ref().clone();
+        let resolved = resolve(&mut doc, LinkBase::file(None), true, false);
+        assert_eq!(resolved.missing.len(), 1, "modified: {modified}");
+        assert_eq!(resolved.missing[0]["ids"], json!([id.0]), "modified: {modified}");
+        assert_eq!(resolved.updated.len(), 0, "modified: {modified}");
+        assert_eq!(resolved.warnings, ["spots.psd: image plate names cannot be stored"], "modified: {modified}");
+        let NodeKind::Image(im) = &doc.node(id).unwrap().kind else { panic!("a linked image") };
+        assert!(doc.image_blob(im).unwrap().is_proxy(), "modified: {modified}");
+    }
+}
+
+/// A spot PSD that was gone when its document opened is back for the output, which reads its plates. An
+/// export, a print job and the export of a document that places it say once that a process swatch has the
+/// name of a plate.
+#[test]
+fn output_warns_once_of_a_swatch_conflict_when_a_spot_psd_returns() {
+    let dir = vectorcraft_testkit::TempDir::new("psd-output-swatch-conflict");
+    let bytes = wide_spot_psd([127, 255]);
+    let path = write_file(&dir, "spots.psd", &bytes);
+    let away = dir.join("away.psd");
+    let saved = dir.join("older.vectorcraft");
+    let mut direct = Session::new();
+    direct.execute("file.new", &json!({"width": 400, "height": 40})).unwrap();
+    direct.execute("swatch.new", &json!({"name": "TestBlue", "color": "#ff00ff"})).unwrap();
+    with_an_older_preview(&path, &bytes, &mut direct);
+    direct.execute("document.save", &json!({"path": saved})).unwrap();
+
+    std::fs::rename(&path, &away).unwrap();
+    direct.execute("document.open", &json!({"path": saved})).unwrap();
+    assert_eq!(spot_inks(&direct.doc().unwrap().doc), [None, Some(false)]);
+    let mut nested = Session::new();
+    nested.execute("file.new", &json!({"width": 400, "height": 40})).unwrap();
+    let placed = nested.execute("file.place", &json!({"path": saved, "link": true})).unwrap();
+    assert_eq!(placed["linked"], true, "{placed}");
+    std::fs::rename(&away, &path).unwrap();
+
+    let export =
+        |s: &mut Session, name| s.execute("document.export", &json!({"format": "pdf", "path": dir.join(name), "preserveEditing": false})).unwrap();
+    let exported = export(&mut direct, "direct.pdf");
+    let printed = direct.execute("file.print", &json!({"format": "pdf"})).unwrap();
+    let placed_export = export(&mut nested, "nested.pdf");
+    for (how, result) in [("export", exported), ("print", printed), ("placed export", placed_export)] {
+        let warnings = result["warnings"].as_array().unwrap();
+        let conflicts = warnings.iter().filter(|w| w.as_str().is_some_and(|w| w.contains("`TestBlue` is kept")));
+        assert_eq!(conflicts.count(), 1, "{how}: {warnings:?}");
+    }
+}
+
+/// A document that is read twice while it opens keeps what the first read showed of a file that is gone
+/// by the second.
+#[test]
+fn a_second_read_gets_the_spot_swatches_that_the_first_one_added() {
+    use crate::cmd::links::{LinkBase, give_back, resolve, resolve_with_first_read};
+
+    let dir = vectorcraft_testkit::TempDir::new("psd-second-read");
+    let bytes = wide_spot_psd([127, 255]);
+    let path = write_file(&dir, "spots.psd", &bytes);
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 400, "height": 40})).unwrap();
+    with_an_older_preview(&path, &bytes, &mut s);
+    let older = s.doc().unwrap().doc.as_ref().clone();
+    let base = LinkBase::file(None);
+    let mut first = older.clone();
+    assert_eq!(resolve(&mut first, base, false, false).missing.len(), 0);
+    assert_eq!(spot_inks(&first), [Some(true); 2]);
+
+    std::fs::remove_file(&path).unwrap();
+    let mut second = older;
+    let mut links = resolve_with_first_read(&mut second, base, false, false, Some(&first));
+    assert_eq!((links.missing.len(), spot_inks(&second)), (1, [None; 2]));
+    assert_eq!(give_back(&mut second, &first, |id| [id], &mut links, false, None).len(), 1);
+    assert_eq!((links.missing.len(), spot_inks(&second)), (0, [Some(true); 2]));
+}
+
+#[test]
+fn unembed_leaves_a_deleted_spot_swatch_out() {
+    let dir = vectorcraft_testkit::TempDir::new("psd-unembed-swatch");
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 24, "height": 24})).unwrap();
+    let file = json!({"name": "spots.psd", "dataBase64": vectorcraft_format::base64_encode(&spot_psd([127, 255]))});
+    let placed = s.execute("file.place", &file).unwrap();
+    assert_eq!(spot_inks(&s.doc().unwrap().doc), [Some(true); 2]);
+    s.execute("swatch.delete", &json!({"name": "TestBlue"})).unwrap();
+    s.execute("links.unembed", &json!({"ids": placed["ids"], "path": dir.join("plates.tif")})).unwrap();
+    let d = &s.doc().unwrap().doc;
+    let NodeKind::Image(im) = &d.node(NodeId(placed["ids"][0].as_u64().unwrap())).unwrap().kind else { panic!("a linked image") };
+    assert!(im.link.is_some() && d.image_blob(im).unwrap().is_psd_separated());
+    assert_eq!(spot_inks(d), [Some(true), None]);
 }
 
 #[test]
@@ -1317,6 +1811,33 @@ fn only_a_psd_derived_tiff_imports_its_plate_names_as_swatches() {
         let d = &s.doc().unwrap().doc;
         assert!(!d.swatch("TestBlue").unwrap().spot);
         assert_eq!(d.swatch("TestUnderbase").map(|w| w.spot), from_psd.then_some(true));
+    }
+}
+
+#[test]
+fn an_updated_or_relinked_tiff_adds_the_swatches_that_placing_it_adds() {
+    let psd = raster_image(&spot_psd([127, 255])).unwrap().blob;
+    let plain = ImageBlob::separated_tiff(&psd.separated().unwrap(), None, &[]).unwrap();
+    let no_plates = ImageBlob::cmyk_tiff(&vectorcraft_doc::cmyk::Inks { width: 2, height: 1, data: vec![0; 8] }).unwrap();
+    let dir = vectorcraft_testkit::TempDir::new("separated-tiff-links");
+    for (blob, from_psd) in [(plain, false), (psd, true)] {
+        for command in ["links.update", "links.relink"] {
+            let path = write_file(&dir, "plates.tif", &no_plates.bytes);
+            let mut s = Session::new();
+            s.execute("file.new", &json!({"width": 8, "height": 8})).unwrap();
+            let placed = s.execute("file.place", &json!({"path": path, "link": true})).unwrap();
+            write_file(&dir, "plates.tif", &blob.bytes);
+            let mut params = json!({"ids": placed["ids"]});
+            if command == "links.relink" {
+                params["path"] = json!(path);
+            }
+            s.execute(command, &params).unwrap();
+            let d = &s.doc().unwrap().doc;
+            let mut blue = vec![];
+            d.visit_images(|_, im| blue = d.image_blob(im).unwrap().separated().unwrap().coverage("TestBlue", &|_| true));
+            assert_eq!(blue, [128, 0], "{command} reads the plates");
+            assert_eq!(spot_inks(d), [from_psd.then_some(true); 2], "{command}, from a PSD file: {from_psd}");
+        }
     }
 }
 

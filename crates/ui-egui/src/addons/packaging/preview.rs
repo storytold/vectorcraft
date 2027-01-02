@@ -45,6 +45,7 @@ use vectorcraft_three_d::fold::raster::{self, Camera, Image, MAX_PIXELS, MAX_SID
 use vectorcraft_three_d::fold::{Blank, Folded, fold, pick};
 
 use crate::VectorcraftApp;
+use crate::ink_retry::KeptPicture;
 use crate::thumb_worker::Settle;
 
 /// The window's id (`window.panel {panel: "foldPreview"}`).
@@ -68,6 +69,8 @@ const TOLERANCE: f64 = 0.1;
 const FIT: f64 = 0.45;
 /// The print raster's longest side, in pixels, and the fewest pixels it gives a point.
 const PRINT_SIDE: f64 = 2048.0;
+/// Names the prints among the pictures the app keeps.
+const PRINTS: &str = "fold-print";
 /// Degrees the view turns for each point dragged, and for each arrow key press.
 const DRAG_TURN: f64 = 0.5;
 const KEY_TURN: f64 = 5.0;
@@ -194,6 +197,16 @@ struct PrintKey {
     region: [u64; 4],
     width: u32,
     height: u32,
+    /// Which making of the print this is ([`KeptPicture::tries`]).
+    tries: u64,
+}
+
+impl PrintKey {
+    /// The print this is a making of. Without a CMYK image, for want of memory for its inks, it is
+    /// made again while the window shows it.
+    fn kept(self, ctx: &craft::egui::Context) -> KeptPicture<'_> {
+        KeptPicture::new(ctx, PRINTS, Self { tries: 0, ..self })
+    }
 }
 
 /// The last frame drawn: its size in pixels and how long the fold and the drawing took (ms).
@@ -382,7 +395,7 @@ impl View {
     ) -> Option<(PrintKey, Arc<Print>)> {
         let region = print_region(blank)?;
         let (width, height, scale) = print_size(region);
-        let pkey = PrintKey {
+        let mut pkey = PrintKey {
             uid: key.0,
             revision: key.1,
             pictures: crate::panels::picture_key(),
@@ -391,7 +404,9 @@ impl View {
             region: [region.x0.to_bits(), region.y0.to_bits(), region.x1.to_bits(), region.y1.to_bits()],
             width,
             height,
+            tries: 0,
         };
+        pkey.tries = pkey.kept(ui.ctx()).tries();
         self.update_print(ui, doc, pkey, region, scale, now);
         self.print_for(&pkey)
     }
@@ -436,10 +451,11 @@ impl View {
         let Some(queue) = &self.prints else { return };
         // A render of an older revision is of no use once this one is wanted.
         queue.reprioritize(|_, _| None);
+        let job = key.kept(ui.ctx()).job();
         queue.submit(key, Priority::VISIBLE, move |_| {
             let doc = doc.without_template_sublayers();
             let draw = || vectorcraft_render::Renderer::new().render_region_with(&doc, region, scale, &opts);
-            let img = vectorcraft_color::cms::with_active(cms, || with_trim_inner_lobes(key.trim & 1 != 0, draw));
+            let img = job.make(|| vectorcraft_color::cms::with_active(cms, || with_trim_inner_lobes(key.trim & 1 != 0, draw)));
             Print::new(region, img.width, img.height, img.pixels)
         });
         self.pending = Some(key);

@@ -822,7 +822,10 @@ kept with the current workspace.
 The Contextual Task Bar's handle (the grip at its left end) lets you drag the bar within its placement area.
 The area leaves a gap at the canvas edges and excludes the scroll bar strips in modes that show them.
 These limits also apply when the window shrinks. Unpinned, the bar keeps that offset as it follows the selection, until
-another document becomes active. Its More Options (…) menu has Hide Bar (`window.taskBar`); Pin Bar Position
+another document becomes active. An edit made in the bar does not move it under the pointer: it stays where it is while
+one of its own menus, lists or popovers is open, and while a drag or a run of the wheel over one of its fields lasts. It
+then follows the edited art, and another selection of objects or of artboards moves it at once. Its More Options (…)
+menu has Hide Bar (`window.taskBar`); Pin Bar Position
 (`window.taskBar.pin {pinned?}`, omitted toggles, checked while pinned), which holds the bar where it is across
 selection changes (the handle still moves it) and, turned off, lets it follow the selection again from there; Reset
 Bar Position (`window.taskBar.reset`), which unpins it and puts it back under the selection; and Show Properties
@@ -1357,10 +1360,13 @@ Data Recovery: at launch, the app asks about each copy left behind by a crash in
 instance keeps, so instances started side by side for screenshots don't get it). `ui.inspect` lists each question in
 `dialogs` with key null and one field, `choice`: `recover` (the default) or `discard`. `ui.dialog.confirm` answers for that copy: `recover` restores it (`file.recovery.restore`, opening a
 "<name> [Recovered]" document) and `discard` deletes it (`file.recovery.discard`); the next copy is then asked about.
-`ui.dialog.cancel` keeps that copy and every later one for the next launch. A `copyOnly` row instead has key
-`recoveryCopy`: `choice` is `proceed` (Open a Copy, the default), `alternate` (Skip just this copy) or `cancel`
-(keep all remaining copies). It never offers Discard. The original remains in place and may be offered again;
-use Save As for the new document. Recovery commands report any nonfatal cleanup issues under `warnings`.
+`ui.dialog.cancel` keeps that copy and every later one for the next launch. The `copyOnly` copies that are
+`discardable` come after the others, and the `damaged` ones last. For a `damaged` copy `recover` is refused, and
+`discard` deletes it. A `copyOnly` row that is not `discardable` instead has key `recoveryCopy`: `choice` is `proceed`
+(Open a Copy, the default), `alternate` (Skip just this copy) or `cancel` (keep all remaining copies). It never offers
+Discard. The original remains in place and may be offered again; use Save As for the new document. A `damaged` row that
+is not `discardable` is not asked about: the status bar names its file and says to move or delete it. Recovery commands
+report any nonfatal cleanup issues under `warnings`.
 While copies are written in the background `ui.inspect` lists them under `background`
 ("Saving recovery data for <name>"). After a restore the status bar shows the count followed by the first of the
 restored documents' notes: each document's lines about its linked files, then its warnings (what reading the copy left

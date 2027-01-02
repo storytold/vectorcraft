@@ -1383,6 +1383,26 @@ fn merge_joins_members_whose_fills_differ_only_in_the_open_path_mark() {
     assert_eq!(areas(blue), [50.0, 100.0]);
 }
 
+/// Merge joins members with one gradient whose places differ by rounding, and leaves those apart whose conic gradients
+/// start the sweep on opposite sides, however short the vectors of these are.
+#[test]
+fn merge_joins_members_whose_gradients_are_at_one_place() {
+    // The vectors start at one point and end to the right or to the left of it.
+    let areas = |ends: [f64; 2]| {
+        let mut members = vec![sq(1, 0.0, Color::BLACK), sq(2, 5.0, Color::BLACK)];
+        for (member, end) in members.iter_mut().zip(ends) {
+            let mut paint = GradientPaint::new(Gradient { kind: GradientKind::Conic, ..Gradient::default() });
+            paint.geom = Some(GradientGeom { start: Point::ORIGIN, end: Point::new(end, 0.0), aspect: 1.0, focal: None });
+            Arc::make_mut(member).appearance.fill_mut().unwrap().paint = Paint::Gradient(Box::new(paint));
+        }
+        let g = with_effect(Node::group(NodeId(10), members), effect("pathfinder.merge", serde_json::json!({})));
+        pathfinder_children(None, &g, None).unwrap().iter().map(|n| area(n).round()).collect::<Vec<_>>()
+    };
+    assert_eq!(areas([40.0, 40.0 + 1e-9]), [150.0]);
+    assert_eq!(areas([4e-7, -4e-7]), [50.0, 100.0]);
+    assert_eq!(areas([40.0, -40.0]), [50.0, 100.0]);
+}
+
 /// Merge leaves a member with Isolate Blending apart from one without it when their fills are the same
 /// and have a shadow in Multiply, which only the other one shows on the art below, and joins them when
 /// the shadow is in Normal mode.
@@ -8578,31 +8598,40 @@ fn a_divide_effect_draws_its_members_when_an_open_path_is_too_complex() {
     assert_eq!(pathfinder_children(None, &g, None).as_deref(), g.children().map(|c| c.as_slice()));
 }
 
+/// A Divide effect on a line alone leaves nothing, as a line encloses no area. That is no refusal, so its members
+/// are not left apart.
 #[test]
-fn divide_of_an_unfilled_open_path_is_empty_without_refusal() {
-    let op = PathfinderOp::Divide;
-    let precision = po::DEFAULT_PRECISION;
-    let open = craft_geom::SubPath::polyline(&[Point::new(0.0, 0.0), Point::new(10.0, 0.0), Point::new(10.0, 10.0)], false);
-    let shapes = [po::Shape::new(PathData::single(open), FillRule::NonZero, 0)];
-    assert!(po::pathfinder_with(op, &shapes, precision).is_empty());
-    assert!(!refused_divide(op, &shapes, &[], precision));
+fn a_divide_effect_on_an_unfilled_open_path_leaves_nothing() {
+    let corner = craft_geom::SubPath::polyline(&[Point::new(0.0, 0.0), Point::new(10.0, 0.0), Point::new(10.0, 10.0)], false);
+    let line = Node::path(NodeId(1), PathData::single(corner), Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0));
+    let group = with_effect(Node::group(NodeId(10), vec![Arc::new(line)]), effect("pathfinder.divide", serde_json::json!({})));
+    assert_eq!(crate::try_whole_effects(|| pathfinder_result(None, &group, None)), Ok(Some((vec![], true))));
 }
 
+/// A Divide effect with more lines than it can cut with leaves its members as they are, also where one of them is
+/// raised over another. It does not divide the filled areas without the lines. With a few lines it gives the same
+/// pieces on the canvas and to an edit that requires whole effects.
 #[test]
-fn divide_refuses_open_lines_past_the_map_edge_cap() {
-    // The 90,000 crossings split the lines into more than 131,072 edges.
-    let lines = (1..=300).flat_map(|i| {
-        let p = f64::from(i);
-        [
-            craft_geom::SubPath::polyline(&[Point::new(0.0, p), Point::new(301.0, p)], false),
-            craft_geom::SubPath::polyline(&[Point::new(p, 0.0), Point::new(p, 301.0)], false),
-        ]
-    });
-    let shapes = [
-        po::Shape::new(shapes::rectangle(Rect::new(0.0, 0.0, 301.0, 301.0)), FillRule::NonZero, 0),
-        po::Shape::new(PathData::new(lines.collect()), FillRule::NonZero, 1),
-    ];
-    assert!(refused_divide(PathfinderOp::Divide, &shapes, &[], po::DEFAULT_PRECISION));
+fn a_divide_effect_with_too_many_lines_leaves_its_members_apart() {
+    // `n` lines across the two squares and `n` down them.
+    let lines = |n: u32| {
+        let crossed = |i: u32| {
+            let at = (f64::from(i) + 0.5) / f64::from(n);
+            [[(0.0, at * 10.0), (15.0, at * 10.0)], [(at * 15.0, 0.0), (at * 15.0, 10.0)]]
+        };
+        let lines = (0..n).flat_map(crossed).map(|ends| craft_geom::SubPath::polyline(&ends.map(Point::from), false)).collect();
+        Node::path(NodeId(3), PathData::new(lines), Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0))
+    };
+    let doc = Document::new(100.0, 100.0);
+    for (raised, cut) in [(None, (50.0, 100.0, 15)), (Some(UPPER_HALF), (75.0, 75.0, 16))] {
+        let divided = || red_and_blue(&doc, "pathfinder.divide", vec![red_under_blue(raised), lines(2)]);
+        assert_eq!(divided(), cut, "raised in {raised:?}");
+        assert_eq!(crate::try_whole_effects(divided), Ok(cut), "raised in {raised:?}, for an edit");
+        // The 90,000 crossings split the lines into more than 131,072 edges.
+        let members = vec![Arc::new(red_under_blue(raised)), Arc::new(lines(300))];
+        let group = with_effect(Node::group(NodeId(10), members.clone()), effect("pathfinder.divide", serde_json::json!({})));
+        assert_eq!(pathfinder_result(None, &group, None), Some((members, false)), "raised in {raised:?}");
+    }
 }
 
 /// The edges that close the filled open paths of a Divide effect count toward its segments: past the limit
@@ -13558,14 +13587,12 @@ fn dense_bars(id: u64, across: bool) -> Arc<Node> {
     Arc::new(Node::path(NodeId(id), PathData::new((0..1100).flat_map(bar).collect()), black()))
 }
 
-/// A Pathfinder effect other than Hard Mix and Soft Mix on members that cross too often to combine leaves
-/// them as they are, and says so to an edit that requires whole effects. Around it, an operation takes the
-/// members with their own shapes.
+/// A Pathfinder effect on members that cross too often to combine leaves them as they are, and says so to an
+/// edit that requires whole effects. Around it, an operation takes the members with their own shapes.
 #[test]
 fn pathfinder_effects_on_members_too_complex_to_combine_draw_them() {
-    for op in ["add", "intersect", "exclude", "subtract", "minusBack", "divide", "trim", "merge", "crop", "outline"] {
-        let effect = effect(&format!("pathfinder.{op}"), serde_json::json!({}));
-        let group = with_effect(Node::group(NodeId(10), vec![dense_bars(1, true), dense_bars(2, false)]), effect);
+    for (op, ..) in PATHFINDER_EFFECTS {
+        let group = with_effect(Node::group(NodeId(10), vec![dense_bars(1, true), dense_bars(2, false)]), effect(op, serde_json::json!({})));
         let members = group.children().unwrap();
         assert!(within_budget(members.iter().map(|c| &**c)), "{op}: the budget of the operation takes them");
         assert_eq!(pathfinder_children(None, &group, None).as_ref(), Some(members), "{op}");
@@ -13576,6 +13603,56 @@ fn pathfinder_effects_on_members_too_complex_to_combine_draw_them() {
         let taken: Vec<u64> = operands(&group, None).iter().map(|l| l.id.0).collect();
         assert_eq!(taken, [1, 2], "{op}: the shapes that take part in an operation around it");
         assert_eq!(combined_paths(&group), None, "{op}: letters that cross as often stay apart");
+    }
+}
+
+/// Hard Mix and Soft Mix on two members that cross too often to combine leave them as they are, also where one is
+/// raised over the other, whose order then counts.
+#[test]
+fn mixes_of_raised_members_too_complex_to_combine_draw_them() {
+    let mut across = dense_bars(1, true);
+    let n = Arc::make_mut(&mut across);
+    n.opacity = 0.5;
+    n.extras_mut().intertwine = Some(Box::new(shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0))));
+    let members = vec![Arc::new(Node::new(NodeId(32), NodeKind::Intertwine { children: vec![across, dense_bars(2, false)] }))];
+    for id in ["pathfinder.hardMix", "pathfinder.softMix"] {
+        let group = with_effect(Node::group(NodeId(10), members.clone()), effect(id, serde_json::json!({})));
+        let evaluated = crate::noting_incomplete_effects(|| pathfinder_result(None, &group, None));
+        assert_eq!(evaluated, (Some((members.clone(), false)), true), "{id}");
+    }
+}
+
+/// An effect leaves its members as they are when the coordinates of one of them are past the limit of the path
+/// operations. Add alone leaves that member out and combines the others.
+#[test]
+fn a_member_past_the_limit_of_the_path_operations_leaves_the_members_apart() {
+    let far = shapes::rectangle(Rect::new(1e14, 1e14, 1e14 + 1000.0, 1e14 + 1000.0));
+    let members = vec![sq(1, 0.0, RED), sq(2, 5.0, BLUE), Arc::new(Node::path(NodeId(3), far, black()))];
+    for (id, _, op) in PATHFINDER_EFFECTS {
+        let group = with_effect(Node::group(NodeId(10), members.clone()), effect(id, serde_json::json!({})));
+        let (drawn, incomplete) = crate::noting_incomplete_effects(|| pathfinder_result(None, &group, None));
+        let (pieces, combined) = drawn.unwrap();
+        if op == PathfinderOp::Unite {
+            assert_eq!((pieces.len(), combined), (1, true), "{id}");
+        } else {
+            assert_eq!((pieces, combined, incomplete), (members.clone(), false, true), "{id}");
+        }
+    }
+}
+
+/// When the sweep cannot outline some of the pieces, the others stand and the effect is incomplete. Without
+/// others, and when the shapes are refused for another reason, there are none.
+#[test]
+fn pieces_without_an_outline_leave_the_effect_incomplete() {
+    use po::PathOpsError::{Degenerate, TooComplex};
+    for (made, outlined, want) in [
+        (Ok(vec![1, 2]), vec![3], (Ok(vec![1, 2]), false)),
+        (Err(Degenerate), vec![3], (Ok(vec![3]), true)),
+        (Err(Degenerate), vec![], (Err(Degenerate), false)),
+        (Err(TooComplex), vec![3], (Err(TooComplex), false)),
+    ] {
+        let what = format!("{made:?}, {outlined:?}");
+        assert_eq!(crate::noting_incomplete_effects(|| pieces_found(made, || outlined)), want, "{what}");
     }
 }
 
@@ -13663,7 +13740,8 @@ fn combined_members_are_not_left_apart() {
     let area = pathfinder_children(None, &add, None).unwrap();
     let [area] = area.as_slice() else { panic!("one shape: {area:?}") };
     assert!((area.geometric_bounds().unwrap().width() - 15.0).abs() < 1e-6, "{area:?}");
-    for n in [add, group("pathfinder.trap", true), group("pathfinder.add", false)] {
+    let mixes = ["pathfinder.hardMix", "pathfinder.softMix"].map(|id| group(id, true));
+    for n in [add, group("pathfinder.trap", true), group("pathfinder.add", false)].into_iter().chain(mixes) {
         assert!(!leaves_members_apart(None, &n, None), "{:?}", n.appearance.effects);
     }
 }

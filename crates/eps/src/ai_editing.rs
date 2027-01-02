@@ -21,7 +21,9 @@
 //!   ([`CREATOR_VERSION`]); with patterns, `%%VectorCraftPatternRasterSpace: CanvasOrigin`
 //!   ([`PATTERN_RASTER_CANVAS`]); in an EPS, `%%VectorCraftTemplateLayers: Flagged`
 //!   ([`TEMPLATE_LAYERS_FLAGGED`]); with a text document, `%%VectorCraftLastLines: Direction`
-//!   ([`LAST_LINES_BY_DIRECTION`]); with a Scribble, `%%VectorCraftScribbleAngles: Counterclockwise`
+//!   ([`LAST_LINES_BY_DIRECTION`]), and with area type that came from a file whose lines are lower or
+//!   higher than its options put them here, `%%VectorCraftLineShift:` ([`LINE_SHIFT`]) with the shift
+//!   and the frames that have it; with a Scribble, `%%VectorCraftScribbleAngles: Counterclockwise`
 //!   ([`SCRIBBLE_ANGLES`]); with a linked image's preview, `%%VectorCraftPlacedPreviews: StraightAlpha`
 //!   ([`STRAIGHT_PREVIEWS`]).
 //! - Setup: the gradients the art uses as `n Bn` and a definition of each (§3.5: `%AI5_BeginGradient:
@@ -380,8 +382,8 @@ mod read_symbols;
 mod writer;
 mod zstd;
 pub(crate) use vectorcraft_eps_read::ai_editing::{
-    COMPACT_UNLINKED_MASK, CREATOR_TEXT, IMAGES_IN_PROFILE, LAST_LINES_BY_DIRECTION, LAYER_DIM_ALL_ART_KEY, LAYER_MASK_KEY, PATTERN_RASTER_CANVAS,
-    SCRIBBLE_ANGLES, STRAIGHT_PREVIEWS, SUBLAYER_KEY, TEMPLATE_LAYERS_FLAGGED,
+    COMPACT_UNLINKED_MASK, CREATOR_TEXT, IMAGES_IN_PROFILE, LAST_LINES_BY_DIRECTION, LAYER_DIM_ALL_ART_KEY, LAYER_MASK_KEY, LINE_SHIFT,
+    PATTERN_RASTER_CANVAS, SCRIBBLE_ANGLES, STRAIGHT_PREVIEWS, SUBLAYER_KEY, TEMPLATE_LAYERS_FLAGGED,
 };
 pub(crate) use writer::walk_placed;
 
@@ -2146,6 +2148,7 @@ fn header(doc: &Document, o: &AiEditingOptions, w: &Writer, art: Rect, first: Re
     }
     if !w.texts.is_empty() {
         let _ = writeln!(s, "%{LAST_LINES_BY_DIRECTION}");
+        s.push_str(&w.texts.line_shift_comments());
     }
     if w.scribbles {
         let _ = writeln!(s, "%{SCRIBBLE_ANGLES}");

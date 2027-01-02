@@ -434,7 +434,7 @@ pub(super) fn flush(h: &super::Host) -> std::result::Result<(), HostError> {
         })?;
         if let Some(selection) = kept
             && let Some(st) = h.session.borrow_mut().document_mut(item.doc.uid)
-            && let Some(step) = st.history.undo.last_mut().filter(|step| Some(step.serial()) != under)
+            && let Some(step) = st.history.undo.last_mut_if(|step| Some(step.serial()) != under)
         {
             step.selection = Arc::new(selection);
         }

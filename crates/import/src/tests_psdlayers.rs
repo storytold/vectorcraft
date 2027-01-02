@@ -1338,8 +1338,8 @@ fn a_file_has_more_layer_comps_than_one_chunk_when_there_is_memory_for_them() {
     assert_eq!(read(0), Err(SourceError::Memory.to_string()));
     let listed = read(1 << 40).unwrap();
     assert_eq!((listed.len(), listed.last().map(|comp| comp.id)), (10_001, Some(10_001)));
-    let (doc, warnings) = psdlayers::import_comp(&PsdSource::from(&f[..]), false, listed.last(), 1 << 30, |c| [c[0], c[1], c[2]]).unwrap().unwrap();
-    assert_eq!(doc.layers.iter().map(|l| name(l)).collect::<Vec<_>>(), ["Two"], "the comp hides One: {warnings:?}");
+    let read = psdlayers::import_comp(&PsdSource::from(&f[..]), false, listed.last(), 1 << 30, |c| [c[0], c[1], c[2]]).unwrap().unwrap();
+    assert_eq!(read.doc.layers.iter().map(|l| name(l)).collect::<Vec<_>>(), ["Two"], "the comp hides One: {:?}", read.warnings);
 }
 
 /// A closed subpath of one knot with both handles drawn out is a loop that shows what it encloses.
@@ -1586,6 +1586,106 @@ fn layer_warnings_that_change_the_picture_are_losses() {
         }
         assert!(!psdlayers::is_loss(many), "{many}");
     }
+}
+
+/// The pixels that a PackBits row of a layer lacks are white, have no ink, and are transparent in the
+/// transparency channel. A warning counts the layers.
+#[test]
+fn pixels_missing_from_rows_of_a_layer_are_blank() {
+    let cms = |c: [f32; 4]| [c[0], c[1], c[2]];
+    // The one row of two samples of `v` gives the first one only, in as many bytes as before.
+    let shorten = |f: &mut [u8], v: u8| {
+        let rows: Vec<usize> = f.windows(7).enumerate().filter(|(_, w)| *w == [0, 1, 0, 3, 1, v, v]).map(|(at, _)| at).collect();
+        let [at] = rows[..] else { panic!("{} rows of {v}", rows.len()) };
+        f[at + 4..at + 7].copy_from_slice(&[0, v, 128]);
+    };
+    let layers = [layer("Colors", [0, 0, 1, 2], [10, 20, 40, 201]), layer("Transparency", [0, 0, 1, 2], [60, 70, 80, 202])];
+    let mut f = file(2, 1, &layers, 8, true, false);
+    for v in [10, 20, 202] {
+        shorten(&mut f, v);
+    }
+    let (doc, warnings) = psdlayers::import(&f, false, 1 << 30, cms).unwrap().unwrap();
+    assert_eq!(warnings, ["this PSD file is damaged: the pixels missing from 2 layers came in blank"]);
+    let pixels = doc.layers.iter().map(|l| {
+        let NodeKind::Image(img) = &l.children().unwrap()[0].kind else { panic!("{} isn't an image", name(l)) };
+        craft_image_codecs::decode(&doc.images[&img.key].bytes).unwrap().to_rgba8()
+    });
+    let pixels: Vec<Vec<u8>> = pixels.collect();
+    assert_eq!(pixels[0], [10, 20, 40, 201, 255, 255, 40, 201]);
+    assert_eq!((pixels[1][3], pixels[1][7]), (202, 0));
+
+    let inked = L { inks: Some([55, 155, 254, 253]), ..layer("Inks", [0, 0, 1, 2], [0, 0, 0, 255]) };
+    let mut f = file_in(2, 1, &[inked], 8, (true, false), 4, &[]);
+    shorten(&mut f, 55);
+    let (doc, warnings) = psdlayers::import(&f, false, 1 << 30, cms).unwrap().unwrap();
+    assert_eq!(warnings, ["this PSD file is damaged: the pixels missing from 1 layer came in blank"]);
+    assert_eq!(cmyk_blob(&doc, &doc.layers[0].children().unwrap()[0]).cmyk().unwrap().data, [200, 100, 1, 2, 0, 100, 1, 2]);
+}
+
+/// The samples that a PackBits row of a layer mask lacks hide the layer, also in an inverted mask, and the same
+/// warning counts it.
+#[test]
+fn samples_missing_from_a_row_of_a_layer_mask_hide_the_layer() {
+    let cms = |c: [f32; 4]| [c[0], c[1], c[2]];
+    // Flag bit 2: the mask's values are read inverted.
+    for (flags, v) in [(0, 203), (4, 52)] {
+        let masked = L { mask: Some(([0, 0, 1, 4], 0, flags, vec![203; 4])), ..layer("Masked", [0, 0, 1, 4], [10, 20, 40, 255]) };
+        let mut f = file(4, 1, &[masked], 8, true, false);
+        // The four samples are stored raw. A PackBits row with only the first one takes as many bytes.
+        let raw: Vec<usize> = f.windows(6).enumerate().filter(|(_, w)| *w == [0, 0, 203, 203, 203, 203]).map(|(at, _)| at).collect();
+        let [at] = raw[..] else { panic!("{} masks", raw.len()) };
+        f[at..at + 6].copy_from_slice(&[0, 1, 0, 2, 0, 203]);
+        let (doc, warnings) = psdlayers::import(&f, false, 1 << 30, cms).unwrap().unwrap();
+        assert_eq!(warnings, ["this PSD file is damaged: the pixels missing from 1 layer came in blank"], "flags {flags}");
+        let NodeKind::Image(mask) = &doc.layers[0].extras().mask.as_deref().unwrap().art.kind else { panic!("the mask isn't an image") };
+        let pixels = craft_image_codecs::decode(&doc.images[&mask.key].bytes).unwrap().to_rgba8();
+        assert_eq!(pixels.as_chunks::<4>().0, [[v, v, v, 255], [0, 0, 0, 255], [0, 0, 0, 255], [0, 0, 0, 255]], "flags {flags}");
+    }
+}
+
+/// The solid color shapes that come in as paths have their colors in the file's own numbers, with the
+/// profile of the numbers: RGB in an RGB file and ink amounts in a CMYK file. A shape of a gray file has none.
+#[test]
+fn the_colors_of_solid_color_shapes_are_in_the_files_numbers() {
+    use super::psdlayers::ShapeColor;
+    use super::tests_psdread::{gray_profile, icc_resource, swapped_rgb_profile};
+    let outline = [square(1, 0.25, 0.25, 0.75, 0.5)];
+    let read = |f: &[u8]| psdlayers::import_active(f, false, None).unwrap().unwrap();
+    let path = |read: &psdlayers::Layers| read.doc.layers[0].children().unwrap()[0].id;
+    let red = [solid_shape("Red", 0, &outline)];
+
+    let icc = swapped_rgb_profile();
+    let rgb = read(&file_in(16, 16, &red, 8, (false, false), 3, &icc_resource(&icc)));
+    let fills: Vec<_> = rgb.shapes.fills.iter().collect();
+    let [(id, ShapeColor::Rgb { numbers, srgb })] = fills[..] else { panic!("{fills:?}") };
+    assert_eq!((*id, *numbers), (path(&rgb), Some([1.0, 0.0, 0.0])));
+    assert!(srgb[1] > 0.99 && srgb[0] < 0.01, "the profile shows the numbers as green: {srgb:?}");
+    assert!(rgb.shapes.icc == icc);
+
+    // Without a profile, a Grayscale color has no numbers of the file's. All colors of a 32-bit file are sRGB.
+    let mut half = layer("Gray", [0; 4], [0; 4]);
+    half.blocks.push((*b"SoCo", descriptor(&[(b"Gry ", 50.0)])));
+    half.blocks.push((*b"vmsk", vector_mask(0, false, &outline)));
+    for (depth, gray_numbers) in [(8, None), (16, None), (32, Some([0.5; 3]))] {
+        let untagged = read(&file(16, 16, &[solid_shape("Red", 0, &outline), half.clone()], depth, false, false));
+        let fills: Vec<_> = untagged.shapes.fills.values().copied().collect();
+        let red = ShapeColor::Rgb { numbers: Some([1.0, 0.0, 0.0]), srgb: [1.0, 0.0, 0.0] };
+        assert_eq!(fills, [red, ShapeColor::Rgb { numbers: gray_numbers, srgb: [0.5; 3] }], "{depth} bits");
+    }
+
+    let mut inks = layer("Inks", [0; 4], [0; 4]);
+    inks.blocks.push((*b"SoCo", descriptor(&[(b"Cyn ", 0.0), (b"Mgnt", 100.0), (b"Ylw ", 50.0), (b"Blck", 0.0)])));
+    inks.blocks.push((*b"vmsk", vector_mask(0, false, &outline)));
+    let (profile, resources) = cmyk_profile_resource();
+    let cmyk = read(&cmyk_file(16, 16, &[inks], 8, &resources));
+    let fills: Vec<_> = cmyk.shapes.fills.iter().collect();
+    let [(id, ShapeColor::Cmyk(amounts))] = fills[..] else { panic!("{fills:?}") };
+    assert_eq!((*id, *amounts), (path(&cmyk), [0.0, 1.0, 0.5, 0.0]));
+    assert!(cmyk.shapes.icc == *profile);
+
+    let gray = read(&file_in(16, 16, &red, 8, (false, false), 1, &icc_resource(&gray_profile(&[461]))));
+    assert!(matches!(gray.doc.layers[0].children().unwrap()[0].kind, NodeKind::Path { .. }));
+    assert!(gray.shapes.fills.is_empty() && gray.shapes.icc.is_empty(), "{:?}", gray.shapes);
 }
 
 /// Parts of the chosen layer comp that weren't applied, layers that couldn't be checked and slices that

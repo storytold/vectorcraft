@@ -102,8 +102,8 @@ pub fn drawn_allowance(bytes: &[u8]) -> u64 {
 }
 
 /// `allowance` for drawing an image of `w` × `h` pixels: at most [`MAX_RASTER_ALLOC`] when a side is
-/// more than 65,535 pixels, the most one piece of pixels has. Shrinking such an image to fit takes
-/// several times its RGBA bytes once it is decoded whole.
+/// more than 65,535 pixels, the most one piece of pixels has. Such an image is shrunk to fit once it
+/// is decoded whole, and is held beside the shrunk one meanwhile.
 pub fn drawn_whole_limit(allowance: u64, w: u32, h: u32) -> u64 {
     if w.max(h) > u32::from(u16::MAX) { allowance.min(MAX_RASTER_ALLOC) } else { allowance }
 }

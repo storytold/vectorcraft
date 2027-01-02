@@ -191,6 +191,18 @@ of the ground. The pixels of a pale line on the disc, whether one pixel wide, bl
 or falling between two pixels, and the edge of a gap of the ground's color between the disc and the
 panel keep the ground in their blends.
 
+**Auto Grouping.** Auto Grouping puts each path that has others inside it in a group with them, so a
+ring and the dot in its hole are one group; the
+[Image Trace panel options](https://helpx.adobe.com/illustrator/desktop/manage-objects/traces-mockups-symbols/image-trace-panel-options.html)
+page describes it as organizing the paths of the result into groups. Objects can be nested at most 32
+deep, the layer counted, so an image directly in a layer leaves 30 levels for the paths and their
+groups. An image with more regions inside each other than that, such as a target of 40 rings, is
+traced with as many levels of groups as fit: the paths nested deeper join the group around them, in
+the order they are stacked, and a warning says so. An image that is itself inside groups leaves fewer
+levels. At 31 deep its paths get no groups and no seam fills, with a warning when the trace would have
+had them. An image 32 deep has no room for paths, and its trace is refused. These rules are
+VectorCraft's own.
+
 **Large images.** An image of more than 1500 pixels on a side is traced as any other, only more
 slowly, and the trace says so: `imageTrace.make` returns the note in `warnings` and the status bar
 shows it (the [results optimization](https://helpx.adobe.com/illustrator/using/image-trace-results-optimization.html)
@@ -207,7 +219,9 @@ most 16,384 pixels (at most six times). A trace that would
 make more than 8,000,000 anchor points (2,000,000 on the web) is refused to protect memory, with advice:
 raise Noise, lower Paths or Colors, or pick a lower-fidelity preset. A trace keeps
 about 90 bytes an anchor; a 4000 × 3000 photo at Limited 64 colors, Paths 90, Corners 25 and Noise 4
-makes about 1.9 million.
+makes about 1.9 million. Flat Logo traces at most 20,000 outlines of one color, counting the holes it
+cuts and not the areas that Noise leaves out, those of fewer pixels than a tenth of Noise. An image with
+more is refused, and the error names that limit and advises a higher Noise or Color mode.
 
 **Tracing in the background.** On the desktop a trace runs on a thread of its own, so the window
 keeps answering while a photo or a large image is traced (#3098). Make, Make and Expand, the task

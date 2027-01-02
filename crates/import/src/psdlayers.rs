@@ -37,7 +37,8 @@
 //! 8 or 16 bits they carry its gray profile: a fill's Grayscale color is in the file's numbers, and
 //! any other gray of a fill is converted into the profile, which has no place for a color that isn't
 //! gray. The images of layer masks carry none, and a shape that comes in as a path has a color in the
-//! file's numbers converted from the profile. A profile that is damaged, too large, or not one of the
+//! file's numbers converted from the profile; [`ShapeColors`] holds those of an RGB or CMYK file for the
+//! color policies. A profile that is damaged, too large, or not one of the
 //! file's kind of colors is left out, with a warning; images kept as inks also keep a CMYK profile that
 //! only the color engine can't read, with that warning. A CMYK profile that can't convert the inks that
 //! come in as RGB has a warning too. The linear colors of a 32-bit file get sRGB's curve: the profile
@@ -45,7 +46,9 @@
 //! gray one has none ([`samples_profile`]). Merges, blend modes and adjustments work on the file's
 //! color numbers, whatever its profile, except where a fill whose color can't be converted into the
 //! profile is merged: what it is merged with is converted to sRGB first, and the image of the merge
-//! carries no profile.
+//! carries no profile. In an 8- or 16-bit RGB file without a profile, a fill's CMYK, Lab or Grayscale
+//! color keeps its sRGB numbers, and its image, and that of a merge with it, names sRGB as its space: a
+//! document that the file is placed in reads only the numbers of the other images in its own RGB space.
 //!
 //! Layers clipped to the layer below them are merged into it as one image (named after them all,
 //! joined with " + "), shown where the layer below has pixels. Layers clipped to an adjustment
@@ -112,6 +115,7 @@
 //! past that are converted to sRGB instead.
 
 use std::cell::{Cell, OnceCell};
+use std::collections::BTreeMap;
 use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -125,13 +129,13 @@ use vectorcraft_doc::cancel;
 use vectorcraft_doc::cmyk::zeroed;
 use vectorcraft_doc::source::{Chunks, SPARE_MEMORY, SourceError, free_memory, need_memory};
 use vectorcraft_doc::source_icc::{Scratch, neutral_srgb, rgba_in_srgb};
-use vectorcraft_doc::{Appearance, Document, ImageObject, LAYER_COLORS, LayerColor, Node, NodeKind, OpacityMask};
+use vectorcraft_doc::{Appearance, Document, ImageObject, LAYER_COLORS, LayerColor, Node, NodeId, NodeKind, OpacityMask};
 
-use super::load::{RasterImage, as_png, stored};
+use super::load::{RasterImage, as_png, as_srgb_png, stored};
 use super::psdcomps::{LayerComp, UNREAD_SETTINGS, layer_settings};
 use super::psdread::{
-    Header, Mode, Reader, TRUNCATED, Tagged, byte, cmyk_profile, gray_image, ink_converter, ink_profile_note, layer_channel, layer_info, long_key,
-    no_memory, row_bytes, sample, samples_profile, to_rgb,
+    Header, Mode, Reader, Sample, TRUNCATED, Tagged, blank_sample, byte, cmyk_profile, end_sample, gray_image, ink_converter, ink_profile_note,
+    layer_info, layer_samples, long_key, no_memory, row_bytes, sample, samples_profile, to_rgb,
 };
 use super::psdsource::{Part, PsdSource, Scan};
 use super::psdvector::{Frame, Gray, MAX_COMBINED, VectorMask, readable, soften};
@@ -198,13 +202,6 @@ fn decoded_chunk(max_alloc: u64) -> u64 {
 /// The error of an import whose next layer or canvas has no free memory left.
 fn no_room() -> String {
     SourceError::Memory.to_string()
-}
-
-/// Decode the transparency plane `data` of a layer of `rows` rows of `row` bytes.
-fn alpha_plane(data: &Part<'_>, rows: usize, row: usize, h: &Header<'_>) -> Result<Vec<u8>, String> {
-    #[cfg(any(test, feature = "test-access"))]
-    ALPHA_DECODES.set(ALPHA_DECODES.get() + 1);
-    layer_channel(data, rows, row, h.psb, h.depth)
 }
 
 /// The keys of the tagged blocks that make a layer an adjustment layer.
@@ -650,6 +647,8 @@ struct Record<'a> {
     /// when a comp is applied ([`with_comp`]). `None` when the record has no such block, an error
     /// when the block runs past the record's extra data.
     shmd: Option<Result<Part<'a>, ()>>,
+    /// Whether rows of the channels read so far end early ([`Builder::samples`]).
+    short_rows: Cell<bool>,
 }
 
 /// The layer records of `info` (the layer count, the records, then their channels' data).
@@ -718,6 +717,7 @@ fn record<'a>(r: &mut Scan<'a>, psb: bool) -> Result<(Record<'a>, Vec<(i16, u64)
         unfilled: false,
         knockout: 0,
         shmd: None,
+        short_rows: Cell::new(false),
     };
     rec.read_extra(extra, &place, psb)?;
     Ok((rec, lengths))
@@ -1163,8 +1163,8 @@ struct Canvas {
     width: usize,
     height: usize,
     px: Vec<[f32; 4]>,
-    /// Its colors are sRGB in a file whose other colors are numbers of its profile: a fill that
-    /// can't be converted into the profile ([`Builder::srgb_fill`]), or a merge with one.
+    /// Its colors are sRGB in a file whose other colors are numbers of its profile, or RGB numbers without
+    /// one: a fill that can't be converted into them ([`Builder::srgb_fill`]), or a merge with one.
     srgb: bool,
     /// The place of the canvas (its left, top, right and bottom) around its colors that are inks
     /// converted to RGB ([`Builder::drawn_from_inks`]), if it has any.
@@ -1409,6 +1409,8 @@ struct Notes {
     clipped_out: usize,
     /// Opaque CMYK layers read as RGB because their inks need more memory than allowed.
     rgb_inks: usize,
+    /// Layers with rows that end early ([`Record::short_rows`]).
+    short_rows: usize,
     /// Whether a layer of the document has colors that, in a CMYK file, are inks converted to RGB
     /// ([`Builder::drawn_from_inks`]).
     converted: bool,
@@ -1452,7 +1454,7 @@ const INKS_AS_RGB: (&str, &str) = (
 
 /// The layer warnings in English, the form for one layer and the form for more, in the order a
 /// file's warnings list them.
-pub const LAYER_WARNINGS: [(&str, &str); 14] = [
+pub const LAYER_WARNINGS: [(&str, &str); 15] = [
     TYPE_AS_PIXELS,
     ("1 adjustment layer was not applied", "{n} adjustment layers were not applied"),
     (
@@ -1482,6 +1484,10 @@ pub const LAYER_WARNINGS: [(&str, &str); 14] = [
         "{n} layers clipped to the layer below came in unclipped: the merge needs more memory than allowed",
     ),
     INKS_AS_RGB,
+    (
+        "this PSD file is damaged: the pixels missing from 1 layer came in blank",
+        "this PSD file is damaged: the pixels missing from {n} layers came in blank",
+    ),
 ];
 
 /// The warning for layers merged with the layers below them, `{modes}` the blend modes' names.
@@ -1508,8 +1514,23 @@ pub fn is_loss(note: &str) -> bool {
 
 impl Notes {
     fn warnings(self) -> Vec<String> {
-        let [types, adjustments, fills, effects, masks, strokes, feathers, densities, knockouts, hidden, clipped_out, unmerged, unclipped, rgb_inks] =
-            LAYER_WARNINGS;
+        let [
+            types,
+            adjustments,
+            fills,
+            effects,
+            masks,
+            strokes,
+            feathers,
+            densities,
+            knockouts,
+            hidden,
+            clipped_out,
+            unmerged,
+            unclipped,
+            rgb_inks,
+            short_rows,
+        ] = LAYER_WARNINGS;
         let mut out = vec![];
         note(&mut out, self.types, types);
         note(&mut out, self.adjustments + self.unadjusted, adjustments);
@@ -1528,6 +1549,7 @@ impl Notes {
         note(&mut out, self.unmerged, unmerged);
         note(&mut out, self.unclipped, unclipped);
         note(&mut out, self.rgb_inks, rgb_inks);
+        note(&mut out, self.short_rows, short_rows);
         out
     }
 
@@ -1580,6 +1602,8 @@ struct Builder<'a, F> {
     profile: Option<Tagged<'a>>,
     /// Bytes of the copies of [`Self::profile`] the images made so far carry.
     tagged: u64,
+    /// The colors of the paths made so far ([`ShapeColors::fills`]).
+    shapes: BTreeMap<NodeId, ShapeColor>,
     doc: Document,
     /// Canvas pixels to points.
     to_doc: Affine,
@@ -1762,13 +1786,24 @@ impl<F: Fn([f32; 4]) -> [f32; 3]> Builder<'_, F> {
         if profile.kind == ProfileKind::Gray { [neutral_srgb(&shown); 3] } else { shown }
     }
 
-    /// A fill's color `paint` in the numbers of the file's profile, and `false`; its sRGB numbers,
-    /// and `true`, when it can't be converted into the profile. Without a profile, its sRGB numbers
-    /// and `false`.
+    /// Whether the file's pixels are RGB numbers that nothing says the colors of: it has no profile for
+    /// them. A document that the file is placed in reads them in its own RGB space
+    /// ([`super::psdread::untagged_rgb`]).
+    fn untagged_rgb(&self) -> bool {
+        self.profile.is_none() && matches!(self.h.mode, Mode::Rgb | Mode::Indexed) && self.h.depth != 32
+    }
+
+    /// A fill's color `paint` in the numbers of the file's pixels, and `false`; its sRGB numbers, and
+    /// `true`, when it can't be converted into them: into a profile that only converts out of its space,
+    /// or into RGB numbers without a profile ([`Self::untagged_rgb`]). The pixels of any other file
+    /// without a profile are sRGB.
     fn file_rgb(&self, paint: Paint) -> ([f32; 3], bool) {
         let (rgb, own) = self.numbers(paint);
-        if own || self.profile.is_none() {
+        if own {
             return (rgb, false);
+        }
+        if self.profile.is_none() {
+            return (rgb, self.untagged_rgb());
         }
         self.in_profile(rgb).map_or((rgb, true), |converted| (converted, false))
     }
@@ -1839,6 +1874,21 @@ impl<F: Fn([f32; 4]) -> [f32; 3]> Builder<'_, F> {
         Ok((self.rgba_bytes(w, rows), 16 * w as u64 * rows as u64))
     }
 
+    /// The samples of a channel of record `rec` whose data is `data`, as `rows` rows of `row` bytes. A row
+    /// that ends early goes on with the sample `blank`, and is noted in [`Record::short_rows`].
+    fn samples(&self, rec: &Record<'_>, data: &Part<'_>, (rows, row): (usize, usize), blank: Sample) -> Result<Vec<u8>, String> {
+        let samples = layer_samples(data, rows, row, self.h.psb, self.h.depth, blank)?;
+        rec.short_rows.set(rec.short_rows.get() || samples.short_rows);
+        Ok(samples.data)
+    }
+
+    /// [`Self::samples`] of the transparency of a layer's own pixels.
+    fn alpha_plane(&self, rec: &Record<'_>, data: &Part<'_>, size: (usize, usize)) -> Result<Vec<u8>, String> {
+        #[cfg(any(test, feature = "test-access"))]
+        ALPHA_DECODES.set(ALPHA_DECODES.get() + 1);
+        self.samples(rec, data, size, end_sample(self.h.depth, false))
+    }
+
     /// Record `i`'s pixels as straight RGBA, at their place on the canvas; `None` when it has none.
     fn image(&self, i: usize) -> Result<Option<(i64, i64, RgbaImage)>, String> {
         self.image_with(i, None)
@@ -1883,29 +1933,32 @@ impl<F: Fn([f32; 4]) -> [f32; 3]> Builder<'_, F> {
         self.fits(rgba_bytes)?;
         let reused = alpha.as_ref().map_or(0, |plane| plane.len() as u64);
         self.spend_reading(4 * w as u64 * rows as u64, rgba_bytes.saturating_sub(reused))?;
-        let plane = |id: i16| -> Result<Option<Vec<u8>>, String> {
-            match rec.channels.iter().find(|(c, _)| *c == id) {
-                Some((_, data)) => layer_channel(data, rows, row, h.psb, h.depth).map(Some),
+        let plane = |color: usize| -> Result<Option<Vec<u8>>, String> {
+            match rec.channels.iter().find(|(c, _)| usize::try_from(*c) == Ok(color)) {
+                Some((_, data)) => self.samples(rec, data, (rows, row), blank_sample(h, color)).map(Some),
                 None => Ok(None),
             }
         };
-        let planes = (0..colors as i16).map(plane).collect::<Result<Vec<_>, _>>()?;
+        let planes = (0..colors).map(plane).collect::<Result<Vec<_>, _>>()?;
         let alpha = match alpha {
             Some(alpha) => Some(alpha),
             None => match rec.channels.iter().find(|(c, _)| *c == -1) {
-                Some((_, data)) => Some(alpha_plane(data, rows, row, h)?),
+                Some((_, data)) => Some(self.alpha_plane(rec, data, (rows, row))?),
                 None => None,
             },
         };
         let linear = h.depth == 32;
-        let img = RgbaImage::from_fn(w as u32, rows as u32, |x, y| {
-            let (x, y) = (x as usize, y as usize);
-            let at = |p: &Option<Vec<u8>>, linear: bool, missing: f32| {
-                p.as_ref().and_then(|p| p.get(y * row..(y + 1) * row)).map_or(missing, |r| sample(r, x, h.depth, linear))
-            };
-            let rgb = to_rgb(h, |c| planes.get(c).map_or(0.0, |p| at(p, linear, 0.0)), &self.cmyk);
-            image::Rgba([byte(rgb[0]), byte(rgb[1]), byte(rgb[2]), byte(at(&alpha, false, 1.0))])
-        });
+        let mut img = RgbaImage::new(w as u32, rows as u32);
+        for (y, line) in img.rows_mut().enumerate() {
+            cancel::check().map_err(|e| e.to_string())?;
+            for (x, px) in line.enumerate() {
+                let at = |p: &Option<Vec<u8>>, linear: bool, missing: f32| {
+                    p.as_ref().and_then(|p| p.get(y * row..(y + 1) * row)).map_or(missing, |r| sample(r, x, h.depth, linear))
+                };
+                let rgb = to_rgb(h, |c| planes.get(c).map_or(0.0, |p| at(p, linear, 0.0)), &self.cmyk);
+                px.0 = [byte(rgb[0]), byte(rgb[1]), byte(rgb[2]), byte(at(&alpha, false, 1.0))];
+            }
+        }
         self.painted.set(self.painted.get() + 1);
         Ok(Some((i64::from(rec.bounds.left), i64::from(rec.bounds.top), img)))
     }
@@ -1988,7 +2041,7 @@ impl<F: Fn([f32; 4]) -> [f32; 3]> Builder<'_, F> {
             // The final CMYK or RGBA read accounts for the layer in the decoded budget.
             let plane_bytes = row as u64 * rows as u64;
             self.check_reading(self.spent.get().saturating_add(plane_bytes), plane_bytes)?;
-            let alpha = alpha_plane(data, rows, row, h)?;
+            let alpha = self.alpha_plane(rec, data, (rows, row))?;
             // Opaque in 8 and 16 bits alike: every byte of every sample is 255. A layer that isn't
             // hands its decoded transparency on to the RGBA read.
             if alpha.iter().any(|&b| b != 255) {
@@ -2003,9 +2056,11 @@ impl<F: Fn([f32; 4]) -> [f32; 3]> Builder<'_, F> {
         }
         drop(alpha);
         self.spend_reading(out_len, held)?;
-        let planes = inked.into_iter().map(|data| layer_channel(data, rows, row, h.psb, h.depth)).collect::<Result<Vec<_>, _>>()?;
+        let plane = |(color, data)| self.samples(rec, data, (rows, row), blank_sample(h, color));
+        let planes = inked.into_iter().enumerate().map(plane).collect::<Result<Vec<_>, _>>()?;
         let mut out = Vec::with_capacity(out_len as usize);
         for y in 0..rows {
+            cancel::check().map_err(|e| e.to_string())?;
             for x in 0..w {
                 let at = y * row + x * sample_bytes;
                 for plane in &planes {
@@ -2035,7 +2090,7 @@ impl<F: Fn([f32; 4]) -> [f32; 3]> Builder<'_, F> {
     /// The masks `user` and `vector` of record `rec` ([`Record::masks`]) as one: the product of
     /// their values.
     fn gray(&self, rec: &Record<'_>, (user, vector): (Option<(MaskInfo, &Part<'_>)>, Option<&VectorMask>)) -> Result<Option<Gray>, String> {
-        let user = user.map(|(m, data)| self.user_gray(m, data)).transpose()?;
+        let user = user.map(|(m, data)| self.user_gray(rec, m, data)).transpose()?;
         let Some(vector) = vector else { return Ok(user) };
         let area = self.vector_area(rec);
         let bytes = pixels(vector.region(area));
@@ -2066,8 +2121,8 @@ impl<F: Fn([f32; 4]) -> [f32; 3]> Builder<'_, F> {
         if rec.divider == 0 && !rec.stores_nothing() && !matches!(rec.content, Content::Adjustment(_)) { rec.bounds.edges() } else { self.canvas() }
     }
 
-    /// Mask `m`, whose channel holds `data`, as [`Self::mask`] gives it.
-    fn user_gray(&self, m: MaskInfo, data: &Part<'_>) -> Result<Gray, String> {
+    /// Mask `m` of record `rec`, whose channel holds `data`, as [`Self::mask`] gives it.
+    fn user_gray(&self, rec: &Record<'_>, m: MaskInfo, data: &Part<'_>) -> Result<Gray, String> {
         let (w, rows) = m.bounds.size();
         let max_side = if self.h.psb { 300_000 } else { 30_000 };
         if w > max_side || rows > max_side {
@@ -2077,7 +2132,9 @@ impl<F: Fn([f32; 4]) -> [f32; 3]> Builder<'_, F> {
         let held = (row as u64 + w as u64).saturating_mul(rows as u64);
         self.fits(held)?;
         self.spend_reading(w as u64 * rows as u64, held)?;
-        let plane = layer_channel(data, rows, row, self.h.psb, self.h.depth)?;
+        // The stored value that hides: the largest one in an inverted mask.
+        let hidden = end_sample(self.h.depth, m.inverted);
+        let plane = self.samples(rec, data, (rows, row), hidden)?;
         let img = image::GrayImage::from_fn(w as u32, rows as u32, |x, y| {
             let r = plane.get(y as usize * row..(y as usize + 1) * row).unwrap_or_default();
             image::Luma([m.value(byte(sample(r, x as usize, self.h.depth, false)))])
@@ -2323,7 +2380,7 @@ impl<F: Fn([f32; 4]) -> [f32; 3]> Builder<'_, F> {
                 }
                 #[cfg(any(test, feature = "test-access"))]
                 LOOK_DECODES.set(LOOK_DECODES.get() + 1);
-                let read = layer_channel(data, rows, row, self.h.psb, depth).and_then(|plane| {
+                let read = self.samples(rec, data, (rows, row), end_sample(depth, false)).and_then(|plane| {
                     if depth == 8 {
                         return Shown::read(place, |x, y| plane.get(y * row + x).is_none_or(|&v| v != 0));
                     }
@@ -3654,7 +3711,9 @@ impl<F: Fn([f32; 4]) -> [f32; 3]> Builder<'_, F> {
     /// (applying it, or making the opacity mask from it, says so).
     fn veil(&self, i: usize, bodies: &[&Body<'_>]) -> Result<Option<Gray>, String> {
         // An RGB profile converts every color from sRGB or none, a gray one only grays.
-        if self.profile.is_none() || (!self.gray_profile() && self.in_profile([1.0; 3]).is_some()) {
+        let takes_every_color =
+            if self.profile.is_none() { !self.untagged_rgb() } else { !self.gray_profile() && self.in_profile([1.0; 3]).is_some() };
+        if takes_every_color {
             return Ok(None);
         }
         let mut found = false;
@@ -3753,6 +3812,18 @@ impl<F: Fn([f32; 4]) -> [f32; 3]> Builder<'_, F> {
         Ok(self.raster_node(name, left, top, raster))
     }
 
+    /// sRGB colors `img` ([`Self::srgb_fill`]) at `left`, `top` on the canvas as an image of the document
+    /// named `name`, without a profile. In a file of RGB numbers without a profile, the image names sRGB as
+    /// its space, which tells it from the images of those numbers.
+    fn srgb_node(&mut self, name: &str, left: i64, top: i64, img: RgbaImage) -> Result<Node, String> {
+        if !self.untagged_rgb() {
+            return self.png_node(name, left, top, img, None);
+        }
+        self.check_buffer((img.as_raw().len() as u64).saturating_mul(2))?;
+        let raster = as_srgb_png(img, self.ppi).map_err(|e| e.to_string())?;
+        Ok(self.raster_node(name, left, top, raster))
+    }
+
     /// Inks `img` at `left`, `top` on the canvas as a CMYK image of the document named `name`,
     /// carrying the file's CMYK ICC profile and resolution.
     fn ink_node(&mut self, name: &str, left: i64, top: i64, mut img: craft_image_codecs::Image) -> Result<Node, String> {
@@ -3828,11 +3899,8 @@ impl<F: Fn([f32; 4]) -> [f32; 3]> Builder<'_, F> {
                             // Only final nodes count: merge trials draw through `image`, not `node`.
                             self.notes.rgb_inks += usize::from(limited);
                             self.notes.converted |= self.drawn_from_inks(*i)?;
-                            let image = if self.srgb_fill(*i)? {
-                                self.png_node(&u.name, left, top, img, None)
-                            } else {
-                                self.image_node(&u.name, left, top, img)
-                            };
+                            let image =
+                                if self.srgb_fill(*i)? { self.srgb_node(&u.name, left, top, img) } else { self.image_node(&u.name, left, top, img) };
                             vec![Arc::new(image?)]
                         }
                         None => return Ok(None),
@@ -3842,7 +3910,7 @@ impl<F: Fn([f32; 4]) -> [f32; 3]> Builder<'_, F> {
             Body::Merged(c) => match c.to_image(|held| self.check_buffer(held))? {
                 Some((left, top, img)) => {
                     self.notes.converted |= c.inks.is_some();
-                    let image = if c.srgb { self.png_node(&u.name, left, top, img, None) } else { self.image_node(&u.name, left, top, img) };
+                    let image = if c.srgb { self.srgb_node(&u.name, left, top, img) } else { self.image_node(&u.name, left, top, img) };
                     vec![Arc::new(image?)]
                 }
                 None => return Ok(None),
@@ -3873,18 +3941,30 @@ impl<F: Fn([f32; 4]) -> [f32; 3]> Builder<'_, F> {
     /// Record `i` as a path named `name` filled with its color, when it is a solid color fill that
     /// stores no pixels and shows inside its vector mask. A CMYK color keeps its ink amounts in a
     /// CMYK file; any other comes in as RGB, the document's gray or RGB numbers converted from its
-    /// profile, which a path can't carry.
+    /// profile, which a path can't carry. [`Self::shapes`] takes the file's own numbers.
     fn shape_node(&mut self, name: &str, i: usize) -> Result<Option<Node>, String> {
         let rec = self.record(i)?;
         let (_, vector) = rec.masks(true);
         let Some(vector) = vector.filter(|v| rec.color_over_canvas() && v.is_plain() && !v.outside) else { return Ok(None) };
-        let color = match rec.content {
-            Content::Solid(Some(Paint::Cmyk([c, m, y, k]))) if self.h.mode == Mode::Cmyk => Color::cmyk(c, m, y, k),
-            Content::Solid(Some(paint)) => Color::from_display_rgb(self.shown_rgb(paint)),
+        let (color, own) = match rec.content {
+            Content::Solid(Some(Paint::Cmyk(inks))) if self.h.mode == Mode::Cmyk => {
+                let [c, m, y, k] = inks;
+                (Color::cmyk(c, m, y, k), Some(ShapeColor::Cmyk(inks)))
+            }
+            Content::Solid(Some(paint)) => {
+                let srgb = self.shown_rgb(paint);
+                let (numbers, foreign) = self.file_rgb(paint);
+                let own = matches!(self.h.mode, Mode::Rgb | Mode::Indexed) && (!foreign || self.untagged_rgb());
+                (Color::from_display_rgb(srgb), own.then_some(ShapeColor::Rgb { numbers: (!foreign).then_some(numbers), srgb }))
+            }
             _ => return Ok(None),
         };
         let (path, rule) = (vector.path.clone(), vector.rule);
-        Ok(Some(self.path_node(name, &path, rule, color)))
+        let node = self.path_node(name, &path, rule, color);
+        if let Some(own) = own {
+            self.shapes.insert(node.id, own);
+        }
+        Ok(Some(node))
     }
 
     /// `path`, in the canvas's pixels, as a path of the document named `name`, filled with `color`.
@@ -4199,6 +4279,56 @@ fn cover(acc: &mut Option<Canvas>, src: &Canvas, max_alloc: u64, spend: &dyn Fn(
     Ok(true)
 }
 
+/// A file read with its layers ([`import_active`]).
+#[derive(Debug)]
+pub struct Layers {
+    /// The document made from the file, with the file's layers as its layers.
+    pub doc: Document,
+    /// What doesn't come in.
+    pub warnings: Vec<String>,
+    /// The colors that the color policies act on in place of those that the paths in `doc` have.
+    pub shapes: ShapeColors,
+}
+
+/// The colors of the paths that the solid color shapes of an RGB or CMYK file came in as, in the
+/// file's own numbers. An image carries the file's profile with its numbers, and a path can't: the
+/// color policies of the document that takes the file in act on these instead.
+#[derive(Clone, Debug, Default)]
+pub struct ShapeColors {
+    /// Each path's color, by the path's id. A color that can't be converted into the file's profile
+    /// is not among them.
+    pub fills: BTreeMap<NodeId, ShapeColor>,
+    /// The ICC profile of the numbers, as the file's images carry it. Empty without one.
+    pub icc: Vec<u8>,
+}
+
+/// The color of a solid color shape ([`ShapeColors`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ShapeColor {
+    /// A color of an RGB file.
+    Rgb {
+        /// The numbers that an image of the color has in the file's profile, 0..1. In a file without a
+        /// profile, `None` for a color that isn't RGB, which has no numbers of the file's.
+        numbers: Option<[f32; 3]>,
+        /// The color in sRGB, 0..1, for a path that the numbers can't be converted for.
+        srgb: [f32; 3],
+    },
+    /// The ink amounts of a CMYK color in a CMYK file, 0..1.
+    Cmyk([f32; 4]),
+}
+
+impl ShapeColors {
+    /// `fills` with the profile they are in: `profile` in an RGB file, `inks` in a CMYK one.
+    fn of(fills: BTreeMap<NodeId, ShapeColor>, profile: Option<Tagged<'_>>, inks: Option<&[u8]>) -> Self {
+        let icc = match fills.values().next() {
+            Some(ShapeColor::Rgb { .. }) => profile.map(|(icc, _)| icc.into_owned()),
+            Some(ShapeColor::Cmyk(_)) => inks.map(<[u8]>::to_vec),
+            None => None,
+        };
+        Self { fills, icc: icc.unwrap_or_default() }
+    }
+}
+
 /// `file` with its layers as layers of the document (see the module documentation), with warnings
 /// for what doesn't come in. `None` when the file has no layers (its merged image is all of it).
 /// CMYK that doesn't keep its inks converts through `cmyk` (ink amounts 0..1 → sRGB). With a layer
@@ -4209,7 +4339,7 @@ pub(super) fn import_comp(
     comp: Option<&LayerComp>,
     max_alloc: u64,
     cmyk: impl Fn([f32; 4]) -> [f32; 3],
-) -> Result<Option<(Document, Vec<String>)>, String> {
+) -> Result<Option<Layers>, String> {
     let h = file.header()?;
     // With a comp, the merged image isn't what the comp shows: no layers is an error.
     let no_layers = || if comp.is_some() { Err("the file has no layers for the layer comp".to_string()) } else { Ok(None) };
@@ -4254,6 +4384,7 @@ pub(super) fn import_comp(
         icc: ink_profile.as_ref().ok().and_then(|profile| profile.as_ref()).map(|profile| profile.bytes),
         profile,
         tagged: 0,
+        shapes: BTreeMap::new(),
         doc,
         to_doc: Affine::scale_non_uniform(sx, sy),
         ppi,
@@ -4292,8 +4423,10 @@ pub(super) fn import_comp(
     let layers = b.list(&items, Level::Top)?;
     // A drawing for a knockout or a clip leaves hidden layers out; those that came in anyway aren't.
     b.notes.hidden = b.skipped.iter().zip(&b.kept).filter(|&(s, k)| *s && !*k).count();
+    b.notes.short_rows = records.iter().filter(|rec| rec.short_rows.get()).count();
     let unchecked = b.looked.get() == u64::MAX;
-    let Builder { mut doc, notes, .. } = b;
+    let Builder { mut doc, notes, shapes, profile, icc, .. } = b;
+    let shapes = ShapeColors::of(shapes, profile, icc);
     if !layers.is_empty() {
         doc.layers = layers;
     }
@@ -4308,7 +4441,7 @@ pub(super) fn import_comp(
     }
     warnings.extend(unusable_profile.or_else(|| ink_profile_note(ink_profile, converted)));
     doc.limit_depth_noting(&mut warnings);
-    Ok(Some((doc, warnings)))
+    Ok(Some(Layers { doc, warnings, shapes }))
 }
 
 /// The warning for layers whose layer comp settings can't be read, for one layer and for more.
@@ -4327,7 +4460,7 @@ pub(super) const PLACED_LAYER_COMPS: (&str, &str) = (
     "{n} placed layers show their stored pixels, not the layer comps the comp picks for them",
 );
 
-/// [`import_comp`] without a layer comp: the layers as the file stores them.
+/// [`import_comp`] without a layer comp: the layers as the file stores them, and the warnings.
 #[cfg(any(test, feature = "test-access"))]
 pub fn import<'a>(
     file: impl Into<PsdSource<'a>>,
@@ -4335,13 +4468,14 @@ pub fn import<'a>(
     max_alloc: u64,
     cmyk: impl Fn([f32; 4]) -> [f32; 3],
 ) -> Result<Option<(Document, Vec<String>)>, String> {
-    import_comp(&file.into(), hidden, None, max_alloc, cmyk)
+    let read = import_comp(&file.into(), hidden, None, max_alloc, cmyk)?;
+    Ok(read.map(|layers| (layers.doc, layers.warnings)))
 }
 
 /// [`import_comp`] within the memory allowed for one image, CMYK converted with the CMYK profile
 /// the file embeds or the active color settings ([`ink_converter`]): what `document.open` and
 /// `file.place` read a PSD or PSB file's layers with.
-pub fn import_active<'a>(file: impl Into<PsdSource<'a>>, hidden: bool, comp: Option<&LayerComp>) -> Result<Option<(Document, Vec<String>)>, String> {
+pub fn import_active<'a>(file: impl Into<PsdSource<'a>>, hidden: bool, comp: Option<&LayerComp>) -> Result<Option<Layers>, String> {
     let file = file.into();
     import_comp(&file, hidden, comp, file.raster_allowance(), ink_converter(file.header()?))
 }

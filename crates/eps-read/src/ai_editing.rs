@@ -1,6 +1,8 @@
 //! What the `.ai` reader knows editing data VectorCraft wrote by, and the entries of its own that
 //! data holds. The writer is `vectorcraft-eps`'s `ai_editing`.
 
+use vectorcraft_doc::LineShift;
+
 /// Private Boolean key in an AI9_Mask dictionary whose unlinked art uses the layer's units.
 pub const COMPACT_UNLINKED_MASK: &str = "VectorCraftCompactUnlinkedMask";
 
@@ -49,11 +51,37 @@ pub const IMAGES_IN_PROFILE: &str = "VectorCraftImagesInProfile";
 /// Data VectorCraft wrote without it has them the other way round.
 pub const LAST_LINES_BY_DIRECTION: &str = "%VectorCraftLastLines: Direction";
 
+/// The start of a header comment (after its first `%`) that says how much lower the lines of area type
+/// go than its First Baseline and its vertical alignment put them. After it come a [`LineShift`] as
+/// JSON and the index of each frame in the text document that has it.
+pub const LINE_SHIFT: &str = "%VectorCraftLineShift:";
+
+/// The comments in the header of the editing data `data`, each without its first `%`.
+fn header_comments(data: &[u8]) -> impl Iterator<Item = &[u8]> {
+    data.split(|b| matches!(b, b'\r' | b'\n'))
+        .map(<[u8]>::trim_ascii)
+        .filter(|line| !line.is_empty())
+        .map_while(|line| line.strip_prefix(b"%").filter(|c| *c != b"%EndComments"))
+}
+
+/// The frames that the [`LINE_SHIFT`] comments in the header of the editing data `data` name, each with
+/// its line shift. A comment whose shift can't be read names none.
+pub(crate) fn line_shifts(data: &[u8]) -> impl Iterator<Item = (usize, LineShift)> {
+    header_comments(data)
+        .filter_map(|comment| {
+            let said = std::str::from_utf8(comment.strip_prefix(LINE_SHIFT.as_bytes())?).ok()?;
+            let mut json = serde_json::Deserializer::from_str(said).into_iter::<LineShift>();
+            let shift = json.next()?.ok()?;
+            let frames = said.get(json.byte_offset()..)?.split_ascii_whitespace();
+            Some(frames.map_while(|frame| frame.parse::<usize>().ok()).map(move |frame| (frame, shift)))
+        })
+        .flatten()
+}
+
 /// Is the editing data `data` VectorCraft's without [`LAST_LINES_BY_DIRECTION`] in its header?
 pub(crate) fn last_lines_by_page(data: &[u8]) -> bool {
     let mut own = false;
-    for line in data.split(|b| matches!(b, b'\r' | b'\n')).map(<[u8]>::trim_ascii).filter(|line| !line.is_empty()) {
-        let Some(comment) = line.strip_prefix(b"%").filter(|c| *c != b"%EndComments") else { break };
+    for comment in header_comments(data) {
         if comment == LAST_LINES_BY_DIRECTION.as_bytes() {
             return false;
         }

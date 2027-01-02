@@ -38,7 +38,7 @@ use vectorcraft_brush::Brush;
 use vectorcraft_doc::{AngleProfile, Appearance, AppearanceItem, Document, Node, PressureProfile, StrokeLayer, color::Color, color::Paint};
 use vectorcraft_engine::DocState;
 use vectorcraft_engine::cmd::brushlib::{self, BrushLibrary};
-use vectorcraft_engine::cmd::clipboard::{ArtResources, art_resources};
+use vectorcraft_engine::cmd::clipboard::{ArtLookup, ArtResources};
 use vectorcraft_engine::cmd::swatchlib::LibraryInfo;
 
 use super::library_panel::{self, LibraryKey, LibraryKind, LibraryRef, Row};
@@ -74,10 +74,14 @@ pub(crate) struct Shown {
 }
 
 impl Shown {
-    fn of(doc: &Document, b: &Brush) -> Self {
-        let def = serde_json::to_value(b).unwrap_or_default();
-        let (key, deps) = preview_key(doc, &def, b.art());
-        Self { name: b.name.clone(), ty: b.kind.type_id(), takes_width_profile: b.kind.takes_width_profile(), def, key, deps }
+    /// `brushes`, whose art uses the resources of `doc`.
+    fn all(doc: &Document, brushes: &[Brush]) -> impl Iterator<Item = Self> {
+        let lookup = ArtLookup::default();
+        brushes.iter().map(move |b| {
+            let def = serde_json::to_value(b).unwrap_or_default();
+            let (key, deps) = preview_key(&lookup, doc, &def, b.art());
+            Self { name: b.name.clone(), ty: b.kind.type_id(), takes_width_profile: b.kind.takes_width_profile(), def, key, deps }
+        })
     }
 }
 
@@ -87,7 +91,7 @@ pub(crate) fn document_brushes(st: &DocState) -> Rc<Vec<Shown>> {
     thread_local! {
         static MEMO: RefCell<Memo<Document, Vec<Shown>>> = RefCell::new(Memo::default());
     }
-    MEMO.with(|m| m.borrow_mut().get(&st.doc, st.revision, || vectorcraft_brush::library(&st.doc).iter().map(|b| Shown::of(&st.doc, b)).collect()))
+    MEMO.with(|m| m.borrow_mut().get(&st.doc, st.revision, || Shown::all(&st.doc, &vectorcraft_brush::library(&st.doc)).collect()))
 }
 
 /// The brushes of `shown` by name: of two with one name, the first, the one a stroke that names
@@ -101,15 +105,15 @@ fn by_name(shown: &[Shown]) -> HashMap<&str, &Shown> {
 }
 
 /// The cache key of the stroke preview of brush definition `def` in `doc` (`art`: its art): the
-/// color settings, Don't Fill Open Paths, the definition and every resource of `doc` the art uses ([`art_resources`]: patterns with their
+/// color settings, Don't Fill Open Paths, the definition and every resource of `doc` the art uses ([`ArtLookup::resources`]: patterns with their
 /// options, symbols, swatches and colour groups, gradients, images, styles…), so the preview
 /// renders again when one of those changes and stays cached when anything else does. With what
-/// keeps the key's addresses from being reused.
-fn preview_key(doc: &Document, def: &Value, art: Vec<&Node>) -> (u64, Arc<ArtResources>) {
+/// keeps the key's addresses from being reused. The brushes of one document can share `lookup`.
+fn preview_key(lookup: &ArtLookup, doc: &Document, def: &Value, art: Vec<&Node>) -> (u64, Arc<ArtResources>) {
     use std::hash::{Hash, Hasher};
     #[cfg(test)]
     counters::KEYED.with(|k| k.set(k.get() + 1));
-    let deps = art_resources(doc, art);
+    let deps = lookup.resources(doc, art);
     let mut h = std::collections::hash_map::DefaultHasher::new();
     def.to_string().hash(&mut h);
     deps.key.hash(&mut h);
@@ -242,7 +246,7 @@ pub(crate) fn paint_definition(cx: &ContentPainterCx, rect: Rect, doc: Option<&D
         let last = LAST.with(|l| l.borrow().as_ref().filter(|l| l.0 == at && l.1 == *def).map(|l| (l.2, l.3.clone())));
         let (key, deps) = last.unwrap_or_else(|| {
             let brush = Brush::from_json(def.clone()).ok();
-            let (key, deps) = preview_key(doc, def, brush.as_ref().map(Brush::art).unwrap_or_default());
+            let (key, deps) = preview_key(&ArtLookup::default(), doc, def, brush.as_ref().map(Brush::art).unwrap_or_default());
             LAST.with(|l| *l.borrow_mut() = Some((at, def.clone(), key, deps.clone())));
             (key, deps)
         });
@@ -1089,7 +1093,7 @@ pub(crate) fn library_brushes(lib: &Arc<BrushLibrary>) -> Rc<Vec<LibBrush>> {
     }
     MEMO.with(|m| {
         m.borrow_mut().get(lib, super::color_key(), || {
-            lib.brushes.iter().enumerate().map(|(index, b)| LibBrush { lib: lib.clone(), index, shown: Shown::of(&lib.doc, b) }).collect()
+            Shown::all(&lib.doc, &lib.brushes).enumerate().map(|(index, shown)| LibBrush { lib: lib.clone(), index, shown }).collect()
         })
     })
 }

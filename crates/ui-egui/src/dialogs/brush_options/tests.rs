@@ -546,16 +546,6 @@ fn edit_document(app: &mut VectorcraftApp, change: impl FnOnce(&mut Document)) {
     st.revision += 1;
 }
 
-/// The pictures of `size` pixels that the next frames upload.
-fn uploaded_pictures(panel: &mut crate::tests::panel_harness::Panel, size: [usize; 2]) -> Vec<egui::ColorImage> {
-    let uploads = (0..4).flat_map(|_| panel.paint_at(1.0).1);
-    let pictures = uploads.map(|(_, delta)| {
-        let egui::ImageData::Color(image) = delta.image;
-        Arc::unwrap_or_clone(image)
-    });
-    pictures.filter(|picture| picture.size == size).collect()
-}
-
 /// The pictures of a Pattern brush's tiles and the samples of Colorization Tips show a gradient between two spot inks
 /// as the document prints it, and are drawn again when an ink is no longer a spot color.
 #[test]
@@ -587,18 +577,67 @@ fn art_pictures_print_two_spot_inks_over_each_other() {
     for spot in [true, false] {
         edit_document(&mut panel.app(), |doc| doc.swatches.iter_mut().filter(|w| w.name == "Ink").for_each(|w| w.spot = spot));
         open(&mut panel.app(), "Tiles");
-        let tiles = uploaded_pictures(&mut panel, brush_art_options::TILE_SIZE);
+        let tiles = panel.uploaded_pictures(brush_art_options::TILE_SIZE);
         assert!(!tiles.is_empty(), "the side tile is drawn, spot inks: {spot}");
         assert!(tiles.iter().all(|tile| overprints(tile) == spot), "the side tile, spot inks: {spot}");
         cancel(&mut panel.app());
 
         open(&mut panel.app(), "Copies");
         set(&mut panel.app(), json!({"tips": true}));
-        let samples = uploaded_pictures(&mut panel, brush_art_options::TIP_SIZE);
+        let samples = panel.uploaded_pictures(brush_art_options::TIP_SIZE);
         assert!(samples.len() >= 4, "a sample per method, spot inks: {spot}: {}", samples.len());
         assert!(samples.iter().all(|sample| overprints(sample) == spot), "Colorization Tips, spot inks: {spot}");
         cancel(&mut panel.app());
         panel.frame();
+    }
+}
+
+/// A tile's picture and the samples of Colorization Tips that lack a CMYK image, for want of memory for its inks, are made
+/// again while they show, and stay once they have the image.
+#[test]
+fn art_pictures_without_an_image_are_made_again() {
+    use crate::canvas::INKS_RETRY_SECS;
+    use crate::tests::panel_harness::Panel;
+    use craft_geom::{Rect, shapes};
+    use vectorcraft_color::Paint;
+    use vectorcraft_doc::cmyk::with_image_room;
+    use vectorcraft_doc::{Appearance, Node, PatternDef};
+
+    // A plug-in that another test installs or removes would make the pictures again.
+    let _steady = vectorcraft_plugins::steady::steady_plugins();
+    for (name, size, ink) in [("Tiles", brush_art_options::TILE_SIZE, [0, 197, 43, 97]), ("Copies", brush_art_options::TIP_SIZE, [0, 199, 41, 89])] {
+        let mut app = app();
+        edit_document(&mut app, |doc| {
+            let id = doc.alloc_id();
+            let photo = crate::testing::cmyk_photo(doc, id, ink);
+            doc.patterns.push(PatternDef::new("Photo", vec![Arc::new(photo)]));
+        });
+        let fill = vectorcraft_doc::pattern::pattern_paint("Photo");
+        let square = shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 20.0));
+        let art = serde_json::to_value(Node::path(NodeId(1), square, Appearance::basic(fill, Paint::None, 0.0))).unwrap();
+        let (kind, slot) = if name == "Tiles" { ("pattern", "side") } else { ("scatter", "art") };
+        app.run("brush.new", json!({"type": kind, "name": name, "params": {slot: art}})).unwrap();
+        let mut panel = Panel::new(app, crate::tests::picks::dialogs);
+        panel.room(vec2(1200.0, 1200.0));
+        // The pictures made `waits` waits after the last ones.
+        let pictures = |panel: &mut Panel, waits: f64| {
+            panel.advance(waits * (INKS_RETRY_SECS + 0.1));
+            panel.uploaded_pictures(size)
+        };
+        let without = with_image_room(1, || {
+            open(&mut panel.app(), name);
+            if name == "Copies" {
+                set(&mut panel.app(), json!({"tips": true}));
+            }
+            let first = pictures(&mut panel, 0.0);
+            assert!(!first.is_empty(), "{name}: the art is drawn");
+            assert_eq!(pictures(&mut panel, 0.0).len(), 0, "{name}: and its picture is kept");
+            assert!(!pictures(&mut panel, 1.0).is_empty(), "{name}: it is made again without the image");
+            first
+        });
+        let with = pictures(&mut panel, 1.0);
+        assert!(with.iter().any(|picture| !without.contains(picture)), "{name}: it is made again with the image");
+        assert_eq!(pictures(&mut panel, 1.0).len(), 0, "{name}: which stays");
     }
 }
 
@@ -629,7 +668,7 @@ fn art_pictures_use_the_documents_patterns_and_symbols() {
     panel.room(vec2(1200.0, 1200.0));
     for name in ["Patterned", "Instance"] {
         open(&mut panel.app(), name);
-        let tiles = uploaded_pictures(&mut panel, brush_art_options::TILE_SIZE);
+        let tiles = panel.uploaded_pictures(brush_art_options::TILE_SIZE);
         assert!(!tiles.is_empty(), "{name}: the side tile is drawn");
         for tile in tiles {
             let at = |x: usize, y: usize| tile.pixels[y * tile.size[0] + x];

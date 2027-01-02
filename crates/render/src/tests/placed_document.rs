@@ -715,13 +715,18 @@ pub(crate) fn white_preview() -> ImageBlob {
 
 /// [`white_preview`] with `w`×`h` pixels.
 fn white_preview_of(w: u32, h: u32) -> ImageBlob {
-    let raw = vec![255; (w * h * 4) as usize];
-    let white = craft_image_codecs::Image::from_raw(w, h, craft_image_codecs::ChannelLayout::Rgba, craft_image_codecs::SampleType::U8, raw)
-        .expect("a white image");
-    let png = craft_image_codecs::encode(&white, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default()).expect("a PNG");
-    let mut blob = ImageBlob::new("image/png", png.to_vec());
+    let mut blob = png_of(w, h, [255; 4]);
     blob.proxy = Some(blob.bytes.clone());
     blob
+}
+
+/// A PNG of `w` by `h` pixels of one color.
+fn png_of(w: u32, h: u32, color: [u8; 4]) -> ImageBlob {
+    let raw = color.repeat((w * h) as usize);
+    let image = craft_image_codecs::Image::from_raw(w, h, craft_image_codecs::ChannelLayout::Rgba, craft_image_codecs::SampleType::U8, raw)
+        .expect("an image of one color");
+    let png = craft_image_codecs::encode(&image, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default()).expect("a PNG");
+    ImageBlob::new("image/png", png.to_vec())
 }
 
 /// Options for a canvas frame that draws placed files exactly (Overprint Preview), on white.
@@ -4419,6 +4424,195 @@ fn a_bitmap_made_in_the_frame_without_an_images_inks_is_not_counted_in_the_one_s
     assert_eq!((placed_document::scheduled(key), placed_document::generation().wrapping_sub(generation)), (1, 1), "the frame made its own");
     render(&d, true);
     assert_eq!(placed_document::scheduled(key), 2, "the one it made lacks the image, so it is made again");
+}
+
+/// End every pause that a file waits for, and give the files that the canvas draws again for it.
+fn drawn_after_pauses() -> std::collections::HashSet<String> {
+    let from = placed_document::generation();
+    placed_document::end_pauses();
+    placed_document::end_due_pauses();
+    placed_document::made_between(from, placed_document::generation()).expect("what was made")
+}
+
+/// A pixel of the placed file `key` of `d` in a canvas frame, and how often its bitmap was asked for.
+fn pixel_and_scheduled(d: &Document, key: &str) -> ([u8; 4], usize) {
+    (render(d, true).pixel(50, 30), placed_document::scheduled(key))
+}
+
+/// A saved preview that the images being painted leave no room for shows after a pause, which the canvas
+/// is told of. During the pause it can be asked for again when there is more decode room or more free
+/// memory. A preview that can't be read isn't asked for again.
+#[test]
+fn a_preview_there_was_no_room_for_shows_after_a_pause() {
+    let _serial = serial();
+    settle();
+    drawn_after_pauses();
+    let file = |key: &str, mut preview: ImageBlob| {
+        placed_document::make_here_for(key);
+        preview.proxy = Some(preview.bytes.clone());
+        let mut d = preview_only_doc(key);
+        d.images.insert(key.into(), preview);
+        d
+    };
+    let (red, key) = ([255, 0, 0, 255], "preview-room-1");
+    let d = file(key, png_of(1, 1, red));
+    let without_room = || with_decode_room(1, || pixel_and_scheduled(&d, key));
+    let (refused, scheduled) = without_room();
+    assert_ne!(refused, red, "there is no room for the preview");
+    assert_eq!(scheduled, 1);
+    placed_document::wait_for_room_until(u64::MAX);
+    assert_eq!(without_room(), (refused, 1), "it is not asked for again during the pause");
+    let left = placed_document::next_pause_end();
+    assert!(left.expect("a pause") <= std::time::Duration::from_secs(2), "{left:?}");
+    assert!(drawn_after_pauses().contains(key), "the canvas draws the file again after the pause");
+    assert_eq!(without_room(), (refused, 2), "there still is none, and another pause begins");
+    assert!(drawn_after_pauses().contains(key));
+    for _ in 0..2 {
+        assert_eq!(pixel_and_scheduled(&d, key), (red, 3), "the preview, made once more");
+    }
+
+    let key = "preview-room-2";
+    let d = file(key, png_of(1, 1, red));
+    assert_eq!(with_decode_room(1, || pixel_and_scheduled(&d, key)), (refused, 1));
+    placed_document::wait_for_room_until(u64::MAX);
+    assert_eq!(pixel_and_scheduled(&d, key), (red, 2), "there is more room before the pause is over");
+
+    #[cfg(not(target_family = "wasm"))]
+    {
+        use vectorcraft_doc::source::{SPARE_MEMORY, with_free};
+
+        let key = "preview-room-4";
+        let d = file(key, png_of(9, 7, red));
+        let draw = |free| with_decode_room(1024, || with_free(Some(free), None, || pixel_and_scheduled(&d, key)));
+        let previous = crate::paint::TEST_ALLOWANCE.replace(Some(32));
+        let refused_for_memory = draw(0);
+        placed_document::wait_for_room_until(u64::MAX);
+        let still_refused = draw(0);
+        let recovered = draw(SPARE_MEMORY + (1 << 20));
+        crate::paint::TEST_ALLOWANCE.set(previous);
+        assert_eq!(refused_for_memory, (refused, 1), "there is no free memory for the preview");
+        assert_eq!(still_refused, (refused, 1), "the preview waits while memory is still short");
+        assert_eq!(recovered, (red, 2), "only free memory increases, before the pause ends");
+    }
+
+    let key = "preview-room-3";
+    let d = file(key, ImageBlob::new("image/png", b"no image".to_vec()));
+    for _ in 0..2 {
+        assert_eq!(pixel_and_scheduled(&d, key), (refused, 1), "it is not asked for again");
+        assert!(!drawn_after_pauses().contains(key));
+    }
+    assert!(placed_document::failed_for(key));
+}
+
+/// A bitmap without an image of its file, which the images being painted left no room for, is made again
+/// once there is more room, or once the image was drawn elsewhere and its pixels are at hand. Until then
+/// the canvas looks again after each pause.
+#[test]
+fn a_bitmap_without_an_image_there_was_no_room_for_is_made_again() {
+    let _serial = serial();
+    settle();
+    drawn_after_pauses();
+    let with_photo = |key: &str, photo: ImageBlob, (width, height): (u32, u32)| {
+        let d = doc_with(key, b"image room");
+        let Some(NodeKind::PlacedDocument(p)) = d.node(NodeId(50)).map(|n| &n.kind) else { panic!("a placed document") };
+        let mut file = Document::new(40.0, 20.0);
+        file.images.insert("photo".into(), photo);
+        let photo = vectorcraft_doc::ImageObject {
+            key: "photo".into(),
+            width,
+            height,
+            xf: Affine::scale_non_uniform(40.0 / f64::from(width), 20.0 / f64::from(height)),
+            link: None,
+            placement: Default::default(),
+            pixels: None,
+        };
+        let art = Node::new(NodeId(4), NodeKind::Image(Box::new(photo)));
+        let bytes = d.images[key].bytes.clone();
+        vectorcraft_doc::placed_document::prime(p, bytes, (file, art, Rect::new(0.0, 0.0, 40.0, 20.0)));
+        placed_document::make_here_for(key);
+        d
+    };
+    // No other test draws images of these sizes and colors, so their pixels are not at hand.
+    let (green, blue) = ([0, 255, 0, 255], [0, 0, 255, 255]);
+    let key = "image-room-1";
+    let d = with_photo(key, png_of(7, 3, green), (7, 3));
+    for _ in 0..2 {
+        let state = with_decode_room(1, || pixel_and_scheduled(&d, key));
+        assert_eq!(state, ([255; 4], 1), "the file without its photo, made once for this much room");
+        assert!(drawn_after_pauses().contains(key), "the canvas looks again after a pause");
+    }
+    for _ in 0..2 {
+        assert_eq!(pixel_and_scheduled(&d, key), (green, 2), "the photo, made once more");
+    }
+    assert!(!drawn_after_pauses().contains(key), "nothing is left to wait for");
+
+    let (key, photo) = ("image-room-2", png_of(9, 5, blue));
+    let d = with_photo(key, photo.clone(), (9, 5));
+    let without_room = || with_decode_room(1, || pixel_and_scheduled(&d, key));
+    assert_eq!(without_room(), ([255; 4], 1));
+    let (_, pixels) = crate::blobs::blob_pixmap(&photo, false).expect("there is room for it alone");
+    assert_eq!((pixels.width(), pixels.height()), (9, 5));
+    assert_eq!(without_room(), (blue, 2), "its pixels need no room now");
+}
+
+/// A bitmap without an image that the other images in its file leave no room for doesn't wait for more
+/// room. It is made again once the image was drawn elsewhere and its pixels are at hand.
+#[test]
+fn a_bitmap_recovers_a_cached_image_without_waiting_for_room() {
+    if !super::in_own_process("tests::placed_document::a_bitmap_recovers_a_cached_image_without_waiting_for_room") {
+        return;
+    }
+    let key = "bitmap-own-image-room";
+    let d = doc_with(key, b"two photos");
+    let Some(NodeKind::PlacedDocument(p)) = d.node(NodeId(50)).map(|n| &n.kind) else { panic!("a placed document") };
+    let mut file = Document::new(40.0, 20.0);
+    let colors: [[u8; 4]; 2] = [[36, 127, 66, 255], [61, 82, 173, 255]];
+    let mut photos = Vec::new();
+    let mut children = Vec::new();
+    for (i, color) in colors.iter().enumerate() {
+        let rgb = image::RgbImage::from_pixel(40, 40, image::Rgb([color[0], color[1], color[2]]));
+        let mut png = std::io::Cursor::new(Vec::new());
+        rgb.write_to(&mut png, image::ImageFormat::Png).unwrap();
+        let blob = ImageBlob::new("image/png", png.into_inner());
+        let photo_key = format!("photo-{i}");
+        file.images.insert(photo_key.clone(), blob.clone());
+        photos.push(blob);
+        let photo = vectorcraft_doc::ImageObject {
+            key: photo_key,
+            width: 40,
+            height: 40,
+            xf: Affine::translate((20.0 * i as f64, 0.0)) * Affine::scale(0.5),
+            link: None,
+            placement: Default::default(),
+            pixels: None,
+        };
+        children.push(Arc::new(Node::new(NodeId(i as u64 + 1), NodeKind::Image(Box::new(photo)))));
+    }
+    let art = Node::new(NodeId(3), NodeKind::Group { children, clip: false });
+    vectorcraft_doc::placed_document::prime(p, d.images[key].bytes.clone(), (file, art, Rect::new(0.0, 0.0, 40.0, 20.0)));
+    placed_document::make_here_for(key);
+
+    // Decoding a photo takes 11,200 bytes of the 16,000 there is room for, and its pixels hold 6,400 of them
+    // while the other photo is decoded.
+    vectorcraft_doc::with_max_raster_alloc(8_000, || {
+        let pixels = || {
+            let drawn = render(&d, true);
+            [drawn.pixel(30, 30), drawn.pixel(70, 30)]
+        };
+        let first = pixels();
+        let missing = first.iter().position(|pixel| *pixel == [255; 4]).expect("one photo is missing");
+        assert_eq!(first[1 - missing], colors[1 - missing]);
+        assert_eq!(placed_document::scheduled(key), 1);
+        assert!(placed_document::next_pause_end().is_none());
+        assert_eq!(pixels(), first);
+        assert_eq!(placed_document::scheduled(key), 1);
+        assert!(placed_document::next_pause_end().is_none());
+
+        assert!(crate::blobs::blob_pixmap(&photos[missing], false).is_some(), "the missing image fits on its own");
+        assert_eq!(pixels(), colors);
+        assert_eq!(placed_document::scheduled(key), 2);
+        assert!(placed_document::next_pause_end().is_none());
+    });
 }
 
 /// Another zoom step's bitmap that lacks an image isn't counted once the frame's own can't be made:

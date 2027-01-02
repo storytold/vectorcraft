@@ -12,7 +12,7 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::{Arc, Weak};
 use vectorcraft_doc::{Document, Node, NodeKind};
-use vectorcraft_engine::cmd::clipboard::{ArtResources, art_resources};
+use vectorcraft_engine::cmd::clipboard::{ArtLookup, ArtResources};
 
 /// The largest side of a symbol thumbnail, in pixels. A larger chip draws its thumbnail scaled up.
 const MAX_THUMB_PX: f32 = 1024.0;
@@ -183,7 +183,7 @@ pub(crate) fn paint_symbol_art(cx: &ContentPainterCx<'_>, rect: Rect, doc: &Docu
 
 /// The thumbnail keys of a document version's or a library's symbols, worked out once for it
 /// ([`document_symbols`], `library_symbols`): a symbol's key is its name, its art and every
-/// resource the art uses ([`art_resources`]: the symbols it nests, patterns with their options,
+/// resource the art uses ([`ArtLookup::resources`]: the symbols it nests, patterns with their options,
 /// swatches and colour groups, gradients, images, styles…), and whether the document is CMYK (drawn
 /// through ink planes), plus what pictures show besides the document ([`super::picture_key`]), so a thumbnail renders
 /// again when one of those changes and stays cached when anything else does.
@@ -201,11 +201,12 @@ impl Thumbs {
     pub fn of(doc: &Document) -> Self {
         use std::hash::{Hash, Hasher};
         let mut keys = HashMap::new();
+        let lookup = ArtLookup::default();
         // The variants too, which a 3D object's mapped graphic can draw.
         for s in &doc.symbols {
             #[cfg(any(test, feature = "testing"))]
             counters::KEYED.with(|c| c.set(c.get() + 1));
-            let deps = art_resources(doc, [&*s.art]);
+            let deps = lookup.resources(doc, [&*s.art]);
             let mut h = std::collections::hash_map::DefaultHasher::new();
             (&s.name, Arc::as_ptr(&s.art) as usize, deps.key, super::picture_key()).hash(&mut h);
             (doc.color_mode == vectorcraft_doc::ColorMode::Cmyk, doc.setup.dont_fill_open_paths).hash(&mut h);

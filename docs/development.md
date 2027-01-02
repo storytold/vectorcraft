@@ -1163,6 +1163,12 @@ With Smart Guides › Object Highlighting on, the canvas outlines the object tha
 
 `local-tag-length` reads the code that ships and reports `len()` of `tag_name().name()`, also through locals. Measure the text after the `<`, up to whitespace, `/` or `>`. If the length is no offset into the text, write `// test-lint: allow local-tag-length <reason>` on the line above.
 
+### Names made from a document's title
+
+A document's title can have dots of its own. `DocState::title_file_stem` takes the extension off a title that is the name of the document's file. From another title it takes off only a file extension the app knows: `Poster.svg` gives `Poster`, and `project.v2` stays whole. A title that Data Recovery gave a document without a file stays whole. `DocState::save_stem` gives the name of the document's file without its extension and, without a file, what `title_file_stem` gives. Code without the `DocState` calls `fileio::title_file_stem(title, false)`.
+
+`cut-title` reads the code that ships. It reports `file_stem(…)` and `Path::new(…).file_stem()` of a title, and `rsplit_once`, `rsplitn`, `rsplit` and `rfind` that look for a `.` in one. A title is a local, a field or a method named `title`. The rule follows it through up to four locals of other names. The rule does not follow a title that a function gets under another name. If the text is the name of a file, write `// test-lint: allow cut-title <reason>` on the line above.
+
 ### Clickable areas without a name
 
 A screen reader finds no role and no name on the bare response of `ui.interact(rect, id, Sense::click())`. Use a component of `craft::ui`, such as `IconButton` or `choice::Swatch`, which sets both, or call `widget_info` on the response with the role and the translated name.
@@ -1317,6 +1323,9 @@ crate counts as changed when it owns a changed file, or reads one that `[package
   had an error. A test that hangs fails when it reaches nextest's own limit of 30 minutes before that; otherwise the
   full CI finds it.
 - The result also counts the tests that ended early because something was missing, such as a font. The log names them.
+- The result names each new test that takes over 5 seconds, with its time, and the check still passes. A test is new
+  when the change adds a function with its name to a Rust file. A test that moved without other changes, or that was
+  edited in its file, is not new. A test whose name a macro makes is not found.
 
 `cargo xtask ci changed origin/main` runs the same tests on your computer, for the committed and the uncommitted
 changes of tracked files. Run `git fetch origin main` first, so that it compares with the newest base. In a clone of
@@ -1349,6 +1358,10 @@ Use `craft::keymap::Mods::to_egui(platform)` when synthesizing shortcut modifier
   reach, and passes without a build when they reach none. `gate / gate (ubuntu-24.04)` passes when all six
   passed. On main, once `gate / build` has passed, `gate / cache replace` shows a warning when
   the branch has no gate cache entry from after that job's start.
+- `windows-tests.yml` runs the tests in the shards of `xtask/src/shards.rs`. Its last job, `test times`, writes the
+  minutes of test time of each shard and every test over 60 seconds into the summary of the run. It shows a warning
+  when the largest shard has over 1.5 times the minutes of the smallest, and names a shard whose times are missing or
+  incomplete, which it does not compare. The warnings do not fail the run.
 - The test helpers that do not need `vectorcraft-engine` are in `crates/testkit-core`, and those that
   work on a session are in `crates/testkit`, which exports the first ones too. The `-eps`, `-eps-read`,
   `-format`, `-pdf`, `-render` and `-svg` crates take `vectorcraft-testkit-core` under the name
@@ -1548,6 +1561,18 @@ input from anywhere else: `rand::rng()`, `thread_rng()`, `from_os_rng()`, `getra
 the code that ships into its tests. The lint also fails when `.cargo/config.toml` has no fixed seed, or
 when a workflow names the variable, even in a comment. When a workflow has to name it, write
 `# test-lint: allow unseeded-random <reason>` as a comment of its own on the line above.
+
+### The installed fonts in tests
+
+nextest runs each test in a process of its own, and the first lookup that needs the installed fonts
+reads all of their files. Set `VECTORCRAFT_TEST_FONT_LISTS` to the absolute path of a folder, and each
+test program saves its list of the installed fonts in a folder of its own there. Its later processes
+still look for fonts in every font folder, but read only the files that are new or changed. On
+Windows, each process also asks DirectWrite for the installed fonts, which opens every one of them.
+The Windows test jobs set the variable. Only builds with the `test-fonts` feature of `vectorcraft-text`
+and that crate's unit tests read it, and a folder that the program sets with
+`vectorcraft_text::set_saved_font_list_dir` comes first. A test that checks a first scan, or that adds
+or removes font files, sets a new folder there before the first lookup, so its scan reads every file.
 
 ### Time and memory in proportion to the file
 

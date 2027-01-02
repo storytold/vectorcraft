@@ -6,8 +6,9 @@
 //! offscreen on the calling thread (cropped to its reach) and composited back with the same blend
 //! mode and opacity ([`Renderer::with_filters`]):
 //!
-//! - Drop Shadow / Outer Glow: the object's silhouette in a `DropShadowOnly` filter layer, painted
-//!   below the object with the effect's blend mode and opacity;
+//! - Drop Shadow / Outer Glow: the object's silhouette, painted below the object with the effect's
+//!   blend mode and opacity. It is blurred and tinted as a raster ([`Renderer::shadow_raster`]), and
+//!   in a `DropShadowOnly` filter layer where that raster would be too large;
 //! - Gaussian Blur: the object painted inside a Gaussian filter layer;
 //! - Feather: like Gaussian Blur but clipped to the shape, so the edge fades inward;
 //! - Inner Glow: a blurred inverse silhouette (Edge) or the blurred silhouette (Center), clipped

@@ -25,7 +25,8 @@ fn the_font_list_names_every_available_family_with_its_styles() {
     for f in ["Source Sans 3", "Source Serif 4", "Inter", "JetBrains Mono"] {
         assert!(fams.iter().any(|x| x == f), "{f}");
     }
-    // Every installed family, though nothing asked for system fonts.
+    // Every installed family, though nothing asked for system fonts. This database reads every font file: only
+    // the process-wide one can use a saved font list.
     let installed = FontDb::with_font_dirs(system_font_dirs());
     installed.load_system_fonts();
     let missing: Vec<String> = installed.menu_family_list().iter().filter(|f| !fams.contains(f)).cloned().collect();

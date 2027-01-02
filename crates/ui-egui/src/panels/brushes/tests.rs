@@ -953,6 +953,36 @@ fn previews_follow_the_swatches_images_and_pattern_options_their_art_uses() {
     }
 }
 
+/// The brushes of a document version find what their art uses with one pass over the document's swatches, and so do its
+/// symbols.
+#[test]
+fn brush_and_symbol_previews_share_a_pass_over_the_swatches() {
+    use vectorcraft_brush::{ArtBrush, BrushKind};
+    use vectorcraft_doc::swatches::swatch_passes;
+    let ink = Paint::Solid { color: Color::BLACK, swatch: Some("Ink".into()), tint: 1.0 };
+    let shape = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 20.0, 10.0));
+    let art = Node::path(NodeId(0), shape, Appearance::basic(ink, Paint::None, 0.0));
+    let names = ["Inked One", "Inked Two"];
+    let mut app = square_document();
+    app.session
+        .edit("Resources", |d, _| {
+            d.swatches.push(vectorcraft_color::Swatch { name: "Ink".into(), paint: Paint::solid(Color::BLACK), global: true, spot: false });
+            let brush = |name: &str| Brush { name: name.into(), kind: BrushKind::Art(ArtBrush { art: art.clone(), ..Default::default() }) };
+            vectorcraft_brush::store(d, &names.map(brush));
+            d.symbols.extend(names.map(|name| vectorcraft_doc::Symbol { dynamic: false, name: name.into(), art: Arc::new(art.clone()) }));
+            Ok(())
+        })
+        .unwrap();
+    let st = app.session.active().unwrap();
+    let before = swatch_passes();
+    let shown = document_brushes(st);
+    assert_eq!(names.map(|name| by_name(&shown).contains_key(name)), [true; 2]);
+    assert_eq!(swatch_passes() - before, 1, "one pass for the brushes");
+    let symbols = super::super::symbols::document_symbols(&st.doc, st.revision);
+    assert_eq!(names.map(|name| symbols.key(name).is_some()), [true; 2]);
+    assert_eq!(swatch_passes() - before, 2, "one more for the symbols");
+}
+
 /// Of two brushes with one name, the row of that name previews and drags the first, the one
 /// `brush.get` gives and a stroke that names it draws with. Reading the library numbers the second
 /// ("Twin 2"), so it gets a row of its own.
@@ -980,7 +1010,7 @@ fn rows_of_two_brushes_with_one_name_show_the_first() {
     assert_eq!(shown.def, got, "the row shows and drags what brush.get gives");
     // Rows of one name that reach the panel unnumbered still show the first, in one row.
     let st = app.session.active().unwrap();
-    let raw: Vec<Shown> = twins.iter().map(|b| Shown::of(&st.doc, b)).collect();
+    let raw: Vec<Shown> = Shown::all(&st.doc, &twins).collect();
     let first = by_name(&raw);
     let shown = first["Twin"];
     assert_eq!(shown.ty, "art");
@@ -1333,7 +1363,7 @@ fn brush_preview_samples_working_colors_in_rgb_and_cmyk_documents() {
                 let def = serde_json::to_value(brush).unwrap();
                 if mode == ColorMode::Rgb {
                     let request = ThumbRequest::for_cell(rect.width().max(rect.height()), 1.0);
-                    let deps = preview_key(&doc, &def, vec![]).1;
+                    let deps = preview_key(&ArtLookup::default(), &doc, &def, vec![]).1;
                     let pictures = BrushPictures { doc: &doc, def: &def, deps: &deps };
                     let ThumbRender::Ready(image) = pictures.render(&BrushThumb::of(0, rect, false), &request) else { panic!("painted preview") };
                     let actual = image.pixels[image.size[1] / 2 * image.size[0] + image.size[0] / 2].to_srgba_unmultiplied();
@@ -1359,19 +1389,19 @@ fn brush_preview_keys_follow_resolved_document_profiles() {
 
     let mut doc = Document::new(100.0, 100.0);
     let def = serde_json::to_value(vectorcraft_brush::find(&doc, "3 pt. Round").unwrap()).unwrap();
-    let original = preview_key(&doc, &def, vec![]).0;
+    let original = preview_key(&ArtLookup::default(), &doc, &def, vec![]).0;
     doc.unknown.insert("unrelated".into(), json!(true));
-    assert_eq!(preview_key(&doc, &def, vec![]).0, original);
+    assert_eq!(preview_key(&ArtLookup::default(), &doc, &def, vec![]).0, original);
     let mut unfilled = doc.clone();
     unfilled.setup.dont_fill_open_paths = true;
-    assert_ne!(preview_key(&unfilled, &def, vec![]).0, original, "Don't Fill Open Paths takes fills of a brush's art");
+    assert_ne!(preview_key(&ArtLookup::default(), &unfilled, &def, vec![]).0, original, "Don't Fill Open Paths takes fills of a brush's art");
     doc.color_profiles.rgb = Some("Unavailable preview RGB profile".into());
-    assert_eq!(preview_key(&doc, &def, vec![]).0, original, "an unavailable profile falls back to working RGB");
+    assert_eq!(preview_key(&ArtLookup::default(), &doc, &def, vec![]).0, original, "an unavailable profile falls back to working RGB");
     doc.color_profiles.rgb = Some(cms::DISPLAY_P3.into());
-    let profiled = preview_key(&doc, &def, vec![]).0;
+    let profiled = preview_key(&ArtLookup::default(), &doc, &def, vec![]).0;
     assert_ne!(profiled, original);
     doc.color_mode = vectorcraft_doc::ColorMode::Cmyk;
-    assert_ne!(preview_key(&doc, &def, vec![]).0, profiled);
+    assert_ne!(preview_key(&ArtLookup::default(), &doc, &def, vec![]).0, profiled);
 }
 
 /// A brush's preview shows pure CMYK black as the canvas does.
@@ -1388,7 +1418,7 @@ fn a_brush_preview_follows_the_black_on_screen() {
     let art = Node::path(NodeId(0), band, Appearance::basic(black_on_screen::pure_black(), Paint::None, 0.0));
     let kind = BrushKind::Art(ArtBrush { art, colorization: Colorization::None, ..Default::default() });
     let def = serde_json::to_value(Brush { name: "Black".into(), kind }).unwrap();
-    let (key, deps) = preview_key(&doc, &def, vec![]);
+    let (key, deps) = preview_key(&ArtLookup::default(), &doc, &def, vec![]);
     let rect = Rect::from_min_size(Pos2::ZERO, vec2(240.0, 50.0));
     let (thumb, request) = (BrushThumb::of(key, rect, false), ThumbRequest::for_cell(240.0, 1.0));
     black_on_screen::assert_followed(|| {
@@ -1523,7 +1553,7 @@ fn a_stored_brush_preview_holds_the_art_its_key_counts() {
     let fill = Paint::Pattern { pattern: "Checks".into(), xf: Default::default() };
     let art = Node::path(NodeId(1), shape, Appearance::basic(fill, Paint::None, 0.0));
     let def = Value::Null;
-    let (key, deps) = preview_key(&doc, &def, vec![&art]);
+    let (key, deps) = preview_key(&ArtLookup::default(), &doc, &def, vec![&art]);
     let thumb = BrushThumb::of(key, Rect::from_min_size(Pos2::ZERO, vec2(80.0, 28.0)), false);
     let guard = BrushPictures { doc: &doc, def: &def, deps: &deps }.revision_guard(&thumb, &ThumbRequest::for_cell(80.0, 1.0));
     drop(deps);
@@ -1551,7 +1581,7 @@ fn brush_preview_sampler_matches_painted_art_edge_above_reference_height() {
     // around center, whereas the scaled 28 pt display extends well past ±16 px from center.
     let rect = Rect::from_min_size(Pos2::ZERO, vec2(240.0, 80.0));
     let request = ThumbRequest::for_cell(rect.width().max(rect.height()), 1.0);
-    let deps = preview_key(&doc, &def, vec![]).1;
+    let deps = preview_key(&ArtLookup::default(), &doc, &def, vec![]).1;
     let ThumbRender::Ready(image) = (BrushPictures { doc: &doc, def: &def, deps: &deps }).render(&BrushThumb::of(0, rect, false), &request) else {
         panic!("painted preview")
     };

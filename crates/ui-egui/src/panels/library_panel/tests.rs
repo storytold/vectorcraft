@@ -985,6 +985,40 @@ fn built_in_library_swatches_are_listed_in_the_ui_language() {
     crate::i18n::set_current(crate::i18n::Lang::EN);
 }
 
+/// How many pictures `out` paints in the row or tile that screen readers name `label`. Text is no picture.
+fn pictures_in(out: &egui::FullOutput, label: &str) -> usize {
+    let nodes = &out.platform_output.accesskit_update.as_ref().expect("an accessibility tree").nodes;
+    let named = nodes.iter().filter(|(_, n)| n.label().map(str::trim) == Some(label)).filter_map(|(_, n)| n.bounds());
+    let area =
+        named.fold(Rect::NOTHING, |area, b| area.union(Rect::from_min_max(Pos2::new(b.x0 as f32, b.y0 as f32), Pos2::new(b.x1 as f32, b.y1 as f32))));
+    assert!(area.is_positive(), "nothing is named {label:?}");
+    let shapes = crate::tests_labels::flat_painted_shapes(&out.shapes);
+    let pictures = shapes.iter().filter(|shape| shape.texture_id() != egui::TextureId::default());
+    pictures.filter(|shape| area.contains(shape.visual_bounding_rect().center())).count()
+}
+
+/// The color groups of a swatch library show a folder, in a list and as tiles.
+#[test]
+fn the_color_groups_of_a_swatch_library_show_a_folder() {
+    use vectorcraft_color::{Color, Swatch, SwatchGroup};
+
+    let moss = Swatch { name: "Moss".into(), paint: Paint::solid(Color::BLACK), global: false, spot: false };
+    let groups = [SwatchGroup { name: "Woods".into(), swatches: vec![moss] }];
+    let data = json!({"format": "vcswatches", "version": 1, "name": "Forest", "groups": groups}).to_string();
+    let mut app = app();
+    let ctx = context();
+    let loaded = app.run("swatch.library.load", json!({"name": "Forest.vcswatches", "data": data})).unwrap();
+    app.run("window.swatchLibrary", json!({"library": loaded["library"]})).unwrap();
+    let panel = shown(&app);
+    let draw = |app: &mut VectorcraftApp, ui: &mut Ui| show(app, ui, &panel);
+    for view in ["smallList", "largeThumb"] {
+        app.run("ui.libraryPanel", json!({"panel": panel, "view": view})).unwrap();
+        draw_frame(&mut app, &ctx, &draw, vec![]);
+        let out = draw_frame(&mut app, &ctx, &draw, vec![]);
+        assert!(pictures_in(&out, "Woods") > 0, "{view}: a folder");
+    }
+}
+
 /// A library panel builds its browser rows once for the library it shows, not on every frame, and builds them again
 /// when the UI language changes the names it lists.
 #[test]

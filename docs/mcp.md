@@ -1596,7 +1596,13 @@ the suite) keep the agent to the folders you give it:
   since text typed there is then set in it, unless the protection kept characters of other type the same command styles
   and the font draws none of them. A font given to `text.newTypeStyle` joins the list when new type was set in another
   family. The steps of a `command.batch` follow the same rules in the order they ran, except with `discard: true`, which
-  lists no font. Fonts set by a script, a panel plug-in or `action.batch` do not join the list.
+  lists no font. A family picked in a font field of a panel or a bar follows them too. The arrow keys and the wheel step
+  a closed font family field through the families, and a run of steps adds only the family it ends at. Another edit
+  of the document, another document or a change of the selection between two steps ends the run, even when the same
+  selection comes back. A setting of new type ends the run when its value at the next step differs from the one after the
+  last step, so a setting that was changed and put back leaves the run open. When a run ends, the families of both runs
+  stay in the list. Fonts set by a script, a panel plug-in or `action.batch` do not join
+  the list.
 - `ui_inspect` (the control channel's `ui.inspect`) leaves out the paths outside the read roots: in `opening`, the
   documents still being read; in `ui.recent_files`, the recent files; a library panel's `path` in `ui.library_panels`;
   in a recorded action's steps in `ui.action_sets`, also in a batch step's commands, the `path`, `paths`, `file`,
@@ -5401,15 +5407,16 @@ preferences (the folder the desktop app uses, so both see the same ones; `VECTOR
   them through the profile its file embeds, as under `preserveEmbedded`, until `links.embed` converts them. A CMYK image with transparency becomes RGB when it is read (below): it keeps
   neither its inks nor its profile, and has no warning when that profile can't be used. A CMYK document shows every
   image's inks through its own profile. A raster image file that `document.open` or `file.newFromTemplate` reads follows the
-  policies as an embedded image does (below), and so do the opaque layers of a CMYK PSD or PSB file and the images of
-  an RGB one that carry the file's profile. The document is
+  policies as an embedded image does (below), and so do the opaque layers of a CMYK PSD or PSB file, the images of
+  an RGB one that carry the file's profile, and the solid color shapes of both that come in as paths. The document is
   not tagged with the image's profile. The `profileChoice` of `document.open` is about the image of such a file
   (`file.newFromTemplate` takes none, so a template's images follow the policies): `useEmbedded`, `convert` and
   `discard` take the place of its model's policy for an image whose profile is not the working space
   (`useEmbedded` shows a CMYK image's inks through its profile as `preserveEmbedded` does; with `colorMode` `cmyk` it
   keeps the profile, and a warning says that the inks show through the working CMYK profile), and `assignWorking` and `assign` tag the document of an image without a
   usable profile and give an RGB image that profile with its color numbers kept (inks show through the document's
-  CMYK profile, and a shape layer of a PSD or PSB file that comes in as a path keeps the color it was read with). A
+  CMYK profile). A solid color shape of an RGB PSD or PSB file that comes in as a path keeps its color numbers then
+  too. A PSD or PSB file that holds only such shapes has the same question as one with images. A
   choice is not used for a gray image (gray samples, or a BMP or PCX palette of only grays; the palette of any other file counts as RGB), for one that embeds the working space, for one with a
   profile when the choice is about a missing one or the reverse, for one read into other colors than its
   file stores (AVIF, a gray or CMYK JPEG 2000 file, CMYK with transparency), for a JPEG 2000, HEIC or JPEG XL image
@@ -5512,10 +5519,20 @@ preferences (the folder the desktop app uses, so both see the same ones; `VECTOR
   an indexed, Separation or DeviceN color space whose colors are CMYK are stored as RGB the same way when the file is
   opened, and through the document's settings when it is placed. An
   Affinity document that embeds a usable CMYK profile converts its pixel layers through that profile. The images of an RGB PSD
-  or PSB file, its layers included, follow the policies when they carry the file's profile. The policies don't act on what is converted to sRGB from that profile when the file is read: the color
-  of a shape that comes in as a path, and the images stored without the profile. An RGB JPEG 2000
-  or HEIC file keeps the RGB ICC profile it embeds with its own color numbers, and the policies act on it as on any RGB
-  image. When the profile can be read but an image can't be tagged with it (for example, its length is not the size its header declares), the colors
+  or PSB file, its layers included, follow the policies when they carry the file's profile. The policies don't act on the images
+  stored without the profile, whose colors are converted to sRGB from it when the file is read.
+  A solid color shape of an RGB or CMYK PSD or PSB file that comes in as a path follows the policies too, opened or placed
+  with `layers: true`, but a path has no profile of its own. In an RGB file, its color numbers stay under `off` and when the
+  file's profile is the document's, and `convert` converts them. Under `preserveEmbedded` the path has the color that the
+  file's profile gives its numbers, in the document's RGB space. An RGB shape in a file without a usable RGB profile
+  shows its numbers as sRGB when the file is opened without a profile choice. When the file is placed, it shows them in
+  the document's RGB space, or as sRGB when the file has 32 bits per channel. A shape in a CMYK, Lab or Grayscale color
+  has no numbers of such a file: it keeps the sRGB color it was read with, also when a profile is assigned to the file.
+  In a CMYK file, the ink amounts of a CMYK color stay unless the policy is `convert`, and they show through the
+  document's CMYK profile, also under `preserveEmbedded`. A shape keeps the color it was read with in a gray file, when
+  its color can't be converted into the file's profile, and when it has another kind of color than CMYK in a CMYK file.
+  An RGB JPEG 2000 or HEIC file keeps the RGB ICC profile it embeds with its own color numbers, and the policies act on
+  it as on any RGB image. When the profile can be read but an image can't be tagged with it (for example, its length is not the size its header declares), the colors
   are converted to sRGB through it and the image is stored without a profile. A gray or CMYK JPEG 2000 file is converted
   to sRGB through its own ICC profile when it is read, and stored without a profile. A HEIC file whose ICC profile can't be read, is not of RGB
   colors or can't convert its pixels is read as sRGB. One without an ICC profile is converted when its `nclx` color
@@ -5531,7 +5548,10 @@ preferences (the folder the desktop app uses, so both see the same ones; `VECTOR
   document's profile, whatever profile the file embeds. In a CMYK document, `convert` converts the inks of a linked CMYK
   image into the document's CMYK profile. In a document whose RGB profile is not sRGB, the numbers of an RGB file
   without a profile are read in the document's profile under every policy, both when it is linked and when `file.place`
-  or `links.replaceEmbedded` embeds it. A gray image (gray samples, or a BMP or PCX palette of only grays; the palette
+  or `links.replaceEmbedded` embeds it. So are the numbers of the pixel layers and solid color shapes of an RGB PSD or
+  PSB file without a profile that is placed with `layers: true`, except that fill layers and shapes in a CMYK, Lab or
+  Grayscale color, and merged layers with such a fill, keep their sRGB colors. An RGB PSD or PSB file without a profile that has 32
+  bits per channel shows its colors as sRGB in all these cases. A gray image (gray samples, or a BMP or PCX palette of only grays; the palette
   of any other file counts as RGB) and a bitmap from the clipboard keep their colors. So do files of the formats above
   that are converted to sRGB when they are read, and files that name their color space without a profile. A PNG file
   names it with a `cICP` chunk that specifies its primaries and transfer function, or else with an `sRGB` chunk, or else
@@ -11589,12 +11609,14 @@ already walks Image Trace. Short agent entry points:
   app passes; every instance follows each edit and stays linked; ruler guides on that layer and on its sublayers are not
   part of the symbol, and they stay in the document when the mode ends; while another symbol is edited, that edit ends first,
   and a call that fails leaves it open), `symbol.exitEditing`
-  (leaves the mode; with nothing changed since the mode was entered it adds no undo step, unless the step that
+  (leaves the mode; with nothing changed or saved since the mode was entered it adds no undo step, unless the step that
   entered it also holds earlier edits, as a batch's can; it keeps ruler guides and art outside the symbol changed since
-  then, also by the undo group, batch, script or plug-in that entered the mode, and is then an undo step of its own;
-  in an open undo group it is part of that group's step instead, and undoing that step takes back everything in it;
-  in a batch that changes other art and then leaves, only the leaving is an undo step, and undoing it goes back into
-  the mode and keeps the change), `symbol.duplicate`,
+  then, also by the undo group, batch, script or plug-in that entered the mode; after an edit made in the mode it is
+  part of that edit's undo step, so one undo takes the edit back and returns to the mode, or gives the document from
+  before the mode when that step entered it too; in an open undo group or a batch, it is part of the one step of that
+  group or batch, and undoing that step takes back everything in it; otherwise, as after a save in the mode or when only
+  the step that entered the mode changed other art, it is an undo step of its own),
+  `symbol.duplicate`,
   `symbol.selectInstances {name}`, `symbol.delete {name | names, expandInstances?}` (`names` deletes several in one
   undo step). `symbol.new` and `symbol.duplicate {name, newName?}` trim the white space around the
   name they are given, as `symbol.options` trims `newName`; a blank one gives "New Symbol" or "<name> copy".
@@ -12885,10 +12907,23 @@ already walks Image Trace. Short agent entry points:
   transparent area or a color left out, its stroke can reach up to 0.75 image pixels into that area. Paths that
   became live shapes (`shapes`) take no part. The traced paths and their shared edges are the same with or without
   the group. A trace whose paths have more than about half of the trace's anchor limit (8,000,000,
-  2,000,000 on the web) has no seam fills. Both Expand commands keep the group, and `byColor` leaves it under every
-  color's group; `byColor` refuses a trace whose seam fills' group was moved above a path. The strokes are separate
-  objects, in a trace and after Expand: recoloring, moving or deleting a traced path leaves them as they are, and
-  deleting the group removes them. The reply's `paths` and `anchors` count the traced paths only.
+  2,000,000 on the web) has no seam fills. On an image stretched more one way than another, where the outlines have more
+  anchor points than the strokes, more than about a seventh of the limit can be too many. The trace of an image that is
+  itself nested 31 deep (see `autoGrouping` below) has none either. `warnings` says so when the trace could have had
+  some. Both Expand commands keep the group, and
+  `byColor` leaves it under every color's group; `byColor` refuses a trace whose seam fills' group was moved above a
+  path. The strokes are separate objects, in a trace and after Expand: recoloring, moving or deleting a traced path
+  leaves them as they are, and deleting the group removes them. The reply's `paths` and `anchors` count the traced
+  paths only.
+  With `autoGrouping: true` in `params`, each path that has others inside it is in a group with them. Objects can't be
+  nested more than 32 deep, counted from the top-level layer, so an image directly in a layer leaves 30 levels for the
+  paths and their groups. A path on the last level gets no group of its own: the paths inside it join the group around
+  it, in the order they are stacked, and `warnings` says that objects were merged into the group around them. In the art
+  of an opacity mask that is being edited, the levels are counted in the masked object where that is deeper. While
+  Global Edit gives the tracing to the groups that match the one around the image, they are counted in the deepest of
+  these groups. An image that is itself nested 31 deep leaves one level, for the paths alone, so `byColor` is refused
+  for it. Make keeps the image in the tracing, a level deeper, with the opacity mask the image has, so an image whose
+  mask already reaches the last level is refused; Make and Expand keeps no image, and traces it.
   With `keepColors` in `params`, the reply's `warnings` name each listed color that no traced color matches, and say
   when nothing was traced.
   `noise` (Color, Grayscale and Black and White, not Flat Logo) merges areas smaller than that many pixels into a
@@ -12949,7 +12984,8 @@ already walks Image Trace. Short agent entry points:
   image, every subpath with an anchor point, at most 250,000 paths (each subpath of a compound path counted as one)
   and 1,000,000 anchor points in all. The reply lists each variation's `style`, `label`,
   `paths`, `anchors`, `bounds` in the image's pixels and `warnings` (for example that a large image was traced scaled
-  down to 16 megapixels). `conceptVector.results {job}` returns the job again, and `conceptVector.cancel {job}` drops
+  down to 16 megapixels, or that the seam fills of `flatColor` do not fit within the limits).
+  `conceptVector.results {job}` returns the job again, and `conceptVector.cancel {job}` drops
   its variations. The session keeps the 4 newest jobs until their document closes. A `conceptVector.generate` in a
   script stops when the script is asked to stop, and keeps no job. A script that ends with an error,
   like a batch, leaves the jobs as they were: the jobs it made are dropped, and a job it canceled, or whose document it
@@ -13970,7 +14006,9 @@ starts and again each time VectorCraft saves it; `threeD.bevels.reload` reads it
 not read, at most 256 symbols are read, and a symbol that is not one open path, has more than 4,096 anchors, is cut
 into more than 8,192 straight lines, needs more point-to-line distances to simplify than are left of the 40,000,000
 the file may take, has ends that are not apart both across and down, or repeats an earlier name is
-listed in `skipped`. `threeD.bevels.list`
+listed in `skipped`. The `warnings` of a finished save of this file name the first 20 of these symbols with the reason
+and count the rest, or say why the file could not be read back. A save that replies before the file is written does not
+list them; when it ends, the status bar shows the first warning and their number. `threeD.bevels.list`
 returns each bevel's `name` and `points`, the `file` path, the `skipped` symbols and any read `error`.
 
 Under automation read roots, the bevels file counts as a path the client did not give. `threeD.bevels.list` returns
@@ -16376,9 +16414,9 @@ at the back in Minus Front, or a line in front in Minus Back), the error says so
 only when its fill rule gives it an area or the area is too complex to measure. The other open paths cut the filled
 objects they cross along their lines, also a filled even-odd path traced twice, which paints nothing. The live
 `pathfinder.divide` effect does the same and counts a path as filled when it has a visible fill that paints open paths.
-When closing the filled open paths passes the segment limit of the effect, or the paths are too complex to divide at all,
-the group draws its members as they are. The Divide command with open paths among the objects stops with an error and
-leaves the art unchanged when the paths are too many or too complex to map.
+The group draws its members as they are when closing the filled open paths passes the segment limit of the effect, when
+the paths are too complex to divide, and when the open ones are too many or too complex to cut with. The Divide command
+with open paths among the objects stops with an error and leaves the art unchanged when the paths are too many or too complex to map.
 This happens when the paths Divide maps, as it prepares them from the selection, have more than 65,536 segments, have more than 131,072 pieces once cut where
 they meet, or exceed the sweep's work budget, which counts pairs of segments with overlapping bounds.
 When the selected shapes exceed the sweep's work budget together, Unite can work on regions separated by
@@ -16494,8 +16532,12 @@ or a stop of the gradient that it lies on is therefore a gradient too, also when
 each ink that either has. Between two gradients, and where the ink amounts below are not known or the art below shows through, the trap
 leaves out an ink that it would lower at a point along the edge, and it always leaves out such a spot ink. A gradient that has RGB or
 Lab stops without a spot swatch, or that is Perceptual or mixed around the hue wheel, spreads with its own colors. These traps do not keep clear of
-objects below the one they lie on. When the command finds no
-other edge, it fails with "no edges of different colours meet".
+objects below the one they lie on. A command that makes no trap fails and leaves the document as it was. The error is "no
+edges of different colours meet" when they don't. When they do, or are too many or too complex to find out, it says that a trap is not
+needed there, is too thin (less than 0.01 pt) or is not known to add ink, or that one of the fills has Registration or is a
+freeform or contour gradient. With a `tintReduction` of 0 it says instead that a trap adds no ink. The command counts the
+shapes that can get a trap between them, also those inside a selected group. When fewer than two of them have a fill that
+makes traps, the error asks for two or more objects and names the fills that do not count.
 
 Some groups get no traps inside them, because the group would draw a trap wrongly, lose it at the next redraw or change
 its own shape: compound shapes, graphs and other live or generated art, and groups that are locked, have Knockout on,
@@ -16593,16 +16635,14 @@ run: the canvas, exports, `effect.expandAppearance` and `type.createOutlines` ha
 stays editable. The art of color glyphs, inline graphics and the painted frame or path of the type take no part. The
 fills and strokes that the type itself has paint the combined shapes. With a 3D effect it combines the faces instead, and
 type that is a clipping path clips by all its letters. Past the limits of a live Pathfinder, and when the letters
-cross each other too often to combine (with every effect but Hard Mix and Soft Mix), the letters stay as they are, an
-export that draws them says so in its `warnings`, and `type.createOutlines` returns an error and changes nothing.
+cross each other too often to combine, the letters stay as they are, an export that draws them says so in its `warnings`, and `type.createOutlines` returns an error and changes nothing.
 On a path, an image, a symbol instance or a live object without a 3D effect, a Pathfinder effect draws nothing.
 
 On a group or layer, a Pathfinder effect combines its members as they draw. A group or layer inside it with a visible
 Pathfinder effect of its own takes part as the shapes that effect leaves, before the group's geometry effects. When the
 shapes cross each other too often to combine, the group draws its members without the effect, as it does past the limits
 of a live Pathfinder. An export says so in its `warnings`, as it does for a compound shape. In both cases, its members
-take part with their own shapes instead, which count toward the limits of the effect around it. Hard Mix and Soft Mix
-draw nothing of shapes that cross too often to combine.
+take part with their own shapes instead, which count toward the limits of the effect around it.
 Type in the group, and in a compound shape, takes part with its inline graphics where the canvas draws them. Add,
 Intersect, Exclude, Subtract and Minus Back take the letters and the graphics as one shape in the style of the type (in
 the style of the front graphic when the type has no letters), and the other operations take the art of each graphic as
@@ -17504,14 +17544,19 @@ in runs with `VECTORCRAFT_NO_PREFS`). `stroke.arrowheads.edit` (Stroke panel men
 first creates it with one example head when it is missing. Each symbol in the file is one head, named after the
 symbol and listed after the built-in heads in both arrowhead menus. These rules are VectorCraft's own: a head points
 right, the symbol's registration point is its tip, and the art's height is drawn as wide as the built-in heads (four
-head weights). The visible fills and the outlined visible strokes of its paths, compound paths and groups, and its
+head weights). The head has the proportions that the art has at the symbol's own size, its strokes and effects
+included: art 80 pt long and 40 pt high is a head eight head weights long.
+The visible fills and the outlined visible strokes of its paths, compound paths and groups, and its
 gradient meshes, make the head, with geometry effects applied and clip groups clipped, and the line stops halfway along its length. A head is
 one solid shape in the stroke's paint: art at 0 % opacity is left out, and other opacities, blend modes and opacity
 masks do not change the shape. The file is read when the app starts and again from disk each time VectorCraft saves it;
 `stroke.arrowheads.reload` reads it again. A file larger than 64 MB, or whose document or images unpack to more than 64 MB, is
 not read, at most 256 symbols are read, and a symbol that paints nothing, reaches more than 64 head weights from its
-tip, has more than 65,536 anchors in its art or in the shapes it paints, has shapes that cannot be combined into one,
-or has more than 4,096 anchors once united is listed in `skipped`. `stroke.arrowheads.list` returns each head's `name`, `reach` and `halfWidth`, the `file`
+tip along the line, has more than 65,536 anchors in its art or in the shapes it paints, has shapes that cannot be combined into one,
+or has more than 4,096 anchors once united is listed in `skipped`. The `warnings` of a finished save of
+this file name the first 20 of these symbols with the reason and count the rest, or say why the file could not be read
+back. A save that replies before the file is written does not list them; when it ends, the status bar shows the first
+warning and their number. `stroke.arrowheads.list` returns each head's `name`, `reach` and `halfWidth`, the `file`
 path, the `skipped` symbols and any read `error`.
 
 Under automation read roots (see the automation roots section above), the arrowheads file counts as a path the client
@@ -23128,6 +23173,15 @@ or a PSD file that ends in its merged image, when it can read the header and the
 part of the picture may be missing. A GIF cut after its first frame opens without this warning. So does a PSD file
 opened as its layers whose ZIP-compressed merged image ends after the part that is checked: the check unpacks no more of
 it than the decode allowance (see `note` of `links.list`).
+When decoding a PackBits row of a PSD or PSB file gives fewer samples than the row has, the rest of the row is
+blank: white or no ink in a color channel, the lightest palette color in an indexed image, and transparent in a
+transparency channel. In a layer mask, the rest of the row hides the layer as far as the mask's density allows, also
+when the mask is inverted. A warning says that the file is damaged. Image data that ends inside the stored bytes of a
+row can't be read. A merged image with a row that is too short comes in without its spot plates, and a warning says that
+too. If that row is in a color channel, a file with layers opens and places as its layers with `layers: true` when they
+can be imported. When they can't, the file comes in as its damaged merged image, with warnings, or is refused when a
+`layerComp` is given. The rows
+of the channels after the last one that is read, such as a saved selection after the last spot channel, are not checked.
 Opaque CMYK PSD/PSB merged images retain their 8-bit or 16-bit ink samples, CMYK ICC profile, resolution, and
 clipping path when placed, linked, relinked, updated, or embedded. `file.place.info`, `image.info`, and `links.info`
 report CMYK for these images. The inks are kept when the ICC profile and twice the ink samples fit in the decode
@@ -23748,7 +23802,8 @@ writes carry it (PDF `Title`, the XMP `dc:title` of PDF, JPEG, TIFF, WebP and PS
 EPS and `.ai` `%%Title`), where the document has one.
 JPEG, TIFF, WebP and PSD exports store File Info as an XMP packet (a PSD in image resource 1060): the title,
 author, author title, description, keywords, rating, and copyright status, notice and URL, each where it is set. The
-packet has no dates, and a blank or `Untitled-N` title is left out of it. `document.export` gives a document that has a file and only such a title the
+packet has no dates, and a blank or `Untitled-N` title is left out of it. `document.export`, `document.serialize` and
+`document.exportSelection` give a document that has a file and only such a title the
 file's name without its extension as its title, so the packet holds that name unless it is an `Untitled-N` name too. An
 export with none of these fields gives a file without a packet. A JPEG has room for a packet of 65,504 bytes: a longer
 one is left out, and the reply's `warnings` say it was.
@@ -25297,7 +25352,8 @@ every object in the layers each time the list is read. A `dcsTransparency` that 
 `links.goTo {id}` selects an image (`onCanvas: true`); for an object outside the layer tree it clears the selection and
 returns `{id, onCanvas: false, owner}`, and the panel says the link has no place on the canvas. `links.embed {ids?}` keeps linked files' pixels in the document (an image whose
 file is missing stays linked: relink it first). When it reads the file of an image that shows its saved preview, the
-`warnings` say what the image leaves out of that file, as those of `file.place` do.
+`warnings` say what the image leaves out of that file, as those of `file.place` do. An embed that is canceled changes
+nothing: every object stays linked, also those whose files were read already.
 `links.unembed {id, path}` writes an embedded image to a file
 (another extension converts it) and links to it, and without `path` returns `{name, dataBase64}`. An image from a PSD
 or PSB file written as stored (PNG, or TIFF for a CMYK file), with `path` or `folder`, keeps the clip group of the
@@ -26089,9 +26145,12 @@ tab can take such a tab for gone; when it resumes, its next heartbeat or recover
 again. Several apps running at once (agents' instances included) never see each other's copies as crash leftovers,
 and an area being restored or discarded is held, so two apps launched together never both take it.
 
-`file.recovery.list` → `{copies: [{file, title, path, format, saved, open, running, copyOnly}], location}` (`open`: the
-copy of a document open here; `running`: kept by another VectorCraft that is running; `copyOnly`: a draft that Restore
-copies and Discard leaves). `file.recovery.restore {file?}` opens
+`file.recovery.list` → `{copies: [{file, title, path, format, saved, open, running, copyOnly, damaged, discardable}],
+location, warnings}` (`saved`: when the copy was written, or the time of its file when its details can't be read;
+`open`: the copy of a document open here; `running`: kept by another VectorCraft that is running; `copyOnly`: a draft
+whose files do not match the record of what VectorCraft wrote, which Restore copies; `damaged`: its file was cut short or
+overwritten, so it can't be opened; `discardable`: Discard deletes it when `file` names it). A document of more than
+256 MiB that does not fit the free memory is not checked for damage. `file.recovery.restore {file?}` opens
 copies left behind (default: all) as `"<name> [Recovered]"`. `<name>` is the document's name when the copy was written,
 without a file extension or a mark the tab added. A copy without details keeps its stored title, with any known
 file extension removed. If it has no title, it uses its file name in the store. Restored documents open as modified.
@@ -26101,8 +26160,13 @@ a save target. When cancellation stops a batch after at least one copy opens, th
 with `"cancelled": true`. An MCP request canceled by the client gets no reply. With `--connect`, cancellation while
 waiting for the app's reply drops the connection, and the restore can finish in the app. Check `file.recovery.list`
 and the open documents to see which copies were restored. `file.recovery.discard {file?}` deletes the
-copies (default: all it can delete; a copy listed as `copyOnly` stays). Both refuse a `file` that is not a string, `null` included, and act on no copy;
-only a saved step reads a `null` as `file` left out. Without a folder or browser storage the commands are disabled and say how to set one.
+copies (default: all that are not `copyOnly`). `file` can also name a `copyOnly` copy that is `discardable`: one that is
+damaged, or whose details or images are. Discard never deletes a whole document that does not match the record. It also
+leaves another kind of file in a document's place, a damaged document that VectorCraft has no record of, and one in a
+folder that it did not make: `warnings` of the list then names the file and says to move or delete it. When the document
+was deleted and another file of the copy stays, `warnings` of the discard says so. Both commands refuse a `file` that is
+not a string, `null` included, and act on no copy; only a saved step reads a `null` as `file` left out. Without a folder
+or browser storage the commands are disabled and say how to set one.
 
 ```json
 {"name":"run_command","arguments":{"command":"prefs.set","params":{"key":"recoveryFolder","value":"/tmp/vc-recovery"}}}
@@ -27548,6 +27612,8 @@ VectorCraft's own rules:
 - An object slice is written as a user slice over its object's bounds. Each slice keeps its name, its type (Image
   or No Image), its link, target, message, alternative text, cell text and background color. An HTML Text slice is
   written as No Image with its type's text as HTML. Text alignment is written as the default.
+- The group that holds the slices has the name that an export without a path takes, without its extension: `Poster`
+  for a document titled `Poster.svg`, and `project.v2` for one titled `project.v2`.
 - The web app rejects exports with more than 10000 slices.
 - A slice text longer than 65536 characters or a slice without finite bounds is an error.
 
@@ -27558,6 +27624,13 @@ A document with transparency keeps it. `file.place {path}` links the file like a
 again when it changes).
 
 An opaque 8-bit RGB, CMYK or grayscale PSD or PSB with supported printing spot channels keeps the named plates.
+Each spot plate adds a spot swatch when the file is opened or placed, when `links.update` or `links.relink` reads it, and
+when a document opens that stored the linked file's image without its plates. A document that stored it with the plates
+gets none from an unchanged file when it opens, so a deleted swatch stays deleted. VectorCraft 0.24 and earlier stored
+the image of a CMYK file in RGB. A document from such a version gets the swatches if the color settings still convert
+the inks in the same way. A swatch that the document already has under the plate's name is kept. When the file itself is
+opened, its spot swatch replaces a default swatch with that name. The plates of a separated TIFF file that wasn't made
+from a PSD or PSB file add no swatches.
 The process base of an RGB file converts through its embedded RGB profile when usable. White pixels stay clear.
 For a CMYK file, the plates keep their ink amounts and source profile together. Place and Embed warn when the
 CMYK policy would otherwise discard or convert that profile. Separations with Preserve Numbers off use the
@@ -27594,10 +27667,15 @@ does. These are VectorCraft's own rules:
 - A solid color fill layer's CMYK, Lab or Grayscale color is converted into the file's profile. When the profile only
   converts out of its space, the color keeps its sRGB numbers and the fill's image carries no profile. In a gray file, a
   Grayscale color is in the file's own numbers, a gray one in another model is converted into the profile, and any other
-  color keeps its sRGB numbers without a profile. Layer masks carry no profile.
+  color keeps its sRGB numbers without a profile. In an RGB file without a profile that has 8 or 16 bits per channel, a
+  CMYK, Lab or Grayscale color keeps its sRGB numbers too, and the fill's image names sRGB as its space: neither a place
+  in a document with another RGB profile nor an assigned profile changes the color, and a file with only such colors
+  asks nothing about its profile. Layer masks carry no profile.
 - Merged layers, blend modes and adjustments work on the file's color numbers. When a fill whose color
   can't be converted into the profile is merged with other layers, their colors are converted to sRGB first, and the
-  image of that merge carries no profile. A fill that is hidden doesn't cause this: one at 0 opacity, one its layer mask
+  image of that merge carries no profile. In an RGB file without a profile, a merge with a fill in a CMYK, Lab or
+  Grayscale color reads the colors of the other layers as sRGB, and its image names sRGB as its space. A fill that is
+  hidden doesn't cause this: one at 0 opacity, one its layer mask
   hides, one in a group that is merged at 0 opacity or whose mask hides the fill, and one clipped to a layer it doesn't
   overlap or whose mask hides it. When a group or a layer that others are clipped to keeps its mask in the document, the
   mask can be turned off there, and the fill's color is then only approximate.
@@ -27781,7 +27859,8 @@ The rest are VectorCraft's own rules:
   stores. A solid color fill layer that stores no pixels comes in as an image of its color (RGB, CMYK, Grayscale, Lab
   or HSB) over the canvas when it has no vector mask or a disabled one. With an enabled vector mask that shows it
   inside a path at a density of 100%, it comes in as that path filled with the color: a CMYK color stays CMYK in a CMYK
-  file, and any other comes in as RGB. When it is merged, or its vector mask is inverted, has no path or has a density
+  file, and any other comes in as RGB. The policies of `edit.colorSettings` act on the color as on the pixels of a layer
+  with the same numbers, except that a path has no profile. When it is merged, or its vector mask is inverted, has no path or has a density
   below 100%, it is an image shown through the mask instead. When its vector mask can't be read, it is an image shown
   through the mask the file stores drawn from the vector mask, if there is one and it is enabled; otherwise it isn't
   drawn. A gradient or pattern shape that stores no pixels isn't drawn either. The layers clipped to a shape that isn't
@@ -27828,7 +27907,8 @@ The rest are VectorCraft's own rules:
   memory than allowed), the strokes of shape layers that store no pixels, mask feathers and vector masks that can't be
   read are not applied; the `warnings` count them. A vector mask that can't be read isn't counted when the file stores a
   mask drawn from it that is enabled: that mask is used instead.
-- Layer channels may be raw, PackBits or zipped (with or without prediction) at 8, 16 and 32 bits.
+- Layer channels may be raw, PackBits or zipped (with or without prediction) at 8, 16 and 32 bits. The rest of a PackBits
+  row that ends early is blank, as in the merged image, and a warning counts the layers.
 - A file without layers opens as its merged image. When no layer comp is selected and the layers can't be read,
   the importer opens the merged image with a warning. If the merged image can't be read either, the import returns an error.
 
@@ -28701,7 +28781,8 @@ the same amount). A cell with a single line justifies to the top, and a full or 
 less-than-a-line of space it has left. In rectangular frames without text wrap the lines just move; in other
 frames (and around wrap objects) the text flows again starting lower until it settles, never losing text that fit
 top-aligned. Vertical type aligns along its block axis (`bottom` is the frame's left edge). Exports lay type out
-again, so SVG, PDF and EPS show the aligned text.
+again, so SVG, PDF and EPS show the aligned text. An `.ai` file saved with editing data keeps the alignment, and
+opening an `.ai` file reads it.
 
 ```json
 {"name":"run_command","arguments":{"command":"text.areaOptions","params":{"verticalAlign":"center"}}}
@@ -28734,6 +28815,25 @@ https://helpx.adobe.com/illustrator/desktop/design-with-text/add-manage-text/add
 ```json
 {"name":"run_command","arguments":{"command":"text.areaOptions","params":{"firstBaseline":"emBoxHeight","firstBaselineMin":6}}}
 ```
+
+Area type opened from an `.ai` file keeps the file's First Baseline and vertical alignment. Where the file has the
+lines a little higher or lower than these two put them, the type's area options have a `lineShift` with the difference:
+`first` is how much lower the first line is, as a share of its ascent, and with `top`, `center` and `bottom` the other
+lines go as far. With `justify`, `last` is how much lower the last line is, as a share of the first line's ascent too
+(measured in a frame of one row and one column only), and the lines between them go by their part of both. Justified
+lines stay at least their leading apart. The distances grow and shrink with the type. `text.areaOptions` reports
+`lineShift` and does not set it.
+
+It counts only with the `firstBaseline` and `verticalAlign` that it names (`top` and `justify` share the first line's),
+so with another First Baseline or alignment the lines are where they are in new type. In a frame that isn't a
+rectangle and around wrap objects, type that isn't aligned to the top flows again with its lines there, and stays where
+its alignment puts it when it doesn't fit. Auto Size takes the `lineShift` off type that isn't aligned to the top,
+since a frame as tall as its lines has no room to align them in. Type in a frame that Auto Size can't fit keeps it.
+
+Some type has no `lineShift`, and its lines are not where the file has them. With `center` and `bottom` that is type
+with another number of lines than in the file, with a line in another row or column, or with a first line farther from
+its place than its ascent. With `top` and `justify`, a first line that far away opens with a `fixed` First Baseline at
+its place in the file when that place is below the frame's top and the file's frame has no First Baseline of its own.
 
 ## Fitting area type: Auto Size, Shrink Text to Fit, overflow
 
@@ -31310,6 +31410,13 @@ overview](https://helpx.adobe.com/illustrator/desktop/design-with-text/special-c
 ```json
 {"name":"run_command","arguments":{"command":"text.glyphCategories","params":{"family":"Source Sans 3","style":"Regular"}}}
 ```
+
+The Glyphs panel's recently used glyphs keep the font they were picked from. Double-click a glyph in the row above the
+grid to insert it in that font, including while Alternates for Selection is shown. In the Show › Recently Used grid,
+double-clicking a cell or choosing Insert Glyph from its menu inserts the glyph in that font. The cell's alternates
+pop-up lists that font's alternates, which apply only to text set in that font. A glyph that older settings hold without
+a font is drawn and inserted in the font the panel shows, and it keeps that font once it is used. An agent inserts a
+literal character in a chosen font with `type.insert {text, font, style}`.
 
 ### Alternates as OpenType feature values
 

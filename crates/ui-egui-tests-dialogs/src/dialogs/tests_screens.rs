@@ -166,12 +166,46 @@ fn an_artboards_picture_keeps_its_proportions() {
         frame(&mut app);
         let ctx = app.ui_ctx().clone().expect("a test app has a window");
         let out = crate::testing::part_frame(&mut app, &ctx, Default::default(), |app, ui| app.ui(ui));
-        let tex = app.canvas.artboard_thumbs.as_ref().and_then(|(_, thumbs)| thumbs.first().cloned().flatten()).expect("the artboard has a picture");
+        let thumb = app.canvas.artboard_thumbs.as_ref().and_then(|(_, thumbs)| thumbs.first().cloned().flatten());
+        let (_, tex) = thumb.expect("the artboard has a picture");
         let drawn = painted(&out.shapes, tex.id()).expect("the artboard's picture is drawn");
         let (picture, shown) = (tex.size_vec2(), drawn.size());
         assert!(picture.x > picture.y, "the 60×40 pt artboard is wider than high");
         assert!((shown.x / shown.y - picture.x / picture.y).abs() < 0.02, "{view}: a {picture:?} picture is drawn {shown:?}");
     }
+}
+
+/// An artboard's picture that lacks a CMYK image, for want of memory for its inks, is made again while the dialog shows it,
+/// and stays once it has the image.
+#[test]
+fn an_artboards_picture_without_an_image_is_made_again() {
+    use crate::tests::panel_harness::Panel;
+    use vectorcraft_doc::cmyk::with_image_room;
+
+    // A plug-in that another test installs or removes would make the picture again.
+    let _steady = vectorcraft_plugins::steady::steady_plugins();
+    let (mut app, _) = app(1, false);
+    crate::testing::add_cmyk_photo(&mut app, [0, 211, 41, 83]);
+    let mut panel = Panel::new(app, crate::testing::picks::dialogs);
+    panel.room(egui::vec2(1200.0, 900.0));
+    // The pictures of the 60 × 40 pt artboard made `hours` after the last ones. A picture that took long to make is made
+    // again after a longer wait.
+    let pictures = |panel: &mut Panel, hours: u32| {
+        panel.advance(f64::from(hours) * 3600.0);
+        panel.uploaded_pictures([92, 61])
+    };
+    let without = with_image_room(1, || {
+        open(&mut panel.app());
+        let first = pictures(&mut panel, 0);
+        assert_eq!(first.len(), 1, "the artboard's picture");
+        assert_eq!(pictures(&mut panel, 0).len(), 0, "which is kept");
+        assert_eq!(pictures(&mut panel, 1), first, "it is made again without the image");
+        first
+    });
+    let with = pictures(&mut panel, 1);
+    assert_eq!(with.len(), 1, "it is made again");
+    assert_ne!(with, without, "with the image");
+    assert_eq!(pictures(&mut panel, 1).len(), 0, "which stays");
 }
 
 #[test]

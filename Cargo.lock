@@ -10092,6 +10092,7 @@ dependencies = [
  "serde_json",
  "skrifa 0.47.0",
  "subsetter",
+ "tempfile",
  "thiserror 2.0.21",
  "ttf-parser",
  "unicode-bidi",

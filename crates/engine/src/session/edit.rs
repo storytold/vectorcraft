@@ -1290,7 +1290,7 @@ impl Session {
                         || crate::history::has_partial_picks(&before_sel);
                 } else {
                     let selection = match st.history.undo.last() {
-                        Some(l) if *l.selection == before_sel && l.selection.pen_endpoint.0 == before_sel.pen_endpoint.0 => l.selection.clone(),
+                        Some(l) if l.has_selection(&before_sel) => l.selection.clone(),
                         _ => Arc::new(before_sel),
                     };
                     st.record_edit(
@@ -1339,9 +1339,7 @@ impl Session {
         let now = Arc::as_ptr(&self.doc()?.doc);
         let v = self.edit(&step, f)?;
         if let Ok(st) = self.doc_mut()
-            && let Some(e) = st.history.undo.last_mut()
-            && Arc::as_ptr(&e.doc) == now
-            && e.label == step
+            && let Some(e) = st.history.undo.last_mut_if(|e| Arc::as_ptr(&e.doc) == now && e.label == step)
         {
             e.named = Some(named);
         }
@@ -2391,6 +2389,7 @@ impl Session {
             appearance_item_baseline,
             appearance_rows_changed: false,
             symbol_entered: None,
+            symbol_return: None,
             resumed_rollbacks: 0,
             kept_rollbacks: Arc::new(Interaction::NOT_KEPT.into()),
             revision: st.revision,
@@ -2602,6 +2601,7 @@ impl Session {
             // Restore scope with the previous preview, including an edit-driven exit whose root
             // survived as a cut piece or a Shaper source.
             st.restore_isolation(isolation, &undone, isolation_changes);
+            st.restore_symbol_return();
             cmd::globaledit::follow_history(st);
             st.take_freed_svg_source_targets(undone.peek_next_id());
             (paint, restore_paint, reorders_stops, inherited, last_preview_paint, st.uid, freed_ids, discarded)

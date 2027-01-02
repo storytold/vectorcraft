@@ -242,6 +242,20 @@ fn become_path(n: &mut Node, path: PathData, rule: FillRule) {
     n.set_clipping_path(clipping);
 }
 
+/// Make the compound path `n` one path of the contours it draws, painted as it was: the members of a
+/// compound path have no paint of their own (members made into guides are drawn too). The path takes one
+/// level of [`MAX_DEPTH`] where the compound path takes two. Returns `false`, with `n` as it was, when it
+/// is no compound path or holds anything but paths.
+pub fn compound_as_path(n: &mut Node) -> bool {
+    let NodeKind::Compound { children, .. } = &n.kind else { return false };
+    if !children.iter().all(|c| c.path_data().is_some()) {
+        return false;
+    }
+    let Some((path, rule, _)) = crate::blend::node_path(n) else { return false };
+    become_path(n, path, rule);
+    true
+}
+
 /// The area compound shape `n` draws, as `vectorcraft-effects` evaluates it, where its members'
 /// own paths tell: each visible member's area combined with the area of those below it by the
 /// member's shape mode, the backmost one starting it. `None` when `n` is no compound shape, when a
@@ -365,15 +379,9 @@ fn limit(nodes: &mut Vec<Arc<Node>>, depth: usize, clips: bool, file: bool, limi
             out.push(a);
             continue;
         }
-        // The members of a compound path have no paint of their own, so it becomes one path of the
-        // contours it draws, painted as it was (members made into guides are drawn too). One from a
-        // damaged file that holds anything but paths is merged like a group, so nothing is lost.
-        if depth == MAX_DEPTH
-            && let NodeKind::Compound { children, .. } = &n.kind
-            && children.iter().all(|c| c.path_data().is_some())
-            && let Some((path, rule, _)) = crate::blend::node_path(n)
-        {
-            become_path(n, path, rule);
+        // A compound path from a damaged file that holds anything but paths is merged like a group, so
+        // nothing is lost.
+        if depth == MAX_DEPTH && compound_as_path(n) {
             out.push(a);
             continue;
         }

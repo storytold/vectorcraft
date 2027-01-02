@@ -198,6 +198,21 @@ fn trace_error(e: tr::TraceError) -> ProviderError {
     }
 }
 
+/// The warning of an image of `size` pixels that was traced at fewer, `traced` pixels. Image Trace
+/// has the same text with its own limit, so both have the same translation.
+pub fn scaled_down_warning(size: (u32, u32), traced: (u32, u32)) -> Option<String> {
+    (u64::from(traced.0) * u64::from(traced.1) < u64::from(size.0) * u64::from(size.1)).then(|| {
+        format!(
+            "The image was traced at {} × {} pixels, scaled down from {} × {} ({} megapixels at most).",
+            traced.0,
+            traced.1,
+            size.0,
+            size.1,
+            MAX_PIXELS >> 20
+        )
+    })
+}
+
 /// A request's image decoded for tracing, with what maps its traced paths back.
 struct Decoded {
     raster: Arc<tr::Raster>,
@@ -219,11 +234,8 @@ impl Decoded {
         let gray = matches!(layout, craft_image_codecs::ChannelLayout::Gray | craft_image_codecs::ChannelLayout::GrayA);
         let profile = SampleProfile::resolve(icc.as_deref(), !gray);
         profile.convert_rgba(raster.rgba.as_chunks_mut::<4>().0, &mut Scratch::default());
-        let mut warnings = vec![];
         let (iw, ih) = (request.width.max(1), request.height.max(1));
-        if u64::from(raster.width) * u64::from(raster.height) < u64::from(iw) * u64::from(ih) {
-            warnings.push(format!("The image was traced at {} × {} pixels, scaled down from {iw} × {ih}.", raster.width, raster.height));
-        }
+        let warnings = scaled_down_warning((iw, ih), (raster.width, raster.height)).into_iter().collect();
         let back = Affine::scale_non_uniform(f64::from(iw) / f64::from(raster.width.max(1)), f64::from(ih) / f64::from(raster.height.max(1)));
         let unit = back.determinant().abs().sqrt();
         Ok(Self { raster: Arc::new(raster), back, unit, working_rgb: profile.uses_working_rgb(), warnings })
@@ -274,10 +286,13 @@ fn with_seams(made: Vec<Made>) -> Vec<Variation> {
     with_seams_within(made, MAX_ANCHORS, MAX_PATHS)
 }
 
+/// The warning of a variation whose seam fills do not fit ([`with_seams_within`]).
+pub(super) const SEAMS_LEFT_OUT: &str = "The limits on anchor points and paths leave no room for the seam fills of this style, so thin lines of the background can show where two colors meet.";
+
 /// The variations `made`, each with its seam fills under its paths, in order, while they fit in
 /// the `max_anchors` anchors and `max_paths` paths (each subpath counted as one) left once every
 /// variation is counted: the traced paths of every style come first, and a style whose seam fills
-/// do not fit goes without them.
+/// do not fit goes without them, with a warning.
 pub(super) fn with_seams_within(made: Vec<Made>, max_anchors: usize, max_paths: usize) -> Vec<Variation> {
     let subpaths = |paths: &[VectorPath]| paths.iter().map(|p| p.path.subpaths.len().max(1)).sum::<usize>();
     let mut anchors = made.iter().map(|m| m.variation.anchors()).sum::<usize>();
@@ -285,10 +300,12 @@ pub(super) fn with_seams_within(made: Vec<Made>, max_anchors: usize, max_paths: 
     made.into_iter()
         .map(|Made { mut variation, seams }| {
             let (more_anchors, more_paths) = (seams.iter().map(|p| p.path.anchor_count()).sum::<usize>(), subpaths(&seams));
-            if !seams.is_empty() && anchors.saturating_add(more_anchors) <= max_anchors && paths.saturating_add(more_paths) <= max_paths {
+            if anchors.saturating_add(more_anchors) <= max_anchors && paths.saturating_add(more_paths) <= max_paths {
                 anchors += more_anchors;
                 paths += more_paths;
                 variation.paths.splice(0..0, seams);
+            } else if !seams.is_empty() {
+                variation.warnings.push(SEAMS_LEFT_OUT.into());
             }
             variation
         })

@@ -14,8 +14,8 @@ use vectorcraft_engine::cmd::recovery::{self, RecoveryStore};
 use crate::VectorcraftApp;
 use crate::background::{self, Writer};
 
-/// The shared recovery dialog always offers Discard. Never show that action for a read-only
-/// draft. Keep a distinct result type so another prompt can't answer this one.
+/// The question about a copy that Discard can't delete ([`deletable`]), since the shared recovery dialog
+/// always offers Discard. It has its own result type, so another prompt can't answer it.
 pub(crate) struct CopyPrompt(StandardPrompt);
 crate::dialogs::confirm::wrapped_dialog!(CopyPrompt, StandardPrompt, "recoveryCopy");
 
@@ -44,8 +44,8 @@ pub struct Timer {
     /// The restored documents whose linked files are still to be asked about, next first
     /// ([`ask_next`]).
     links: Vec<LinkQuestions>,
-    /// The copies the Recover Documents dialog still asks about, the one open now first; each is a
-    /// `file.recovery.list` row (`{file, title, saved}`).
+    /// The copies the Recover Documents dialog still asks about, the one open now first, in the order
+    /// that [`offer`] gives them; each is a `file.recovery.list` row.
     pub(crate) offered: Vec<Value>,
     /// The documents restored so far in this question round, with their notes ([`finish`]).
     restored: Vec<(String, Vec<String>)>,
@@ -128,14 +128,20 @@ pub fn offer(app: &mut VectorcraftApp) -> bool {
         }
     };
     app.recovery.warnings = warnings(&r).collect();
-    if let Some(first) = app.recovery.warnings.first() {
-        app.status(first.clone());
+    if let Some(first) = app.recovery.warnings.first().cloned() {
+        let warnings = app.recovery.warnings.clone();
+        crate::io::show_with_notes(app, first, warnings);
     }
-    // Neither this app's own nor kept by another VectorCraft that is running.
-    let left: Vec<Value> = r["copies"].as_array().into_iter().flatten().filter(|c| c["open"] == false && c["running"] == false).cloned().collect();
+    // Neither this app's own nor kept by another VectorCraft that is running. A damaged copy that Discard
+    // can't delete leaves nothing to decide: a warning of the list names its file.
+    let asked = |c: &&Value| c["open"] == false && c["running"] == false && (c["damaged"] != true || deletable(c));
+    let mut left: Vec<Value> = r["copies"].as_array().into_iter().flatten().filter(asked).cloned().collect();
     if left.is_empty() {
         return false;
     }
+    // Cancel keeps every later copy, and only the question about a copy that Discard can't delete has Skip. So
+    // of the others, the whole ones come first, then those that open only as a copy, and the damaged ones last.
+    left.sort_by_key(|c| (c["damaged"] == true, c["copyOnly"] == true && deletable(c)));
     app.recovery.offered = left;
     ask(app)
 }
@@ -313,7 +319,7 @@ fn answered(app: &mut VectorcraftApp, answer: Action) {
     let copy = app.recovery.offered.remove(0);
     let discard = match answer {
         Action::Recover => false,
-        Action::Discard if copy["copyOnly"] != true => true,
+        Action::Discard if deletable(&copy) => true,
         Action::Skip | Action::Discard => {
             if !ask(app) {
                 finish(app);
@@ -359,8 +365,8 @@ fn answered(app: &mut VectorcraftApp, answer: Action) {
 /// restored. Hovering the message lists them all. The questions about the documents' linked files are asked one
 /// document at a time ([`ask_next`]). When a copy can't be restored, the status bar shows the error, and its hover
 /// lists the count and the notes of the documents that were restored. After copies were only discarded, it shows how
-/// many were, followed by the first warning. The hover also lists the warnings from looking for the copies and
-/// cleaning up after them.
+/// many were, followed by the first warning. When every copy was left, it shows the first warning. The hover also
+/// lists the warnings from looking for the copies and cleaning up after them.
 fn finish(app: &mut VectorcraftApp) {
     let (opened, errors, discarded) =
         (std::mem::take(&mut app.recovery.restored), std::mem::take(&mut app.recovery.errors), std::mem::take(&mut app.recovery.discarded));
@@ -373,8 +379,8 @@ fn finish(app: &mut VectorcraftApp) {
                 None => summary,
             };
             crate::io::show_with_notes(app, status, warnings);
-        } else if let Some(first) = warnings.first() {
-            app.status(first.clone());
+        } else if let Some(first) = warnings.first().cloned() {
+            crate::io::show_with_notes(app, first, warnings);
         }
         return ask_next(app);
     }
@@ -430,14 +436,20 @@ pub(crate) fn pump(app: &mut VectorcraftApp, _: &egui::Context) {
     ask_next(app);
 }
 
+/// Does Discard delete the copy of `file.recovery.list`'s row `copy`?
+fn deletable(copy: &Value) -> bool {
+    copy["copyOnly"] != true || copy["discardable"] == true
+}
+
 /// Enqueues the dialog for the first copy still to ask about → whether there was one and a window to show it.
 fn ask(app: &VectorcraftApp) -> bool {
     let (Some(copy), Some(dialogs)) = (app.recovery.offered.first(), app.dialogs()) else { return false };
-    if copy["copyOnly"] == true {
+    if !deletable(copy) {
+        let stays = tl!("The original will stay in place and may be offered again. Use Save As to keep your changes.");
         let title = copy["title"].as_str().unwrap_or_default();
         let question = crate::i18n::fmt("Open a recovered copy of “{title}”?", &[("title", title)]);
         let prompt = StandardPrompt::custom(question)
-            .paragraph(tl!("The original will stay in place and may be offered again. Use Save As to keep your changes."))
+            .paragraph(stays)
             .button(PromptChoice::Proceed, tl!("Open a Copy"))
             .button(PromptChoice::Alternate, tl!("Skip"))
             .button(PromptChoice::Cancel, tl!("Cancel"));
@@ -447,7 +459,15 @@ fn ask(app: &VectorcraftApp) -> bool {
     // The store's clock stamped the copy: the page's on the web, where the document clock reads none.
     let now = recovery::store(&app.session).and_then(|store| store.now()).and_then(|t| u64::try_from(t).ok()).unwrap_or(0);
     let age = copy["saved"].as_u64().map_or(Duration::ZERO, |saved| Duration::from_secs(now.saturating_sub(saved)));
-    let document = RecoveredDocument::new(copy["file"].as_str().unwrap_or_default(), copy["title"].as_str().unwrap_or_default(), age);
+    let mut document = RecoveredDocument::new(copy["file"].as_str().unwrap_or_default(), copy["title"].as_str().unwrap_or_default(), age);
+    if copy["damaged"] == true {
+        let reason = tl!("This copy is damaged, so it can't be opened.");
+        document = document.note(reason).blocked(reason);
+    } else if copy["copyOnly"] == true {
+        document = document.note(tl!(
+            "Recover opens a copy and leaves the original, which may be offered again. Use Save As to keep the copy. Discard deletes the original."
+        ));
+    }
     dialogs.with(|h| h.enqueue(StartupStage::Recovery, RecoveryDialog::new(document)));
     true
 }

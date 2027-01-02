@@ -808,7 +808,7 @@ fn banded_shadows_leave_room_in_the_frame_for_one_past_the_repeat_limit() {
     use crate::fx::raster::{RASTERIZE_BUDGET, RASTERIZED};
 
     let darkened = |darkness, x| ("stylize.dropShadow", json!({"shade": "darkness", "darkness": darkness, "x": x, "y": 2, "blur": 2, "opacity": 75}));
-    // The last shadow is drawn first, so the first one in the list is the one past the limit.
+    // The shadows are made first to last, so the last one in the list is the one past the limit.
     let blurred = |shadows: &[(&'static str, Value)]| {
         let mut d = doc();
         let mut effects = vec![rasterize()];
@@ -823,7 +823,7 @@ fn banded_shadows_leave_room_in_the_frame_for_one_past_the_repeat_limit() {
     draw(&mut probe, &blurred(&[darkened(50, 4), darkened(75, 2)]), 10, &opts);
     let (repeat_room, extra) = (probe.repeat_symbol_nodes, probe.band_extra_symbol_nodes);
 
-    let d = blurred(&[darkened(25, 16), darkened(50, 4), darkened(75, 2)]);
+    let d = blurred(&[darkened(50, 4), darkened(75, 2), darkened(25, 16)]);
     let start = REPEAT_SYMBOL_START.replace(MAX_SYMBOL_NODES - repeat_room);
     let mut r = Renderer::new();
     let mut frame = || {

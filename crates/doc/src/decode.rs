@@ -290,6 +290,43 @@ pub struct DrawnLayout {
     pub held: u64,
     /// The same for a shrunk image. Opaque integer gray and RGB samples can shrink before RGBA conversion.
     pub shrunk: u64,
+    /// The most bytes a pixel takes as it is scaled: the samples [`decode_drawn`] gives when the image is
+    /// known to be opaque, and otherwise 8-bit RGBA.
+    pub scaled: u64,
+    /// The most bytes a pixel of the shrunk image takes at once while it becomes premultiplied 8-bit
+    /// RGBA: 4 when it is 8-bit RGBA already, and otherwise its samples beside their RGBA.
+    pub premultiplied: u64,
+}
+
+impl DrawnLayout {
+    /// The most bytes held at once while an image of `size` pixels is decoded and made RGBA, shrunk to
+    /// `to` pixels in between when that is given. Shrinking it with the triangle filter
+    /// ([`crate::resample::resized`]) holds the two sizes beside each other, and a few megabytes more
+    /// that don't count.
+    pub fn held_for(&self, size: (u32, u32), to: Option<(u32, u32)>) -> u64 {
+        let pixels = |(w, h): (u32, u32)| u64::from(w) * u64::from(h);
+        let whole = pixels(size);
+        let Some(small) = to.map(pixels) else { return whole.saturating_mul(self.held) };
+        let decoded = whole.saturating_mul(self.shrunk);
+        let scaled = whole.saturating_add(small).saturating_mul(self.scaled);
+        // More than the two sizes hold when the samples take less than their RGBA, or when `to` has more
+        // pixels than the image.
+        let made = small.saturating_mul(self.premultiplied);
+        decoded.max(scaled).max(made)
+    }
+}
+
+/// The most bytes held at once while `img`, decoded already, is made RGBA, shrunk to `to` pixels in
+/// between when that is given ([`DrawnLayout::held_for`]). It shrinks in its own samples unless some of
+/// its pixels are clear: then it becomes 8-bit RGBA first.
+pub fn held_to_draw(img: &image::DynamicImage, to: Option<(u32, u32)>) -> u64 {
+    let samples = u64::from(img.color().bytes_per_pixel());
+    let rgba8 = matches!(img, image::DynamicImage::ImageRgba8(_));
+    let held = if rgba8 { samples } else { samples + 4 };
+    let as_it_is = to.is_none() || crate::resample::opaque(img);
+    let (shrunk, scaled) = if as_it_is { (samples, samples) } else { (held, 4) };
+    let premultiplied = if rgba8 || !as_it_is { 4 } else { scaled + 4 };
+    DrawnLayout { samples, held, shrunk, scaled, premultiplied }.held_for((img.width(), img.height()), to)
 }
 
 /// What the header of an image says of the alpha its decoded samples have.
@@ -308,8 +345,16 @@ enum Alpha {
 pub fn drawn_layout(bytes: &[u8], format: craft_image_codecs::Format) -> Option<DrawnLayout> {
     let ((_, _, samples), alpha) = sample_layout(bytes, format)?;
     let held = if alpha == Alpha::Rgba && samples == 4 { samples } else { samples + 4 };
-    let shrunk = if alpha == Alpha::None { samples.max(4) } else { held };
-    Some(DrawnLayout { samples, held, shrunk })
+    let (shrunk, scaled) = if alpha == Alpha::None {
+        // Gray has one sample a pixel and RGB has three, so an even number of bytes is that of 16-bit
+        // samples. [`decode_drawn`] makes those 8-bit.
+        let scaled = if samples.is_multiple_of(2) { samples / 2 } else { samples };
+        (samples.max(4), scaled)
+    } else {
+        (held, 4)
+    };
+    let premultiplied = if alpha == Alpha::Rgba { 4 } else { scaled + 4 };
+    Some(DrawnLayout { samples, held, shrunk, scaled, premultiplied })
 }
 
 /// Reads the image size and bytes per pixel from its headers. Counts samples as the codec decodes
@@ -514,6 +559,87 @@ mod tests {
         assert_eq!(layout(Format::WebP, ChannelLayout::Rgb, SampleType::U8), [3, 7, 4]);
         // A TIFF says that its fourth sample is alpha.
         assert_eq!(layout(Format::Tiff, ChannelLayout::Rgba, SampleType::U8), [4, 4, 4]);
+    }
+
+    /// Shrinking an image holds its samples beside the shrunk ones, and no less than decoding it or
+    /// making the shrunk samples RGBA holds.
+    #[test]
+    fn what_shrinking_an_image_holds_counts_both_sizes() {
+        let layout = |format, channels, sample| drawn_layout(&plain(format, channels, sample), format).unwrap();
+        let size = (4_000, 3_000);
+        let rgb = layout(Format::Png, ChannelLayout::Rgb, SampleType::U8);
+        assert_eq!(rgb.held_for(size, None), 4_000 * 3_000 * 7, "at its own size");
+        assert_eq!(rgb.held_for(size, Some((3_000, 2_000))), (4_000 * 3_000 + 3_000 * 2_000) * 3);
+        let rgba = layout(Format::Png, ChannelLayout::Rgba, SampleType::U8);
+        assert_eq!(rgba.held_for(size, Some((2_000, 1_500))), (4_000 * 3_000 + 2_000 * 1_500) * 4);
+        // Decoding 16-bit RGBA holds more than shrinking the 8-bit RGBA made of it.
+        let deep = layout(Format::Png, ChannelLayout::Rgba, SampleType::U16);
+        assert_eq!(deep.held_for(size, Some((40, 30))), 4_000 * 3_000 * 12);
+        // Fitted to a box that is wider and lower, the RGBA made of the result is the most.
+        assert_eq!(rgb.held_for((100, 1_000), Some((5_000, 900))), 5_000 * 900 * 7);
+    }
+
+    /// The scaling budget counts eight-bit pixels after decoding sixteen-bit opaque samples.
+    #[test]
+    fn deep_opaque_images_scale_at_eight_bits() {
+        let (from, to) = ((10, 10), Some((9, 10)));
+        let rgb = plain(Format::Png, ChannelLayout::Rgb, SampleType::U16);
+        let layout = drawn_layout(&rgb, Format::Png).unwrap();
+        assert_eq!([layout.samples, layout.shrunk, layout.scaled, layout.premultiplied], [6, 6, 3, 7]);
+        // Decoding holds 600 bytes, scaling holds 570, and conversion holds 630.
+        assert_eq!(layout.held_for(from, to), 630);
+
+        let gray = plain(Format::Png, ChannelLayout::Gray, SampleType::U16);
+        let layout = drawn_layout(&gray, Format::Png).unwrap();
+        assert_eq!([layout.samples, layout.shrunk, layout.scaled, layout.premultiplied], [2, 4, 1, 5]);
+        // The decode budget is 400 bytes, scaling holds 190, and conversion holds 450.
+        assert_eq!(layout.held_for(from, to), 450);
+    }
+
+    /// Pixels decoded already shrink in their own format, floats too. Those with clear pixels become RGBA
+    /// first, beside their samples, and opaque ones with alpha don't.
+    #[test]
+    fn what_shrinking_decoded_pixels_holds_goes_by_their_format() {
+        use image::DynamicImage as D;
+        let held = |img: &D| held_to_draw(img, Some((20, 15)));
+        let (whole, both) = (40 * 30, 40 * 30 + 20 * 15);
+        assert_eq!(held(&D::new_rgb8(40, 30)), both * 3);
+        assert_eq!(held(&D::new_rgb16(40, 30)), both * 6);
+        assert_eq!(held(&D::new_rgb32f(40, 30)), both * 12);
+        assert_eq!(held(&D::new_rgba8(40, 30)), both * 4);
+        assert_eq!(held(&D::new_luma_a8(40, 30)), whole * 6, "clear");
+        let opaque = D::ImageLumaA8(image::GrayAlphaImage::from_pixel(40, 30, image::LumaA([90, 255])));
+        assert_eq!(held(&opaque), both * 2);
+        // Shrunk by a little, the RGBA made of it counts more.
+        assert_eq!(held_to_draw(&opaque, Some((39, 30))), 39 * 30 * 6);
+        assert_eq!(held_to_draw(&D::new_rgba8(50, 2), None), 100 * 4, "in its own buffer");
+        assert_eq!(held_to_draw(&D::new_luma8(50, 2), None), 100 * 5);
+    }
+
+    /// A shrunk image of 8-bit RGBA becomes premultiplied in its own buffer, and one of other samples
+    /// counts them beside their RGBA. That is the most held when an image shrinks on one side and grows
+    /// on the other, or when its samples are narrow.
+    #[test]
+    fn scaling_rgba_uses_one_output_buffer_for_premultiplication() {
+        use image::DynamicImage as D;
+
+        let from = (3, 2);
+        let to = Some((2, 6));
+        // Scaling holds 6 input and 12 output pixels, four bytes each. The 6 decoded pixels of 16-bit
+        // samples take 8 bytes each, and count 4 more.
+        for samples in [SampleType::U8, SampleType::U16] {
+            let rgba = plain(Format::Png, ChannelLayout::Rgba, samples);
+            assert_eq!(drawn_layout(&rgba, Format::Png).unwrap().held_for(from, to), 72, "{samples:?}");
+        }
+        assert_eq!(held_to_draw(&D::new_rgba8(3, 2), to), 72);
+
+        let gray_alpha = D::ImageLumaA16(image::ImageBuffer::from_pixel(3, 2, image::LumaA([16_000, u16::MAX])));
+        // Scaling holds 24 + 48 bytes. Conversion holds 48 + 48 bytes.
+        assert_eq!(held_to_draw(&gray_alpha, to), 96);
+        let gray_alpha = plain(Format::Png, ChannelLayout::GrayA, SampleType::U16);
+        assert_eq!(drawn_layout(&gray_alpha, Format::Png).unwrap().held_for(from, to), 96);
+        // Scaling holds 6 + 4 bytes of gray. Conversion holds 4 bytes of gray and 16 of RGBA.
+        assert_eq!(held_to_draw(&D::new_luma8(3, 2), Some((2, 2))), 20);
     }
 
     /// An opaque float TIFF becomes RGBA before it is shrunk.

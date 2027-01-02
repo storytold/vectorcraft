@@ -22,7 +22,7 @@
 //! work alike, and they are listed. Embed (Break Link) turns one into an editable copy of its art.
 
 use std::borrow::Cow;
-use std::cell::{Cell, OnceCell, RefCell};
+use std::cell::{Cell, LazyCell, OnceCell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Component, Path, PathBuf};
 use std::rc::Rc;
@@ -48,8 +48,10 @@ use vectorcraft_doc::{
     PageBox, PlacedDocument, PlacementOptions, Selection, StoredPlace, StoredRoot,
 };
 pub use vectorcraft_flatten::plates::with_brush_art;
+use vectorcraft_flatten::plates::{RenamePlatesError, rename_image_plates_cancellable};
 pub(super) use vectorcraft_flatten::plates::{document_plate_usage, mapped_plate_names, rename_image_plates, visit_plate_images};
 pub(crate) use vectorcraft_import::load::{kept_unread, readable, readable_and_kept};
+use vectorcraft_import::load::{older_psd_composite_keys, psd_composite};
 
 use super::fileio::{self, FileBytes, RasterImage, absolute_path, file_created, file_stamp, read_file, write_data_file};
 use super::place::dcs::{PlateComparison, PlateFingerprints, compare_plate_files, compare_plate_files_with};
@@ -1735,7 +1737,7 @@ pub(super) fn output_linked_images_with_cache<'a>(
             }
         },
     );
-    if keys.is_empty() && svg_candidates.is_empty() && decoded.primary_notes.notes.is_empty() {
+    if keys.is_empty() && svg_candidates.is_empty() && decoded.primary_notes.is_empty() {
         return (Cow::Borrowed(d), vec![]);
     }
     let mut recovered = BTreeMap::new();
@@ -1799,9 +1801,9 @@ pub(super) fn output_linked_images_with_cache<'a>(
             );
             let update_masks = !recovered.is_empty();
             for recovered in recovered.into_values() {
-                if recovered.unread {
-                    super::place::dcs::add_spot_swatches(doc, &recovered.image.blob.spot_plates());
-                }
+                let conflicts = super::place::dcs::swatch_notes(doc, &recovered.new_spots);
+                printed.as_deref_mut().unwrap_or(&mut notes).add_swatch_notes(conflicts);
+                super::place::dcs::add_spot_swatches(doc, &recovered.new_spots);
             }
             doc.images.extend(blobs);
             if update_masks {
@@ -1869,7 +1871,7 @@ fn recovered_blobs(d: &Document, sources: &mut RasterSources, held: &BTreeSet<&s
         let assigned = if !held.contains(key.as_str()) && blobs.get(key).is_none_or(|old: &ImageBlob| old.bytes == blob.bytes) {
             key.clone()
         } else {
-            recovery_key(blob, None, |key| blobs.get(key).or_else(|| d.images.get(key)))
+            recovery_key(blob.content_key(), blob, None, |key| blobs.get(key).or_else(|| d.images.get(key)))
         };
         source.image.blob = blobs.entry(assigned.clone()).or_insert_with(|| blob.clone()).clone();
         source.image.key = assigned;
@@ -1877,9 +1879,8 @@ fn recovered_blobs(d: &Document, sources: &mut RasterSources, held: &BTreeSet<&s
     blobs
 }
 
-/// A distinct recovered image uses its content key, with a copy number if the key is occupied.
-fn recovery_key<'a>(blob: &ImageBlob, reserved: Option<&str>, stored: impl Fn(&str) -> Option<&'a ImageBlob>) -> String {
-    let content = blob.content_key();
+/// A distinct recovered image uses its content key `content`, with a copy number if the key is occupied.
+fn recovery_key<'a>(content: String, blob: &ImageBlob, reserved: Option<&str>, stored: impl Fn(&str) -> Option<&'a ImageBlob>) -> String {
     let copies = (2u64..).map(|n| format!("{content} {n}"));
     std::iter::once(content.clone())
         .chain(copies)
@@ -1891,6 +1892,9 @@ struct RecoveredImage {
     image: RasterImage,
     link: LinkInfo,
     unread: bool,
+    /// The spot plates that the output copy gets spot swatches for: those of a file that the document has
+    /// not read yet, or that it read without them ([`has_new_plates`]).
+    new_spots: Vec<(String, [f32; 4])>,
     color_note: Option<String>,
 }
 
@@ -2214,6 +2218,7 @@ pub(super) struct OutputImageCache {
     /// While an image is looked for, the hash shared by links with the same key and color rule; `None` when they record different ones or none. A file that doesn't reproduce the
     /// key stands for all of them only with that hash.
     key_hashes: BTreeMap<OutputImageKey, Option<String>>,
+    merged_keys: MergedKeys,
 }
 
 impl OutputImageCache {
@@ -2226,6 +2231,7 @@ impl OutputImageCache {
             svg_dcs_sources: BTreeMap::new(),
             svg_plate_checks: BTreeMap::new(),
             key_hashes: BTreeMap::new(),
+            merged_keys: MergedKeys::default(),
         }
     }
 
@@ -2336,24 +2342,23 @@ fn recover_output_image(
     mut file: Found,
     proxy: Option<&Arc<Vec<u8>>>,
     check: OutputImageCheck,
-    decoded: &mut OutputImageCache,
+    cache: &mut OutputImageCache,
 ) -> Option<RecoveredImage> {
-    let svg = decoded.svg_reads.is_some();
-    let key_hash = decoded.key_hashes.get(&(key.to_owned(), link.pixels.clone())).filter(|_| !svg_link_key(key)).cloned();
-    let decoded = decoded.cached(&mut file)?;
+    let svg = cache.svg_reads.is_some();
+    let key_hash = cache.key_hashes.get(&(key.to_owned(), link.pixels.clone())).filter(|_| !svg_link_key(key)).cloned();
+    let decoded = cache.cached(&mut file)?;
     let mut img = decoded.image.clone();
     let original = &decoded.image.blob;
     let hash = &decoded.hash;
-    let renamed = rename_image_plates(original, &link.plate_names).ok()?;
+    let renamed = rename_image_plates_cancellable(original, &link.plate_names).ok()?;
     let blob = renamed.as_ref().unwrap_or(original);
     let proxy_bytes = proxy.map(|p| p.as_slice());
     let sidecars = !original.plate_files().is_empty();
     let saved_dcs = proxy_bytes.is_some_and(fileio::has_dcs_identity);
     let unread_original = check != OutputImageCheck::Alternate && !saved_dcs && proxy_bytes.is_some_and(|preview| is_unread_key(key, link, preview));
-    if !unread_original
-        && (check != OutputImageCheck::Original || sidecars || saved_dcs)
-        && !matches_output_image(key, link, original, blob, proxy_bytes)
-    {
+    let compared = OnceCell::new();
+    let same_image = || *compared.get_or_init(|| matches_output_image(key, link, original, blob, proxy_bytes));
+    if !unread_original && (check != OutputImageCheck::Original || sidecars || saved_dcs) && !same_image() {
         // The stored link hash identifies the source even when its pixels were converted another
         // way before they were stored, and in SVG imports, which key the stored pixels and the
         // path separately. Every link that draws the key has to record it.
@@ -2372,6 +2377,8 @@ fn recover_output_image(
             return None;
         }
     }
+    let merged = || cache.merged_keys.has(key, link, &file.path, || Some(decoded.bytes.clone()));
+    let new_plates = unread_original || has_new_plates(blob, proxy_bytes, same_image, merged);
     // The colors the document shows: those its link makes from the file's.
     let (made, color_note) = match &link.pixels {
         LinkedPixels::File => (None, None),
@@ -2388,8 +2395,36 @@ fn recover_output_image(
     };
     img.blob = ImageBlob { mime, bytes: blob.bytes.clone(), proxy: proxy.cloned(), file_font: Default::default() };
     img.key = key.to_string();
+    let new_spots = if new_plates { img.swatch_plates() } else { vec![] };
     let link = file.link_hashed(hash.clone(), decoded.bytes.len() as u64, link);
-    Some(RecoveredImage { image: img, link, unread: unread_original, color_note })
+    Some(RecoveredImage { image: img, link, unread: unread_original, new_spots, color_note })
+}
+
+/// Whether `drawn`, the image of a linked file, has spot plates that the stored image was made without: the
+/// stored image is then the merged image of the PSD or PSB file (`merged`, [`MergedKeys::has`]), which is all
+/// that an earlier version of the app read. Any other stored image had the plates, also when they differ from
+/// those of `drawn`, as in another CMYK space. The merged image is not read when the `preview` of the stored
+/// image tells that it had the plates, or when that image is `drawn` (`same_image`, [`matches_output_image`]).
+fn has_new_plates(drawn: &ImageBlob, preview: Option<&[u8]>, same_image: impl FnOnce() -> bool, merged: impl FnOnce() -> bool) -> bool {
+    drawn.is_psd_separated() && !preview.is_some_and(fileio::preview_had_spot_plates) && !same_image() && merged()
+}
+
+/// The keys of the merged images of PSD and PSB files, by the path of the file: that of [`psd_composite`], then
+/// [`older_psd_composite_keys`]. Each is `None` until it is needed.
+#[derive(Default)]
+struct MergedKeys(BTreeMap<String, [Option<Vec<String>>; 2]>);
+
+impl MergedKeys {
+    /// Whether `key` is that of the merged image of the file at `path`, as a document stores it for `link`.
+    /// `read` gives the bytes of the file. The older keys are made only when the first one is not `key`. False
+    /// when the file has no such image.
+    fn has(&mut self, key: &str, link: &LinkInfo, path: &str, read: impl FnOnce() -> Option<Arc<Vec<u8>>>) -> bool {
+        let file = LazyCell::new(read);
+        let has_key = |keys: &[String]| keys.iter().any(|merged| matches_image_key(key, &linked_image_key(merged.clone(), link)));
+        let [first, older] = self.0.entry(path.to_owned()).or_default();
+        has_key(first.get_or_insert_with(|| file.as_ref().and_then(|file| Some(vec![psd_composite(file).ok()?.key])).unwrap_or_default()))
+            || has_key(older.get_or_insert_with(|| file.as_ref().and_then(|file| older_psd_composite_keys(file).ok()).unwrap_or_default()))
+    }
 }
 
 /// A paste can retain the source key after rewriting the TIFF. New previews record the
@@ -2407,7 +2442,8 @@ fn matches_output_image(key: &str, link: &LinkInfo, original: &ImageBlob, drawn:
     };
     matches(original, drawn)
         || proxy.and_then(fileio::preview_dcs_stamps).and_then(|stamps| restamp_plates(original, stamps)).is_some_and(|restamped| {
-            rename_image_plates(&restamped, &link.plate_names).is_ok_and(|renamed| matches(&restamped, renamed.as_ref().unwrap_or(&restamped)))
+            rename_image_plates_cancellable(&restamped, &link.plate_names)
+                .is_ok_and(|renamed| matches(&restamped, renamed.as_ref().unwrap_or(&restamped)))
         })
 }
 
@@ -2420,8 +2456,8 @@ fn restamp_plates(blob: &ImageBlob, stamps: Vec<u64>) -> Option<ImageBlob> {
     for (file, stamp) in files.iter_mut().zip(stamps) {
         file.modified = stamp;
     }
-    let plates = blob.separated()?;
-    ImageBlob::separated_tiff_clipped(&plates, fileio::ppi::resolution(&blob.bytes), &files, blob.separated_clip().as_ref())
+    let plates = blob.separated_cancellable().ok()??;
+    ImageBlob::separated_tiff_cancellable(&plates, fileio::ppi::resolution(&blob.bytes), &files, blob.separated_clip().as_ref()).ok()?
 }
 
 /// A stored image key may have copy numbers from pasting or adopting art with an image collision.
@@ -2537,8 +2573,8 @@ pub(crate) fn files_to_find(st: &crate::DocState, ids: Option<&[NodeId]>) -> Vec
 /// preview there is kept, and a linked image gets the one `full` carries ([`readable`] makes it
 /// when the file is read). A linked CMYK image's takes the place of the one there, whose inks can
 /// have shown through another profile ([`ShownInks`]). A linked image's preview keeps the file's
-/// clipping path ([`fileio::preview_with_clip`]), a preview kept from a document saved without it
-/// included. Nothing is decoded here.
+/// clipping path and that it had spot plates ([`fileio::preview_with_metadata`]), a preview kept from a
+/// document saved without them included. Nothing is decoded here.
 pub(crate) fn store_image(d: &mut Document, key: &str, full: ImageBlob, linked: bool) {
     let made = full.proxy.clone().filter(|_| linked);
     let old = d.images.get(key);
@@ -2772,7 +2808,11 @@ fn joined_image_notes(first: Option<&str>, second: Option<&str>) -> Option<Strin
 }
 
 fn apply_plate_names(blob: ImageBlob, link: &LinkInfo) -> Result<ImageBlob> {
-    Ok(rename_image_plates(&blob, &link.plate_names).map_err(|reason| EngineError::Other(format!("{}: {reason}", link.path)))?.unwrap_or(blob))
+    let renamed = rename_image_plates_cancellable(&blob, &link.plate_names).map_err(|error| match error {
+        RenamePlatesError::Cancelled(cancelled) => cancelled.into(),
+        RenamePlatesError::Invalid(reason) => EngineError::Other(named_note(link, reason)),
+    })?;
+    Ok(renamed.unwrap_or(blob))
 }
 
 fn linked_image_key(content: String, link: &LinkInfo) -> String {
@@ -3660,15 +3700,32 @@ fn placed_page_of(d: &Document, id: NodeId, path: &str, doc_path: Option<&str>) 
 }
 
 /// The image files a command read, each once, with a note about an embedded CMYK profile
-/// ([`fileio::ImagePolicies::choose_linked_profile`]) or color left off ([`LinkColors::loss`]).
+/// ([`fileio::ImagePolicies::choose_linked_profile`]) or color left off ([`LinkColors::loss`]), and the
+/// notes about the swatches of spot plates in files that output reads.
 #[derive(Default)]
 pub(crate) struct ProfileNotes {
     /// Each file's path and note.
     notes: Vec<(String, String)>,
     files: fileio::KnownFiles,
+    /// The notes of [`super::place::dcs::swatch_notes`], each once.
+    swatch_notes: Vec<String>,
 }
 
 impl ProfileNotes {
+    /// Whether there is nothing to warn of.
+    fn is_empty(&self) -> bool {
+        self.notes.is_empty() && self.swatch_notes.is_empty()
+    }
+
+    /// Adds `notes` ([`super::place::dcs::swatch_notes`]), each unless it is there already.
+    pub(super) fn add_swatch_notes(&mut self, notes: Vec<String>) {
+        for note in notes {
+            if !self.swatch_notes.contains(&note) {
+                self.swatch_notes.push(note);
+            }
+        }
+    }
+
     /// Add the file at `path` with its `note`, unless it is there already, also through another
     /// spelling of its path or another name of the file (a symbolic or hard link).
     fn add(&mut self, path: &str, note: String) {
@@ -3679,7 +3736,8 @@ impl ProfileNotes {
     }
 
     /// The warnings for a reply: each file's name and its note. Files of one name in different
-    /// folders are named by their paths, as far as a reply may show them ([`fileio::shown_path`]).
+    /// folders are named by their paths, as far as a reply may show them ([`fileio::shown_path`]). The
+    /// notes about swatches come after them.
     pub(crate) fn warnings(&self) -> Vec<String> {
         let mut named: BTreeMap<String, usize> = BTreeMap::new();
         for (path, _) in &self.notes {
@@ -3689,7 +3747,7 @@ impl ProfileNotes {
             let name = fileio::file_name(path);
             if named.get(&name).is_some_and(|files| *files > 1) { fileio::shown_path(path).into_owned() } else { name }
         };
-        self.notes.iter().map(|(path, note)| format!("{}: {note}", shown(path))).collect()
+        self.notes.iter().map(|(path, note)| format!("{}: {note}", shown(path))).chain(self.swatch_notes.iter().cloned()).collect()
     }
 }
 
@@ -3893,8 +3951,10 @@ fn unembed_clip(to: ClipTo, held: bool) -> ClipTo {
 
 /// Image objects `ids` (in the layers or outside them) show the pixels of `img`, with the link to
 /// their file, if any, each placed as its Placement Options say (`force`: as that Preserve choice
-/// says, whatever they say); with `also`, so do the images outside the layer tree that show it. With
-/// `unembed`, each clip goes through [`unembed_clip`]. The result is the first color loss.
+/// says, whatever they say); with `also`, so do the images outside the layer tree that show it. The
+/// document gets the spot swatches of the plates of `img` ([`RasterImage::swatch_plates`]). With
+/// `unembed`, each clip goes through [`unembed_clip`], and no swatch is added: the image was in the
+/// document before. The result is the first color loss.
 fn install_with(
     d: &mut Document,
     ids: &[NodeId],
@@ -3999,8 +4059,9 @@ fn install_with(
             loss = loss.or(colors.settle(n, awaited));
         }
     }
-    // A DCS file's spot plates print on spot swatches of their inks.
-    super::place::dcs::add_spot_swatches(d, &img.blob.spot_plates());
+    if !unembed {
+        super::place::dcs::add_spot_swatches(d, &img.swatch_plates());
+    }
     store_image(d, &img.key, img.blob, link.is_some());
     clips.into_iter().try_for_each(|(id, clip)| match clip {
         ClipTo::Keep => Ok(()),
@@ -4528,6 +4589,9 @@ pub struct Resolved {
     pub(crate) left: BTreeSet<String>,
     /// The warnings of the files left unread that a placed document read here links to, by its file's path.
     pub(crate) nested_left: BTreeMap<String, Vec<String>>,
+    /// The warnings about the swatches of spot plates that the document read a file without before, by the
+    /// file's path.
+    pub(crate) swatch_warnings: BTreeMap<String, Vec<String>>,
 }
 
 impl Resolved {
@@ -4553,6 +4617,20 @@ impl Resolved {
             self.nested_left.insert(absolute_path(path), left);
         }
         self.warn(notes);
+    }
+
+    /// Adds `notes`, those about the swatches of the spot plates of the file at `path`, to
+    /// [`Self::warnings`] and [`Self::swatch_warnings`], each once.
+    pub(crate) fn warn_of_swatches(&mut self, path: &str, notes: Vec<String>) {
+        if !notes.is_empty() {
+            let warnings = self.swatch_warnings.entry(absolute_path(path)).or_default();
+            for note in &notes {
+                if !warnings.contains(note) {
+                    warnings.push(note.clone());
+                }
+            }
+            self.warn(notes);
+        }
     }
 
     /// Adds `rows`, those of one file, to the list that `listing` names.
@@ -4811,14 +4889,17 @@ struct OpenReads {
 }
 
 /// Reads the modified file `f` of the objects of `g`, or one that they have only a preview of because it
-/// has never been read, and shows it.
+/// has never been read, and shows it. A warning says why when its plates can't have the names that the link
+/// gives them.
 fn read_modified(d: &mut Document, f: &mut Found, g: &Group, out: &mut Resolved, reads: &mut OpenReads) -> Listing {
     let unread = is_unread(d, &g.link, &g.key, g.document.is_some());
     let force = unread.then_some(Preserve::Bounds);
     let path = f.path.clone();
     let OpenReads { notes: read_notes, images, room } = reads;
     let read = noting_inks(&mut out.inks, &path, || read_for(d, f, g, "document.open", images));
-    let installed = read.and_then(Read::with_plate_names).and_then(|read| {
+    let mut rename_warning = None;
+    let read = read.and_then(|read| read.with_plate_names().inspect_err(|error| rename_warning = Some(error.to_string())));
+    let installed = read.and_then(|read| {
         room.count(g, &f.path, read.blob());
         let profile = if unread { None } else { refreshed_profile_note(d, g, &read) };
         let profile = profile.map(|(path, note)| (path.to_owned(), note));
@@ -4838,7 +4919,10 @@ fn read_modified(d: &mut Document, f: &mut Found, g: &Group, out: &mut Resolved,
             out.warn_of_file(&path, notes);
             if unread { Listing::Unlisted } else { Listing::Updated }
         }
-        Err(_) => Listing::Missing,
+        Err(_) => {
+            out.warn(rename_warning.into_iter().collect());
+            Listing::Missing
+        }
     }
 }
 
@@ -4965,12 +5049,10 @@ fn resolve_links(d: &mut Document, base: LinkBase, update: bool, low_res_proxy_e
                 }
                 let read_as = g.read_as(&f.path);
                 if let Some((blob, hash, size)) = read_images.get(&read_as).filter(|_| preview && !eps_preview).cloned() {
-                    let Ok(blob) = apply_plate_names(blob, &g.link) else {
-                        out.missing.extend(row);
-                        continue;
-                    };
                     let link = f.link_hashed(hash, size, &g.link);
-                    recovered.store(d, g, blob, link, &mut moved);
+                    if !recovered.store(d, g, (&blob, || f.read().ok()), link, &mut out, &mut moved) {
+                        out.missing.extend(row);
+                    }
                     continue;
                 }
                 // Read when the images show the preview, or when the file's details changed.
@@ -4987,12 +5069,10 @@ fn resolve_links(d: &mut Document, base: LinkBase, update: bool, low_res_proxy_e
                     reads.room.count(&g, &f.path, &img.blob);
                     let blob = img.blob;
                     read_images.insert(read_as, (blob.clone(), hash_bytes(b), b.len() as u64));
-                    let Ok(blob) = apply_plate_names(blob, &g.link) else {
-                        out.missing.extend(row);
-                        continue;
-                    };
                     let link = f.link(b, &g.link);
-                    recovered.store(d, g, blob, link, &mut moved);
+                    if !recovered.store(d, g, (&blob, || Some(b.clone())), link, &mut out, &mut moved) {
+                        out.missing.extend(row);
+                    }
                     continue;
                 } else if let Some(b) = d.images.get(&g.key).filter(|b| b.proxy.is_none()) {
                     // Linked before links kept a preview.
@@ -5024,10 +5104,20 @@ fn resolve_links(d: &mut Document, base: LinkBase, update: bool, low_res_proxy_e
     out
 }
 
+/// The image of an unchanged file, read for the objects of `group`, which show its preview.
+struct OpenImage {
+    group: Group,
+    blob: ImageBlob,
+    link: LinkInfo,
+    /// The document read the file without the spot plates of `blob` ([`has_new_plates`]).
+    new_plates: bool,
+}
+
 /// A preview shared by different color rules stays in place until all its links have been checked.
 struct OpenImages {
     mixed: BTreeSet<String>,
-    pending: Vec<(Group, ImageBlob, LinkInfo)>,
+    pending: Vec<OpenImage>,
+    merged_keys: MergedKeys,
 }
 
 impl OpenImages {
@@ -5039,15 +5129,46 @@ impl OpenImages {
                 mixed.insert(g.key.clone());
             }
         }
-        Self { mixed, pending: Vec::new() }
+        Self { mixed, pending: Vec::new(), merged_keys: MergedKeys::default() }
     }
 
-    fn store(&mut self, d: &mut Document, group: Group, blob: ImageBlob, link: LinkInfo, moved: &mut Vec<MovedLink>) {
-        if self.mixed.contains(&group.key) {
-            self.pending.push((group, blob, link));
-        } else {
-            store_open_image(d, group, blob, link, false, moved);
+    /// The objects of `group`, which show a preview, take `read`, the image of the unchanged file of `link`,
+    /// whose bytes `file` gives. The document gets the spot swatches of plates that it read the file without
+    /// ([`has_new_plates`]). Returns false and adds a warning when the plates can't have the names that the
+    /// link gives them. Returns false without a warning when the job is canceled.
+    fn store(
+        &mut self,
+        d: &mut Document,
+        group: Group,
+        (read, file): (&ImageBlob, impl FnOnce() -> Option<Arc<Vec<u8>>>),
+        link: LinkInfo,
+        out: &mut Resolved,
+        moved: &mut Vec<MovedLink>,
+    ) -> bool {
+        let renamed = match rename_image_plates_cancellable(read, &link.plate_names) {
+            Ok(renamed) => renamed,
+            Err(RenamePlatesError::Invalid(reason)) => {
+                out.warn(vec![named_note(&link, reason)]);
+                return false;
+            }
+            Err(RenamePlatesError::Cancelled(_)) => return false,
+        };
+        let blob = renamed.as_ref().unwrap_or(read);
+        let preview = d.images.get(&group.key).and_then(|image| image.proxy.as_deref()).map(Vec::as_slice);
+        let same_image = || matches_output_image(&group.key, &link, read, blob, preview);
+        let new_plates = has_new_plates(blob, preview, same_image, || self.merged_keys.has(&group.key, &link, &link.path, file));
+        if new_plates {
+            let plates = blob.spot_plates();
+            out.warn_of_swatches(&link.path, super::place::dcs::swatch_notes(d, &plates));
+            super::place::dcs::add_spot_swatches(d, &plates);
         }
+        let image = OpenImage { group, blob: blob.clone(), link, new_plates };
+        if self.mixed.contains(&image.group.key) {
+            self.pending.push(image);
+        } else {
+            store_open_image(d, image, false, moved);
+        }
+        true
     }
 
     fn finish(self, d: &mut Document, moved: &mut Vec<MovedLink>) {
@@ -5055,7 +5176,7 @@ impl OpenImages {
             return;
         }
         let mut recovered: BTreeMap<_, Vec<_>> = BTreeMap::new();
-        for (group, _, _) in &self.pending {
+        for OpenImage { group, .. } in &self.pending {
             recovered.entry((group.key.as_str(), group.link.path.as_str())).or_default().push(group.showing());
         }
         let mut unresolved: BTreeMap<_, BTreeSet<_>> = BTreeMap::new();
@@ -5067,16 +5188,23 @@ impl OpenImages {
                 unresolved.entry(key.to_owned()).or_default().insert(link.pixels.clone());
             }
         });
-        for (group, blob, link) in self.pending {
+        for image in self.pending {
+            let group = &image.group;
             let keep = unresolved.get(&group.key).is_some_and(|rules| rules.len() > 1 || !rules.contains(&group.link.pixels));
-            store_open_image(d, group, blob, link, keep, moved);
+            store_open_image(d, image, keep, moved);
         }
     }
 }
 
-fn store_open_image(d: &mut Document, mut group: Group, blob: ImageBlob, link: LinkInfo, keep: bool, moved: &mut Vec<MovedLink>) {
-    if keep || d.images.get(&group.key).is_some_and(|old| !old.is_proxy() && old.bytes != blob.bytes) {
-        let key = recovery_key(&blob, keep.then_some(group.key.as_str()), |key| d.images.get(key));
+/// Stores the image read of an unchanged file in place of the preview that its objects show. They get a key
+/// of their own when other objects keep the preview (`keep`), when the document has another image under the
+/// key, and when it read the file without its spot plates: a file with the same merged image and other
+/// plates has the same preview then.
+fn store_open_image(d: &mut Document, image: OpenImage, keep: bool, moved: &mut Vec<MovedLink>) {
+    let OpenImage { mut group, blob, link, new_plates } = image;
+    if keep || new_plates || d.images.get(&group.key).is_some_and(|old| !old.is_proxy() && old.bytes != blob.bytes) {
+        let content = linked_image_key(blob.content_key(), &link);
+        let key = recovery_key(content, &blob, keep.then_some(group.key.as_str()), |key| d.images.get(key));
         let showing = group.showing();
         d.edit_nodes_where(
             |n| shows(n, &showing, false),
@@ -5255,7 +5383,10 @@ fn show_again(d: &mut Document, g: &Group, first: &Document, was: &Node, laid_ou
         NodeKind::Image(im) => {
             let (Some(link), Some(blob)) = (im.link.clone(), read_blob(first, &im.key, false).cloned()) else { return false };
             let blob = ShownInks::in_document(d, g.own_profile).preview(blob);
+            // The spot swatches that the first read had of its plates.
+            let spots: Vec<_> = blob.spot_plates().into_iter().filter(|(name, _)| first.swatch(name).is_some()).collect();
             if im.key == g.key && g.document.is_none() {
+                super::place::dcs::add_spot_swatches(d, &spots);
                 store_image(d, &g.key, blob, true);
                 return true;
             }
@@ -5270,9 +5401,14 @@ fn show_again(d: &mut Document, g: &Group, first: &Document, was: &Node, laid_ou
                 untagged: false,
                 embedded_profile: None,
                 gray: false,
+                spot_swatches: false,
                 blob,
             };
-            install_read(d, &g.ids, Read::Image((link, img)), force, Some(g)).is_ok()
+            let shown = install_read(d, &g.ids, Read::Image((link, img)), force, Some(g)).is_ok();
+            if shown {
+                super::place::dcs::add_spot_swatches(d, &spots);
+            }
+            shown
         }
         NodeKind::PlacedDocument(p) if g.document.is_some() || unread => {
             let Some(blob) = read_blob(first, &p.key, true).cloned() else { return false };
@@ -5315,7 +5451,7 @@ pub(super) fn use_placed_plates(d: &mut Document, key: &str, (link, img): FileRe
             (out, clip)
         };
         Nested { pick: &pick, make: &mut make, next: 0 }.run_in_layers(d);
-        super::place::dcs::add_spot_swatches(d, &img.blob.spot_plates());
+        super::place::dcs::add_spot_swatches(d, &img.swatch_plates());
         d.images.insert(key.to_owned(), img.blob);
         super::refresh_color_masks(None, d);
     });
@@ -5941,16 +6077,17 @@ fn add_image_note(warnings: &mut Vec<String>, link: &LinkInfo, img: &RasterImage
     }
 }
 
-/// The warnings for the spot plates of the DCS files in `reads` whose ink a swatch of `d` already
-/// names in another color, or as a process color ([`super::place::dcs::swatch_notes`]), or that an
-/// earlier file of `reads` adds as a spot swatch in another color, each once.
+/// The warnings for the spot plates of the files in `reads` that become spot swatches
+/// ([`RasterImage::swatch_plates`]) whose ink a swatch of `d` already names in another color, or as a
+/// process color ([`super::place::dcs::swatch_notes`]), or that an earlier file of `reads` adds as a spot
+/// swatch in another color, each once.
 fn spot_swatch_notes<'a>(d: &Document, reads: impl Iterator<Item = &'a Read>) -> Vec<String> {
     let mut out: Vec<String> = vec![];
     // The spot swatches the reads add, in the order they are installed.
     let mut added: Vec<(String, [f32; 4])> = vec![];
     for read in reads {
         let Read::Image((_, img)) = read else { continue };
-        let spots = img.blob.spot_plates();
+        let spots = img.swatch_plates();
         let mut notes = super::place::dcs::swatch_notes(d, &spots);
         for (name, cmyk) in spots.into_iter().filter(|(name, _)| d.swatch(name).is_none()) {
             match added.iter().find(|(n, _)| *n == name) {
@@ -7297,6 +7434,7 @@ fn shown_image(d: &Document, doc: &Document, g: &Group) -> Option<RasterImage> {
         untagged: false,
         embedded_profile: None,
         gray: false,
+        spot_swatches: false,
     })
 }
 
@@ -7409,12 +7547,15 @@ fn embed(s: &mut Session, p: &Value) -> Result<Value> {
                 done.extend(&g.ids);
                 reads.push((g.ids, read));
             }
+            // A cancel embeds nothing, also when it comes after the last file was read.
+            Err(EngineError::Cancelled) => return Err(EngineError::Cancelled),
             Err(e) => {
                 warnings.push(e.to_string());
                 missing.extend(g.ids);
             }
         }
     }
+    vectorcraft_doc::cancel::check()?;
     warnings.extend(spot_swatch_notes(&st.doc, reads.iter().map(|(_, read)| read)));
     warnings.extend(file_notes(reads.iter().map(|(_, read)| read)));
     warnings.extend(refused_color_notes(&doc, reads.iter().map(|(ids, read)| (ids.as_slice(), read))));
@@ -9437,6 +9578,43 @@ mod tests {
         let (noted, size, _, bytes) = embedded(&read);
         assert_eq!((noted, size), (false, before.1), "the same file is read again");
         assert!(bytes != before.3, "with the colors of its inks there");
+    }
+
+    /// The plates of a linked PSD or DCS file are written again with the names that its link gives them. A
+    /// cancel while one is written stops the job before the next one.
+    #[test]
+    fn canceling_a_linked_plate_rewrite_stops_before_the_next_plate() {
+        use vectorcraft_doc::cancel::{CancelToken, ProgressSink, scope};
+        use vectorcraft_doc::separated::{InkPlate, Separated};
+
+        let inks = Separated::new(
+            2,
+            1,
+            ["First", "Second"].map(|name| InkPlate { name: name.into(), cmyk: [0.0, 1.0, 0.0, 0.0], data: vec![32, 96] }).to_vec(),
+        )
+        .unwrap();
+        let mut link = LinkInfo::new("placed-image");
+        link.plate_names.insert("First".into(), "Renamed".into());
+        for original in [ImageBlob::psd_separated_tiff(&inks, None, None, None), ImageBlob::separated_tiff(&inks, None, &[])] {
+            let original = original.unwrap();
+            let renamed = apply_plate_names(original.clone(), &link).unwrap();
+            assert_eq!(renamed.separated().unwrap().coverage("Renamed", &|_| true), [32, 96]);
+
+            // Cache the original's plates before counting writes.
+            assert_eq!(original.separated().unwrap().plates.len(), 2);
+            let token = CancelToken::new();
+            let writes = std::rc::Rc::new(Cell::new(0));
+            let (stop, seen) = (token.clone(), writes.clone());
+            let sink: ProgressSink = std::rc::Rc::new(move |_, _, what| {
+                if what == "Reading image plates" {
+                    seen.set(seen.get() + 1);
+                    stop.cancel();
+                }
+            });
+            let result = scope(&token, Some(sink), || apply_plate_names(original, &link));
+            assert!(matches!(result, Err(EngineError::Cancelled)));
+            assert_eq!(writes.get(), 1);
+        }
     }
 
     #[test]

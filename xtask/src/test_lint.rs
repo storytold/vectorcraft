@@ -428,6 +428,9 @@
 //! `local-tag-length` also reads code that ships: the length of a local XML name taken for the length of the
 //! name with its prefix ([`local_tag_length`]).
 //!
+//! `cut-title` also reads code that ships: the title of a document cut at its last dot, which can be part of
+//! the name ([`cut_title`]).
+//!
 //! `unnamed-area` also reads code that ships: a part of a panel or a dialog that takes clicks, drags or the
 //! keyboard focus and gives a screen reader no role and no name ([`unnamed_area`]).
 //!
@@ -522,6 +525,7 @@ mod complex_type;
 mod copied_file;
 mod copied_message;
 mod counted_rows;
+mod cut_title;
 mod data_link;
 mod deep_stack;
 mod default_brush;
@@ -829,6 +833,7 @@ pub enum Rule {
     LinkOnUi,
     UnnamedSnap,
     LocalTagLength,
+    CutTitle,
     UnnamedArea,
     IdleFrame,
     UntargetedField,
@@ -986,6 +991,7 @@ impl Rule {
         Rule::LinkOnUi,
         Rule::UnnamedSnap,
         Rule::LocalTagLength,
+        Rule::CutTitle,
         Rule::UnnamedArea,
         Rule::IdleFrame,
         Rule::UntargetedField,
@@ -1143,6 +1149,7 @@ impl Rule {
             Rule::LinkOnUi => "link-on-ui",
             Rule::UnnamedSnap => "unnamed-snap",
             Rule::LocalTagLength => "local-tag-length",
+            Rule::CutTitle => "cut-title",
             Rule::UnnamedArea => "unnamed-area",
             Rule::IdleFrame => "idle-frame",
             Rule::UntargetedField => "untargeted-field",
@@ -1513,6 +1520,9 @@ impl Rule {
             Rule::LocalTagLength => {
                 "measure the name as the file has it: the text after the `<`, up to whitespace, `/` or `>`. In `<svg:feFlood>` the local name is `feFlood`. If the length is no offset into the text, say so in an allow comment"
             }
+            Rule::CutTitle => {
+                "take the name from `DocState::title_file_stem`, or from `DocState::save_stem` if the name of the document's file comes first. Without the `DocState`, take it from `fileio::title_file_stem(title, false)`. A title that isn't the name of the document's file loses only a file extension the app knows. If the text is the name of a file, say so in an allow comment"
+            }
             Rule::UnnamedArea => {
                 "use a component of `craft::ui`, such as `IconButton` or `choice::Swatch`, or call `widget_info` on the response with the role and the translated name. If another control has the same action and a name, say so in an allow comment"
             }
@@ -1684,8 +1694,8 @@ fn route_gate_changed(
 /// `lost-symbol-size`, and of `cleared-cache` when the function starts to make textures, which read the code that ships too, of
 /// `hex-alpha`, whose check or caller can be on another line, and of `unchecked-row` and `dropped-range`,
 /// whose hit is on the row or the field while a later call or statement can lead to it.
-/// An `unnamed-snap` hit also counts if the tool lost its `hover_object`, and a `local-tag-length` hit if the
-/// local that is measured got the local name.
+/// An `unnamed-snap` hit also counts if the tool lost its `hover_object`, a `local-tag-length` hit if the
+/// local that is measured got the local name, and a `cut-title` hit if the local that is cut got the title.
 /// An `unnamed-area` hit also counts if the area lost its `widget_info`.
 /// An `idle-frame` hit also counts if a setup function lost its wait for fonts, and an `untargeted-field`
 /// hit if the field lost its target.
@@ -1738,6 +1748,7 @@ fn counts_unchanged(hit: &Hit) -> bool {
             | Rule::LinkOnUi
             | Rule::UnnamedSnap
             | Rule::LocalTagLength
+            | Rule::CutTitle
             | Rule::UnnamedArea
             | Rule::IdleFrame
             | Rule::UntargetedField
@@ -4580,6 +4591,7 @@ pub fn lint_file(path: &str, src: &str, ctx: &Ctx) -> Vec<Hit> {
     hits.extend(link_on_ui::hits(&file, inherited_cfgs));
     hits.extend(unnamed_snap::hits(&file, inherited_cfgs));
     hits.extend(local_tag_length::hits(&file, inherited_cfgs));
+    hits.extend(cut_title::hits(&file, inherited_cfgs));
     hits.extend(unnamed_area::hits(&file, inherited_cfgs));
     hits.extend(idle_frame::hits(&file));
     hits.extend(untargeted_field::hits(&file, inherited_cfgs));

@@ -12,6 +12,19 @@ use crate::*;
 
 include!("support/recovery.rs");
 
+/// The damage check accepts a read only when it matches the expected length.
+#[test]
+fn a_damage_check_reads_only_a_file_of_the_expected_length() {
+    let scratch = crate::tests_links::Folder::new("recovery-read-length");
+    let path = scratch.0.join("copy");
+    let bytes = b"draft";
+    std::fs::write(&path, bytes).unwrap();
+    for (len, expected) in [(4, None), (5, Some(bytes.as_slice())), (6, None)] {
+        let file = std::fs::File::open(&path).unwrap();
+        assert_eq!(FolderStore::read_if_length(&file, len).unwrap().as_deref(), expected, "{len}");
+    }
+}
+
 /// A copy written before the installed fonts had been read has the names its file gave the fonts.
 #[test]
 fn a_restored_copy_looks_up_the_font_names_still_as_its_file_gave_them() {
@@ -410,4 +423,98 @@ fn an_area_whose_lock_file_another_app_just_made_can_be_locked() {
     assert!(matches!(FolderStore::lock_area(&dir), Ok(Lock::Busy)));
     drop(hold);
     assert!(matches!(FolderStore::lock_area(&dir), Ok(Lock::Held(_))));
+}
+
+/// A draft stays available to List and Restore All when replaced details name a saved file.
+#[test]
+fn replaced_details_cannot_hide_a_recovery_copy() {
+    let scratch = crate::tests_links::Folder::new("recovery-replaced-saved-details");
+    let root = scratch.0.join("recovery");
+    let saved = scratch.0.join("saved.vectorcraft");
+    let mut other = Session::new();
+    other.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
+    other.execute("document.save", &json!({"path": saved})).unwrap();
+    let version = cmd::recovery::FileVersion::holding(saved.to_str().unwrap(), &std::fs::read(&saved).unwrap());
+
+    let mut current = other_app(&root);
+    current.execute("file.new", &json!({"width": 50, "height": 50})).unwrap();
+    current.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 5, "height": 5})).unwrap();
+    let r = current.execute("file.recovery.save", &json!({})).unwrap();
+    let file = r["saved"][0]["file"].as_str().unwrap();
+    drop(current);
+
+    let details = format!("{file}.json");
+    let store = FolderStore::new(&root);
+    std::fs::write(root.join(&details), serde_json::to_vec(&json!({"title": "Saved", "saved_files": [version]})).unwrap()).unwrap();
+    assert!(!store.owns(&details));
+    let listed = other_app(&root).execute("file.recovery.list", &json!({})).unwrap();
+    assert_eq!(listed["copies"][0]["file"], file, "{listed}");
+    assert_eq!(listed["copies"][0]["copyOnly"], true, "{listed}");
+    assert_eq!(restored(other_app(&root).execute("file.recovery.restore", &json!({})).unwrap()), 1);
+    assert!(store.owns(&format!("{file}.vectorcraft")));
+}
+
+/// Two drafts of documents that embed the same image, with their shared image entry.
+fn drafts_with_shared_image(scratch: &crate::tests_links::Folder) -> (std::path::PathBuf, [String; 2], String) {
+    let root = scratch.0.join("recovery");
+    let source = scratch.file("image.png");
+    std::fs::write(&source, crate::tests_links::png(2, 2, crate::tests_links::RED)).unwrap();
+    let mut s = other_app(&root);
+    for _ in 0..2 {
+        s.execute("file.new", &json!({"width": 50, "height": 50})).unwrap();
+        s.execute("file.place", &json!({"path": source, "link": false})).unwrap();
+    }
+    let r = s.execute("file.recovery.save", &json!({})).unwrap();
+    let drafts: Vec<_> = r["saved"].as_array().unwrap().iter().map(|copy| copy["file"].as_str().unwrap().to_string()).collect();
+    let drafts = drafts.try_into().unwrap();
+    let blobs: Vec<_> = FolderStore::new(&root).list().unwrap().into_iter().filter(|name| name.ends_with(".blob")).collect();
+    let [blob] = blobs.try_into().unwrap();
+    (root, drafts, blob)
+}
+
+#[test]
+fn named_discard_warns_about_a_replaced_image_while_another_copy_remains() {
+    let scratch = crate::tests_links::Folder::new("recovery-discard-replaced-image");
+    let (root, [discarded, remaining], blob) = drafts_with_shared_image(&scratch);
+    let store = FolderStore::new(&root);
+    let path = root.join(&blob);
+    let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
+    let mut bytes = std::fs::read(&path).unwrap();
+    bytes[0] ^= 1;
+    std::fs::write(&path, &bytes).unwrap();
+    std::fs::File::options().write(true).open(&path).unwrap().set_modified(modified).unwrap();
+    assert!(store.recorded(&blob) && !store.owns(&blob));
+
+    let mut s = other_app(&root);
+    let r = s.execute("file.recovery.discard", &json!({"file": discarded})).unwrap();
+    assert_eq!(r["discarded"], json!([discarded]), "{r}");
+    assert!(!r["warnings"].as_array().unwrap().is_empty(), "{r}");
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    assert!(store.owns(&format!("{remaining}.vectorcraft")));
+}
+
+#[test]
+fn named_discard_keeps_the_receipt_for_a_missing_image_another_copy_uses() {
+    let scratch = crate::tests_links::Folder::new("recovery-discard-shared-image");
+    let (root, [discarded, remaining], blob) = drafts_with_shared_image(&scratch);
+    let store = FolderStore::new(&root);
+    let image = root.join(&blob);
+    let moved = scratch.0.join("moved.blob");
+    std::fs::rename(&image, &moved).unwrap();
+    let mut s = other_app(&root);
+    let r = s.execute("file.recovery.discard", &json!({"file": discarded})).unwrap();
+    assert_eq!(r["discarded"], json!([discarded]), "{r}");
+    assert_eq!(r["warnings"], json!([]), "{r}");
+
+    std::fs::rename(&moved, &image).unwrap();
+    let listed = s.execute("file.recovery.list", &json!({})).unwrap();
+    assert_eq!(listed["copies"][0]["file"], remaining, "{listed}");
+    assert_eq!(listed["copies"][0]["copyOnly"], false, "{listed}");
+    assert!(store.owns(&blob));
+
+    std::fs::rename(&image, &moved).unwrap();
+    let r = s.execute("file.recovery.discard", &json!({"file": remaining})).unwrap();
+    assert_eq!(r["discarded"], json!([remaining]), "{r}");
+    assert_eq!(r["warnings"], json!([]), "{r}");
+    assert!(!store.wrote(&blob));
 }

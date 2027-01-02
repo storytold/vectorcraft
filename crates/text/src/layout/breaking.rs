@@ -129,18 +129,26 @@ impl Metrics {
     fn cap_reach(self) -> (f64, f64) {
         ((CAP_LINE_HEIGHT * self.cap).max(self.art.0), self.art.1.max(0.0))
     }
-    /// Distance from the frame top to the first baseline.
-    pub(super) fn first_baseline(&self, fb: FirstBaseline, min: f64) -> f64 {
+    /// Distance from the frame top to the first baseline, `lower` of the ascent further down than the
+    /// height that `fb` takes from the font. Fixed takes none: its line is `min` from the top.
+    fn first_baseline(&self, fb: FirstBaseline, min: f64, lower: f64) -> f64 {
         let v = match fb {
             FirstBaseline::Ascent => self.asc,
             FirstBaseline::CapHeight => self.cap,
             FirstBaseline::XHeight => self.xh,
             FirstBaseline::Leading => self.lead,
             FirstBaseline::EmBoxHeight => self.top,
-            FirstBaseline::Fixed => 0.0,
+            FirstBaseline::Fixed => return min.max(0.0),
         };
-        v.max(min)
+        lowered(v, lower * self.asc, min)
     }
+}
+
+/// A first baseline `v` below the top of its cell, `by` further down and at least `min` from the top.
+/// One that `min` puts there stays.
+pub(super) fn lowered(v: f64, by: f64, min: f64) -> f64 {
+    let by = if v > min { by } else { 0.0 };
+    (v + by).max(min)
 }
 
 /// The largest em of the glyphs `g` (0 without any).
@@ -166,6 +174,9 @@ pub(super) struct Pen<'r> {
     pub(super) pending: f64,
     pub(super) fb: FirstBaseline,
     pub(super) fb_min: f64,
+    /// How much lower than First Baseline puts it a cell's first line goes, as a share of its ascent
+    /// ([`LayoutOptions::lines_lower`](super::LayoutOptions::lines_lower)).
+    pub(super) lower: f64,
     /// Further spans at the current baseline (text wrapping on both sides of an object).
     pub(super) queued: Vec<(f64, f64, f64)>,
     /// What the line band at the current baseline was placed below (see [`Above`]).
@@ -211,6 +222,15 @@ impl Pen<'_> {
             // The widths it was found by have changed.
             self.no_room_for = f64::INFINITY;
         }
+    }
+
+    /// How far below a cell's top the first line there, of metrics `m`, has its baseline: as First
+    /// Baseline says, or the height of its em box with leading measured from em box top to top.
+    pub(super) fn first_line(&self, m: Metrics) -> f64 {
+        if self.model == LeadingModel::EmBoxTop {
+            return lowered(m.top, self.lower * m.asc, self.fb_min);
+        }
+        m.first_baseline(self.fb, self.fb_min, self.lower)
     }
 
     /// Baseline and horizontal span for a line with estimated metrics `est` and indents that starts
@@ -363,8 +383,7 @@ impl Pen<'_> {
     fn band_baseline(&self, r: &Region, est: Metrics) -> f64 {
         let Above { prev, next_top, pending } = self.above;
         match prev {
-            None if self.model == LeadingModel::EmBoxTop => r.top() + r.shift + est.top.max(self.fb_min),
-            None => r.top() + r.shift + est.first_baseline(self.fb, self.fb_min),
+            None => r.top() + r.shift + self.first_line(est),
             Some(b) => self.next_baseline(b, next_top, pending, est) + r.gap,
         }
     }
@@ -1409,6 +1428,7 @@ fn a_pen_out_of_baseline_steps_finds_no_room() {
         pending: 0.0,
         fb: FirstBaseline::Ascent,
         fb_min: 0.0,
+        lower: 0.0,
         queued: vec![],
         above: Default::default(),
         model: LeadingModel::default(),

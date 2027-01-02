@@ -36,7 +36,7 @@ pub fn band_writer_buffer_bytes() -> u64 {
 }
 
 /// The bytes of a PNG's signature and header chunk.
-const HEADER: usize = 33;
+pub const HEADER: usize = 33;
 
 /// Why there is no PNG when the system has no memory for its rows, a part or the file.
 const NO_MEMORY: &str = "not enough memory for the PNG";
@@ -55,15 +55,24 @@ impl PngParts {
     /// The PNG file, declaring `ppi`, its horizontal and vertical resolution in pixels per inch. Each
     /// part is dropped once it is copied. An error when there isn't the memory for the file.
     pub fn into_file(self, ppi: Option<(f64, f64)>) -> Result<Vec<u8>, CodecError> {
-        let mut resolution = ppi.map(|(x, y)| crate::ppi::phys_chunk(x, y)).unwrap_or_default();
-        let len = self.0.iter().map(Vec::len).sum::<usize>() + resolution.len();
+        self.into_file_with(&[], ppi)
+    }
+
+    /// [`Self::into_file`] with `chunks`, whole PNG chunks, between the header and the resolution.
+    pub fn into_file_with(self, chunks: &[u8], ppi: Option<(f64, f64)>) -> Result<Vec<u8>, CodecError> {
+        let resolution = ppi.map(|(x, y)| crate::ppi::phys_chunk(x, y)).unwrap_or_default();
+        let len = self.0.iter().map(Vec::len).sum::<usize>() + chunks.len() + resolution.len();
         let mut file = reserved(len).map_err(|_| CodecError::LimitExceeded(NO_MEMORY.into()))?;
-        for part in self.0 {
-            // The first part holds the header, which the resolution follows.
-            let (header, rest) = part.split_at(if file.is_empty() { HEADER.min(part.len()) } else { 0 });
-            file.extend_from_slice(header);
-            file.append(&mut resolution);
-            file.extend_from_slice(rest);
+        let mut parts = self.0.into_iter();
+        // The first part holds the header, which the added chunks follow.
+        let first = parts.next().unwrap_or_default();
+        let (header, rest) = first.split_at(HEADER.min(first.len()));
+        for bytes in [header, chunks, &resolution, rest] {
+            file.extend_from_slice(bytes);
+        }
+        drop(first);
+        for part in parts {
+            file.extend_from_slice(&part);
         }
         Ok(file)
     }
@@ -210,6 +219,14 @@ mod tests {
         assert_eq!(parts().0.len(), 3);
         assert!(parts().into_file(None).unwrap() == long);
         assert!(parts().into_file(Some(ppi)).unwrap() == crate::ppi::with_png_resolution(&long, ppi));
+
+        // Chunks that the caller adds come between the header and the resolution.
+        let chunk = b"\0\0\0\x01sRGB\0\xAE\xCE\x1C\xE9";
+        let (header, rest) = long.split_at(HEADER);
+        for ppi in [None, Some(ppi)] {
+            let resolution = ppi.map(|(x, y)| crate::ppi::phys_chunk(x, y)).unwrap_or_default();
+            assert!(parts().into_file_with(chunk, ppi).unwrap() == [header, chunk, &resolution, rest].concat(), "{ppi:?}");
+        }
     }
 
     /// An image reads back with the samples it had, at 8 and 16 bits, whether each band is one row,

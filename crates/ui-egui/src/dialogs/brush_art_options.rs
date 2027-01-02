@@ -841,8 +841,7 @@ fn tiles_cells(ui: &mut Ui, f: &mut DialogFields, source: &ArtSource, names: [&'
                     // A picture and a word take the same height, so the captions of a row of tiles stand level.
                     Row::new().center_line().least_height(LeastHeight::Points(control)).show(ui, |ui, _| match &art {
                         Some(art) => {
-                            let image = || art_image(&source.doc, art, TILE_SIZE);
-                            Picture::new(name, key_hash, image).revision(revision).aspect(ThumbAspect::new(76, 44)).show(ui);
+                            art_picture(ui, name, (key_hash, revision), ThumbAspect::new(76, 44), || art_image(&source.doc, art, TILE_SIZE));
                         }
                         None => {
                             Text::new(label.clone()).elide(Elide::End).show(ui);
@@ -858,6 +857,14 @@ fn tiles_cells(ui: &mut Ui, f: &mut DialogFields, source: &ArtSource, names: [&'
             }
         })
         .output
+}
+
+/// Shows the picture of art that `image` makes, named `name`, which is kept under a key at a revision. Without a CMYK
+/// image, for want of memory for its inks, it is made again while it is shown ([`crate::ink_retry`]).
+fn art_picture(ui: &mut Ui, name: &'static str, (key, revision): (u64, Revision), aspect: ThumbAspect, image: impl Fn() -> ColorImage) {
+    let ctx = ui.ctx().clone();
+    let kept = crate::ink_retry::KeptPicture::new(&ctx, "brush-art", (name, key, revision));
+    Picture::new(name, key, || kept.draw(&image)).revision(kept.revision(revision)).aspect(aspect).show(ui);
 }
 
 /// `art`, with what its brushes and effects paint, scaled to fit a picture of `size` pixels, centered and
@@ -986,7 +993,7 @@ fn tips(ui: &mut Ui, source: &ArtSource, def: &Value, ty: &str, key: Color) {
                 Some(art) => art_image(&source.doc, &art, TIP_SIZE),
                 None => ColorImage::filled(TIP_SIZE, Color32::WHITE),
             };
-            Picture::new(name, art_hash(&json!([def, method])), image).revision(revision).aspect(ThumbAspect::new(120, 44)).show(ui);
+            art_picture(ui, name, (art_hash(&json!([def, method])), revision), ThumbAspect::new(120, 44), image);
             Stack::new().show(ui, |ui, _| {
                 Text::new(name).show(ui);
                 Text::new(about).show(ui);

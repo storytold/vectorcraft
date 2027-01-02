@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use vectorcraft_engine::Session;
 use vectorcraft_three_d::fold::raster::{Image, MAX_PIXELS, MAX_SIDE};
 
-use super::{DRAG_TURN, PrintKey, Settings, Shown, View, inside_color, show, status};
+use super::{DRAG_TURN, JobQueue, Print, PrintKey, QueueOptions, Settings, Shown, View, Wake, default_jobs, inside_color, show, status};
 use crate::VectorcraftApp;
 use crate::thumb_worker::SETTLE_SECS;
 
@@ -261,6 +261,57 @@ fn a_changed_document_is_printed_again_once_it_has_settled_on_the_app_clock() {
     window.frame(&mut app);
     let after = printed(&app);
     assert!(after.is_some() && after != before, "the print is of the changed document: {before:?} then {after:?}");
+}
+
+/// A print that lacks a CMYK image, for want of memory for its inks, is made again while the window shows it, and stays
+/// once it has the image.
+#[test]
+fn a_print_without_an_image_is_made_again() {
+    use vectorcraft_doc::cmyk::with_image_room;
+
+    // A plug-in that another test installs or removes would make the print again.
+    let _steady = vectorcraft_plugins::steady::steady_plugins();
+    let (mut app, _) = app();
+    let st = app.session.active_mut().expect("a document");
+    let doc = Arc::make_mut(&mut st.doc);
+    let (id, layer) = (doc.alloc_id(), doc.layers[0].id);
+    let mut photo = crate::testing::cmyk_photo(doc, id, [0, 177, 39, 83]);
+    if let vectorcraft_doc::NodeKind::Image(image) = &mut photo.kind {
+        image.xf = craft_geom::Affine::translate((180.0, 180.0)) * image.xf;
+    }
+    doc.insert(Some(layer), usize::MAX, photo).unwrap();
+    st.revision += 1;
+    // A queue without lanes renders on the thread that waits for it, which is the one with no room for the inks.
+    let options = QueueOptions { lanes: 0, ..QueueOptions::default() };
+    app.addon_panels.fold_view.prints = Some(JobQueue::new(default_jobs(), Wake::new(|| {}), options));
+    let mut window = Window::new(1.0, vec2(520.0, 440.0));
+    // Which making the print shown is, and its pixels, after enough frames to find the document settled, queue a print
+    // and take it in.
+    let printed = |window: &mut Window, app: &mut VectorcraftApp| {
+        for _ in 0..4 {
+            tick(app);
+            window.frame(app);
+            finish_print(app);
+        }
+        let (key, print) = app.addon_panels.fold_view.print.clone().expect("the window has a print");
+        (key.tries, print)
+    };
+    let same = |a: &Print, b: &Print| a.levels[0].pixels == b.levels[0].pixels;
+    let (first, without) = with_image_room(1, || {
+        let (first, without) = printed(&mut window, &mut app);
+        assert_eq!(printed(&mut window, &mut app).0, first, "the print is kept for a while");
+        window.frames.advance(3600.0);
+        let (again, still) = printed(&mut window, &mut app);
+        assert_eq!(again, first + 1, "it is made again");
+        assert!(same(&still, &without), "without the image");
+        (again, without)
+    });
+    window.frames.advance(3600.0);
+    let (again, with) = printed(&mut window, &mut app);
+    assert_eq!(again, first + 1, "it is made again");
+    assert!(!same(&with, &without), "with the image");
+    window.frames.advance(3600.0);
+    assert_eq!(printed(&mut window, &mut app).0, again, "which stays");
 }
 
 #[test]
@@ -595,13 +646,14 @@ fn the_view_is_folded_and_drawn_again_only_when_something_changes() {
 
 #[test]
 fn a_print_of_another_blank_or_setting_is_not_drawn_while_the_new_one_renders() {
-    let key = PrintKey { uid: 1, revision: 5, pictures: 0, trim: 0, fold_lines: false, region: [0, 0, 10, 10], width: 1, height: 1 };
+    let key = PrintKey { uid: 1, revision: 5, pictures: 0, trim: 0, fold_lines: false, region: [0, 0, 10, 10], width: 1, height: 1, tries: 0 };
     let region = craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0);
     let print = vectorcraft_three_d::fold::raster::Print::new(region, 1, 1, vec![255; 4]).expect("a print");
     let view = View { print: Some((key, Arc::new(print))), ..Default::default() };
     assert!(view.print_for(&PrintKey { revision: 6, ..key }).is_some(), "a newer revision of the same blank keeps the last print");
     assert!(view.print_for(&PrintKey { pictures: 1, ..key }).is_some(), "other colors or another pure black keep the last print");
     assert!(view.print_for(&PrintKey { trim: 2, ..key }).is_some(), "the same effective trim setting keeps the last print");
+    assert!(view.print_for(&PrintKey { tries: 1, ..key }).is_some(), "a print being made again keeps the last one");
     for other in
         [PrintKey { uid: 2, ..key }, PrintKey { fold_lines: true, ..key }, PrintKey { trim: 1, ..key }, PrintKey { region: [0, 0, 20, 10], ..key }]
     {

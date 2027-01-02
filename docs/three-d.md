@@ -280,7 +280,7 @@ web or in runs with `VECTORCRAFT_NO_PREFS`). The layout below is VectorCraft's o
 - The file is read when the app starts and again each time VectorCraft saves it; `threeD.bevels.reload` reads it
   again. A file larger than 64 MB is not read, at most 256 symbols are read, and a symbol that is not one open path,
   has more than 4,096 anchors, is cut into more than 8,192 straight lines, has ends that are not apart both across and down, or repeats an earlier name is listed
-  in `skipped` by `threeD.bevels.list`.
+  in `skipped` by `threeD.bevels.list`. The save warns of these symbols, with the reason.
 - An effect that uses a custom bevel keeps its name and a copy of its points, so the document draws it the same way
   without the bevels file.
 

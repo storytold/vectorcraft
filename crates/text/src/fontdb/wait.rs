@@ -132,6 +132,12 @@ impl FontDb {
         }
     }
 
+    /// Whether the first scan was asked for on a background thread ([`FontDb::start_first_scan`]).
+    #[cfg(all(any(test, feature = "test-fonts"), not(target_arch = "wasm32")))]
+    pub(crate) fn first_scan_started(&self) -> bool {
+        self.scan_asked.load(Ordering::Acquire)
+    }
+
     /// Whether some lookup was answered without the installed fonts
     /// ([`FontDb::answers_without_installed`]) and their scan has not ended yet.
     pub fn stands_in(&self) -> bool {

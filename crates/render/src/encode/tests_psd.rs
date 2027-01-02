@@ -1943,6 +1943,17 @@ fn slices_are_written_with_or_without_layers() {
     assert!(slices_of(&export(&doc(), &opts(PsdOptions::default()))).is_none());
 }
 
+/// The group of the slices gets the name given for it, else the whole title, which can have dots.
+#[test]
+fn the_group_of_the_slices_has_the_given_name_or_the_whole_title() {
+    let mut d = sliced();
+    d.title = "project.v2".into();
+    for (given, name) in [(None, "project.v2"), (Some("Poster"), "Poster")] {
+        let file = export(&d, &opts(PsdOptions { slices_name: given.map(str::to_string), ..PsdOptions::default() }));
+        assert_eq!(slices_of(&file).expect("the slices resource").group_name, name);
+    }
+}
+
 #[test]
 fn slices_are_cut_to_the_exported_region_in_its_pixels() {
     let doc = sliced();

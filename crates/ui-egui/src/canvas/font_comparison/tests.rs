@@ -597,6 +597,54 @@ fn cards_follow_the_room_on_the_artboard() {
     assert!(column[1].top() > column[0].bottom() && column[2].top() > column[1].bottom());
 }
 
+/// The copies' pictures that lack a CMYK image, for want of memory for its inks, are made again while the comparison shows
+/// them, and stay once they have the image.
+#[test]
+fn pictures_without_an_image_are_made_again() {
+    use crate::canvas::INKS_RETRY_SECS;
+    use vectorcraft_doc::cmyk::with_image_room;
+
+    let (mut app, _) = app("O");
+    let doc = Arc::make_mut(&mut app.session.active_mut().unwrap().doc);
+    let id = doc.alloc_id();
+    let photo = crate::testing::cmyk_photo(doc, id, [0, 183, 37, 71]);
+    doc.patterns.push(vectorcraft_doc::PatternDef::new("Photo", vec![Arc::new(photo)]));
+    app.run("paint.setFill", json!({"pattern": "Photo"})).unwrap();
+    // The canvas draws on this thread, whose memory the test holds.
+    app.canvas.worker_started = true;
+    // The pictures made `waits` waits after the last ones. The canvas's are larger.
+    let made = |window: &mut Window, waits: f64| {
+        window.fx.advance(waits * (INKS_RETRY_SECS + 0.1));
+        window.settle();
+        let mut paint = window.fx.take_paint().expect("the window records what it paints");
+        let uploads = paint.textures_delta.set.values().flatten().filter(|delta| delta.is_whole());
+        let pictures: Vec<Arc<egui::ColorImage>> = uploads
+            .filter_map(|delta| {
+                let egui::ImageData::Color(image) = &delta.image;
+                let [width, height] = image.size;
+                (width < 200 && height < 200).then(|| image.clone())
+            })
+            .collect();
+        paint.textures_delta.clear();
+        pictures
+    };
+    let (mut window, without) = with_image_room(1, || {
+        let mut window = Window::open(app, two());
+        window.fx.record_paint();
+        let first = made(&mut window, 0.0);
+        assert!(!first.is_empty(), "the copies are drawn");
+        assert!(made(&mut window, 0.0).is_empty(), "and their pictures kept");
+        let again = made(&mut window, 1.0);
+        assert!(!again.is_empty(), "they are made again");
+        assert!(again.iter().all(|picture| first.contains(picture)), "without the image");
+        (window, first)
+    });
+    let with = made(&mut window, 1.0);
+    assert!(!with.is_empty(), "they are made again");
+    assert!(with.iter().all(|picture| !without.contains(picture)), "with the image");
+    assert!(made(&mut window, 1.0).is_empty(), "which stay");
+}
+
 /// A copy's picture is drawn again when the view zooms or turns or a plug-in is installed, and not when it pans.
 #[test]
 fn a_pan_keeps_the_pictures() {

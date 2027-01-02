@@ -124,7 +124,7 @@ fn export_with_crop(
     let trim_inner_lobes = trims_inner_lobes();
     let type_edges = app.session.prefs.warn_type_over_artboard_edge;
     // A tool that waits for its next click keeps the open document from being laid out in the fonts now.
-    let (expanded, doc, crop_lobe_fallback, own_title, uid, links, document_fonts) = app.session.with_layout_now(|session| {
+    let (expanded, doc, crop_lobe_fallback, own_title, name, uid, links, document_fonts) = app.session.with_layout_now(|session| {
         let st = session.active().ok_or("no document")?;
         if f.id == "eps" {
             fileio::eps::check_editable_scope(&st.doc, &params).map_err(|e| e.to_string())?;
@@ -147,11 +147,12 @@ fn export_with_crop(
         // file name it was titled after, as `document.export` writes it.
         let own_title = fileio::has_own_title(&doc);
         let doc = fileio::titled_for_export(&doc, st.path.as_deref(), f.id).map_or(doc, std::sync::Arc::new);
+        let name = fileio::export_reply_name(st, &doc, f.extensions.first().copied().unwrap_or_default());
         let expanded = match checked {
             std::borrow::Cow::Borrowed(_) => None,
             std::borrow::Cow::Owned(options) => Some(options),
         };
-        Ok::<_, String>((expanded, doc, crop_lobe_fallback, own_title, st.uid, LinkPaths::of(st), st.document_fonts()))
+        Ok::<_, String>((expanded, doc, crop_lobe_fallback, own_title, name, st.uid, LinkPaths::of(st), st.document_fonts()))
     })?;
     let made_at = retry.unwrap_or_else(|| WriteSnapshot::capture(app));
     let export = Export {
@@ -165,6 +166,7 @@ fn export_with_crop(
         type_edges,
         crop_lobe_fallback,
         own_title,
+        name,
         uid,
         made_at,
         document_fonts,
@@ -212,6 +214,8 @@ struct Export {
     /// Whether measuring the selection crop used an outline that kept its inner lobes.
     crop_lobe_fallback: bool,
     own_title: bool,
+    /// The file name that the document gives ([`fileio::export_reply_name`]).
+    name: String,
     uid: u64,
     /// The recording and journal when the artwork was prepared.
     made_at: WriteSnapshot,
@@ -253,6 +257,7 @@ fn write_export(app: &mut VectorcraftApp, export: Export, path: String) -> Resul
         type_edges,
         crop_lobe_fallback,
         own_title,
+        name,
         uid,
         made_at,
         document_fonts,
@@ -314,6 +319,7 @@ fn write_export(app: &mut VectorcraftApp, export: Export, path: String) -> Resul
             o.insert("_displayDocTitle".into(), json!(own_title));
         }
     }
+    fileio::name_for_encoder(f, &mut params, &name);
     // The progress dialog's counts and Cancel: a cancelled export stops drawing and never starts
     // writing.
     let progress = Progress::new();

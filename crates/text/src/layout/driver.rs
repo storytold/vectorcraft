@@ -2,7 +2,7 @@ use super::flow::flow;
 use super::on_path::on_path;
 use super::region::Region;
 use super::ruby::{ruby_layout, work_limit_for_base_glyphs};
-use super::vertical::{EM_CENTER, QUARTER_TURN, align_vertically, finish_bounds};
+use super::vertical::{EM_CENTER, QUARTER_TURN, align_vertically, finish_bounds, lower_lines};
 use super::{
     Affine, BezPath, CharStyle, Ctx, FontDb, HashMap, LayoutOptions, OtFeatures, PathData, Point, Rect, Shape, TextKind, TextLayout, TextObject,
     Vec2, VerticalAlign, keep_lone_ligature_carets,
@@ -37,6 +37,7 @@ fn object_options(t: &TextObject, color_glyph_ink_links: bool) -> LayoutOptions 
         first_baseline: a.first_baseline,
         first_baseline_min: a.first_baseline_min,
         vertical_align: a.vertical_align,
+        lines_lower: a.lines_lower(),
         flow: a.flow,
         fit: a.fit,
         color_glyph_ink_links,
@@ -44,13 +45,25 @@ fn object_options(t: &TextObject, color_glyph_ink_links: bool) -> LayoutOptions 
     }
 }
 
-/// `frame`, whose bounds are `b`, made `by` times as tall from its top, or, for vertical type, as
-/// wide from its right edge.
-fn frame_across(frame: &PathData, b: Rect, vertical: bool, by: f64) -> PathData {
-    let (edge, scale) = if vertical {
-        (Affine::translate((b.x1, 0.0)), Affine::scale_non_uniform(by, 1.0))
+/// Where a frame that runs from `top` to `bottom` down its lines keeps its place when it is made taller
+/// for lines aligned by `align`, so that the lines it holds keep theirs: at its bottom with Bottom,
+/// halfway with Center, and at its top with the others.
+fn kept_edge(align: VerticalAlign, top: f64, bottom: f64) -> f64 {
+    match align {
+        VerticalAlign::Top | VerticalAlign::Justify => top,
+        VerticalAlign::Center => (top + bottom) / 2.0,
+        VerticalAlign::Bottom => bottom,
+    }
+}
+
+/// `frame`, whose bounds are `b`, made `by` times as tall from the edge its type `t` keeps
+/// ([`kept_edge`]), or, for vertical type, whose top is its right edge, as wide.
+fn frame_across(frame: &PathData, b: Rect, t: &TextObject, by: f64) -> PathData {
+    let align = t.area.vertical_align;
+    let (edge, scale) = if t.vertical {
+        (Affine::translate((kept_edge(align, b.x1, b.x0), 0.0)), Affine::scale_non_uniform(by, 1.0))
     } else {
-        (Affine::translate((0.0, b.y0)), Affine::scale_non_uniform(1.0, by))
+        (Affine::translate((0.0, kept_edge(align, b.y0, b.y1))), Affine::scale_non_uniform(1.0, by))
     };
     frame.transformed(edge * scale * edge.inverse())
 }
@@ -67,9 +80,10 @@ fn roomy_first_baseline(db: &FontDb, t: &TextObject, roomy: PathData) -> f64 {
 }
 
 /// Area type in a frame too short for its first line draws nothing (type that doesn't fit its frame
-/// isn't drawn). For importers whose source shows that line: the frame is made taller, from its
-/// top, by what the first line needs (vertical type's frame wider, from its right edge, where its
-/// first column is). Whether it was.
+/// isn't drawn). For importers whose source shows that line: the frame is made taller by what the
+/// first line needs (vertical type's frame wider). Its top stays in place (vertical type's right edge,
+/// where its first column is), or its bottom with type aligned to the bottom, or its middle with
+/// centered type. Whether it was.
 pub fn fit_first_line(db: &FontDb, t: &mut TextObject) -> bool {
     let TextKind::Area { frame } = &t.kind else { return false };
     let Some(b) = frame.bounds() else { return false };
@@ -99,13 +113,13 @@ pub fn fit_first_line(db: &FontDb, t: &mut TextObject) -> bool {
     if !roomy.is_finite() {
         return false;
     }
-    let first = min.max(roomy_first_baseline(db, t, frame_across(frame, b, t.vertical, roomy)));
+    let first = min.max(roomy_first_baseline(db, t, frame_across(frame, b, t, roomy)));
     // (A little more than it, for the rounding of the layout.)
     let by = share(line.ascent.max(first) + line.descent + insets + 0.05);
     if !(by.is_finite() && by > 1.0) {
         return false;
     }
-    let taller = frame_across(frame, b, t.vertical, by);
+    let taller = frame_across(frame, b, t, by);
     let Some(short) = t.reframe(taller) else { return false };
     // Something else keeps the line out (a frame narrower than a letter): as the source has it.
     if layout(db, t).lines.is_empty() {
@@ -118,8 +132,9 @@ pub fn fit_first_line(db: &FontDb, t: &mut TextObject) -> bool {
 /// Area type whose source lays out `lines` lines in its frame, more than fit here: a font that isn't
 /// available shows in the fallback font, whose lines may reach lower, and the source may set a last
 /// line whose descent passes the frame's bottom, which isn't drawn here. For importers: the frame is
-/// made taller, from its bottom, by its lines' deepest descent plus 0.05 pt, when that lays out
-/// more of the source's lines and no more than it has. Horizontal type only. Whether it was.
+/// made taller by its lines' deepest descent plus 0.05 pt, when that lays out more of the source's
+/// lines and no more than it has. It grows at its bottom, at its top with type aligned to the
+/// bottom, or at both with centered type. Horizontal type only. Whether it was.
 pub fn fit_source_lines(db: &FontDb, t: &mut TextObject, lines: usize) -> bool {
     lines_missing(db, t, lines).is_some_and(|laid| grow_by_descent(db, t, lines, &laid).is_some())
 }
@@ -141,10 +156,12 @@ fn lines_missing(db: &FontDb, t: &TextObject, lines: usize) -> Option<TextLayout
     misses_lines(&laid, lines).then_some(laid)
 }
 
-/// `frame`, whose bounds are `b`, made `height` tall from its bottom.
-fn frame_of_height(frame: &PathData, b: Rect, height: f64) -> PathData {
+/// `frame`, whose bounds are `b`, made `height` tall from the edge it keeps for lines aligned by
+/// `align` ([`kept_edge`]).
+fn frame_of_height(frame: &PathData, b: Rect, align: VerticalAlign, height: f64) -> PathData {
     let by = height / b.height();
-    frame.transformed(Affine::translate((0.0, b.y0)) * Affine::scale_non_uniform(1.0, by) * Affine::translate((0.0, -b.y0)))
+    let edge = kept_edge(align, b.y0, b.y1);
+    frame.transformed(Affine::translate((0.0, edge)) * Affine::scale_non_uniform(1.0, by) * Affine::translate((0.0, -edge)))
 }
 
 /// [`fit_source_lines`] for type laid out as `laid`: its layout in the taller frame, when it got one.
@@ -154,7 +171,7 @@ fn grow_by_descent(db: &FontDb, t: &mut TextObject, lines: usize, laid: &TextLay
     let b = frame.bounds()?;
     // The deepest descent of its lines (a little more, for the rounding of the layout).
     let descent = laid.lines.iter().map(|l| l.descent).reduce(f64::max).filter(|d| d.is_finite() && *d > 0.0)?;
-    let taller = frame_of_height(frame, b, b.height() + descent + 0.05);
+    let taller = frame_of_height(frame, b, t.area.vertical_align, b.height() + descent + 0.05);
     let short = t.reframe(taller)?;
     let now = layout(db, t);
     if now.lines.len() > laid.lines.len() && now.lines.len() <= lines {
@@ -218,7 +235,8 @@ fn grow_to_lines(db: &FontDb, t: &mut TextObject, lines: usize, laid: &TextLayou
     let TextKind::Area { frame } = &t.kind else { return false };
     let frame = frame.clone();
     let Some(b) = frame.bounds() else { return false };
-    let at = |height: f64| frame_of_height(&frame, b, height);
+    let align = t.area.vertical_align;
+    let at = |height: f64| frame_of_height(&frame, b, align, height);
     let mut probe = t.clone();
     let mut fits_at = |height: f64| {
         probe.reframe(at(height));
@@ -894,6 +912,7 @@ fn layout_runs(db: &FontDb, t: &TextObject, opts: &LayoutOptions, set: Option<&T
             flow(&mut cx, &paras, t, Some(&regions));
             if opts.vertical_align != VerticalAlign::Top {
                 align_vertically(&mut cx, &paras, t, &mut regions);
+                lower_lines(&mut cx, &paras, t, &mut regions);
             }
         }
         TextKind::OnPath { path, .. } => on_path(&mut cx, &paras, t, path),

@@ -151,7 +151,8 @@ fn a_trap_that_cannot_be_made_is_an_error() {
 }
 
 /// No trap where it would take ink away or add none: at white, and between yellow and a red with as much
-/// yellow, also from a global swatch. The yellow of a spot swatch is another ink.
+/// yellow, also from a global swatch. The error does not say that the colors don't meet. The yellow of a spot
+/// swatch is another ink.
 #[test]
 fn a_trap_that_adds_no_ink_is_not_made() {
     let red = Color::Cmyk { c: 0.0, m: 1.0, y: 1.0, k: 0.0 };
@@ -171,9 +172,54 @@ fn a_trap_that_adds_no_ink_is_not_made() {
         })
         .unwrap();
         let before = s.doc().unwrap().doc.clone();
-        let r = s.execute("object.pathfinder.trap", &json!({"thickness": 2}));
-        assert_eq!(r.is_ok(), made, "{what}: {r:?}");
+        let error = s.execute("object.pathfinder.trap", &json!({"thickness": 2})).err().map(|e| e.to_string());
+        assert_eq!(error.is_none(), made, "{what}: {error:?}");
+        assert!(error.as_ref().is_none_or(|e| e.contains("a trap is not needed")), "{what}: {error:?}");
         assert_eq!(s.doc().unwrap().doc != before, made, "{what}");
+    }
+}
+
+/// At a Tint Reduction of 0%, a trap adds no ink to either of two colors that meet, and the error gives that
+/// reason. The document stays as it is. At 1%, there is a trap.
+#[test]
+fn a_tint_reduction_of_zero_is_the_reason_for_no_trap() {
+    for reverse in [false, true] {
+        let (mut s, _, _) = abutting();
+        let (before, undo_len) = (s.doc().unwrap().doc.clone(), s.doc().unwrap().history.undo.len());
+        let e = s.execute("object.pathfinder.trap", &json!({"tintReduction": 0, "reverseTraps": reverse})).unwrap_err().to_string();
+        assert!(e.contains("Tint Reduction of 0%"), "{e}");
+        assert_eq!((&s.doc().unwrap().doc, s.doc().unwrap().history.undo.len()), (&before, undo_len));
+        let r = s.execute("object.pathfinder.trap", &json!({"tintReduction": 1, "reverseTraps": reverse})).unwrap();
+        assert_eq!(traps(&s, &r).len(), 1, "reversed: {reverse}");
+    }
+}
+
+/// A freeform gradient and Registration make no traps. The error names them when the colors meet only at one of
+/// them, and when fewer than two other fills are selected. The document stays as it is.
+#[test]
+fn a_fill_that_makes_no_traps_is_the_reason_for_no_trap() {
+    let stops = vec![GradientStop::new(0.0, YELLOW), GradientStop::new(1.0, BLUE)];
+    let freeform = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Freeform, stops))));
+    let registration = Paint::Solid { color: Color::BLACK, swatch: Some("[Registration]".into()), tint: 1.0 };
+    for fill in [freeform, registration] {
+        let (mut s, a, b) = abutting();
+        let far = s.execute("shape.rectangle", &json!({"x": 200, "y": 0, "width": 50, "height": 40})).unwrap()["id"].as_u64().unwrap();
+        s.edit("fills", |d, _| {
+            d.node_mut(b).unwrap().appearance.set_fill(fill.clone());
+            d.node_mut(NodeId(far)).unwrap().appearance.set_fill(Paint::solid(BLUE));
+            Ok(())
+        })
+        .unwrap();
+        let before = s.doc().unwrap().doc.clone();
+        for (selected, reason) in [
+            (vec![a.0, b.0, far], "one of the fills has Registration or is a freeform or contour gradient"),
+            (vec![a.0, b.0], "Registration and freeform or contour gradients do not count"),
+        ] {
+            s.execute("select.set", &json!({"ids": selected})).unwrap();
+            let e = s.execute("object.pathfinder.trap", &json!({"thickness": 2})).unwrap_err().to_string();
+            assert!(e.contains(reason), "{selected:?}: {e}");
+        }
+        assert_eq!(s.doc().unwrap().doc, before, "{fill:?}");
     }
 }
 
@@ -285,8 +331,10 @@ fn no_adjoining_edges_is_a_clear_error_that_changes_nothing() {
     s.execute("select.set", &json!({"ids": [a.0, b.0]})).unwrap();
     let before = s.doc().unwrap().doc.clone();
     let undo_len = s.doc().unwrap().history.undo.len();
-    let e = s.execute("object.pathfinder.trap", &json!({})).unwrap_err().to_string();
-    assert!(e.contains("no edges of different colours meet"), "{e}");
+    for params in [json!({}), json!({"tintReduction": 0})] {
+        let e = s.execute("object.pathfinder.trap", &params).unwrap_err().to_string();
+        assert!(e.contains("no edges of different colours meet"), "{params}: {e}");
+    }
     assert_eq!(s.doc().unwrap().doc, before);
     assert_eq!(s.doc().unwrap().history.undo.len(), undo_len);
     // One object alone has nothing to trap with.

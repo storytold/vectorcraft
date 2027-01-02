@@ -1,0 +1,3 @@
+# Custom arrowheads keep the proportions of their art
+
+A symbol made in the arrowheads file is a head with the proportions of its art at the symbol's own size: art 80 pt long and 40 pt high makes a head eight head weights long and four wide. The strokes, Offset Path and the other geometry effects of the art are as large in the head as they are in that art. Art that by these proportions reaches more than 64 head weights from its tip is listed in `skipped`. A save of the arrowheads file or of the bevels file warns of the symbols that its menus leave out, with the reason. A stroke keeps the copy of the head it was given, so a head chosen before gets its proportions when it is chosen again.

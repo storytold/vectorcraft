@@ -792,7 +792,8 @@ impl Panel {
         assert!(self.shows("Name"), "the name prompt opens");
     }
 
-    fn secondary_click_at(&mut self, at: Pos2) {
+    /// Right-clicks at `at`.
+    pub fn secondary_click_at(&mut self, at: Pos2) {
         let button = |pressed| Event::PointerButton { pos: at, button: PointerButton::Secondary, pressed, modifiers: Modifiers::NONE };
         self.frame_with(vec![Event::PointerMoved(at)]);
         self.frame_with(vec![button(true)]);
@@ -911,6 +912,16 @@ impl Panel {
         // Last painted first.
         let shapes = crate::testing::labels::flat_painted_shapes(&paint.shapes).into_iter().rev().collect();
         (shapes, uploads)
+    }
+
+    /// The pictures of `size` pixels that the next frames upload.
+    pub fn uploaded_pictures(&mut self, size: [usize; 2]) -> Vec<egui::ColorImage> {
+        let uploads = (0..4).flat_map(|_| self.paint_at(1.0).1);
+        let pictures = uploads.map(|(_, delta)| {
+            let egui::ImageData::Color(image) = delta.image;
+            std::sync::Arc::unwrap_or_clone(image)
+        });
+        pictures.filter(|picture| picture.size == size).collect()
     }
 
     /// One frame with no input; the shapes it painted, nested shapes flattened, each with the clip it paints under.

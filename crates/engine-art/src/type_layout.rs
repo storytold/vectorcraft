@@ -137,7 +137,8 @@ thread_local! {
 
 /// Auto Size: move the bottom of a rectangular area type frame to just below its last line (plus
 /// the inset), so the frame's height follows the text. Text in several columns gets the least
-/// height (to 0.01 pt) at which it fits. True when the frame changed.
+/// height (to 0.01 pt) at which it fits. Type aligned other than to the top has no line shift in the
+/// frame that fits it. True when the frame changed.
 fn auto_height(t: &mut TextObject) -> bool {
     use craft_geom::Shape;
     let Some(b) = auto_height_frame(t) else { return false };
@@ -158,8 +159,11 @@ fn auto_height(t: &mut TextObject) -> bool {
     let col_w = if cols > 1 { ((b.width() - t.area.gutter.max(0.0) * (cols - 1) as f64) / cols as f64).max(1.0) } else { b.width() };
     with_size(&mut probe, col_w, tall);
     probe.area.columns = 1;
-    // Measured from the top: aligned in the tall probe the lines would sit far below.
-    probe.area.vertical_align = vectorcraft_doc::VerticalAlign::Top;
+    // Measured from the top: aligned in the tall probe the lines would sit far below. Their line shift
+    // comes off once the frame fits them (`take_off_line_shift`).
+    if probe.area.vertical_align != vectorcraft_doc::VerticalAlign::Top {
+        (probe.area.vertical_align, probe.area.line_shift) = (vectorcraft_doc::VerticalAlign::Top, None);
+    }
     let lay = vectorcraft_text::layout(db, &probe);
     let inset = t.area.inset.max(0.0);
     let Some(bottom) = lay.lines.iter().map(|l| l.baseline + l.descent).filter(|y| y.is_finite()).reduce(f64::max) else { return false };
@@ -195,6 +199,7 @@ fn auto_height(t: &mut TextObject) -> bool {
         };
     }
     if (h - b.height()).abs() <= 1e-6 {
+        take_off_line_shift(t);
         return false;
     }
     // Scale the frame about its top edge, keeping its anchors (and their order) as they are.
@@ -206,7 +211,17 @@ fn auto_height(t: &mut TextObject) -> bool {
         t.kind = before;
         return false;
     }
+    take_off_line_shift(t);
     true
+}
+
+/// Takes the line shift off area type `t`, whose frame is as tall as its lines, when it counts
+/// ([`vectorcraft_doc::AreaOptions::lines_lower`]) and the lines are aligned other than to the top:
+/// they have no room to go lower or higher.
+fn take_off_line_shift(t: &mut TextObject) {
+    if t.area.vertical_align != vectorcraft_doc::VerticalAlign::Top && t.area.lines_lower() != (0.0, 0.0) {
+        t.area.line_shift = None;
+    }
 }
 
 /// How far down from its top, along its own axis, a frame with bounds `b` in the space of type
@@ -251,7 +266,8 @@ fn least_height(mut lo: f64, mut hi: f64, mut fits: impl FnMut(f64) -> bool) -> 
 /// (`baseline + descent <= bottom + 0.01`). A column's first line sits its
 /// [`first_baseline`](vectorcraft_text::LineInfo::first_baseline) below `y0 + inset`, and the
 /// lines after it keep their distances from it. A last line with no characters (after a return
-/// that ends the text) may be left out, as layout leaves it out without overflowing.
+/// that ends the text) may be left out, as layout leaves it out without overflowing. Layout
+/// overflows without the one after a forced line break, which this counts as held.
 fn columns_hold(lines: &[vectorcraft_text::LineInfo], cols: usize, y0: f64, inset: f64, h: f64) -> bool {
     let Some(first) = lines.first() else { return true };
     let bottom = y0 + h - inset + 0.01;

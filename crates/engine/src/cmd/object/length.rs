@@ -457,8 +457,7 @@ pub(super) fn set_length(s: &mut Session, p: &Value) -> Result<Value> {
     if reply.is_err() {
         st.selection = selection;
     } else if !(selection.anchors.is_empty() && selection.segments.is_empty())
-        && let Some(step) = st.history.undo.last_mut()
-        && Arc::as_ptr(&step.doc) == now
+        && let Some(step) = st.history.undo.last_mut_if(|e| Arc::as_ptr(&e.doc) == now)
     {
         // Undo brings the picked points back.
         step.selection = Arc::new(selection);

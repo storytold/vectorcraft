@@ -380,7 +380,7 @@ fn preview_area(app: &mut VectorcraftApp, ui: &mut Ui, highlight: egui::Color32,
     let k = (k, kept.tries());
     if *key != Some(k) || tex.is_none() {
         let r = renderer.get_or_insert_with(Default::default);
-        let img = kept.draw(|| render(r, shot, shot.fit, [px, px], h, overprints, highlight));
+        let img = kept.draw_slow(|| render(r, shot, shot.fit, [px, px], h, overprints, highlight));
         match tex {
             Some(tx) => tx.set(img, egui::TextureOptions::LINEAR),
             None => *tex = Some(ui.ctx().load_texture("flattener-preview", img, egui::TextureOptions::LINEAR)),
@@ -767,6 +767,38 @@ mod tests {
             panel.frame();
             assert!(!panel.announces(&warning));
         });
+    }
+
+    /// The picture of a snapshot that lacks a CMYK image, for want of memory for its inks, is made again while the panel
+    /// shows it, and stays once it has the image.
+    #[test]
+    fn a_picture_without_an_image_is_made_again() {
+        use crate::tests::panel_harness::Panel;
+        use vectorcraft_doc::cmyk::with_image_room;
+
+        // A plug-in that another test installs or removes would make the picture again.
+        let _steady = vectorcraft_plugins::steady::steady_plugins();
+        let mut app = app();
+        crate::testing::add_cmyk_photo(&mut app, [0, 173, 37, 67]);
+        // The pictures drawn `hours` after the last ones. One that took long to make is made again after a longer wait.
+        let pictures = |panel: &mut Panel, hours: u32| {
+            panel.advance(f64::from(hours) * 3600.0);
+            let size = panel.app().flattener_preview.drawn.borrow().tex.as_ref().expect("the panel has a picture").size();
+            panel.uploaded_pictures(size)
+        };
+        let (mut panel, without) = with_image_room(1, || {
+            let mut panel = Panel::new(app, show);
+            // The first of these frames draws it at their scale.
+            pictures(&mut panel, 0);
+            assert_eq!(pictures(&mut panel, 0).len(), 0, "the picture is kept");
+            let again = pictures(&mut panel, 1);
+            assert_eq!(again.len(), 1, "it is made again");
+            (panel, again)
+        });
+        let with = pictures(&mut panel, 1);
+        assert_eq!(with.len(), 1, "it is made again");
+        assert_ne!(with, without, "with the image");
+        assert_eq!(pictures(&mut panel, 1).len(), 0, "which stays");
     }
 
     /// A preview texture follows its snapshot when the active document changes or closes.

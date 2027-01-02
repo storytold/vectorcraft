@@ -558,6 +558,28 @@ pub fn art_with_far_layers(template: bool) -> vectorcraft_doc::Document {
     d
 }
 
+/// The node `id` showing a CMYK image, 4 × 4 pixels of one `ink`, as a 20 pt square at the top left of `doc`, which gets
+/// the image's data. Decoded images are shared, so a test that leaves no memory for the inks needs an ink of its own.
+pub fn cmyk_photo(doc: &mut vectorcraft_doc::Document, id: vectorcraft_doc::NodeId, ink: [u8; 4]) -> vectorcraft_doc::Node {
+    use vectorcraft_doc::cmyk::Inks;
+    use vectorcraft_doc::{ImageBlob, ImageObject, Node, NodeKind};
+    let blob = ImageBlob::cmyk_tiff(&Inks::new(4, 4, ink.repeat(16)).unwrap()).unwrap();
+    let key = blob.content_key();
+    doc.images.insert(key.clone(), blob);
+    let xf = craft_geom::Affine::scale(5.0);
+    Node::new(id, NodeKind::Image(Box::new(ImageObject { key, width: 4, height: 4, xf, link: None, placement: Default::default(), pixels: None })))
+}
+
+/// Puts the [`cmyk_photo`] of one `ink` at the back of the first layer of the open document.
+pub fn add_cmyk_photo(app: &mut crate::VectorcraftApp, ink: [u8; 4]) {
+    let st = app.session.active_mut().unwrap();
+    let doc = std::sync::Arc::make_mut(&mut st.doc);
+    let (id, layer) = (doc.alloc_id(), doc.layers[0].id);
+    let photo = cmyk_photo(doc, id, ink);
+    doc.insert(Some(layer), 0, photo).unwrap();
+    st.revision += 1;
+}
+
 /// The desktop exclusive writer for filesystem-backed export fixtures.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn new_file_writer() -> crate::services::WriteNewFn {

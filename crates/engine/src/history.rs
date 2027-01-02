@@ -1,8 +1,12 @@
-use std::collections::{BTreeMap, HashSet};
+mod steps;
 
-use vectorcraft_doc::{Node, NodeKind, RepeatSpec};
+use std::collections::HashSet;
+
+use vectorcraft_doc::{Node, NodeKind, RepeatSpec, Shared};
 
 use super::{Arc, Document, NodeId, Selection};
+
+pub use steps::HistorySteps;
 
 #[cfg(test)]
 thread_local! {
@@ -695,6 +699,14 @@ impl HistoryEntry {
         self.origin
     }
 
+    /// Whether the step, which led to `now`, holds an edit made in the symbol editing `now` is in: it
+    /// started there, or it entered symbol editing and the symbol's art has changed since.
+    pub(crate) fn edited_symbol(&self, now: &Document) -> bool {
+        let Some(editing) = &now.symbol_edit else { return false };
+        let started_there = || self.doc.symbol_edit.as_ref().is_some_and(|e| e.layer == editing.layer);
+        self.next_symbol_editing && (editing.changed || started_there())
+    }
+
     /// The step that undoing (redoing) the step `costs` came from makes: it keeps `doc`, the
     /// document before the undo, whose next state is now `now` (that step's document). Its figures
     /// are that step's the other way round when `doc` is still the document they were taken
@@ -769,6 +781,12 @@ impl HistoryEntry {
             origin: self.origin,
         }
     }
+
+    /// Whether the step has `selection`, also with the same end of a path picked by the Pen, which the equality of two
+    /// selections leaves out.
+    pub(crate) fn has_selection(&self, selection: &Selection) -> bool {
+        *self.selection == *selection && self.selection.pen_endpoint.0 == selection.pen_endpoint.0
+    }
 }
 
 /// The longest side, in pixels, of the picture of the document the History panel shows for a
@@ -826,11 +844,19 @@ pub(crate) struct Holds<'a> {
     baseline: Option<&'a Arc<Document>>,
     /// The open undo group, which can give back the redo steps it set aside.
     group: Option<&'a crate::UndoGroup>,
+    /// The symbol editing return that a canceled preview puts back.
+    preview_return: Option<&'a crate::cmd::symboledit::Return>,
 }
 
 impl<'a> Holds<'a> {
     pub(crate) fn new(now: &'a Arc<Document>, interaction: Option<&'a crate::Interaction>, group: Option<&'a crate::UndoGroup>) -> Self {
-        Holds { now, baseline: interaction.map(|it| &it.doc), group }
+        let preview_return = interaction.and_then(|it| it.symbol_return.as_ref());
+        Holds { now, baseline: interaction.map(|it| &it.doc), group, preview_return }
+    }
+
+    /// The symbol editing returns that canceling the undo group or the preview puts back.
+    fn returns(self) -> impl Iterator<Item = &'a crate::cmd::symboledit::Return> {
+        self.group.map(|g| &g.symbol_edit_return).into_iter().chain(self.preview_return)
     }
 }
 
@@ -872,11 +898,12 @@ pub(crate) struct StepCosts {
 }
 
 /// The undo history of a document: bounded by a number of steps (Preferences › Performance ›
-/// History States) and by the memory the steps keep ([`History::byte_budget`]).
+/// History States) and by the memory the steps keep ([`History::byte_budget`]). A clone shares the
+/// steps ([`HistorySteps`]): every top-level command keeps one to put back after a panic.
 #[derive(Clone, Debug)]
 pub struct History {
-    pub undo: Vec<HistoryEntry>,
-    pub redo: Vec<HistoryEntry>,
+    pub undo: HistorySteps,
+    pub redo: HistorySteps,
     /// Maximum undo depth (Illustrator has no hard limit; snapshots are cheap here).
     pub limit: usize,
     /// About the most memory the steps may keep ([`HistoryEntry::bytes`]): past it the oldest
@@ -891,7 +918,7 @@ pub struct History {
     /// Between [`History::mark`] and [`History::release`] or [`History::put_back`].
     pub(crate) held: bool,
     /// The redo steps a new step cleared while held ([`History::clear_redo`]).
-    pub(crate) set_aside: Option<Vec<HistoryEntry>>,
+    pub(crate) set_aside: Option<HistorySteps>,
     /// The history to restore when leaving symbol editing without a change.
     pub(crate) symbol_edit_return: crate::cmd::symboledit::Return,
     /// Applied identity edits from trimmed working undo steps, oldest first. Only script
@@ -905,25 +932,31 @@ pub struct History {
     pub(crate) seen_now: Option<SeenNow>,
 }
 
-/// The [`HistoryEntry::origin`] of steps, as runs of numbers that follow one another: the last of each run
-/// by its first. A step undone and then replaced leaves a gap between two runs.
+/// The [`HistoryEntry::origin`] of steps, as runs of numbers that follow one another: the first and the last
+/// number of each run, in order. A step undone and then replaced leaves a gap between two runs. Clones share
+/// the runs until one of them changes.
 #[derive(Clone, Debug, Default)]
-pub(crate) struct KeptSteps(BTreeMap<u64, u64>);
+pub(crate) struct KeptSteps(Shared<Vec<(u64, u64)>>);
 
 impl KeptSteps {
+    /// How many runs start at `origin` or before it, and the last number of the newest of them.
+    fn runs_to(&self, origin: u64) -> (usize, Option<u64>) {
+        let runs = self.0.partition_point(|&(first, _)| first <= origin);
+        (runs, runs.checked_sub(1).and_then(|i| self.0.get(i)).map(|&(_, last)| last))
+    }
+
     /// Adds `origin`, to the run it follows when there is one.
     fn add(&mut self, origin: u64) {
-        let before = self.0.range(..=origin).next_back().map(|(first, last)| (*first, *last));
-        let first = match before {
-            Some((_, last)) if last >= origin => return,
-            Some((first, last)) if last + 1 == origin => first,
-            _ => origin,
-        };
-        self.0.insert(first, origin);
+        let (runs, last) = self.runs_to(origin);
+        match last {
+            Some(last) if last >= origin => {}
+            Some(last) if last + 1 == origin => self.0[runs - 1].1 = origin,
+            _ => self.0.insert(runs, (origin, origin)),
+        }
     }
 
     fn holds(&self, origin: u64) -> bool {
-        self.0.range(..=origin).next_back().is_some_and(|(_, last)| *last >= origin)
+        self.runs_to(origin).1.is_some_and(|last| last >= origin)
     }
 }
 
@@ -968,8 +1001,8 @@ impl SwatchPrefix {
 impl Default for History {
     fn default() -> Self {
         History {
-            undo: vec![],
-            redo: vec![],
+            undo: HistorySteps::default(),
+            redo: HistorySteps::default(),
             limit: 0,
             byte_budget: default_history_budget(),
             rewrites: 0,
@@ -986,8 +1019,9 @@ impl Default for History {
 }
 
 /// What [`History::put_back`] needs to give a history back as it was when [`History::mark`] took
-/// it: the newest undo and redo steps, where each stack stood under them, and a shared reference to
-/// the history saved for symbol editing. Taking a mark costs the same however many steps it holds.
+/// it: the newest undo and redo steps, which it shares with the history, where each stack stood under
+/// them, and a shared reference to the history saved for symbol editing. Taking a mark costs the same
+/// however many steps the history holds.
 pub(crate) struct HistoryMark {
     undo: StackMark,
     redo: StackMark,
@@ -1013,21 +1047,24 @@ struct StackMark {
     len: usize,
     /// [`HistoryEntry::serial`] of the step under the newest one, 0 for none.
     below: u64,
-    newest: Option<HistoryEntry>,
+    /// The newest step, which this shares with the stack.
+    newest: Option<Shared<HistoryEntry>>,
 }
 
 impl StackMark {
-    fn of(steps: &[HistoryEntry]) -> Self {
+    fn of(steps: &HistorySteps) -> Self {
         let len = steps.len();
-        StackMark { len, below: len.checked_sub(2).and_then(|i| steps.get(i)).map_or(0, |e| e.serial), newest: steps.last().cloned() }
+        StackMark { len, below: len.checked_sub(2).and_then(|i| steps.get(i)).map_or(0, |e| e.serial), newest: steps.share_last() }
     }
 
     /// Puts `steps` back as they were. → `false` when a step under the newest one was removed since.
-    fn put_back(self, steps: &mut Vec<HistoryEntry>) -> bool {
+    fn put_back(self, steps: &mut HistorySteps) -> bool {
         let kept = self.len.saturating_sub(1);
         let intact = steps.len() >= kept && kept.checked_sub(1).is_none_or(|i| steps.get(i).is_some_and(|e| e.serial == self.below));
         steps.truncate(kept);
-        steps.extend(self.newest);
+        if let Some(newest) = self.newest {
+            steps.push_shared(newest);
+        }
         intact
     }
 }
@@ -1162,6 +1199,20 @@ impl History {
         self.seen_now = None;
     }
 
+    /// Makes the newest undo step part of the one before it, which then leads to `now`, the current
+    /// document, and keeps its name. A bookmark on the state between the two moves to `now`.
+    pub(crate) fn join_newest(&mut self, now: &Arc<Document>) {
+        let Some(newest) = self.undo.pop() else { return };
+        self.rebind_bookmarks(Arc::as_ptr(&newest.doc), now);
+        // Undo still tells what changed after the earlier step without a step of its own.
+        let unrecorded = self.undo.last().map(|e| e.unrecorded.clone());
+        self.recost_last(now);
+        if let (Some(e), Some(unrecorded)) = (self.undo.last_mut(), unrecorded) {
+            e.unrecorded = unrecorded;
+        }
+        self.join_swatch_edits(newest.swatch_edits);
+    }
+
     /// The state that the undo step that entered symbol editing for the return now led to: the one the
     /// next step starts from, or `now`, the document after the newest step. `None` without such a step,
     /// or when that step also holds an edit made after entering ([`HistoryEntry::edited_after_entry`]).
@@ -1277,7 +1328,7 @@ impl History {
             self.steps().filter(other).chain(group.into_iter().flat_map(crate::UndoGroup::saved_redo))
         };
         let returns = std::iter::once(&self.symbol_edit_return)
-            .chain(group.map(|g| &g.symbol_edit_return))
+            .chain(holds.returns())
             .flat_map(|top| reachable_returns(top, |back| steps().any(|e| back.entered_by(e))))
             .collect::<Vec<_>>();
         let seen = self
@@ -1417,7 +1468,7 @@ impl History {
             return;
         }
         self.note_kept(n);
-        let mut dropped: Vec<HistoryEntry> = self.undo.drain(..n).collect();
+        let mut dropped = self.undo.take_oldest(n);
         if let Some(seen) = &mut self.seen_now {
             // A zero limit can remove even the newest step of the tracked state.
             if self.undo.is_empty() && seen.undo == n && seen.last == dropped.last().map(|e| e.serial) {
@@ -1426,7 +1477,7 @@ impl History {
             seen.undo = seen.undo.saturating_sub(n);
         }
         if let Some(prefix) = &mut self.swatch_prefix {
-            for e in &mut dropped {
+            for e in dropped.iter_mut() {
                 prefix.new_art |= e.color_mode_paints.is_some() || e.new_art_weight.is_some();
                 prefix.append(&mut e.swatch_edits);
             }
@@ -1440,7 +1491,7 @@ impl History {
         if n == 0 {
             return;
         }
-        self.redo.drain(..n);
+        self.redo.take_oldest(n);
         if let Some(seen) = &mut self.seen_now {
             seen.redo = seen.redo.saturating_sub(n);
         }
@@ -1455,7 +1506,7 @@ impl History {
     fn trimmed_bytes(&self, e: &HistoryEntry, redo: bool, holds: Holds<'_>) -> usize {
         let own = if !redo && self.swatch_prefix.is_some() { e.bytes.saturating_sub(e.metadata_bytes) } else { e.bytes };
         let entered = std::iter::once(&self.symbol_edit_return)
-            .chain(holds.group.map(|g| &g.symbol_edit_return))
+            .chain(holds.returns())
             .flat_map(crate::cmd::symboledit::Return::chain)
             .any(|back| !back.redo.is_empty() && back.entered_by(e));
         if !self.bookmarks.iter().any(|b| entered || b.marks(&e.doc)) {
@@ -1495,7 +1546,7 @@ impl History {
     /// Clears the redo steps, saving them for a cancelable group when given. A held checkpoint
     /// ([`History::mark`]) also keeps its first cleared stack for [`History::put_back`]. The caller
     /// prunes the bookmarks.
-    pub(crate) fn clear_redo(&mut self, group_redo: Option<&mut Vec<HistoryEntry>>) {
+    pub(crate) fn clear_redo(&mut self, group_redo: Option<&mut HistorySteps>) {
         if let Some(group_redo) = group_redo {
             *group_redo = std::mem::take(&mut self.redo);
             if self.held && self.set_aside.is_none() {
@@ -1604,7 +1655,7 @@ pub(crate) fn trim_together<'a>(histories: impl IntoIterator<Item = (&'a mut His
     if total <= budget {
         return;
     }
-    fn steps(h: &History, redo: bool) -> &[HistoryEntry] {
+    fn steps(h: &History, redo: bool) -> &HistorySteps {
         if redo { &h.redo } else { &h.undo }
     }
     for redo in [false, true] {
@@ -1781,5 +1832,96 @@ mod prefix_tests {
         ));
         ordinary.trim(Holds::new(&Arc::new(Document::new(100.0, 100.0)), None, None));
         assert_eq!(ordinary.bytes(), 0);
+    }
+}
+
+#[cfg(test)]
+mod kept_tests {
+    use super::*;
+
+    /// The numbers added, and the runs they make.
+    type Case = (&'static [u64], &'static [(u64, u64)]);
+
+    #[test]
+    fn kept_steps_hold_exactly_the_numbers_added_in_as_few_runs_as_follow_one_another() {
+        let cases: &[Case] = &[
+            (&[], &[]),
+            (&[4], &[(4, 4)]),
+            (&[1, 2, 3, 4], &[(1, 4)]),
+            (&[1, 2, 4, 5, 9], &[(1, 2), (4, 5), (9, 9)]),
+            // A number again, and numbers below a run that is there.
+            (&[3, 3, 4, 3], &[(3, 4)]),
+            (&[7, 8, 2, 3], &[(2, 3), (7, 8)]),
+            // The number in the gap between two runs joins the run it follows.
+            (&[1, 2, 4, 3], &[(1, 3), (4, 4)]),
+        ];
+        for &(added, runs) in cases {
+            let mut kept = KeptSteps::default();
+            for &n in added {
+                kept.add(n);
+            }
+            assert_eq!(&kept.0[..], runs, "{added:?}");
+            let held: Vec<u64> = (0..12).filter(|&n| kept.holds(n)).collect();
+            assert_eq!(held, (0..12).filter(|n| added.contains(n)).collect::<Vec<u64>>(), "{added:?}");
+        }
+    }
+
+    #[test]
+    fn clones_of_kept_steps_share_the_runs_until_one_of_them_gets_a_new_number() {
+        let mut kept = KeptSteps::default();
+        kept.add(1);
+        let before = kept.clone();
+        kept.add(1);
+        assert!(Shared::ptr_eq(&kept.0, &before.0), "a number that is there changes nothing");
+        kept.add(2);
+        assert_eq!((kept.holds(2), before.holds(2)), (true, false));
+    }
+}
+
+#[cfg(test)]
+mod mark_tests {
+    use super::*;
+
+    /// What is done to the undo steps and to the redo steps after a mark, in words and as a function.
+    type Change = (&'static str, fn(&mut HistorySteps));
+
+    fn step(label: String) -> HistoryEntry {
+        let doc = Arc::new(Document::new(10.0, 10.0));
+        HistoryEntry::kept(label, doc.clone(), Arc::default(), &doc)
+    }
+
+    fn labels(steps: &HistorySteps) -> String {
+        steps.iter().map(|e| e.label.as_str()).collect()
+    }
+
+    #[test]
+    fn a_mark_copies_no_step_and_gives_the_newest_ones_back_as_they_were() {
+        let changes: &[Change] = &[
+            ("nothing", |_| {}),
+            ("a change to the newest step", |steps| {
+                if let Some(e) = steps.last_mut() {
+                    e.label = "x".into();
+                }
+            }),
+            ("the newest step taken out", |steps| drop(steps.pop())),
+            ("a step added", |steps| steps.push(step("x".into()))),
+        ];
+        for names in ["", "a", "ab"] {
+            for &(what, change) in changes {
+                let mut h = History::default();
+                for name in names.chars() {
+                    h.undo.push(step(name.to_string()));
+                    h.redo.push(step(name.to_string()));
+                }
+                ENTRY_CLONES.with(|n| n.set(0));
+                let mark = h.mark();
+                assert_eq!(ENTRY_CLONES.with(std::cell::Cell::get), 0, "a mark of {names:?}");
+                change(&mut h.undo);
+                change(&mut h.redo);
+                let doc = Arc::new(Document::new(10.0, 10.0));
+                assert!(h.put_back(mark, Holds::new(&doc, None, None)), "{what} after {names:?}");
+                assert_eq!([labels(&h.undo), labels(&h.redo)], [names; 2], "{what} after {names:?}");
+            }
+        }
     }
 }

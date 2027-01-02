@@ -29,6 +29,37 @@ impl VerticalAlign {
     }
 }
 
+/// How much lower the file that area type came from sets its lines than the First Baseline and the
+/// vertical alignment of its [`AreaOptions`] set them here (below 0: higher). Each distance is a
+/// share of the ascent of the first line in each row/column, so it grows and shrinks with the type.
+/// [`AreaOptions::lines_lower`] gives the shares in use.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct LineShift {
+    /// The First Baseline the distances were measured with.
+    pub first_baseline: FirstBaseline,
+    /// The vertical alignment the distances were measured with.
+    pub vertical_align: VerticalAlign,
+    /// The first line's distance. All lines move by it, except with Justify.
+    #[serde(deserialize_with = "de_share", skip_serializing_if = "crate::skip::is_default")]
+    pub first: f64,
+    /// With Justify, the last line's distance from where the alignment puts it. The lines between the
+    /// two move by their part of both. 0 with the other alignments.
+    #[serde(deserialize_with = "de_share", skip_serializing_if = "crate::skip::is_default")]
+    pub last: f64,
+}
+
+impl LineShift {
+    /// The largest share, up or down. One past it is read as 0.
+    pub const MAX: f64 = 1.0;
+}
+
+/// A share of [`LineShift`], 0 in place of one past [`LineShift::MAX`].
+fn de_share<'de, D: serde::Deserializer<'de>>(d: D) -> Result<f64, D::Error> {
+    let share = f64::deserialize(d)?;
+    Ok(if share.abs() <= LineShift::MAX { share } else { 0.0 })
+}
+
 /// Area Type Options › Text Flow: the order text fills the cells of area type with several rows
 /// and columns.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -194,6 +225,11 @@ pub struct AreaOptions {
     pub first_baseline_min: f64,
     /// Vertical alignment of the lines in each row/column.
     pub vertical_align: VerticalAlign,
+    /// Where the `.ai` file this type came from sets its lines, when that isn't where
+    /// [`Self::first_baseline`] and [`Self::vertical_align`] set them here. `None` for other type
+    /// (left out when saved).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub line_shift: Option<LineShift>,
     /// Text Flow: by columns (the default, left out when saved) or by rows.
     #[serde(skip_serializing_if = "crate::skip::is_default")]
     pub flow: TextFlow,
@@ -222,6 +258,7 @@ impl Default for AreaOptions {
             first_baseline: FirstBaseline::Ascent,
             first_baseline_min: 0.0,
             vertical_align: VerticalAlign::Top,
+            line_shift: None,
             flow: TextFlow::Columns,
             fit: AreaFit::None,
             word_gap: Self::DEFAULT_WORD_GAP,
@@ -264,6 +301,21 @@ impl AreaOptions {
         }
         self.gutter = super::round_drawn_length(self.gutter * k);
         self.row_gutter = self.row_gutter.map(|rows| super::round_drawn_length(rows * k));
+    }
+    /// How much lower the first and the last line of each row/column are set than First Baseline and
+    /// the vertical alignment say, as shares of the first line's ascent ([`LineShift`]): 0 for each
+    /// once either option is another than it was measured with. Top and Justify both hang the first
+    /// line from the top, so the first line's share holds for both when it was measured with one. Only
+    /// Justify has a share for the last line.
+    pub fn lines_lower(&self) -> (f64, f64) {
+        use VerticalAlign::{Justify, Top};
+        let Some(shift) = self.line_shift.filter(|s| s.first_baseline == self.first_baseline) else { return (0.0, 0.0) };
+        match (shift.vertical_align, self.vertical_align) {
+            (Justify, Justify) => (shift.first, shift.last),
+            (Top, Justify) | (Justify, Top) => (shift.first, 0.0),
+            (measured, now) if measured == now => (shift.first, 0.0),
+            _ => (0.0, 0.0),
+        }
     }
     fn is_default_word_gap(v: &f64) -> bool {
         *v == Self::DEFAULT_WORD_GAP

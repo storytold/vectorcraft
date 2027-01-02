@@ -1,5 +1,5 @@
-//! The JUnit report that nextest writes for a run of `cargo xtask`: how many tests ran, which failed and
-//! which ended early.
+//! The JUnit report that nextest writes for a run of `cargo xtask`: how many tests ran, how long each
+//! took, which failed and which ended early.
 //!
 //! A test that cannot check something where it runs, because a font is missing or the folder takes no
 //! links, prints `SKIPPED: …` and returns. nextest shows nothing of what a passing test prints, so its
@@ -9,6 +9,7 @@
 use std::ffi::OsString;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 /// The report of one run, in a temporary folder of its own: two runs in a checkout do not share it.
 pub struct File {
@@ -55,6 +56,39 @@ pub struct Report {
     /// The names of the tests that failed.
     pub failed: Vec<String>,
     pub early: Vec<Early>,
+    /// The time of each test for which the report has one, failed tests included.
+    pub times: Vec<Time>,
+}
+
+/// How long a test took.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Time {
+    /// The test, after the crate or the integration test it is in and a space: `shape::it b::reads`.
+    pub test: String,
+    pub taken: Duration,
+}
+
+impl Time {
+    /// The package of the test.
+    pub fn package(&self) -> &str {
+        self.test.split([':', ' ']).next().unwrap_or_default()
+    }
+
+    /// The integration test or the program that has the test, such as `it` or `bin/tool`; `None` for
+    /// the library.
+    pub fn target(&self) -> Option<&str> {
+        self.test.split_once(' ')?.0.split_once("::").map(|(_, target)| target)
+    }
+
+    /// The name of the test with its modules.
+    pub fn name(&self) -> &str {
+        self.test.split_once(' ').map_or(&self.test, |(_, name)| name)
+    }
+
+    #[cfg(test)]
+    pub fn of(test: &str, millis: u64) -> Self {
+        Self { test: test.into(), taken: Duration::from_millis(millis) }
+    }
 }
 
 /// A line in which a test that passed says that it skips something.
@@ -137,11 +171,16 @@ fn parse(xml: &str) -> Result<Report, String> {
         // A test that passed on a later try has a `flakyFailure`.
         let case = case.split("</testcase>").next().unwrap_or(case);
         let name = attribute(case, "name").ok_or_else(|| bad("name for a test"))?;
+        let test = attribute(case, "classname").map_or_else(|| name.to_owned(), |krate| format!("{krate} {name}"));
+        // The seconds, such as `0.125`.
+        let seconds = attribute(case, "time").and_then(|time| time.parse().ok());
+        if let Some(taken) = seconds.and_then(|seconds| Duration::try_from_secs_f64(seconds).ok()) {
+            report.times.push(Time { test: test.clone(), taken });
+        }
         if case.contains("<failure") || case.contains("<error") {
             report.failed.push(name.to_owned());
             continue;
         }
-        let test = attribute(case, "classname").map_or_else(|| name.to_owned(), |krate| format!("{krate} {name}"));
         for why in ["system-out", "system-err"].iter().flat_map(|tag| skips(case, tag)) {
             report.early.push(Early { test: test.clone(), why });
         }
@@ -192,21 +231,21 @@ mod tests {
     const XML: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
 <testsuites name="nextest-run" tests="1206" failures="2" errors="0" uuid="u" time="1.0">
     <testsuite name="shape" tests="1206" disabled="0" errors="0" failures="2">
-        <testcase name="a::passes" classname="shape" time="0.1">
+        <testcase name="a::passes" classname="shape" timestamp="2027-01-01T00:00:00+00:00" time="0.125">
             <system-out>
 running 1 test
 test a::passes ... ok
 </system-out>
             <system-err></system-err>
         </testcase>
-        <testcase name="a::flaky" classname="shape" time="0.1">
+        <testcase name="a::flaky" classname="shape" time="-1">
             <flakyFailure type="test failure"/>
         </testcase>
-        <testcase name="a::fails" classname="shape" time="0.1">
+        <testcase name="a::fails" classname="shape" time="61.500">
             <failure type="test failure">a &lt;b&gt;</failure>
             <system-err>SKIPPED: not the reason</system-err>
         </testcase>
-        <testcase name="b::stops" classname="shape" time="0.1">
+        <testcase name="b::stops" classname="shape">
             <error type="execution failure"/>
         </testcase>
         <testcase name="b::a_skipped_row_stays" classname="shape::it" time="0.1">
@@ -232,7 +271,12 @@ SKIPPED: no links here
     fn a_report_names_the_tests_that_failed_and_those_that_ended_early() {
         let test = "shape::it b::a_skipped_row_stays";
         let report = parse(XML).unwrap();
+        // A test without a time, or with one that is no duration, has none here.
+        let times = vec![Time::of("shape a::passes", 125), Time::of("shape a::fails", 61_500), Time::of(test, 100), Time::of("shape b::passes", 100)];
+        assert_eq!((times[2].package(), times[2].target(), times[2].name()), ("shape", Some("it"), "b::a_skipped_row_stays"));
+        assert_eq!((times[3].package(), times[3].target(), times[3].name()), ("shape", None, "b::passes"));
         let expected = Report {
+            times,
             ran: 1206,
             failed: vec!["a::fails".into(), "b::stops".into()],
             early: vec![early(test, "type skipped: built without \"Noto & Sans\""), early(test, "SKIPPED: no links here")],

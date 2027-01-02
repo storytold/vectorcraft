@@ -13,7 +13,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use vectorcraft_format::Unflushed;
 
-use super::{DOC_EXT, META_EXT, Meta, Owner, RecoveryStore, holding, remove_copy_files, slot_of, tidy_after_removal, turn_within};
+use super::{DOC_EXT, META_EXT, Meta, Owner, RecoveryStore, holding, owns_copy, remove_copy_files, slot_of, tidy_after_removal, turn_within};
 use crate::Session;
 use crate::cmd::fileio;
 use crate::cmd::library::EditedItem;
@@ -320,6 +320,9 @@ pub(super) fn is_kept(s: &mut Session, store: &Arc<dyn RecoveryStore>, file: &st
         return true;
     }
     let Some(first) = meta.saved_files.first().filter(|_| who == Owner::Gone) else { return false };
+    if !owns_copy(store.as_ref(), file) {
+        return false;
+    }
     let Some(writes) = on_disk(&s.recovery.looking, &meta.saved_files, wait) else { return false };
     s.recovery.unflushed.push(UnflushedSave {
         path: first.path.clone(),

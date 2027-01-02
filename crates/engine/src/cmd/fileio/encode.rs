@@ -488,6 +488,7 @@ impl RasterOptions {
                 preserve_text: self.preserve_text.unwrap_or(false),
                 hidden_layers: self.hidden_layers.unwrap_or(false),
                 embed_icc,
+                slices_name: None,
             },
             rich_black: self.rich_black.unwrap_or(false),
             xmp: None,
@@ -2047,6 +2048,17 @@ pub(super) fn options<T: DeserializeOwned + Default>(f: &Format, p: &Value) -> R
 /// The option in which an export of many files gives the encoder the bytes of the files it holds.
 pub(super) const HELD_BYTES: &str = "_heldBytes";
 
+/// The option in which a command gives the encoder the name that the file takes without a path
+/// ([`super::name_for_encoder`]).
+pub(super) const FILE_NAME: &str = "_fileName";
+
+/// The name that an export of `doc` with the parameters `p` takes without a path: the one in
+/// [`FILE_NAME`], else the one the title gives ([`super::title_file_stem`]) with `extension`.
+fn unnamed_file(doc: &Document, p: &Value, extension: &str) -> String {
+    let given = p.get(FILE_NAME).and_then(Value::as_str).map(str::to_string);
+    given.unwrap_or_else(|| super::default_name(&super::title_file_stem(&doc.title, false), extension))
+}
+
 /// Most pixels a side of a WebP image can have (its sizes are stored in 14 bits).
 const WEBP_SIDE: f64 = 16383.0;
 
@@ -2340,9 +2352,7 @@ fn plugin_file(doc: &Document, plugin: &vectorcraft_plugins::Plugin, f: &Format,
     let path = p.get("path").and_then(Value::as_str);
     let listed = path.map(super::extension).and_then(|e| f.extensions.iter().copied().find(|x| *x == e));
     let extension = listed.or(f.extensions.first().copied()).unwrap_or_default();
-    let unnamed = || super::default_name(&super::title_file_stem(&doc.title, false), extension);
-    let file_name = path.or_else(|| p.get("_fileName").and_then(Value::as_str)).map_or_else(unnamed, str::to_string);
-    let name = super::file_stem(&file_name);
+    let name = super::file_stem(&path.map_or_else(|| unnamed_file(doc, p, extension), str::to_string));
     let params = p.get("params").cloned().unwrap_or(Value::Null);
     let target = export::Target { extension, name: &name };
     let input = vectorcraft_format::json_part(&file);
@@ -2484,6 +2494,7 @@ fn encode_files(doc: &Document, f: &Format, p: &Value, base: LinkBase<'_>) -> Re
             // says otherwise (JPEG has no alpha: white either way).
             let page = (doc.setup.background == vectorcraft_doc::Background::White).then_some([255; 3]);
             let mut settings = o.settings(page, doc.raster_ppi())?;
+            settings.psd.slices_name = Some(super::file_stem(&unnamed_file(doc, p, "psd")));
             let size = o.pixel_size()?;
             let format = match f.id {
                 "png" => RasterFormat::Png,

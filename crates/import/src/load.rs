@@ -7,7 +7,7 @@ use super::psdread::SpotError;
 use craft_geom::Affine;
 use craft_image_codecs::Format as ImageFormat;
 use vectorcraft_color::{Color, Paint, Swatch, cms};
-use vectorcraft_doc::png_rows::{LARGE_IMAGE_BYTES, Samples, png_by_rows};
+use vectorcraft_doc::png_rows::{HEADER, LARGE_IMAGE_BYTES, Samples, png_by_rows};
 use vectorcraft_doc::source::Source;
 use vectorcraft_doc::{Document, ImageBlob, ImageObject, Node, NodeKind};
 use vectorcraft_render::effects::pixel::LoadedTexture;
@@ -44,9 +44,9 @@ pub struct RasterImage {
     /// [`psdread::ink_profile_note`]), the extra channels of a TIFF besides its alpha
     /// ([`vectorcraft_doc::cmyk::tiff_channels_left_out`]), the strips or tiles of a TIFF whose file is
     /// cut short, or the layer transparency of one past the limit ([`super::large_tiff::note`]), and that
-    /// a PNG, JPEG or GIF file ([`super::cut_short`]) or the merged image of a PSD or PSB file
-    /// ([`psdread::MERGED_CUT_SHORT`]) ends early. Also that the resolution of a JPEG XL file was not
-    /// looked for in all of it.
+    /// a PNG, JPEG or GIF file ([`super::cut_short`]), the merged image of a PSD or PSB file
+    /// ([`psdread::MERGED_CUT_SHORT`]) or rows of that image ([`psdread::MERGED_ROWS_SHORT`]) end early.
+    /// Also that the resolution of a JPEG XL file was not looked for in all of it.
     pub note: Option<String>,
     /// An image of RGB or CMYK samples whose file embeds an ICC profile that `blob`, written again
     /// from those samples, doesn't carry: it is damaged, or a profile of other colors
@@ -64,6 +64,18 @@ pub struct RasterImage {
     /// ([`super::freehand::is_gray`]), whatever pixels `blob` holds. The engine sets this for linked
     /// files and for bytes that replace an image. False also means the file was not checked.
     pub gray: bool,
+    /// A document that takes the image in gets a spot swatch for each spot plate of `blob`
+    /// ([`Self::swatch_plates`]). The plates of a DCS file (`cmd::place::dcs` of vectorcraft-engine) and
+    /// of a PSD or PSB file have one. Those of another TIFF file have none.
+    pub spot_swatches: bool,
+}
+
+impl RasterImage {
+    /// The spot plates that become spot swatches of a document that takes the image in, each with its
+    /// CMYK equivalent ([`Self::spot_swatches`]).
+    pub fn swatch_plates(&self) -> Vec<(String, [f32; 4])> {
+        if self.spot_swatches { self.blob.spot_plates() } else { vec![] }
+    }
 }
 
 /// An error with the text of `e`.
@@ -276,6 +288,7 @@ pub fn is_loss(note: &str) -> bool {
         cut_short::JPEG,
         cut_short::GIF,
         psdread::MERGED_CUT_SHORT,
+        psdread::MERGED_ROWS_SHORT,
         super::large_tiff::CUT_SHORT,
         super::large_tiff::LAYERS_LEFT_OUT,
         TIFF_CHANNEL,
@@ -461,26 +474,46 @@ fn png_takes_icc(img: &image::DynamicImage, icc: &[u8]) -> bool {
 /// `img` stored as a PNG that keeps the file's resolution and carries `icc`, the ICC profile its
 /// colors are in. `img` has samples a PNG holds: 8 or 16 bits of gray or RGB, with or without alpha.
 pub fn as_png(img: impl Into<image::DynamicImage>, icc: Option<Vec<u8>>, ppi: Option<(f64, f64)>) -> Result<RasterImage> {
-    use image::ImageEncoder as _;
-    let img: image::DynamicImage = img.into();
-    let size = (img.width(), img.height());
+    png_with(img.into(), icc, ppi, &[])
+}
+
+/// [`as_png`] of sRGB colors `img` without an ICC profile, in a PNG that names sRGB as their space with an `sRGB` chunk
+/// ([`vectorcraft_doc::named_space::named_rgb_space`]).
+pub(crate) fn as_srgb_png(img: impl Into<image::DynamicImage>, ppi: Option<(f64, f64)>) -> Result<RasterImage> {
+    /// The length of the chunk's data, its type, the perceptual rendering intent and the CRC.
+    const SRGB_CHUNK: &[u8] = b"\0\0\0\x01sRGB\0\xAE\xCE\x1C\xE9";
+    png_with(img.into(), None, ppi, SRGB_CHUNK)
+}
+
+/// [`as_png`] with `chunks`, whole PNG chunks, right after the header of the file.
+fn png_with(img: image::DynamicImage, icc: Option<Vec<u8>>, ppi: Option<(f64, f64)>, chunks: &[u8]) -> Result<RasterImage> {
     if let Some(samples) = large_samples(&img) {
+        let size = (img.width(), img.height());
         let png = png_by_rows(samples, icc).map_err(err)?;
         // The samples go before the PNG is put together.
         drop(img);
-        return stored(png.into_file(ppi).map_err(err)?, "image/png", size, ppi);
+        return stored(png.into_file_with(chunks, ppi).map_err(err)?, "image/png", size, ppi);
     }
+    png_at_once(&img, icc, ppi, chunks)
+}
+
+/// [`png_with`] with the pixels written in one piece, whatever the size of `img`.
+fn png_at_once(img: &image::DynamicImage, icc: Option<Vec<u8>>, ppi: Option<(f64, f64)>, chunks: &[u8]) -> Result<RasterImage> {
+    use image::ImageEncoder as _;
     let mut png = Vec::new();
     let mut encoder = image::codecs::png::PngEncoder::new(&mut png);
     if let Some(icc) = icc {
         encoder.set_icc_profile(icc).map_err(err)?;
     }
     img.write_with_encoder(encoder).map_err(err)?;
-    let png = match ppi {
+    let mut png = match ppi {
         Some(r) => super::ppi::with_png_resolution(&png, r),
         None => png,
     };
-    stored(png, "image/png", size, ppi)
+    // The PNG can fill its memory exactly, and there can be no room for a larger one.
+    png.try_reserve_exact(chunks.len()).map_err(err)?;
+    drop(png.splice(HEADER..HEADER, chunks.iter().copied()));
+    stored(png, "image/png", (img.width(), img.height()), ppi)
 }
 
 /// The samples of `img` when it is large enough to be written a band of rows at a time
@@ -579,6 +612,8 @@ pub fn stored(
     let clip = image_clip(&blob).map(|path| (path, craft_geom::FillRule::EvenOdd));
     Ok(RasterImage {
         key: blob.content_key(),
+        // A TIFF file that Unembed wrote from a PSD or PSB file's image.
+        spot_swatches: blob.is_psd_separated(),
         blob,
         width,
         height,
@@ -652,6 +687,16 @@ fn png_text<'a>(png: &'a [u8], keyword: &str) -> Option<&'a [u8]> {
 const DCS_STAMPS_KEYWORD: &str = "VectorCraft DCS plate timestamps";
 
 const DCS_KEY_KEYWORD: &str = "VectorCraft DCS image key";
+
+/// Marks the preview of an image with the spot plates of a PSD or PSB file.
+/// The text after the keyword does not matter.
+const SPOT_PLATES_KEYWORD: &str = "VectorCraft spot plates";
+
+/// Whether the image that the preview `png` was kept for had the spot plates of its PSD or PSB file
+/// ([`preview_with_metadata`]). A preview that an earlier version of the app saved doesn't tell.
+pub fn preview_had_spot_plates(png: &[u8]) -> bool {
+    png_text(png, SPOT_PLATES_KEYWORD).is_some()
+}
 
 /// Distinguish a legacy preview from one with unreadable plate identity metadata.
 pub fn has_dcs_identity(png: &[u8]) -> bool {
@@ -738,11 +783,15 @@ fn psd_image_within(file: &PsdSource<'_>, most: u64) -> Result<RasterImage> {
         Ok(None) => psd_composite_within(file, allowance),
         Err(SpotError::Unavailable(error) | SpotError::Damaged(error)) if !file.is_readable() => Err(err(error)),
         Err(error) => psd_composite_within(file, allowance).map(|mut img| {
-            // The composite can have a note about its profile.
-            img.note = Some(std::iter::once(error.note()).chain(img.note.take()).collect::<Vec<_>>().join(". "));
+            img.note = joined_notes([Some(error.note()), img.note.take()]);
             img
         }),
     }
+}
+
+/// The notes of `notes` as one.
+fn joined_notes(notes: impl IntoIterator<Item = Option<String>>) -> Option<String> {
+    notes.into_iter().flatten().reduce(|all, note| format!("{all}. {note}"))
 }
 
 /// Report the printing channels that a layer comp's editable layers leave out.
@@ -767,13 +816,14 @@ fn psd_spot_image_within(file: &PsdSource<'_>, cms: &cms::Cms, allowance: u64) -
     };
     let ppi = super::ppi::psd_resolution(file);
     let path = psdread::clipping_path(file);
-    let blob = ImageBlob::psd_separated_tiff(&plates, ppi, path.as_ref(), icc)
+    let canceled = |e: vectorcraft_doc::cancel::Cancelled| SpotError::Unavailable(e.to_string());
+    let blob = ImageBlob::psd_separated_tiff_cancellable(&plates, ppi, path.as_ref(), icc)
+        .map_err(canceled)?
         .ok_or_else(|| SpotError::Unavailable("the plates couldn't be stored".into()))?;
     let had_clip = path.is_some();
     let clip = path.filter(|_| blob.separated_clip().is_some());
-    let cut_short = psdread::merged_cut_short(file).map_err(|e| SpotError::Unavailable(e.to_string()))?.then_some(psdread::MERGED_CUT_SHORT);
+    let cut_short = psdread::merged_cut_short(file).map_err(canceled)?.then_some(psdread::MERGED_CUT_SHORT);
     let notes = [cut_short, (had_clip && clip.is_none()).then_some(PSD_CLIP_LEFT_OUT), profile_note];
-    let note = notes.into_iter().flatten().collect::<Vec<_>>().join(". ");
     Ok(Some(RasterImage {
         key: blob.content_key(),
         blob,
@@ -781,11 +831,12 @@ fn psd_spot_image_within(file: &PsdSource<'_>, cms: &cms::Cms, allowance: u64) -
         height: plates.height,
         ppi,
         clip: clip.map(|p| (p, craft_geom::FillRule::EvenOdd)),
-        note: (!note.is_empty()).then_some(note),
+        note: joined_notes(notes.map(|note| note.map(str::to_string))),
         icc_left_out: false,
         untagged: false,
         embedded_profile: None,
         gray: false,
+        spot_swatches: true,
     }))
 }
 
@@ -795,21 +846,24 @@ pub fn psd_composite<'a>(file: impl Into<PsdSource<'a>>) -> Result<RasterImage> 
 }
 
 /// [`psd_composite`] within `most` bytes when the file's [`PsdSource::raster_allowance`] is more.
-/// Its note says when the file ends inside the merged image.
+/// Its note says when the file ends inside the merged image, and when rows of that image end early.
 fn psd_composite_within(file: &PsdSource<'_>, most: u64) -> Result<RasterImage> {
-    let mut img = psd_merged_within(file, most)?;
-    if psdread::merged_cut_short(file)? {
-        img.note = Some(std::iter::once(psdread::MERGED_CUT_SHORT.to_string()).chain(img.note.take()).collect::<Vec<_>>().join(". "));
-    }
+    let merged = psd_merged_within(file, most);
+    vectorcraft_doc::cancel::check()?;
+    let (mut img, short_rows) = merged?;
+    let cut_short = psdread::merged_cut_short(file)?.then(|| psdread::MERGED_CUT_SHORT.to_string());
+    let short_rows = short_rows.then(|| psdread::MERGED_ROWS_SHORT.to_string());
+    img.note = joined_notes([cut_short, short_rows, img.note.take()]);
     Ok(img)
 }
 
-/// [`psd_composite_within`] without a look for the end of the file. Opaque CMYK whose inks don't fit is
-/// read in RGB within [`MAX_RASTER_ALLOC`] at most.
-fn psd_merged_within(file: &PsdSource<'_>, most: u64) -> Result<RasterImage> {
+/// [`psd_composite_within`] without the notes about missing pixels, and whether rows end early
+/// ([`psdread::Samples::short_rows`]). Opaque CMYK whose inks don't fit is read in RGB within
+/// [`MAX_RASTER_ALLOC`] at most.
+fn psd_merged_within(file: &PsdSource<'_>, most: u64) -> Result<(RasterImage, bool)> {
     let allowance = file.raster_allowance().min(most);
     let ppi = super::ppi::psd_resolution(file);
-    if let Some(psdread::InkImage { image: mut native, note }) = psdread::decode_cmyk(file, allowance).map_err(err)? {
+    if let Some(psdread::InkImage { image: mut native, note, short_rows }) = psdread::decode_cmyk(file, allowance).map_err(err)? {
         native.meta.dpi = ppi.map(|(x, y)| (x as f32, y as f32));
         let clip = psdread::clipping_path(file).and_then(|path| {
             let json = serde_json::to_string(&path).ok().filter(|j| j.len() <= MAX_PNG_CLIP)?;
@@ -821,13 +875,31 @@ fn psd_merged_within(file: &PsdSource<'_>, most: u64) -> Result<RasterImage> {
         let mut img = stored(data, "image/tiff", native.dimensions(), ppi)?;
         img.clip = clip;
         img.note = note;
-        return Ok(img);
+        return Ok((img, short_rows));
     }
     let allowance = if psdread::opaque_cmyk(file) { allowance.min(MAX_RASTER_ALLOC) } else { allowance };
-    let psdread::TaggedImage { img, icc, note } = psdread::decode_tagged(file, allowance).map_err(err)?;
+    let psdread::TaggedImage { img, icc, note, short_rows } = psdread::decode_tagged(file, allowance).map_err(err)?;
     let mut img = samples_png(img, icc, ppi)?;
     img.note = if psdread::is_multichannel(file) { Some(psdread::MULTICHANNEL_NOTE.into()) } else { note };
-    Ok(png_with_clip(img, psdread::clipping_path(file)))
+    Ok((png_with_clip(img, psdread::clipping_path(file)), short_rows))
+}
+
+/// The keys that the merged image of a PSD or PSB file has in documents of versions of the app up to 0.27, where
+/// they stored it in another form than [`psd_composite`] gives: as a PNG written in one piece, with 8-bit RGBA
+/// pixels, inks converted by the active color settings, and no ICC profile. The first key is that of the PNG
+/// without the clipping path of the file, which versions up to 0.24 left out. An image that takes more than
+/// [`MAX_RASTER_ALLOC`] bytes to decode is an error: those versions refused it.
+pub fn older_psd_composite_keys<'a>(file: impl Into<PsdSource<'a>>) -> Result<Vec<String>> {
+    let file = file.into();
+    let cms = cms::active();
+    let allowance = file.raster_allowance().min(MAX_RASTER_ALLOC);
+    let (pixels, _) = psdread::decode_rgba(&file, allowance, |inks| cms.cmyk_to_srgb(inks, false)).map_err(err)?;
+    let img = png_at_once(&image::DynamicImage::ImageRgba8(pixels), None, super::ppi::psd_resolution(&file), &[])?;
+    let mut keys = vec![img.key.clone()];
+    if let Some(path) = psdread::clipping_path(&file) {
+        keys.push(png_with_clip(img, Some(path)).key);
+    }
+    Ok(keys)
 }
 
 /// A fallback after damaged spots must be intact when it would replace the file's layers.
@@ -837,12 +909,13 @@ pub fn psd_composite_before_layers<'a>(file: impl Into<PsdSource<'a>>) -> Result
     psd_composite(&file)
 }
 
-/// Record the file clipping path and plate timestamps when creating a preview.
+/// Record the file clipping path, the plate timestamps and the spot plates when creating a preview.
 pub fn preview_with_clip(blob: ImageBlob) -> ImageBlob {
     preview_with_metadata(blob, false)
 }
 
-/// Keep a preview's file clipping path and, for multi-file DCS, the TIFF's plate timestamps.
+/// Keep a preview's file clipping path, for multi-file DCS the TIFF's plate timestamps, and that the
+/// image has the spot plates of a PSD or PSB file ([`preview_had_spot_plates`]).
 /// A save without linked files retains only the preview. A retained preview still belongs to
 /// its original resource key, even if the reopened TIFF's plate timestamps have changed.
 pub fn preview_with_metadata(mut blob: ImageBlob, kept_preview: bool) -> ImageBlob {
@@ -856,6 +929,9 @@ pub fn preview_with_metadata(mut blob: ImageBlob, kept_preview: bool) -> ImageBl
     }
     if !kept_preview && png_text(proxy, DCS_STAMPS_KEYWORD).is_none() && preview_dcs_key(proxy).is_none_or(|key| key == blob.content_key()) {
         entries.extend(dcs_stamp_text(&blob));
+    }
+    if blob.is_psd_separated() && !preview_had_spot_plates(proxy) {
+        entries.push((SPOT_PLATES_KEYWORD, "yes".into()));
     }
     if !entries.is_empty() {
         blob.proxy = Some(std::sync::Arc::new(vectorcraft_render::encode::png::with_text(proxy.to_vec(), &entries)));
@@ -878,17 +954,16 @@ pub fn noted_raster_doc(name: &str, bytes: &[u8]) -> Result<(Document, Option<St
 
 /// [`raster_doc`] of an image already read.
 pub fn image_doc(name: &str, img: RasterImage) -> Result<Document> {
+    let spots = img.swatch_plates();
     let RasterImage { key, blob, width, height, ppi, clip, .. } = img;
     let (sx, sy) = pt_per_px(ppi);
     let mut d = Document::new(width as f64 * sx, height as f64 * sy);
-    if blob.is_psd_separated() {
-        for (name, [c, m, y, k]) in blob.spot_plates() {
-            let swatch = Swatch { name: name.clone(), paint: Paint::solid(Color::cmyk(c, m, y, k)), global: true, spot: true };
-            if let Some(existing) = d.swatch_mut(&name) {
-                *existing = swatch;
-            } else {
-                d.swatches.push(swatch);
-            }
+    for (name, [c, m, y, k]) in spots {
+        let swatch = Swatch { name: name.clone(), paint: Paint::solid(Color::cmyk(c, m, y, k)), global: true, spot: true };
+        if let Some(existing) = d.swatch_mut(&name) {
+            *existing = swatch;
+        } else {
+            d.swatches.push(swatch);
         }
     }
     let layer = d.layers[0].id;

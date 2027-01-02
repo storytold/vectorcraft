@@ -89,13 +89,11 @@ pub fn insertion_style(runs: &[TextRun], start: usize, end: usize) -> CharStyle 
     style
 }
 
-/// Sets the font for inserted text and clears its glyph choice. Keeps the retained face, version
-/// and variable font settings when the requested family and style name the same font.
-pub fn with_insert_font(mut style: CharStyle, family: String, face_style: String) -> CharStyle {
-    style.glyph_alternate = None;
-    let named = family.eq_ignore_ascii_case(&style.font_family) && face_style.eq_ignore_ascii_case(&style.font_style);
-    if named {
-        return style;
+/// Whether `family` and `face_style` name the font `style` asks for. They are its family and style
+/// in any case, or other names of the same face.
+pub fn names_font_of(style: &CharStyle, family: &str, face_style: &str) -> bool {
+    if family.eq_ignore_ascii_case(&style.font_family) && face_style.eq_ignore_ascii_case(&style.font_style) {
+        return true;
     }
     let db = crate::FontDb::global();
     // A composite font resolves to its base face, which is a different font.
@@ -103,7 +101,15 @@ pub fn with_insert_font(mut style: CharStyle, family: String, face_style: String
         Some((face, crate::FontMatch::Exact)) if db.composite_font(family).is_none() => Some(face.id()),
         _ => None,
     };
-    if !face(&family, &face_style).is_some_and(|id| face(&style.font_family, &style.font_style) == Some(id)) {
+    face(family, face_style).is_some_and(|id| face(&style.font_family, &style.font_style) == Some(id))
+}
+
+/// Sets the font for inserted text and clears its glyph choice. Keeps the retained face, version
+/// and variable font settings when the requested family and style name the same font
+/// ([`names_font_of`]).
+pub fn with_insert_font(mut style: CharStyle, family: String, face_style: String) -> CharStyle {
+    style.glyph_alternate = None;
+    if !names_font_of(&style, &family, &face_style) {
         style.font_family = family;
         style.font_style = face_style;
         style.file_font_id = None;

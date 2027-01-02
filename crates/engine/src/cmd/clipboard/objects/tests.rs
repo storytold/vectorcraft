@@ -680,6 +680,104 @@ fn type_in_a_round_frame_needs_its_outlines_only_when_its_lines_would_move() {
     assert!(!matches!(back.nodes[1].kind, NodeKind::Text(_)), "{:?}", back.nodes[1].kind);
 }
 
+/// Area type whose lines a file set lower than its options put them pastes as type, its lines in the
+/// same places. Justified type whose last line is lower too has no options for that and pastes as its
+/// fallback. Type in a frame too short for a line stays type.
+#[test]
+fn type_whose_lines_its_file_set_lower_pastes_with_its_lines_in_place() {
+    let shifted = |vertical_align: VerticalAlign, (first, last): (f64, f64)| {
+        let mut t = TextObject::point(Point::ZERO, "One\nTwo\nThree", styled(10.0, Color::rgb(0.0, 0.0, 1.0)));
+        t.set_new_frame(shapes::rectangle(Rect::new(0.0, 0.0, 150.0, 150.0)));
+        t.area.vertical_align = vertical_align;
+        t.area.line_shift = Some(vectorcraft_doc::LineShift { first_baseline: FirstBaseline::Ascent, vertical_align, first, last });
+        t
+    };
+    // From the frame's top.
+    let baselines = |t: &TextObject| -> Vec<f64> {
+        let TextKind::Area { frame } = &t.kind else { panic!("area type: {:?}", t.kind) };
+        let top = frame.bounds().unwrap().y0;
+        vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t).lines.iter().map(|l| l.baseline - top).collect()
+    };
+    for (align, shares, live) in [
+        (VerticalAlign::Top, (0.2, 0.0), true),
+        (VerticalAlign::Center, (-0.2, 0.0), true),
+        (VerticalAlign::Bottom, (-0.2, 0.0), true),
+        (VerticalAlign::Justify, (0.2, 0.0), true),
+        (VerticalAlign::Justify, (0.2, -0.2), false),
+    ] {
+        let t = shifted(align, shares);
+        let mut plain = t.clone();
+        plain.area.line_shift = None;
+        let want = baselines(&t);
+        assert_eq!(want.len(), 3, "{align:?}");
+        assert!(want.iter().zip(baselines(&plain)).any(|(a, b)| (a - b).abs() > 1.0), "{align:?}: the lines are lower or higher");
+        let clip = Clipboard { nodes: vec![text_node(1, t)], source_artboard: Some(ARTBOARD), ..Clipboard::default() };
+        let (back, _) = round_trip(&clip);
+        assert_eq!(matches!(back.nodes[0].kind, NodeKind::Text(_)), live, "{align:?} {shares:?}");
+        if live {
+            let pasted = text_of(&back.nodes[0]);
+            if align == VerticalAlign::Justify {
+                assert_eq!(pasted.area.vertical_align, align);
+            }
+            let got = baselines(pasted);
+            assert_eq!(got.len(), want.len(), "{align:?}");
+            assert!(got.iter().zip(&want).all(|(a, b)| (a - b).abs() < 1e-6), "{align:?}: {got:?}, not {want:?}");
+        }
+    }
+    let mut short = shifted(VerticalAlign::Center, (0.2, 0.0));
+    short.set_new_frame(shapes::rectangle(Rect::new(0.0, 0.0, 150.0, 2.0)));
+    assert_eq!(baselines(&short), Vec::<f64>::new());
+    let clip = Clipboard { nodes: vec![text_node(1, short)], source_artboard: Some(ARTBOARD), ..Clipboard::default() };
+    assert_eq!(text_of(&round_trip(&clip).0.nodes[0]).plain_text(), "One\nTwo\nThree");
+}
+
+/// A frame whose centered or justified lines go lower than its options put them pastes linked.
+/// A frame that could take lines from its successor pastes as its fallback. The last frame can
+/// paste linked with lines that start higher. Each frame keeps its own lines.
+#[test]
+fn a_thread_whose_lines_its_file_set_higher_leaves_each_frame_its_lines() {
+    let lines = |t: &TextObject| vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t).lines;
+    // A word a line, the first line lower by `first` of its ascent.
+    let words = |text: &str, height: f64, vertical_align, first: f64| {
+        let mut t = TextObject::point(Point::ZERO, text, styled(10.0, Color::rgb(0.0, 0.0, 1.0)));
+        t.set_new_frame(shapes::rectangle(Rect::new(0.0, 0.0, 26.0, height)));
+        t.area.vertical_align = vertical_align;
+        t.area.line_shift = Some(vectorcraft_doc::LineShift { vertical_align, first, ..Default::default() });
+        t
+    };
+    let tall = lines(&words("One Two Six", 150.0, VerticalAlign::Top, 0.0));
+    assert_eq!(tall.len(), 3);
+    // Half a point short of a third line.
+    let height = tall[2].baseline - tall[0].baseline + tall[0].ascent + tall[2].descent - 0.5;
+    for (align, first, second, linked) in [
+        (VerticalAlign::Center, 0.2, 0.0, true),
+        (VerticalAlign::Center, -0.9, 0.0, false),
+        (VerticalAlign::Center, 0.0, -0.9, true),
+        (VerticalAlign::Justify, 0.2, 0.0, true),
+        (VerticalAlign::Justify, -0.9, 0.0, false),
+        (VerticalAlign::Justify, 0.0, -0.9, true),
+    ] {
+        let one = words("One Two ", height, align, first);
+        let start = lines(&one)[0].baseline;
+        if first != 0.0 {
+            assert_eq!(start > tall[0].ascent, first > 0.0, "{start}");
+        }
+        let clip = Clipboard {
+            nodes: vec![text_node(1, one), text_node(2, words("Six Ten", height, align, second))],
+            text_threads: vec![vec![NodeId(1), NodeId(2)]],
+            source_artboard: Some(ARTBOARD),
+            ..Clipboard::default()
+        };
+        let (back, _) = round_trip(&clip);
+        assert_eq!((back.nodes.len(), back.text_threads.len()), (2, usize::from(linked)), "{align:?} {first} {second}");
+        assert_eq!(matches!(back.nodes[0].kind, NodeKind::Text(_)), linked, "{align:?} {first} {second}");
+        if linked {
+            assert_eq!(text_of(&back.nodes[0]).plain_text().trim_end(), "One Two");
+        }
+        assert_eq!(text_of(&back.nodes[1]).plain_text(), "Six Ten", "{align:?} {first} {second}");
+    }
+}
+
 /// An image placed by a transform, with an effect, pastes as its fallback where it was.
 #[test]
 fn a_placed_image_with_an_effect_pastes_where_it_was() {
