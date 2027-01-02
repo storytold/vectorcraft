@@ -119,7 +119,22 @@ const FAILS: &[&[u8]] = &[b"expect", b"unwrap"];
 const DROPS: &[&[u8]] = &[b"unwrap_or", b"unwrap_or_default", b"unwrap_or_else"];
 
 /// Methods that give a `None` for a `None`. Another one, such as `or`, can give a value for it.
-const KEEPS_NONE: &[&[u8]] = &[b"and", b"and_then", b"as_deref", b"as_ref", b"cloned", b"copied", b"filter", b"flatten", b"inspect", b"map"];
+const KEEPS_NONE: &[&[u8]] = &[
+    b"and",
+    b"and_then",
+    b"as_deref",
+    b"as_deref_mut",
+    b"as_mut",
+    b"as_ref",
+    b"cloned",
+    b"copied",
+    b"filter",
+    b"flatten",
+    b"inspect",
+    b"map",
+    b"take",
+    b"zip",
+];
 
 /// Whether the code after the message in `at..=close` gives an `Err(…)` in its block, which ends at `end`, alone or in
 /// another value, and the error leaves the code ([`leaves_code`]). One in another closure goes to what calls that
@@ -889,6 +904,8 @@ mod tests {
             "Err::<(), _>(\"no suite\").ok().unwrap();",
             "Err::<(), _>(\"no suite\").ok().expect(\"a suite\");",
             "Err::<(), _>(\"no suite\").ok().map(|()| 1).unwrap();",
+            "Err::<(), _>(\"no suite\").ok().as_mut().unwrap();",
+            "Err::<(), _>(\"no suite\").ok().zip(Some(1)).unwrap();",
             "Err::<(), _>(\"no suite\").ok().ok_or(\"no suite\")?;",
             "if strict() { Err(\"no suite\") } else { Ok(()) }.ok().unwrap();",
             "let missing = Err::<(), _>(\"no suite\");\n    missing.ok().unwrap();",
