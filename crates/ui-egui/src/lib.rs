@@ -141,6 +141,7 @@ mod tab_picks {
 }
 pub mod theme;
 pub mod thumb_worker;
+mod toasts;
 pub mod toolbar;
 pub mod touch;
 pub mod trace_runs;

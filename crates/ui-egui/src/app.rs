@@ -19,7 +19,6 @@ use craft::ui::runtime::drag::{self, OsFiles};
 use craft::ui::runtime::egui::style::EguiStyle;
 use craft::ui::runtime::env::{AltCodeKeys, RootEnv, Scale, ScrubDrags, WindowKey, WordsOverride, with_env};
 use craft::ui::runtime::frame::{FrameInput, FrameOutput};
-use craft::ui::runtime::toast::{self, Toast};
 use craft::ui::runtime::windows::WindowHost;
 use craft::ui::sections::{DialogButtonLook, QuietTitleRow};
 use craft::ui::shell::embed::CloseDecision;
@@ -1280,11 +1279,17 @@ impl VectorcraftApp {
         // A shape drawn on the canvas, in a dialog or by a command in this pass shows the Transform
         // panel (Show on Shape Creation).
         panels::transform::show_on_shape_creation(self, &ctx);
-        for t in self.session.take_toasts() {
-            let (tone, seconds) = (tone(t.level), t.seconds as f32);
-            let text = crate::i18n::toast_text(crate::i18n::current(), t);
-            toast::post(&ctx, &WindowKey::main(), Toast::new(text).tone(tone).timeout(Some(seconds)));
-        }
+        let incoming_toasts: Vec<(String, Tone, f64)> = self
+            .session
+            .take_toasts()
+            .into_iter()
+            .map(|t| {
+                let (tone, seconds) = (tone(t.level), t.seconds);
+                let text = crate::i18n::toast_text(crate::i18n::current(), t);
+                (text, tone, seconds)
+            })
+            .collect();
+        crate::toasts::show(ui, self.canvas.windows.area, incoming_toasts);
         // The menus classify this pass's clicks and keys now, after the canvas marked its own: a rerun's pass gets no
         // events, so a release read only after the frame would be lost.
         menus::model::last_press(self, &ctx);
