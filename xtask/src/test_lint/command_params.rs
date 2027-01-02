@@ -264,9 +264,24 @@ impl Known {
         Known { commands: keys_of(&specs), needed, ids: Ids::of(declaring), effects: effect_params::listed(declaring), brought }
     }
 
-    /// Whether the ids of the app's commands were read.
-    pub(super) fn has_app_ids(&self) -> bool {
-        self.ids.has_app()
+    /// The first file of the app's command tables that gave no ids.
+    pub(super) fn missing_app_table(&self) -> Option<&'static str> {
+        self.ids.missing_app_table()
+    }
+
+    /// Whether `id` has the form of a command of the app and no params text describes it.
+    pub(super) fn undescribed(&self, id: &str) -> bool {
+        self.ids.undescribed(id)
+    }
+
+    /// Whether `id` has the form of a command's id and neither the engine nor the app has a command of that name.
+    pub(super) fn lacks_command(&self, id: &str) -> bool {
+        self.ids.app_lacks(id)
+    }
+
+    /// The ids of the commands of the engine and the app, and the methods of the app's control channel.
+    pub(super) fn command_names(&self) -> impl Iterator<Item = &str> {
+        self.ids.all()
     }
 
     /// How many effects have keys that the rule checks.
@@ -1108,7 +1123,7 @@ pub(super) fn listed_keys(text: &str) -> Option<BTreeSet<String>> {
 }
 
 /// Why the keys of a params text cannot be read, or `None` when they can.
-pub(super) fn unread(text: &str) -> Option<String> {
+pub fn unread(text: &str) -> Option<String> {
     text::doc_keys(text).err()
 }
 
@@ -1126,7 +1141,7 @@ pub(super) fn literal(src: &[u8], m: &[u8], arg: Span) -> Option<String> {
 
 /// Every key that a command with this params text takes, or `None` when it takes others too or the
 /// text does not read: `accepted` of `crates/engine/src/cmd/params.rs`.
-fn accepted(texts: &HashMap<&str, &str>, text: &str, depth: usize) -> Option<BTreeSet<String>> {
+pub(super) fn accepted(texts: &HashMap<&str, &str>, text: &str, depth: usize) -> Option<BTreeSet<String>> {
     let read = text::doc_keys(text).ok()?;
     let mut keys: BTreeSet<String> = read.keys.into_iter().map(str::to_owned).collect();
     for entry in read.more {

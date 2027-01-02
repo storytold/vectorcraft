@@ -1588,6 +1588,19 @@ fn find_control(ctx: &egui::Context, method: &str, p: &Value) -> Reply {
     }
 }
 
+/// The command that a request asks for in `command`, or in `id` when it has no `command`, with its checked params.
+/// Both fields must be strings when they are present and non-null.
+fn command_of<'a>(session: &vectorcraft_engine::Session, p: &'a Value) -> Result<(&'a str, Value), String> {
+    let id = crate::menus::opt_text(p, "command")?.or(crate::menus::opt_text(p, "id")?).ok_or("missing `command`")?;
+    let params = p.get("params").filter(|params| !params.is_null()).cloned().unwrap_or(json!({}));
+    // A key the command's description doesn't name is an error, not a default (#1442).
+    crate::menus::check_request_params(session, id, &params)?;
+    // A command that no list describes is not in that check: params that aren't an object would
+    // run it with its defaults.
+    vectorcraft_engine::cmd::params::check_object(id, &params).map_err(|e| e.to_string())?;
+    Ok((id, params))
+}
+
 fn dispatch(app: &mut VectorcraftApp, ctx: &egui::Context, method: &str, p: &Value) -> Reply {
     if let Err(e) = crate::menus::check_request_path(method, p) {
         return err(e);
@@ -1595,24 +1608,16 @@ fn dispatch(app: &mut VectorcraftApp, ctx: &egui::Context, method: &str, p: &Val
     let s = |k: &str| p.get(k).and_then(Value::as_str);
     match method {
         "engine.execute" | "ui.menu.invoke" | "command" => {
-            let Some(id) = s("command").or(s("id")) else { return err("missing `command`") };
-            let params = p.get("params").cloned().unwrap_or(json!({}));
-            let params = if params.is_null() { json!({}) } else { params };
-            // A key the command's description doesn't name is an error, not a default (#1442).
-            if let Err(e) = crate::menus::check_params(&app.session, id, &params) {
-                return err(e);
-            }
-            // The app's own commands are not in that check: params that aren't an object would run them
-            // with their defaults.
-            if let Err(e) = vectorcraft_engine::cmd::params::check_object(id, &params) {
-                return err(e.to_string());
-            }
+            let (id, params) = match command_of(&app.session, p) {
+                Ok(command) => command,
+                Err(e) => return err(e),
+            };
             if method == "ui.menu.invoke"
                 && let Some(reply) = invoke_as_menu(app, ctx, id, &params)
             {
                 return reply;
             }
-            wrap(app.run(id, params))
+            wrap(app.run_for_client(id, params))
         }
         "engine.commands" => ok(vectorcraft_engine::cmd::filter_command_catalog(all_commands(app), p)),
         "document.inspect" => wrap(app.run("document.inspect", p.clone())),
@@ -2024,9 +2029,9 @@ fn save_or_export(app: &mut VectorcraftApp, method: &str, p: &Value) -> Result<V
     if method == "app.save" {
         return app.run("file.save", p.clone());
     }
-    let s = |k: &str| p.get(k).and_then(Value::as_str);
-    match s("path") {
-        Some(path) => crate::io::export(app, s("format"), Some(path.to_string()), p),
+    let format = crate::menus::opt_text(p, "format")?;
+    match crate::menus::opt_text(p, "path")? {
+        Some(path) => crate::io::export(app, format, Some(path.to_string()), p),
         // No save dialog for an agent: the bytes come back, as in headless mode.
         None => app.run("document.export", p.clone()),
     }

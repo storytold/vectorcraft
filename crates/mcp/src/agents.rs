@@ -31,7 +31,7 @@ use serde_json::{Value, json};
 use vectorcraft_engine::cancel;
 use vectorcraft_engine::file_access::{ANY_FILE_METHOD, ANY_FILE_OFF, Access, AutomationRoots};
 
-use crate::backend::{Backend, closes_undo_group, for_call};
+use crate::backend::{Backend, closes_undo_group, for_call, unless_closing};
 use crate::headless::Headless;
 
 /// The id the ArtCraft Launcher's app list names VectorCraft by (its catalog id).
@@ -407,9 +407,10 @@ impl Backend for Window {
         let id = self.next_id;
         self.next_id = self.next_id.wrapping_add(1).max(1);
         let any_file = self.any_file;
+        let closes = closes_undo_group(method, &params);
         let (sent, params) = if any_file { in_any_file(method, params) } else { (method, params) };
         let Some(conn) = self.conn.as_mut() else { return Err("not connected".into()) };
-        match round_trip(conn, id, sent, params, None) {
+        match unless_closing(closes, || round_trip(conn, id, sent, params, None)) {
             Ok(Err(e)) if any_file => Err(any_file_error(e)),
             Ok(answer) => answer,
             // The app closes a connection after most refusals: the next call reconnects.

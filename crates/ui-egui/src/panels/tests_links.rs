@@ -228,6 +228,147 @@ fn frames_that_fetch_nothing_reuse_the_cached_rows() {
     assert!(!shown(&h, "linked.png") && shown(&h, "embedded.png"));
 }
 
+/// Go To Link without an id selects the picked link and centers it in the view.
+#[test]
+fn go_to_link_without_an_id_centers_the_selected_link() {
+    let dir = Folder::new("go-to-selected-link");
+    let (app, linked, _) = app(&dir);
+    let mut h = rig(app);
+    h.state_mut().run("select.set", json!({"ids": [linked]})).unwrap();
+    h.step();
+    let app = h.state_mut();
+    app.view_mut().unwrap().center = craft_geom::Point::new(200.0, 150.0);
+    let reply = app.run("ui.links.goTo", json!({})).unwrap();
+    assert_eq!((&reply["id"], &reply["onCanvas"]), (&json!(linked), &json!(true)), "{reply}");
+    assert_eq!(app.view().unwrap().center, craft_geom::Point::new(100.0, 100.0));
+    assert_eq!(selected(app), [linked]);
+}
+
+/// The width and height of image `id` in pixels.
+fn pixels(app: &VectorcraftApp, id: u64) -> (u32, u32) {
+    match &app.session.doc().unwrap().doc.node(vectorcraft_doc::NodeId(id)).unwrap().kind {
+        vectorcraft_doc::NodeKind::Image(image) => (image.width, image.height),
+        _ => panic!("object {id} is an image"),
+    }
+}
+
+fn undo_steps(app: &VectorcraftApp) -> usize {
+    app.session.active().unwrap().history.undo.len()
+}
+
+/// Go To Link, Update Link and Embed Image act on the selected link in an app that never drew the panel, and in one
+/// whose panel was last drawn before the link was placed.
+#[test]
+fn link_commands_act_on_a_selected_link_that_the_panel_has_not_drawn() {
+    let act = |app: &mut VectorcraftApp, dir: &Folder| {
+        let path = dir.file("late.png", &png(60, 20));
+        let late = app.run("file.place", json!({"path": path, "at": [200, 150]})).unwrap()["ids"][0].as_u64().unwrap();
+        assert_eq!((selected(app), pixels(app, late)), (vec![late], (60, 20)));
+
+        app.view_mut().unwrap().center = craft_geom::Point::new(10.0, 10.0);
+        app.run("ui.links.goTo", json!({})).unwrap();
+        assert_eq!(app.view().unwrap().center, craft_geom::Point::new(200.0, 150.0));
+
+        dir.file("late.png", &png(30, 10));
+        app.run("ui.links.update", json!({})).unwrap();
+        assert_eq!((pixels(app, late), app.ui.status.clone()), ((30, 10), super::links::updated_status(1)));
+
+        app.run("ui.links.embed", json!({})).unwrap();
+        assert!(is_embedded(app, late), "{}", app.ui.status);
+    };
+    for drawn_before in [false, true] {
+        let dir = Folder::new("commands-undrawn");
+        let (mut app, ..) = app(&dir);
+        if drawn_before {
+            let mut h = rig(app);
+            assert!(shown(&h, "linked.png") && !shown(&h, "late.png"));
+            act(h.state_mut(), &dir);
+        } else {
+            act(&mut app, &dir);
+        }
+    }
+}
+
+/// Update Link reads the changed files of the selected links again in one undo step. Without a changed file it makes
+/// no step.
+#[test]
+fn update_link_reads_only_the_files_that_changed() {
+    let dir = Folder::new("update-changed-files");
+    let (mut app, linked, _) = app(&dir);
+    let other = app.run("file.place", json!({"path": dir.file("other.png", &png(30, 20)), "at": [50, 50]})).unwrap()["ids"][0].as_u64().unwrap();
+    app.run("select.set", json!({"ids": [linked, other]})).unwrap();
+    let before = undo_steps(&app);
+    app.run("ui.links.update", json!({})).unwrap();
+    assert_eq!((undo_steps(&app), app.ui.status.clone()), (before, super::links::updated_status(0)));
+
+    dir.file("other.png", &png(20, 10));
+    app.run("ui.links.update", json!({})).unwrap();
+    assert_eq!((undo_steps(&app), app.ui.status.clone()), (before + 1, super::links::updated_status(1)));
+    assert_eq!((pixels(&app, linked), pixels(&app, other)), ((300, 200), (20, 10)));
+
+    // One file is gone and the other one changed.
+    std::fs::remove_file(dir.0.join("linked.png")).unwrap();
+    dir.file("other.png", &png(40, 30));
+    let reply = app.run("ui.links.update", json!({})).unwrap();
+    assert_eq!((&reply["updated"], &reply["missing"]), (&json!([other]), &json!([linked])));
+    assert_eq!(app.ui.status, super::links::updated_status_missing(1, 1));
+    assert_ne!(app.ui.status, super::links::updated_status(1));
+}
+
+/// Go To Link, Update Link and Embed Image say why they have no link to act on, and change nothing.
+#[test]
+fn link_commands_say_why_they_have_no_link_to_act_on() {
+    use super::links::{EMBEDDED, HIDDEN, NO_IMAGE, NO_LINK};
+    let dir = Folder::new("commands-refused");
+    let (mut app, linked, embedded) = app(&dir);
+    let shape = app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 60, "height": 60})).unwrap()["id"].as_u64().unwrap();
+    for (show, ids, go_to, of_files) in [
+        ("all", vec![], Some(NO_IMAGE), NO_LINK),
+        ("all", vec![shape], Some(NO_IMAGE), NO_LINK),
+        // Go To Link takes an embedded image too.
+        ("all", vec![embedded], None, EMBEDDED),
+        // The Show option leaves out the linked image, whose file is there.
+        ("missing", vec![linked], Some(HIDDEN), HIDDEN),
+        ("embedded", vec![embedded, linked], None, HIDDEN),
+    ] {
+        app.run("ui.links.show", json!({"show": show})).unwrap();
+        app.run("select.set", json!({"ids": ids})).unwrap();
+        let before = undo_steps(&app);
+        for command in ["ui.links.update", "ui.links.embed"] {
+            assert_eq!(app.run(command, json!({})).unwrap_err(), of_files, "{command}, {show}, {ids:?}");
+        }
+        assert_eq!(app.run("ui.links.goTo", json!({})).err().as_deref(), go_to, "{show}, {ids:?}");
+        assert_eq!(undo_steps(&app), before, "{show}, {ids:?}");
+    }
+}
+
+/// A command takes the rows that the panel shows. Once the panel has not been drawn for longer than it keeps its rows,
+/// the command lists them again.
+#[test]
+fn link_commands_list_the_rows_again_when_the_drawn_ones_are_old() {
+    let dir = Folder::new("commands-old-rows");
+    let (mut app, linked, _) = app(&dir);
+    app.run("ui.links.show", json!({"show": "missing"})).unwrap();
+    app.run("select.set", json!({"ids": [linked]})).unwrap();
+    app.view_mut().unwrap().center = craft_geom::Point::new(10.0, 10.0);
+    let open = Rc::new(Cell::new(true));
+    let is_open = Rc::clone(&open);
+    let mut panel = Panel::showing(app, move |app, ui| {
+        if is_open.get() {
+            super::links::show(app, ui);
+        }
+    });
+    std::fs::remove_file(dir.0.join("linked.png")).unwrap();
+    let refused = panel.app().run("ui.links.goTo", json!({})).unwrap_err();
+    assert_eq!(refused, super::links::HIDDEN, "the panel shows no missing file yet");
+
+    open.set(false);
+    panel.advance(3.0);
+    panel.frame();
+    panel.app().run("ui.links.goTo", json!({})).unwrap();
+    assert_eq!(panel.app().view().unwrap().center, craft_geom::Point::new(100.0, 100.0));
+}
+
 /// Copy Info copies the file names of the selected links, or of `ids` in the order given, one per
 /// line; it is off with nothing selected, and a bad `ids` leaves the clipboard as it was.
 #[test]
@@ -305,11 +446,14 @@ fn a_link_inside_a_symbol_is_listed_and_picked_in_the_panel() {
     assert!(!h.label_has_value("Dimensions", "30 × 20 px") && !h.label_has_value("Dimensions", "20 × 20 px"), "nothing is picked");
     // Go To clears the selection and says the link has no place on the canvas.
     h.app().run("select.set", json!({"ids": [layer]})).unwrap();
-    super::links::go_to(&mut h.app(), row["id"].as_u64().unwrap());
+    let id = row["id"].as_u64().unwrap();
+    let center = h.app().view().unwrap().center;
+    let reply = h.app().run("ui.links.goTo", json!({"id": id})).unwrap();
+    assert_eq!(reply, json!({"id": id, "onCanvas": false, "owner": row["owner"]}), "the caller learns it too");
+    assert_eq!(h.app().view().unwrap().center, center);
     assert_eq!(h.app().ui.status, "The link is inside a symbol, graph design, pattern or opacity mask and has no place on the canvas");
     assert!(selected(&h.app()).is_empty(), "the image in the layers is no longer selected");
 
-    let id = row["id"].as_u64().unwrap();
     h.app().run("links.embed", json!({"ids": [id]})).unwrap();
     h.frame();
     h.click_with("inside.png", egui::Modifiers::NONE);
@@ -876,27 +1020,37 @@ fn unembed_menu_command_uses_its_ids() {
     assert!(is_embedded(&mut app, other));
 }
 
-/// With no cached rows, Unembed… uses layer order by default and preserves explicit ID order.
+/// In an app that never drew the panel, Unembed… takes the selected images in the order the panel lists them, from the top
+/// layer down or as the chosen sort orders them, and given ids in their own order. The first of two images with one file
+/// name gets the plain name.
 #[test]
 fn unembed_names_files_in_the_panels_row_order() {
     use crate::tests::picks::{poll, scripted};
-    for explicit_ids in [false, true] {
+    for (explicit_ids, sort, below_is_first) in [(false, None, false), (false, Some("name"), true), (true, None, true)] {
         let dir = Folder::new("unembed-order");
         let (mut app, _, below) = app(&dir);
         let path = dir.0.join("embedded.png");
         let above = app.run("file.place", json!({"path": path, "at": [50, 50], "link": false})).unwrap()["ids"][0].as_u64().unwrap();
+        // Two names with the file name `photo.png`.
+        for (id, name) in [(below, "a/photo"), (above, "b/photo")] {
+            app.run("layer.setProps", json!({"id": id, "name": name})).unwrap();
+        }
+        if let Some(sort) = sort {
+            app.run("ui.links.sort", json!({"sort": sort})).unwrap();
+        }
         let out = dir.0.join("out");
         std::fs::create_dir_all(&out).unwrap();
         let picker = scripted(&mut app);
         app.run("select.set", json!({"ids": [below, above]})).unwrap();
-        let (params, expected_order) = if explicit_ids { (json!({"ids": [below, above]}), [below, above]) } else { (json!({}), [above, below]) };
+        let params = if explicit_ids { json!({"ids": [below, above]}) } else { json!({}) };
+        let expected_order = if below_is_first { [below, above] } else { [above, below] };
         super::links::run(&mut app, "ui.links.unembed", &params).unwrap().unwrap();
         picker.answer(&[out.to_string_lossy().as_ref()]);
         poll(&mut app, &crate::testing::ui_context());
-        let plain = out.join("embedded.png");
+        let plain = out.join("photo.png");
         let paths = expected_order.map(|id| app.run("links.info", json!({"id": id})).unwrap()["path"].as_str().map(std::path::PathBuf::from));
-        assert_eq!(paths[0].as_ref(), Some(&plain), "{params}: {paths:?}");
-        assert!(paths[1].as_ref().is_some_and(|path| *path != plain && path.starts_with(&out)), "{params}: {paths:?}");
+        assert_eq!(paths[0].as_ref(), Some(&plain), "{params}, {sort:?}: {paths:?}");
+        assert!(paths[1].as_ref().is_some_and(|path| *path != plain && path.starts_with(&out)), "{params}, {sort:?}: {paths:?}");
     }
 }
 

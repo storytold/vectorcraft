@@ -139,6 +139,7 @@ impl ThumbSource<String> for MaterialPreview {
         Revision::of(&(key, Arc::as_ptr(&self.bytes) as usize, self.linear, self.factor.map(f32::to_bits)))
     }
 
+    // test-lint: allow ignored-key a `MaterialPreview` holds the texture of the one material that its key names
     fn render(&self, _: &String, request: &ThumbRequest) -> ThumbRender {
         let (bytes, linear, factor, side) = (self.bytes.clone(), self.linear, self.factor, request.side);
         ThumbRender::Later(Box::new(move |cancel| {

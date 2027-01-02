@@ -3,7 +3,7 @@
 use craft::ui::patterns::form_dialogs::{DialogFields, FieldValue};
 use serde_json::json;
 
-use super::tests_export::{app, confirm, frame, names, set, try_confirm};
+use super::tests_export::{app, confirm, frame, kind, names, set};
 use super::tests_raster_formats::fields;
 
 include!("../tests/support/dialogs/tests_dxf.rs");
@@ -29,18 +29,37 @@ fn binary_dxf_writes_a_binary_file_and_stays_through_a_preset() {
     assert_eq!(fields(&app).bool("binary"), Some(true), "remembered for the next export");
 }
 
-/// An Export Selection flag that is not true or false is refused, and is not remembered: the next
-/// export writes.
+/// An Export Selection flag that is not true or false is refused before the options of a vector format
+/// open, and is not remembered: the next export writes.
 #[test]
 fn a_bad_export_selection_flag_is_refused_and_not_remembered() {
     let (mut app, written) = app(1);
-    app.run("ui.dxfOptionsDialog", json!({"path": "/out/a.dxf", "exportSelection": "false"})).unwrap();
-    frame(&mut app);
-    assert!(try_confirm(&mut app).is_err());
-    assert!(written.borrow().is_empty());
-    assert!(app.ui.dxf_options.get(crate::io::EXPORT_SELECTION).is_none(), "{}", app.ui.dxf_options);
+    for id in ["ui.dxfOptionsDialog", "ui.epsOptionsDialog", "ui.hpglOptionsDialog"] {
+        let refused = app.run(id, json!({"path": "/out/a.dxf", "exportSelection": "false"}));
+        assert_eq!(refused, Err("`exportSelection` must be true or false".into()), "{id}");
+        assert_eq!(kind(&app), None, "{id} opens no dialog");
+    }
     app.run("ui.dxfOptionsDialog", json!({"path": "/out/b.dxf"})).unwrap();
     frame(&mut app);
     confirm(&mut app);
     assert_eq!(names(&written), ["/out/b.dxf"]);
+    assert!(app.ui.dxf_options.get(crate::io::EXPORT_SELECTION).is_none(), "{}", app.ui.dxf_options);
+}
+
+/// The answer about replacing the file the document was read from belongs to one export: the options
+/// that the next export starts with do not hold it.
+#[test]
+fn the_answer_about_a_loss_is_not_remembered() {
+    let (mut app, written) = app(1);
+    let paths = ["/out/a.dxf", "/out/a.eps", "/out/a.plt"];
+    for (id, path) in ["ui.dxfOptionsDialog", "ui.epsOptionsDialog", "ui.hpglOptionsDialog"].into_iter().zip(paths) {
+        app.run(id, json!({"path": path, "acknowledgeLoss": true})).unwrap();
+        frame(&mut app);
+        confirm(&mut app);
+    }
+    assert_eq!(names(&written), paths);
+    for (format, remembered) in [("DXF", &app.ui.dxf_options), ("EPS", &app.ui.eps_options), ("HP-GL", &app.ui.hpgl_options)] {
+        assert!(remembered.as_object().is_some_and(|options| !options.is_empty()), "{format} keeps its options: {remembered}");
+        assert_eq!(remembered.get("acknowledgeLoss"), None, "{format}");
+    }
 }

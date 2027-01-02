@@ -104,6 +104,18 @@ impl VectorcraftApp {
     pub fn set_trace_off_the_ui_thread(&mut self, on: bool) {
         self.trace_runs.off_the_ui_thread = on;
     }
+
+    /// Drops the control channel, as the app does when its control server stops.
+    pub fn drop_control_channel(&mut self) {
+        self.channel = None;
+    }
+
+    /// Runs command `id` with the check of its parameters that a control request gets in every build. [`Self::run`] checks
+    /// the keys of the app's own calls in debug builds only.
+    pub fn run_as_request(&mut self, id: &str, params: serde_json::Value) -> Result<serde_json::Value, String> {
+        crate::menus::check_request_params(&self.session, id, &params)?;
+        self.run(id, params)
+    }
 }
 
 impl UiState {

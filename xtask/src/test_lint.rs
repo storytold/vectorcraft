@@ -188,8 +188,11 @@
 //!   every command refuses, or to an effect that does not take it ([`command_params`]).
 //!   `cargo xtask command-params` reports each hit of the workspace, and the parameters that the code
 //!   of a command reads and its text does not list ([`command_reads`]).
-//! - `unread-params`: a command of the engine whose params text cannot be read, so no parameter given to
-//!   it is checked ([`unread_params`]). `cargo xtask command-params` reports each hit of the workspace.
+//! - `unread-params`: a command of the engine or of the app's panels whose params text cannot be read, so no
+//!   parameter given to it is checked ([`unread_params`]). `cargo xtask command-params` reports each hit of the
+//!   workspace.
+//! - `undescribed-command`: a command of the app that no params text describes, so no parameter given to it is
+//!   checked ([`undescribed_command`]). `cargo xtask command-params` reports each hit of the workspace.
 //! - `unknown-command`: a command run by an id that no command has, when the run has to succeed or its
 //!   refusal is dropped ([`unknown_command`]). `cargo xtask command-params` reports each hit of the
 //!   workspace.
@@ -335,8 +338,9 @@
 //! - `empty-clip-box`: the box of the outline of a clipping path that an effect can empty, which is a
 //!   point at the origin of the page ([`empty_clip_box`]).
 //!
-//! `clamped-param` also reads code that ships: a command param outside its range that is moved into it,
-//! so the command does something other than it was asked and gives no error ([`clamped_param`]).
+//! `clamped-param` also reads code that ships: a param of a command of the engine or the interface or of an MCP
+//! method that is outside its range and is moved into it, so the command does something other than it was asked
+//! and gives no error ([`clamped_param`]).
 //!
 //! Two read code that ships for a mark or a size that art loses on the way to a symbol instance or a file:
 //! - `unmarked-clip-paint`: what a clipping path paints, taken from it without the mark that keeps the
@@ -373,6 +377,9 @@
 //!
 //! `ignored-type` also reads code that ships: a command param of another type that counts as left out,
 //! so the command runs with its default and gives no error ([`ignored_type`]).
+//!
+//! `ignored-key` also reads code that ships: a source for a shared widget that gives the same answer for every
+//! font or picture it is asked for, so the widget shows one under the name of another ([`ignored_key`]).
 //!
 //! `hex-alpha` also reads code that ships: a hex color from a param or a dialog field that loses its alpha part
 //! without an error ([`hex_alpha`]).
@@ -515,7 +522,7 @@ mod cleared_cache;
 mod clip_by_place;
 mod clock_step;
 mod color_presence;
-mod command_params;
+pub mod command_params;
 pub mod command_reads;
 mod command_specs;
 mod complex_type;
@@ -527,8 +534,10 @@ mod deep_stack;
 mod default_brush;
 mod default_extras;
 mod default_swatch;
+pub mod described_keys;
 mod dev_dependency;
 mod direct_files;
+mod doc_command;
 mod document_date;
 mod double_borrow;
 mod drawing_write;
@@ -563,6 +572,7 @@ mod hex_alpha;
 mod hidden_error;
 pub mod icons;
 mod idle_frame;
+mod ignored_key;
 mod ignored_type;
 mod inexact_turn;
 mod inverted_rect;
@@ -634,6 +644,7 @@ mod unbounded_wait;
 mod unchecked_row;
 mod uncut_outline;
 mod undeclared_read;
+mod undescribed_command;
 mod unheld_answer;
 mod unknown_command;
 mod unmade_folder;
@@ -742,6 +753,7 @@ pub enum Rule {
     CacheKey,
     UnlistedParam,
     UnreadParams,
+    UndescribedCommand,
     UnknownCommand,
     SessionFonts,
     BareRefusal,
@@ -809,6 +821,7 @@ pub enum Rule {
     ThreadSpawn,
     DroppedRefusal,
     IgnoredType,
+    IgnoredKey,
     HexAlpha,
     RandomSource,
     UncheckedRow,
@@ -899,6 +912,7 @@ impl Rule {
         Rule::CacheKey,
         Rule::UnlistedParam,
         Rule::UnreadParams,
+        Rule::UndescribedCommand,
         Rule::UnknownCommand,
         Rule::SessionFonts,
         Rule::BareRefusal,
@@ -966,6 +980,7 @@ impl Rule {
         Rule::ThreadSpawn,
         Rule::DroppedRefusal,
         Rule::IgnoredType,
+        Rule::IgnoredKey,
         Rule::HexAlpha,
         Rule::RandomSource,
         Rule::UncheckedRow,
@@ -1056,6 +1071,7 @@ impl Rule {
             Rule::CacheKey => "cache-key",
             Rule::UnlistedParam => "unlisted-param",
             Rule::UnreadParams => "unread-params",
+            Rule::UndescribedCommand => "undescribed-command",
             Rule::UnknownCommand => "unknown-command",
             Rule::SessionFonts => "session-fonts",
             Rule::BareRefusal => "bare-refusal",
@@ -1123,6 +1139,7 @@ impl Rule {
             Rule::ThreadSpawn => "thread-spawn",
             Rule::DroppedRefusal => "dropped-refusal",
             Rule::IgnoredType => "ignored-type",
+            Rule::IgnoredKey => "ignored-key",
             Rule::HexAlpha => "hex-alpha",
             Rule::RandomSource => "random-source",
             Rule::UncheckedRow => "unchecked-row",
@@ -1262,6 +1279,9 @@ impl Rule {
             Rule::UnreadParams => {
                 "start the text with the `{…}` of the parameters and each entry in it with a key, and put a note that has a comma between brackets: `{ids? (two or more objects, in any order)}`. The app does not check the parameters of a command whose text cannot be read"
             }
+            Rule::UndescribedCommand => {
+                "add a row with the id and the `{…}` of its parameters, `{}` for none, to `PANEL_COMMANDS` in `crates/ui-egui/src/menus/panel_commands.rs`, or a row to `UI_COMMANDS`, after which `cargo xtask ui-commands` writes the copy that the rule reads"
+            }
             Rule::UnknownCommand => {
                 "use the id that a `cmd!(…)` of `crates/engine/src` declares; in a test of the refusal, check the error with `unwrap_err()`"
             }
@@ -1297,7 +1317,7 @@ impl Rule {
                 "`unwrap` the parse of each value, after leaving out what is no value by what it is (an empty part, another operator): a value written wrong otherwise disappears"
             }
             Rule::ClampedParam => {
-                "read the param with `number_in(p, key, default, (lo, hi), C)?`, or check the number with `in_range(n, key, (lo, hi), C)?`; with only a least value, use `number_at_least(p, key, default, lo, C)?` or `at_least(n, key, lo, C)?`. They give an error for a number outside the range. When the params text says that the nearest end counts, say so in an allow comment"
+                "read the param with `number_in(p, key, default, (lo, hi), C)?`, or check the number with `in_range(n, key, (lo, hi), C)?`; with only a least value, use `number_at_least(p, key, default, lo, C)?` or `at_least(n, key, lo, C)?`. They give an error for a number outside the range. In the interface and the MCP server, return an error that names the key and its range. When the params text says that the nearest end counts, say so in an allow comment"
             }
             Rule::MessageBorrow => {
                 "bind the compared value to a local before the assertion: `assert_eq!` holds the temporary values of its operands until the message is written"
@@ -1450,7 +1470,10 @@ impl Rule {
                 "start the thread with `std::thread::Builder::new().spawn(…)`, or `.spawn_scoped(scope, …)` in a scope, and handle the error: do the work on this thread, or report that it cannot be done"
             }
             Rule::IgnoredType => {
-                "read the param with `text_param`, `trimmed_param`, `number_or`, `switch_or`, `index_opt` or `choice` in the engine, or `opt_text` and `opt_bool` in the interface: they give an error for a value of another type. If the value was checked before, say where in an allow comment"
+                "read the param with `text_param`, `trimmed_param`, `number_or`, `switch_or`, `index_opt` or `choice` in the engine. In the interface, use `opt_text`, `opt_texts` or `opt_bool` of crates/ui-dialogs/src/menus/run.rs, or in crates/ui-egui `opt_number`, `opt_index` or `opt_point` of its menus/run.rs. They give an error for a value of another type. If the value was checked before, say where in an allow comment"
+            }
+            Rule::IgnoredKey => {
+                "look up what the parameters name, or compare them with the font or the key that `self` holds and answer nothing for another one. When one answer fits every value, as in a source that is made for one key, say why in an allow comment"
             }
             Rule::HexAlpha => {
                 "refuse the text when `vectorcraft_color::value::hex_with_alpha` holds, or read the param with `color_value`, which does. If another function refused it before, or the text is not from outside, say so in an allow comment"
@@ -1937,7 +1960,7 @@ fn hits_since(root: &Path, base: &str, files: &[String], ci_env: HashSet<String>
     let sources = read_all(root, &present)?;
     // A test of any crate can run a command, so the commands and the effects are read wherever the change is.
     // A test of the app can also run a command of the app.
-    let declares = |p: &str| command_specs::declares(p) || effect_params::declares(p) || p == crate::ui_commands::MIRROR;
+    let declares = |p: &str| command_specs::declares(p) || effect_params::declares(p) || unknown_command::names_app_ids(p);
     let declaring: Vec<String> = files.iter().filter(|p| declares(p)).cloned().collect();
     let params = command_params::Known::of(&read_all(root, &declaring)?, &sources, &read_work);
     let (sections, threads) = (section_name::titles(&beside), thread_limit::threads(&beside));
@@ -4495,6 +4518,7 @@ pub fn lint_file(path: &str, src: &str, ctx: &Ctx) -> Vec<Hit> {
     hits.extend(cache_key::hits(&file));
     hits.extend(command_params::hits(&file, &ctx.params));
     hits.extend(unread_params::hits(&file));
+    hits.extend(undescribed_command::hits(&file, &ctx.params));
     hits.extend(session_fonts::hits(&file));
     hits.extend(bare_refusal::hits(&file));
     hits.extend(set_compare::hits(&file));
@@ -4560,6 +4584,7 @@ pub fn lint_file(path: &str, src: &str, ctx: &Ctx) -> Vec<Hit> {
     hits.extend(thread_spawn::hits(&file, inherited_cfgs));
     hits.extend(dropped_refusal::hits(&file, inherited_cfgs));
     hits.extend(ignored_type::hits(&file, inherited_cfgs));
+    hits.extend(ignored_key::hits(&file, inherited_cfgs));
     hits.extend(hex_alpha::hits(&file, inherited_cfgs));
     hits.extend(random_source::hits(&file, inherited_cfgs));
     hits.extend(unchecked_row::hits(&file, inherited_cfgs));

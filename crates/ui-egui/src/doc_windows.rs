@@ -304,14 +304,14 @@ pub(crate) fn floating_windows(app: &VectorcraftApp) -> Vec<Win> {
 /// shown view without one), leaves the tab strip for a floating window of its own, with its
 /// top-left corner at `at` (`[x, y]` in the main window's points) when given, else at the next
 /// cascade place. A window already floating stays where it is. The window `index` names becomes
-/// the current one. Returns `{floating}`, the floating windows' document indices.
+/// the current one. An `at` that is not two numbers is an error, and then no window moves.
+/// Returns `{floating}`, the floating windows' document indices.
 pub(crate) fn float_in_window(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
     let named = window_param(app, p)?;
-    let at = p
-        .get("at")
-        .and_then(Value::as_array)
-        .and_then(|a| Some(egui::pos2(a.first()?.as_f64()? as f32, a.get(1)?.as_f64()? as f32)))
-        .filter(|at| at.is_finite());
+    let at = crate::menus::opt_point(p, "at")?.map(|at| egui::pos2(at.x as f32, at.y as f32));
+    if at.is_some_and(|at| !at.is_finite()) {
+        return Err("`at` is out of range".into());
+    }
     if let Some(w) = named.or(current(app)).filter(|w| !floats(app, *w)) {
         float(app, &[w]);
         if let (Some(at), Some(w)) = (at, app.ui.floating.last_mut()) {

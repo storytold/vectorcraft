@@ -23,7 +23,7 @@ use std::path::Path;
 
 use super::counted_rows::impl_head;
 use super::double_borrow::has_left;
-use super::flow::{Callable, KEYWORDS, arguments, callables, type_path};
+use super::flow::{Callable, KEYWORDS, arguments, callables, receiver, type_path};
 use super::hand_caption::captions;
 use super::loops::shipped;
 use super::name_scopes::binders;
@@ -32,7 +32,7 @@ use super::thread_spawn::{Import, builds, ends_with_word, imports, parameter_lis
 use super::{
     CfgSpan, File, angle_end, associated_generics, associated_item_header, cached_read, cfg_spans_of, contains, crate_of, discover_path_overrides,
     enclosing_block, enclosing_open, generic_place, generic_span, inline_module_name, inline_modules, is_assignment, is_ident, matching, module_cfgs,
-    norm, opens_angle, parallel, pattern_binds, read_small, shadow_binding, skip_turbofish, skip_ws, with_root_routes, words,
+    norm, opens_angle, parallel, pattern_binds, read_small, shadow_binding, skip_turbofish, skip_ws, statement_start, with_root_routes, words,
 };
 
 /// Where the rows are, for the messages.
@@ -54,7 +54,9 @@ struct Row {
     /// - `a.b =`: an assignment to that field, also one such as `+=`. `.b =` is an assignment to that field of
     ///   any value;
     /// - `Type::new(caption) before its control`: a caption that a widget of that name draws right before the
-    ///   control with the same caption ([`captions`]).
+    ///   control with the same caption ([`captions`]);
+    /// - `a.strip_prefix(_).parse()`: a part of the text `a` that is parsed after its start was cut off, also as
+    ///   `a[n..]`, and also when a `let` or the parameter of a closure holds the part ([`parses_end`]).
     ///
     /// With a dot at the start, `.a.b` or `.a.b =`, the `a` is a field too, and no local of that name. With
     /// `a()` in place of the `a`, as in `.a().b`, the `b` is a field of what a call of `a` gives. The rule
@@ -700,6 +702,15 @@ const ROWS: &[Row] = &[
         keeps: OVERLAP_KEEPS,
         older: &[],
     },
+    Row {
+        calls: &["id.strip_prefix(_).parse()"],
+        within: &["crates/ui-egui/src/", "crates/ui-dialogs/src/"],
+        tests: false,
+        instead: "`vectorcraft_ui_dialogs::menus::run::slot_number` for the number at the end of a command's id",
+        reason: "`parse` also takes `03` and `+3`, so an id that no command has runs the command with the number 3",
+        keeps: &[],
+        older: &[],
+    },
 ];
 
 /// The functions that read the overlap mark of a group: each looks at one group, or adds the area of each member.
@@ -984,10 +995,15 @@ enum Call {
     Assigned(Vec<&'static str>),
     /// The name of the widget that draws the caption.
     Caption(&'static str),
+    /// The name of the text whose end is parsed.
+    ParsedEnd(&'static str),
 }
 
 impl Call {
     fn of(text: &'static str) -> Call {
+        if let Some(name) = text.strip_suffix(".strip_prefix(_).parse()") {
+            return Call::ParsedEnd(name);
+        }
         if let Some(fields) = text.strip_suffix(" =") {
             return Call::Assigned(fields.split('.').collect());
         }
@@ -1018,6 +1034,7 @@ impl Call {
             },
             Call::Filled(path) => path.last().copied().into_iter().collect(),
             Call::Method(name, _) | Call::Caption(name) | Call::Read(name) => vec![name],
+            Call::ParsedEnd(name) => vec![name, "parse"],
             Call::Field(fields) | Call::Assigned(fields) => {
                 fields.iter().map(|field| field.trim_end_matches("()")).filter(|field| !field.is_empty()).collect()
             }
@@ -1041,6 +1058,7 @@ impl Call {
             Call::Field(fields) => fields_that(m, fields, is_field),
             Call::Read(field) => fields_that(m, &["", field], is_read),
             Call::Assigned(fields) => fields_that(m, fields, is_assigned),
+            Call::ParsedEnd(name) => words(m, b"parse", 0, m.len()).into_iter().filter(|&at| parses_end(m, name, at)).collect(),
         };
         let Some(cfgs) = cfgs else { return uses(m) };
         let places: BTreeSet<usize> = builds(m, cfgs).flat_map(|code| uses(&code)).collect();
@@ -1147,6 +1165,49 @@ fn before_dot(m: &[u8], at: usize) -> Option<&[u8]> {
 
 fn is_method_call(m: &[u8], name: &str, at: usize) -> bool {
     before_dot(m, at).is_some() && m.get(skip_turbofish(m, skip_ws(m, at + name.len()))) == Some(&b'(')
+}
+
+/// Whether the `parse` at `at` is a call that reads what the text `name` has after its start: `name.strip_prefix(…)?.parse()`,
+/// `name[n..].parse()`, or a call on a local whose `let`, or the call with its closure, cuts off the start.
+fn parses_end(m: &[u8], name: &str, at: usize) -> bool {
+    if !is_method_call(m, "parse", at) {
+        return false;
+    }
+    let (from, end) = receiver(m, at);
+    if cuts_start(m, name, (from, end)) {
+        return true;
+    }
+    let len = m[from..end].iter().take_while(|&&c| is_ident(c)).count();
+    let local = &m[from..from + len];
+    if local.is_empty() {
+        return false;
+    }
+    let scopes = binders(m);
+    let (closure, own) = (scopes.closure_at(local, from), scopes.let_at(local, from, &|_| true));
+    // The later one is the nearer one.
+    match closure.max(own) {
+        Some(open) if closure == Some(open) => cuts_start(m, name, (statement_start(m, 0, open), open)),
+        Some(start) => {
+            let value_end = (start..from).find(|&i| matches!(m[i], b';' | b'{')).unwrap_or(from);
+            cuts_start(m, name, (start, value_end))
+        }
+        None => false,
+    }
+}
+
+/// Whether the code `from..to` has `name.strip_prefix(…)` or `name[n..]`.
+fn cuts_start(m: &[u8], name: &str, (from, to): (usize, usize)) -> bool {
+    words(m, name.as_bytes(), from, to).into_iter().any(|at| {
+        let next = skip_ws(m, at + name.len());
+        match m.get(next) {
+            Some(b'.') => {
+                let method = skip_ws(m, next + 1);
+                m[method..].starts_with(b"strip_prefix") && is_method_call(m, "strip_prefix", method)
+            }
+            Some(b'[') => matching(m, next).is_some_and(|close| m[..close].trim_ascii_end().ends_with(b"..")),
+            _ => false,
+        }
+    })
 }
 
 /// Where the last of `fields` is in the code and `is` says yes to it.
@@ -1563,7 +1624,7 @@ mod tests {
         match Call::of(text) {
             Call::Path(parts) | Call::Filled(parts) => parts.into_iter().all(ident),
             Call::Method(name, count) => ident(name) && count.is_none_or(|count| text.ends_with(&format!("({})", vec!["_"; count].join(", ")))),
-            Call::Caption(name) | Call::Read(name) => ident(name),
+            Call::Caption(name) | Call::Read(name) | Call::ParsedEnd(name) => ident(name),
             Call::Field(fields) | Call::Assigned(fields) => {
                 let named = fields.strip_prefix(&[""]).unwrap_or(&fields);
                 // The last one is the field, and each one before it can be a call.
@@ -1585,15 +1646,60 @@ mod tests {
 
     #[test]
     fn malformed_call_forms_are_rejected() {
-        let (caption, filled) = ("Text::new(caption) before its control", "a::B { ..Default::default() }");
+        let (caption, filled, parsed) = ("Text::new(caption) before its control", "a::B { ..Default::default() }", "a.strip_prefix(_).parse()");
         for valid in
-            ["a::b::name", ".guess()", ".guess(_)", ".guess(_, _)", "a.b", ".a.b", ".a().b", ".b", "a.b =", ".a.b =", ".b =", caption, filled]
+            ["a::b::name", ".guess()", ".guess(_)", ".guess(_, _)", "a.b", ".a.b", ".a().b", ".b", "a.b =", ".a.b =", ".b =", caption, filled, parsed]
         {
             assert!(has_call_form(valid), "{valid}");
         }
-        let (short, other) = ("Text::new(caption)", "a::B { ..B::default() }");
-        for invalid in ["", ".", ".guess(_,_)", ".guess(a)", "a.", "a::", "a::2b", ".()", ".().b", "a.b=", "..a.b", "..a.b =", "a. =", short, other] {
+        let (short, other, unnamed) = ("Text::new(caption)", "a::B { ..B::default() }", ".strip_prefix(_).parse()");
+        for invalid in
+            ["", ".", ".guess(_,_)", ".guess(a)", "a.", "a::", "a::2b", ".()", ".().b", "a.b=", "..a.b", "..a.b =", "a. =", short, other, unnamed]
+        {
             assert!(!has_call_form(invalid), "{invalid}");
+        }
+    }
+
+    /// The number at the end of a command's id is read with `slot_number`, which takes no sign and no leading zero.
+    #[test]
+    fn a_number_at_the_end_of_an_id_is_read_by_the_shared_function() {
+        const FILE: &str = "crates/ui-egui/src/menus/slots.rs";
+        const CALL: &str = "id.strip_prefix(_).parse()";
+        let found = |path: &str, body: &str| -> Vec<(usize, &str)> {
+            let src = format!("fn slot(id: &str) -> Option<usize> {{\n{body}\n}}\n");
+            direct_calls(super::ROWS, path, &src, &[]).iter().map(|direct| (direct.line, direct.call)).collect()
+        };
+        for body in [
+            "id.strip_prefix(\"view.goto\")?.parse().ok()",
+            "let n: usize = id[\"view.goto\".len()..].parse().unwrap_or(0);",
+            "shown() && id[START.len() ..].parse::<usize>().is_ok_and(|n| n > 0)",
+            "self.id.strip_prefix(START)?.trim().parse().ok()",
+            "id.strip_prefix(START).and_then(|n| n.parse().ok())",
+            "if let Some(n) = id.strip_prefix(START) && n.parse::<u8>().is_ok() {}",
+        ] {
+            assert_eq!(found(FILE, body), [(2, CALL)], "{body}");
+            assert_eq!(found("crates/ui-dialogs/src/menus/run.rs", body), [(2, CALL)], "{body}");
+            assert_eq!(found("crates/engine/src/cmd/view.rs", body), [(0, ""); 0], "the row is for the interface");
+        }
+        for (body, lines) in [
+            ("let (kind, n) = id.strip_prefix(START)?.split_once('.')?;\nlet kind: u8 = kind.parse().ok()?;\nn.parse().ok()", vec![3, 4]),
+            ("if let Some(n) = id.strip_prefix(START) {\n    return n.parse().ok();\n}", vec![3]),
+            ("let Some(n) = id.strip_prefix(START) else { return None };\nn.parse().ok()", vec![3]),
+        ] {
+            assert_eq!(found(FILE, body), lines.into_iter().map(|line| (line, CALL)).collect::<Vec<_>>(), "{body}");
+        }
+        for body in [
+            "slot_number(id.strip_prefix(\"view.goto\")?)",
+            "name.strip_prefix(\"Digit\")?.parse().ok()",
+            "id.parse().ok()",
+            "id[..2].parse().ok()",
+            "rid.strip_prefix(START)?.parse().ok()",
+            "let n = id.strip_prefix(START)?;\nlet n = text(n);\nn.parse().ok()",
+            "let n = id.strip_prefix(START)?;\nrows.iter().find_map(|n| n.parse().ok())",
+            "let n = text();\nlet rest = id.strip_prefix(START)?;\nn.parse().ok()",
+            "let n = id.strip_prefix(START)?;\nparse(n)",
+        ] {
+            assert_eq!(found(FILE, body), [(0, ""); 0], "{body}");
         }
     }
 

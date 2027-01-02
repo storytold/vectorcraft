@@ -36,6 +36,7 @@ use crate::edit_toolbar;
 use crate::file_asks::{self, Owner};
 use crate::io::save::{WriteContext, write_named_in};
 use crate::layout_migration::Outcome;
+use crate::menus::opt_text;
 use crate::state::{CustomToolbar, DockTab, UiState};
 
 pub mod options;
@@ -1100,21 +1101,22 @@ fn listed(ui: &UiState) -> Vec<Value> {
 /// Returns `None` for commands handled elsewhere. Switching, resetting, setting options and listing report
 /// `missingShortcutSet` with the requested set's name when the shared set is used in its place.
 pub fn run_command(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<Value, String>> {
-    let s = |k: &str| p.get(k).and_then(Value::as_str).map(str::to_string);
+    // A text left out is an empty one, which names no workspace.
+    let text = |key: &str| opt_text(p, key).map(Option::unwrap_or_default);
     let path = || match p.get("path") {
         None => Ok(None),
         Some(value) => value.as_str().map(|path| Some(path.to_owned())).ok_or_else(|| "`path` must be a string".to_owned()),
     };
     let r = match id {
-        "window.workspace" => switch(app, &s("name").unwrap_or_default()).map(|name| json!({"workspace": name})),
+        "window.workspace" => text("name").and_then(|name| switch(app, name)).map(|name| json!({"workspace": name})),
         "window.workspace.reset" => Ok(json!({"workspace": reset(app)})),
-        "window.workspace.new" => match s("name") {
-            Some(n) => save_as(&mut app.ui, &n).map(|_| json!({"workspace": n})),
+        "window.workspace.new" => opt_text(p, "name").and_then(|name| match name {
+            Some(n) => save_as(&mut app.ui, n).map(|_| json!({"workspace": n})),
             None => {
                 open_new(app);
                 Ok(Value::Null)
             }
-        },
+        }),
         "window.workspace.manage" => {
             open_manage(app);
             Ok(Value::Null)
@@ -1127,10 +1129,10 @@ pub fn run_command(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Resu
             options::set(app, p).map(|()| json!({"workspace": current_name(&app.ui), "options": options::listed(&app.ui)}))
         }
         "document.switchUnits" => return options::switch_units(app),
-        "window.workspace.delete" => delete(&mut app.ui, &s("name").unwrap_or_default()).map(|_| Value::Null),
-        "window.workspace.rename" => rename(&mut app.ui, &s("name").unwrap_or_default(), &s("to").unwrap_or_default()).map(|_| Value::Null),
+        "window.workspace.delete" => text("name").and_then(|name| delete(&mut app.ui, name)).map(|_| Value::Null),
+        "window.workspace.rename" => text("name").and_then(|name| rename(&mut app.ui, name, text("to")?)).map(|_| Value::Null),
         "window.workspace.import" => path().and_then(|path| import_workspace(app, path)),
-        "window.workspace.export" => path().and_then(|path| export_workspace(app, &s("name").unwrap_or_default(), path)),
+        "window.workspace.export" => path().and_then(|path| export_workspace(app, text("name")?, path)),
         "window.workspace.list" => Ok(json!({
             "current": current_name(&app.ui),
             "units": app.ui.workspace_units,
