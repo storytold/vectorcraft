@@ -212,11 +212,13 @@ fn left_out_warning(doc: &Document, board: usize, out: &HpglOutput) -> Option<St
         Some((last, [])) => Some((*last).to_string()),
         Some((last, first)) => Some(format!("{} and {last}", first.join(", "))),
     };
-    let of = if doc.artboards.len() > 1 { format!(" of artboard {}", board + 1) } else { String::new() };
-    match (out.empty, list) {
-        (true, Some(list)) => Some(format!("the plot{of} is empty: it leaves out {list}")),
-        (true, None) => Some(format!("the plot{of} is empty")),
-        (false, list) => list.map(|list| format!("the plot leaves out {list}")),
+    let number = board + 1;
+    match (out.empty, list, doc.artboards.len() > 1) {
+        (true, Some(list), true) => Some(format!("the plot of artboard {number} is empty: it leaves out {list}")),
+        (true, Some(list), false) => Some(format!("the plot is empty: it leaves out {list}")),
+        (true, None, true) => Some(format!("the plot of artboard {number} is empty")),
+        (true, None, false) => Some("the plot is empty".to_string()),
+        (false, list, _) => list.map(|list| format!("the plot leaves out {list}")),
     }
 }
 

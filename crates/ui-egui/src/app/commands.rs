@@ -550,8 +550,13 @@ fn substitute_warnings(fonts: &[Value], styles: &[(String, String)]) -> Vec<Stri
     for (resolved, mut families) in missing {
         families.sort();
         families.dedup();
-        let replacement = resolved.map(|(family, style)| format!(" are drawn in the fallback font, {family} {style}")).unwrap_or_default();
-        parts.push(format!("fonts that aren't available{replacement}: {} (install them, or replace them with Find Font)", families.join(", ")));
+        parts.push(match resolved {
+            Some((family, style)) => format!(
+                "fonts that aren't available are drawn in the fallback font, {family} {style}: {} (install them, or replace them with Find Font)",
+                families.join(", ")
+            ),
+            None => format!("fonts that aren't available: {} (install them, or replace them with Find Font)", families.join(", ")),
+        });
     }
     live_styles.sort();
     live_styles.dedup();
