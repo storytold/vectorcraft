@@ -4001,10 +4001,15 @@ fn a_pattern_inside_a_stretched_pattern_moves_with_each_tile() {
 
 #[test]
 fn a_fill_effect_stays_on_the_expanded_fill() {
+    let clips = |n: &Node| matches!(n.kind, NodeKind::Group { clip: true, .. });
+    // The clip group of the fill, or the group with the clip group as its only member, has the effect.
     let has_effect = |n: &Node| {
-        let mut found = false;
-        n.walk(&mut |c| found |= matches!(c.kind, NodeKind::Group { clip: true, .. }) && !c.appearance.effects.is_empty());
-        found
+        let mut found = 0;
+        n.walk(&mut |c| {
+            let only_clips = matches!(c.children().map(Vec::as_slice), Some([only]) if clips(only));
+            found += usize::from((clips(c) || only_clips) && c.appearance.effects.iter().any(|e| e.id == "stylize.dropShadow"));
+        });
+        found == 1
     };
     // A pattern fill and a gradient fill, each the object's only item, with a drop shadow.
     let kept = [true, false].map(|pattern| {
@@ -4018,7 +4023,7 @@ fn a_fill_effect_stays_on_the_expanded_fill() {
         run(&mut s, "object.expand", json!({"steps": 4}));
         has_effect(&selected(&s))
     });
-    assert_eq!(kept, [true, true], "the fill's drop shadow is on its clip group");
+    assert_eq!(kept, [true, true], "the fill's drop shadow is on its clip group or right around it");
 }
 
 #[test]

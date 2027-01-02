@@ -301,6 +301,119 @@ fn an_overprinting_brush_matches_its_expanded_art() {
     }
 }
 
+/// Fills and strokes that become other art, the command for it, and its options.
+fn replaced_items() -> [(&'static str, &'static str, Value); 6] {
+    [
+        ("a brush", "object.path.outlineStroke", json!({})),
+        ("a brush that overprints", "object.expand", json!({"object": false})),
+        ("a brush with a Multiply mark", "object.path.outlineStroke", json!({})),
+        ("a gradient along the stroke", "object.expand", json!({"object": false})),
+        ("a pattern", "object.expand", json!({"object": false, "stroke": false})),
+        ("a gradient", "object.expand", json!({"object": false, "stroke": false})),
+    ]
+}
+
+/// The fill or stroke that [`replaced_items`] names `item`. Its brush or pattern goes into `doc`.
+fn replaced_item(doc: &mut vectorcraft_doc::Document, item: &str) -> vectorcraft_doc::AppearanceItem {
+    use vectorcraft_brush::{ArtBrush, Brush, BrushKind, Colorization};
+    use vectorcraft_color::{BlendMode, Gradient, GradientKind, GradientPaint, GradientStop};
+    use vectorcraft_doc::{Appearance, AppearanceItem, FillLayer, PatternDef, StrokeGradientMode, StrokeLayer};
+
+    let yellow = |width, height| {
+        let look = Appearance::basic(Paint::solid(Color::rgb(1.0, 1.0, 0.0)), Paint::None, 0.0);
+        Node::path(NodeId(0), craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, width, height)), look)
+    };
+    let gradient = |gradient| Paint::Gradient(Box::new(GradientPaint::new(gradient)));
+    match item {
+        "a gradient" => AppearanceItem::Fill(FillLayer::new(gradient(Gradient::default()))),
+        "a gradient along the stroke" => {
+            // One color: a mesh may mix two colors by other steps than the stroke.
+            let stops = [0.0, 1.0].map(|at| GradientStop::new(at, Color::rgb(1.0, 1.0, 0.0))).to_vec();
+            let mut stroke = StrokeLayer::new(gradient(Gradient::new(GradientKind::Linear, stops)), 20.0);
+            stroke.gradient_mode = StrokeGradientMode::Along;
+            AppearanceItem::Stroke(stroke)
+        }
+        "a pattern" => {
+            let tile = Rect::new(0.0, 0.0, 20.0, 20.0);
+            doc.patterns.push(PatternDef { tile, ..PatternDef::new("Squares", vec![yellow(10.0, 10.0).into()]) });
+            AppearanceItem::Fill(FillLayer::new(Paint::Pattern { pattern: "Squares".into(), xf: craft_geom::Affine::IDENTITY }))
+        }
+        _ => {
+            let mut art = yellow(140.0, 20.0);
+            if item == "a brush with a Multiply mark" {
+                art.blend = BlendMode::Multiply;
+            }
+            let kind = BrushKind::Art(ArtBrush { art, colorization: Colorization::None, ..Default::default() });
+            vectorcraft_brush::store(doc, &[Brush { name: "Bar".into(), kind }]);
+            let mut stroke = StrokeLayer::new(Paint::solid(Color::BLACK), 1.0);
+            stroke.brush = Some("Bar".into());
+            stroke.overprint = item == "a brush that overprints";
+            AppearanceItem::Stroke(stroke)
+        }
+    }
+}
+
+/// The shadows, glows and blurs of a fill or stroke with an opacity or blend mode draw the same over a colored
+/// backdrop before and after Outline Stroke or Expand replaces that fill or stroke by other art.
+#[test]
+fn the_effects_of_a_translucent_or_blended_item_match_its_expanded_art() {
+    use std::sync::Arc;
+
+    use vectorcraft_color::BlendMode;
+    use vectorcraft_doc::{Appearance, AppearanceItem, Document, Effect};
+    use vectorcraft_render::{RenderOptions, Renderer};
+
+    let effect = |id: &str, params| Effect { id: id.into(), params, visible: true };
+    let shadow = || effect("stylize.dropShadow", json!({"x": 6, "y": 6, "blur": 2, "opacity": 100, "mode": "multiply", "color": "#ff0080"}));
+    let glow = || effect("stylize.outerGlow", json!({"blur": 4, "opacity": 100, "mode": "screen", "color": "#ff0000"}));
+    let blur = || effect("blur.gaussian", json!({"radius": 3}));
+    let lists = [
+        ("shadow", vec![shadow()]),
+        ("glow", vec![glow()]),
+        ("blur", vec![blur()]),
+        ("blur, shadow", vec![blur(), shadow()]),
+        ("shadow, blur", vec![shadow(), blur()]),
+    ];
+    let looks = [(0.5, BlendMode::Normal), (1.0, BlendMode::Multiply)];
+    let opts = RenderOptions { background: Some([255; 4]), artboards: false, ..Default::default() };
+    let draw = |doc: &Document| Renderer::new().render_region_with(doc, Rect::new(0.0, 0.0, 200.0, 200.0), 1.0, &opts);
+    let cases = looks.into_iter().flat_map(|look| lists.iter().map(move |list| (look, list)));
+    for ((opacity, blend), (effects_name, effects)) in cases {
+        for (name, command, params) in replaced_items() {
+            let case = format!("{name}, {command}, opacity {opacity}, {blend:?}, {effects_name}");
+            let mut s = session();
+            let backdrop = run(&mut s, "shape.rectangle", json!({"x": 10, "y": 10, "width": 180, "height": 180}));
+            let doc = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+            let blue = Paint::solid(Color::rgb(0.4, 0.8, 1.0));
+            doc.node_mut(NodeId(backdrop["id"].as_u64().unwrap())).unwrap().appearance = Appearance::basic(blue, Paint::None, 0.0).into();
+            let mut item = replaced_item(doc, name);
+            let object = match &mut item {
+                AppearanceItem::Fill(fill) => {
+                    (fill.opacity, fill.blend) = (opacity, blend);
+                    run(&mut s, "shape.rectangle", json!({"x": 30, "y": 80, "width": 140, "height": 40}))
+                }
+                AppearanceItem::Stroke(stroke) => {
+                    (stroke.opacity, stroke.blend) = (opacity, blend);
+                    run(&mut s, "shape.line", json!({"x1": 30, "y1": 100, "x2": 170, "y2": 100}))
+                }
+            };
+            let object = NodeId(object["id"].as_u64().unwrap());
+            let doc = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+            doc.node_mut(object).unwrap().appearance = Appearance { items: vec![item.clone()], ..Default::default() }.into();
+            let without_effects = doc.clone();
+            item.effects_mut().clone_from(effects);
+            doc.node_mut(object).unwrap().appearance = Appearance { items: vec![item], ..Default::default() }.into();
+            let before = draw(doc);
+            assert!(differing(&before, &draw(&without_effects), 2) > 0, "{case}: the effects must draw");
+            run(&mut s, "select.set", json!({"ids": [object.0]}));
+
+            run(&mut s, command, params);
+
+            assert_eq!(differing(&before, &draw(&s.doc().unwrap().doc), 2), 0, "{case}");
+        }
+    }
+}
+
 /// Outlining the strokes of a linked path set to Subtract in a compound shape gives one linked object set
 /// to Subtract. The parts in it have neither, also those of the copies that a Transform effect with Scale
 /// Strokes & Effects makes.

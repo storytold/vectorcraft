@@ -16,7 +16,7 @@ use vectorcraft_render::effects::{PlacedImage, is_id_seeded as seeded};
 use crate::clipping::as_clipping_path;
 use crate::gradient_inks::{bake_noting_inks, in_one_set, note_inks, noting_inks};
 use crate::outline::{
-    assemble, node_path, outlinable, replace_leaves, stand_in, stand_in_once, stroke_brush, styled_copy, try_outline_strokes, with_transparency,
+    assemble, node_path, outlinable, replace_leaves, stand_in, stand_in_once, stroke_brush, styled_copy, try_outline_strokes, with_item_look,
     without_paint,
 };
 use crate::own_paint::PaintScope;
@@ -1556,7 +1556,7 @@ fn baked(d: &Document, n: &Node) -> Option<Node> {
 
 /// Pattern tiles `tiles` of fill `f` of path `l` as a clip group shaped like `l` that isolates
 /// their blending (as the canvas draws a tile on its own), with the fill's opacity, blend mode and
-/// effects other than geometry effects ([`fill_effects`]). `def`: their pattern. The tiles of an
+/// effects other than geometry effects ([`fill_effects`], [`with_item_look`]). `def`: their pattern. The tiles of an
 /// overprinting fill overprint in a group that is not isolated, as an isolated group knocks out
 /// ([`overprint_tiles`]), unless art in them could blend with what is under the object. The connectors
 /// in a tile stay attached to its objects ([`Document::release_moved_connector_ends`]).
@@ -1569,10 +1569,8 @@ fn tile_art(d: &mut Document, l: &Node, f: &FillLayer, tiles: Tiles, def: &Patte
         overprint_tiles(&mut tiles, def);
     }
     let children = std::iter::once(clip).chain(tiles).map(Arc::new).collect();
-    let mut art = Node::new(d.alloc_id(), NodeKind::Group { children, clip: true });
-    art.isolate = !overprints;
-    let mut art = with_transparency(d, art, f.opacity, f.blend);
-    art.appearance.effects = fill_effects(l, f);
+    let art = Node::new(d.alloc_id(), NodeKind::Group { children, clip: true });
+    let mut art = with_item_look(d, art, f.opacity, f.blend, fill_effects(l, f), |_, _| !overprints);
     d.release_moved_connector_ends(&mut art);
     Some(art)
 }

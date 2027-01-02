@@ -114,6 +114,67 @@ pub fn with_transparency(d: &mut Document, mut n: Node, opacity: f32, blend: Ble
     n
 }
 
+/// `effects`, those of one fill or stroke, in the lists that are drawn one around another, the innermost
+/// first. A list with an effect that changes pixels ends before the next shadow or glow. The flag says
+/// whether the list has such an effect: what it draws is an image, which has the blend mode of the fill or
+/// stroke.
+fn effect_lists(effects: Vec<Effect>) -> Vec<(Vec<Effect>, bool)> {
+    use vectorcraft_render::effects::{changes_pixels, raster_effects};
+    let mut lists: Vec<(Vec<Effect>, bool)> = vec![];
+    for effect in effects {
+        let raster = raster_effects(std::slice::from_ref(&effect));
+        let pixels = raster.iter().any(changes_pixels);
+        match lists.last_mut() {
+            Some((list, image)) if pixels || raster.is_empty() || !*image => {
+                list.push(effect);
+                *image |= pixels;
+            }
+            _ => lists.push((vec![effect], pixels)),
+        }
+    }
+    lists
+}
+
+/// `n` with `effects` around all that it draws: set on it when it has no transparency, isolation, opacity
+/// mask or effects of its own, else on a group around it.
+fn with_effects(d: &mut Document, mut n: Node, effects: Vec<Effect>) -> Node {
+    if effects.is_empty() {
+        return n;
+    }
+    let composited = n.opacity < 1.0 || n.blend != BlendMode::Normal || n.isolate || n.extras().mask.is_some() || !n.appearance.effects.is_empty();
+    if composited {
+        n = Node::group(d.alloc_id(), vec![Arc::new(n)]);
+    }
+    n.appearance.effects = effects;
+    n
+}
+
+/// The art `art` of one fill or stroke with its `opacity`, `blend` mode and raster `effects`, as the canvas
+/// draws them: the effects are around the art that has the opacity and the blend mode, and an image that they
+/// make of it has the blend mode too ([`effect_lists`]). `isolates` says whether the art with its opacity
+/// and blend mode isolates its blending.
+pub fn with_item_look(
+    d: &mut Document,
+    art: Node,
+    opacity: f32,
+    blend: BlendMode,
+    effects: Vec<Effect>,
+    isolates: impl FnOnce(&Document, &Node) -> bool,
+) -> Node {
+    let mut art = with_transparency(d, art, opacity, blend);
+    art.isolate |= isolates(d, &art);
+    if blend == BlendMode::Normal {
+        return with_effects(d, art, effects);
+    }
+    for (list, image) in effect_lists(effects) {
+        art = with_effects(d, art, list);
+        if image {
+            art = with_transparency(d, art, 1.0, blend);
+        }
+    }
+    art
+}
+
 /// The error reported when a stroke's outline cannot be completed.
 pub const OUTLINE_TOO_COMPLEX: &str = "Outline Stroke: the stroke is too complex to outline";
 
@@ -399,17 +460,8 @@ pub fn outlined_stroke(
             _ => Node::group(NodeId(0), pieces.into_iter().map(Arc::new).collect()),
         };
         let art = vectorcraft_brush::reid_drawn(d, art);
-        let mut art = with_transparency(d, art, st.opacity, blend);
-        if st.opacity < 1.0 || blend != BlendMode::Normal {
-            art.isolate |= isolates_brush_art(d, &st, &art, blend);
-        }
-        if !st.effects.is_empty() {
-            if !art.appearance.effects.is_empty() {
-                art = Node::group(d.alloc_id(), vec![Arc::new(art)]);
-            }
-            art.appearance.effects = st.effects.clone();
-        }
-        return Ok(Some(art));
+        let isolates = |d: &Document, art: &Node| (st.opacity < 1.0 || blend != BlendMode::Normal) && isolates_brush_art(d, &st, art, blend);
+        return Ok(Some(with_item_look(d, art, st.opacity, blend, st.effects.clone(), isolates)));
     }
     // As close to the stroke as other outlines are where the art is placed.
     let outline = vectorcraft_render::effects::try_live_outline_region(path, rule, st).map_err(|_| EngineError::Other(OUTLINE_TOO_COMPLEX.into()))?;
@@ -457,9 +509,7 @@ pub fn outlined_stroke(
         };
         let children = std::iter::once(clip).chain(art).map(Arc::new).collect();
         let group = Node::new(d.alloc_id(), NodeKind::Group { children, clip: true });
-        let mut art = with_transparency(d, group, st.opacity, st.blend);
-        art.appearance.effects = st.effects.clone();
-        return Ok(Some(art));
+        return Ok(Some(with_item_look(d, group, st.opacity, st.blend, st.effects.clone(), |_, _| false)));
     }
     let mut n = shape_node(d, outline, None);
     let fill = vectorcraft_doc::appearance::FillLayer {
@@ -1136,6 +1186,36 @@ mod tests {
         assert_eq!(marks, [true, false, false]);
     }
 
+    /// The effects of a fill or stroke with a blend mode are split before a shadow or glow that follows an effect
+    /// that changes pixels. Transform effects and hidden effects stay with the effects before them.
+    #[test]
+    fn effects_are_split_before_a_shadow_or_glow_of_an_image() {
+        /// How many effects each list has, and whether it makes an image.
+        type Lists = &'static [(usize, bool)];
+        let effect = |id: &str, visible| Effect { id: id.into(), params: serde_json::json!({}), visible };
+        let shadow = || effect("stylize.dropShadow", true);
+        let glow = || effect("stylize.outerGlow", true);
+        let blur = || effect("blur.gaussian", true);
+        let transform = || effect("distort.transform", true);
+        let hidden = || effect("stylize.dropShadow", false);
+        let cases: [(&str, Vec<Effect>, Lists); _] = [
+            ("no effect", vec![], &[]),
+            ("two without an image", vec![shadow(), glow()], &[(2, false)]),
+            ("a shadow before a blur", vec![shadow(), blur()], &[(2, true)]),
+            ("a blur before a shadow", vec![blur(), shadow()], &[(1, true), (1, false)]),
+            ("a Transform after a blur", vec![blur(), transform(), glow()], &[(2, true), (1, false)]),
+            ("a hidden shadow after a blur", vec![blur(), hidden(), blur()], &[(3, true)]),
+            ("two images", vec![shadow(), blur(), shadow(), blur()], &[(2, true), (2, true)]),
+        ];
+        for (case, effects, want) in cases {
+            let lists = effect_lists(effects.clone());
+            let got: Vec<(usize, bool)> = lists.iter().map(|(list, image)| (list.len(), *image)).collect();
+            assert_eq!(got, want, "{case}");
+            let kept: Vec<Effect> = lists.into_iter().flat_map(|(list, _)| list).collect();
+            assert_eq!(kept, effects, "{case}: the order stays");
+        }
+    }
+
     /// The outlined art of a stroke with an opacity or blend mode isolates its blending where the canvas draws the
     /// stroke apart from the art below: unless its marks overprint and have no blend mode, or a stroke that
     /// overprints is simulated or on a print plate. The blend mode is that of the mark, or that of its fill.
@@ -1152,6 +1232,7 @@ mod tests {
             ("knocks out", Normal, (0.5, Normal), false, false, false, true),
             ("is darkened", Multiply, (0.5, Darken), true, true, false, false),
             ("knocks out on a plate", Multiply, (0.5, Normal), false, false, true, true),
+            ("overprints on a plate", Multiply, (0.5, Normal), true, false, true, false),
         ] {
             for on_fill in [false, true] {
                 let look = Appearance::basic(Paint::solid(Color::cmyk(0.0, 0.0, 1.0, 0.0)), Paint::None, 0.0);

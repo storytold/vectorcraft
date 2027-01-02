@@ -13459,7 +13459,9 @@ drawn. Outline Stroke, Expand, Expand Appearance, Expand Brush Strokes and a fla
 strokes, type and colorized images in the art that they make of an overprinting Normal stroke overprint. Symbol
 instances, meshes and placed files in that art have no overprint of their own, so they knock out. The art that they make
 of a stroke below 100% opacity isolates its blending when the stroke knocks out, or when something in the art has a
-blend mode of its own. Simulate darkens the art of a stroke with a visible effect of its own as one picture, and so do both previews
+blend mode of its own. The shadows, glows and blurs of a fill or stroke that becomes other art stay around the art that
+has its opacity and blend mode, so that art can be in one or more groups with these effects.
+Simulate darkens the art of a stroke with a visible effect of its own as one picture, and so do both previews
 where the effect makes pixels of it, such as Gaussian Blur: a white in that art can leave the ink below it.
 Where many blending groups are nested around a see-through stroke, its art covers the ink below it as a whole when it
 has a paper white that knocks out. An object in the art with a blend mode of its own keeps it, and the art of a stroke with
