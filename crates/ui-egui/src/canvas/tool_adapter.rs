@@ -1363,8 +1363,8 @@ fn sample_for_picker(app: &mut VectorcraftApp, ui: &Ui, pass: &ToolPass, id: cra
     response
 }
 
-/// Runs the eyedropper of the active color field: it samples while the button is held, and turns off at the release or
-/// when the gesture is canceled.
+/// Runs the eyedropper of the active color field: it samples while the button is held, until the field takes a color from
+/// elsewhere, and turns off at the release or when the gesture is canceled.
 fn sample_for_field(app: &mut VectorcraftApp, ui: &Ui, pass: &ToolPass) -> ToolHostResponse {
     let mut at = None;
     let (response, canceled) = {
@@ -1375,6 +1375,7 @@ fn sample_for_field(app: &mut VectorcraftApp, ui: &Ui, pass: &ToolPass) -> ToolH
         let response = host_run(app, ui, pass, &mut dropper);
         (response, dropper.cancelled())
     };
+    color_fields::follow_press(app, pass.id, at.is_some(), ui.input(|i| i.pointer.primary_down()));
     let released = ui.input(|i| {
         i.events.iter().rev().find_map(|event| match event {
             egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, .. } => Some(*pos),
