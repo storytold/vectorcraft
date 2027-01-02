@@ -1579,7 +1579,7 @@ fn pathfinder_and_compound_bake(holds: &dyn Fn(&Node) -> bool, blend: Node, sour
         let clip = Arc::new(Node::path(NodeId(109), shape(), Appearance::default()));
         Node::new(NodeId(110), NodeKind::Group { children: vec![clip, Arc::new(art.clone())], clip: true })
     };
-        for compound in [false, true] {
+    for compound in [false, true] {
         let operation = |operand: &Node| {
             let member = Arc::new(Node::path(NodeId(107), shape(), Appearance::default_art()));
             let mut n = Node::group(NodeId(105), vec![Arc::new(operand.clone()), member]);
@@ -1649,7 +1649,7 @@ fn safe_mode_preflight_checks_live_sources_in_an_overlap_mask() {
     outer.appearance.effects.push(geometry.clone());
     assert!(holds(&outer));
 
-let subtract = Effect { id: "pathfinder.subtract".into(), params: json!({}), visible: true };
+    let subtract = Effect { id: "pathfinder.subtract".into(), params: json!({}), visible: true };
     pathfinder_and_compound_bake(&holds, blend.clone(), source.clone(), geometry.clone(), subtract.clone());
 
     let mut off = Node::group(NodeId(105), vec![Arc::new(blend.clone())]);
