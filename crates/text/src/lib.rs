@@ -84,6 +84,7 @@ pub use fontdb::{
     take_back_user_font_dirs, user_font_dirs, with_deep_stack,
 };
 pub use glyph_needs::GlyphNeeds;
+pub use harakat::is_gdef_mark;
 pub use hyphen::{
     hyphenation_exceptions, save_hyphenation_exceptions, set_hyphenation_exceptions, set_hyphenation_exceptions_by, take_back_hyphenation_exceptions,
 };

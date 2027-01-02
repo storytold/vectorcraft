@@ -224,8 +224,7 @@ pub(crate) fn harakat_ranges(text: &str, range: std::ops::Range<usize>) -> Vec<s
 
 /// Does `face`'s GDEF GlyphClassDef name glyph `gid` as class 3 (mark)? False when the face has
 /// no GDEF, no class def, or the class is unavailable (typical of AAT/`morx` paths).
-#[cfg(test)]
-pub(crate) fn is_gdef_mark(face: &FontFace, gid: u32) -> bool {
+pub fn is_gdef_mark(face: &FontFace, gid: u32) -> bool {
     mark_classes(face).as_ref().is_some_and(|classes| classes.get(skrifa::GlyphId::new(gid)) == 3)
 }
 
