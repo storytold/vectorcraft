@@ -598,7 +598,8 @@ fn a_rasterize_image_composed_in_bands_matches_the_whole_image() {
         ("turned", Affine::translate((6.0, -1.0)) * Affine::rotate(0.4) * Affine::scale(0.29), 6000.0),
     ] {
         let (w, h) = (40, 36);
-        let space = PixelSpace { to_doc, px: 0.37, center: Point::ORIGIN, size: Vec2::ZERO, channels: Channels::Rgb, line: cell, extent: 0.0 };
+        let space =
+            PixelSpace { to_doc, px: 0.37, center: Point::ORIGIN, size: Vec2::ZERO, painted: None, channels: Channels::Rgb, line: cell, extent: 0.0 };
         let mut whole = vec![0u8; w * h * 4];
         r.compose(&mut whole, w, h, &space, &image, cols, rows, rect);
         let bands = image_bands(rect, cell, to_doc, (w, h), budget).expect("bands");
@@ -637,7 +638,8 @@ fn a_rasterize_image_composed_in_bands_matches_the_whole_image() {
     let (mut mismatched, mut banded_turns) = (vec![], 0);
     for (turn, (to_doc, px)) in turns.chain(near).enumerate() {
         let (w, h) = (40, 120);
-        let space = PixelSpace { to_doc, px, center: Point::ORIGIN, size: Vec2::ZERO, channels: Channels::Rgb, line: 0.03, extent: 0.0 };
+        let space =
+            PixelSpace { to_doc, px, center: Point::ORIGIN, size: Vec2::ZERO, painted: None, channels: Channels::Rgb, line: 0.03, extent: 0.0 };
         let mut whole = vec![0u8; w * h * 4];
         thin.compose(&mut whole, w, h, &space, &stripes, 12, 40, grid);
         let Some(bands) = image_bands(grid, 0.03, to_doc, (w, h), 60.0) else { continue };
@@ -666,6 +668,7 @@ fn a_rasterize_image_composed_in_bands_matches_the_whole_image() {
         px: 0.25,
         center: Point::ORIGIN,
         size: Vec2::ZERO,
+        painted: None,
         channels: Channels::Rgb,
         line: 0.125,
         extent: 0.0,
@@ -1398,6 +1401,15 @@ fn pixels_do_not_depend_on_the_thread_count() {
         frames.push(r.render(&d, 1200, 900, Affine::scale(6.0), &opts).pixels);
     }
     assert!(frames.windows(2).all(|w| w[0] == w[1]), "the thread count changed pixels");
+    // The ink amounts of a CMYK document.
+    d.color_mode = vectorcraft_doc::ColorMode::Cmyk;
+    let [on_workers, for_pictures] = [Renderer::new(), Renderer::for_pictures()].map(|mut r| {
+        r.threads = 4;
+        (r.render_region_inks(&d, Rect::new(0.0, 0.0, 200.0, 150.0), 2.0, &opts), r.stats.threads)
+    });
+    assert_eq!((on_workers.1, for_pictures.1), (4, 0));
+    assert_eq!(on_workers.0.len(), 400 * 300 * 4);
+    assert!(on_workers.0 == for_pictures.0, "the thread count changed inks");
 }
 
 #[test]
@@ -3684,6 +3696,128 @@ fn cached_effect_rasters_count_the_images_they_could_not_decode() {
     assert_eq!(r.pixel_fx.len(), 1, "the later frames draw from the raster kept");
 }
 
+/// A cached pixel effect reports the cuts made when its source was drawn.
+#[test]
+fn cached_pixel_effects_replay_brush_cuts() {
+    use super::entries::Content;
+    use vectorcraft_brush::{restore_strokes_cut, strokes_cut};
+
+    with_small_banded_rasterize(|f, _| {
+        let rect = Rect::new(3.0, 3.0, 9.0, 9.0);
+        let node = Node::path(f.doc.layers[0].id, shapes::rectangle(rect), Appearance::default_art());
+        let content = Content {
+            node: &node,
+            owner: None,
+            instance: None,
+            cache: Some(0),
+            reach: rect,
+            object: rect,
+            painted: &|| None,
+            outline: None,
+            letters: None,
+            loose: false,
+            bounds: None,
+            kept: None,
+            split: None,
+            blend: Default::default(),
+            part: Default::default(),
+        };
+        let opts = RenderOptions { rasterize_bands: false, ..f.opts.clone() };
+        let f = &crate::Frame { opts: &opts, ..*f };
+        let blur = [vectorcraft_effects::RasterFx::GaussianBlur { radius: 1.0, linear: false }];
+        let mut renderer = Renderer::new();
+        let mut draws = 0;
+        for _ in 0..2 {
+            let before = strokes_cut();
+            renderer.pixel_content(&mut f.offscreen_context(12, 12), f, &content, &blur, &mut |_, _, _| {
+                draws += 1;
+                restore_strokes_cut(strokes_cut() + 1);
+            });
+            assert_eq!(strokes_cut() - before, 1);
+        }
+        assert_eq!(draws, 1);
+    });
+}
+
+/// A document that holds one brushed line, from x = 10 to 90, whose brush art is cut at the stroke limit.
+fn document_with_a_cut_stroke() -> Document {
+    use craft_geom::{Anchor, PathData, SubPath};
+    use vectorcraft_brush::{Brush, BrushKind, Scatter};
+    use vectorcraft_doc::{NodeId, OpacityMask};
+
+    let square = shapes::rectangle(Rect::new(0.0, 0.0, 1.0, 1.0));
+    let mut art = Node::path(NodeId(0), square, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+    // The disabled mask paints nothing, and its anchors count toward the limit: about 200 copies reach it.
+    let anchors = (0..10_000).map(|i| Anchor::corner((f64::from(i % 100) / 100.0, f64::from(i / 100) / 100.0).into())).collect();
+    let mask = Node::path(NodeId(0), PathData::single(SubPath::new(anchors, false)), Appearance::default_art());
+    art.extras_mut().mask = Some(Box::new(OpacityMask { disabled: true, linked: false, ..OpacityMask::new(mask, true) }));
+    let scatter = Scatter { art, spacing: (20.0, 20.0), ..Default::default() };
+
+    let mut d = Document::new(100.0, 40.0);
+    vectorcraft_brush::store(&mut d, &[Brush { name: "Stamp".into(), kind: BrushKind::Scatter(scatter) }]);
+    let mut look = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+    look.stroke_mut().unwrap().brush = Some("Stamp".into());
+    let line = shapes::line((10.0, 20.0).into(), (90.0, 20.0).into());
+    let id = d.alloc_id();
+    d.insert(Some(d.layers[0].id), 0, Node::path(id, line, look)).unwrap();
+    d
+}
+
+/// Measuring brush art counts no cut at the stroke limit, as the art may not be shown.
+#[test]
+fn measuring_brush_art_counts_no_cut() {
+    use vectorcraft_brush::strokes_cut;
+    use vectorcraft_doc::{CharStyle, NodeId, NodeKind, TextObject};
+
+    let d = document_with_a_cut_stroke();
+    let symbols = d.symbol_boxes();
+    let line = &d.layers[0].children().unwrap()[0];
+    // Type makes an export measure the members of the group by what they paint.
+    let text = TextObject::point(Point::new(20.0, 30.0), "A", CharStyle::default());
+    let text = Arc::new(Node::new(NodeId(901), NodeKind::Text(Box::new(text))));
+    let pair = Node::new(NodeId(900), NodeKind::Intertwine { children: vec![text, line.clone()] });
+    let measured = |measure: &dyn Fn() -> bool| {
+        let before = strokes_cut();
+        (measure(), strokes_cut() - before)
+    };
+    let found = [
+        measured(&|| crate::drawn_bounds_with_brush_art_each(&symbols, |measure| measure(line)).is_some()),
+        measured(&|| crate::brush_fx::art_bounds(&symbols, line).is_some()),
+        measured(&|| super::brush_reach::stroke_outline(&symbols, line).is_some()),
+        measured(&|| crate::export_bounds(&symbols, &pair).is_some()),
+    ];
+    assert_eq!(found, [(true, 0); 4]);
+}
+
+/// Each draw of kept brush art counts the cut at the stroke limit that was made in it. Measuring
+/// the art counts none.
+#[test]
+fn kept_brush_art_counts_its_cut_again() {
+    use vectorcraft_brush::strokes_cut;
+    use vectorcraft_doc::AppearanceItem;
+
+    let d = document_with_a_cut_stroke();
+    let along = shapes::line((10.0, 20.0).into(), (90.0, 20.0).into()).to_bezpath();
+    let mut r = Renderer::new();
+    let mut draw = || {
+        let before = strokes_cut();
+        r.render(&d, 100, 40, Affine::IDENTITY, &Default::default());
+        (strokes_cut() - before, r.brushes.made)
+    };
+    assert_eq!([draw(), draw()], [(1, 1); 2], "the second frame draws the art kept from the first");
+
+    let node = &d.layers[0].children().unwrap()[0];
+    let source = node.appearance.items.iter().find(|item| !item.is_fill()).unwrap();
+    let AppearanceItem::Stroke(stroke) = source else { panic!("a stroke") };
+    let symbols = d.symbol_boxes();
+    with_small_banded_rasterize(|f, _| {
+        let f = &crate::Frame { doc: &d, symbols: &symbols, ..*f };
+        let before = strokes_cut();
+        assert!(r.brush_area(f, node, &along, stroke, source, false).is_some());
+        assert_eq!((strokes_cut() - before, r.brushes.measured), (0, 1), "the art is measured");
+    });
+}
+
 /// An image that can't be decoded, with Rasterize, a drop shadow and a blur: the shadow draws
 /// the Rasterize image first, and the blurred content draws the image kept from that draw
 /// ([`super::Kept`]). Every frame counts the failure, also when the shadow and the blurred
@@ -4323,6 +4457,7 @@ fn a_rasterize_band_with_a_reduced_filter_falls_back_to_the_frame() {
             cache: None,
             reach: rect,
             object: rect,
+            painted: &|| None,
             outline: None,
             letters: None,
             loose: false,
@@ -4381,6 +4516,7 @@ fn a_rasterize_band_with_reduced_pixel_content_falls_back_to_the_frame() {
             cache: Some(0),
             reach: rect,
             object: rect,
+            painted: &|| None,
             outline: None,
             letters: None,
             loose: false,
@@ -4447,6 +4583,7 @@ fn a_rasterize_band_with_reduced_croppable_pixel_content_falls_back_to_the_frame
             cache: None,
             reach: rect,
             object: rect,
+            painted: &|| None,
             outline: None,
             letters: None,
             loose: false,
@@ -4493,6 +4630,7 @@ fn a_rasterize_band_with_a_reduced_cropped_shadow_falls_back_to_the_frame() {
             cache: None,
             reach: rect,
             object: rect,
+            painted: &|| None,
             outline: None,
             letters: None,
             loose: false,
@@ -4553,6 +4691,7 @@ fn a_rasterize_band_that_exceeds_the_group_offscreen_budget_falls_back_to_the_fr
             cache: Some(0),
             reach: rect,
             object: rect,
+            painted: &|| None,
             outline: None,
             letters: None,
             loose: false,
@@ -4603,6 +4742,7 @@ fn a_rasterize_band_with_reduced_whole_object_pixel_content_keeps_the_bands() {
             cache: None,
             reach: rect,
             object: rect,
+            painted: &|| None,
             outline: None,
             letters: None,
             loose: false,
@@ -4653,6 +4793,7 @@ fn a_reduced_filter_on_a_nested_rasterize_grid_keeps_the_outer_bands() {
             cache: None,
             reach: rect,
             object: rect,
+            painted: &|| None,
             outline: None,
             letters: None,
             loose: false,
@@ -4773,6 +4914,7 @@ fn only_kept_rasterize_bands_report_stroke_lobe_fallbacks() {
             cache: None,
             reach: rect,
             object: rect,
+            painted: &|| None,
             outline: None,
             letters: None,
             loose: false,
@@ -4998,6 +5140,7 @@ fn a_nested_rasterize_reports_a_fallback_when_it_uses_the_band_resolution() {
             cache: None,
             reach: rect,
             object: rect,
+            painted: &|| None,
             outline: None,
             letters: None,
             loose: false,
@@ -5206,6 +5349,7 @@ fn a_rasterize_image_drawn_in_bands_charges_for_one_image_stack_draw() {
             px: 1.0,
             center: rect.center(),
             size: rect.size().to_vec2(),
+            painted: None,
             channels: Channels::Rgb,
             line: 1.0,
             extent: 0.0,
@@ -5244,6 +5388,7 @@ fn extra_rasterize_band_work_skips_later_attempts_in_the_same_frame() {
             cache: None,
             reach: rect,
             object: rect,
+            painted: &|| None,
             outline: None,
             letters: None,
             loose: false,

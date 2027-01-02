@@ -4,15 +4,16 @@ use super::{NodeId, Value, cmd, find_command};
 /// Paste in Place, in Front and in Back paste onto it, Align to Artboard aligns to it, Distribute
 /// Objects and Distribute Spacing with Align to Artboard distribute objects across it, All on
 /// Active Artboard selects on it, and Edit Symbol from the Symbols panel centers the symbol's art
-/// on it, and Add Artboard Guides puts its guide around it. A `command.batch` given `artboard`
-/// passes it on to each of their steps that names none.
-pub const ON_ACTIVE_ARTBOARD: [&str; 11] = [
+/// on it, Add Artboard Guides puts its guide around it, and Guide Grid makes its guides on it. A
+/// `command.batch` given `artboard` passes it on to each of their steps that names none.
+pub const ON_ACTIVE_ARTBOARD: [&str; 12] = [
     "addon.arrange.artboardGuides",
     "edit.copy",
     "edit.cut",
     "edit.pasteInPlace",
     "edit.pasteInFront",
     "edit.pasteInBack",
+    "guide.grid",
     "object.align",
     "object.distribute",
     "object.distributeSpacing",
@@ -63,10 +64,11 @@ pub const DRAWS_NEW_ART: [&str; 13] = [
 /// tool chosen; the matched artwork an Artboard tool drag carried; the view's center the app
 /// passes to Edit Symbol; the source box inferred by Free Distort; the characters the Type tool had
 /// selected for Change Case or a library's Place Inline; the open drawings a font collection export lists by index; the
-/// neighbors' anchors and curves the Shared Points tool moved and bent with the selected ones; and the flag
-/// that keeps a screen export from writing a second time), and the library New Swatch also added to,
+/// neighbors' anchors and curves the Shared Points tool moved and bent with the selected ones; whether
+/// a batch plays on in an action; and the flag that keeps a screen export from writing a second time), and the library New Swatch also added to,
 /// which a replay passes over; an action leaves them out ([`Session::journal_for_action`]).
-const REPLAY_ONLY: [(&str, &str); 56] = [
+const REPLAY_ONLY: [(&str, &str); 58] = [
+    ("command.batch", crate::cmd::fileio::CONTINUES_ACTION),
     ("object.nudge", "with"),
     ("path.moveAnchors", "with"),
     ("action.batch", crate::cmd::fileio::REMEMBERS_EACH_PAINT),
@@ -77,6 +79,7 @@ const REPLAY_ONLY: [(&str, &str); 56] = [
     ("edit.cut", "artboard"),
     ("file.new", "created"),
     ("addon.arrange.artboardGuides", "artboard"),
+    ("guide.grid", "artboard"),
     ("edit.newDocumentFromState", "created"),
     ("document.save", "modified"),
     ("file.saveAs", "modified"),
@@ -275,6 +278,7 @@ const WAITS_FOR_FONT_SCAN: &[&str] = &[
     "document.serialize",
     "object.repeater.geometry.copy",
     "print.preview",
+    "script.palette.event",
     "script.run",
     "script.startup.run",
     "text.addFontFiles",

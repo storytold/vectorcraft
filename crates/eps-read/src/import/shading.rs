@@ -8,9 +8,9 @@ use std::sync::Arc;
 use craft_geom::{Affine, Point};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::live::GradientMesh;
-use vectorcraft_doc::{Node, NodeId, NodeKind};
+use vectorcraft_doc::{ColorMode, Node, NodeId, NodeKind};
 
-use super::graphics::Space;
+use super::graphics::{ColorCounts, Shown, Space};
 use super::interp::{Interp, matrix_of};
 use super::obj::{DictRef, Key, Obj, PsError, Res, clamp_between, ps_err};
 
@@ -28,7 +28,7 @@ const MAX_TAPS: usize = 256;
 /// Work one patch costs against the operation budget.
 const PATCH_OPS: u64 = 64;
 
-const TOO_MANY_PATCHES: &str = "shadings of more than 4096 patches or triangles were left out";
+pub(super) const TOO_MANY_PATCHES: &str = "shadings of more than 4096 patches or triangles were left out";
 
 /// The numbers of a shading's vertices: from an array, or packed in bits ([`Packed`]).
 enum Vertices {
@@ -115,28 +115,33 @@ impl Interp<'_> {
     /// Paint shading `sh` (types 1, 4–7) as gradient meshes, `m` mapping shading space onto the
     /// document, under the current clip.
     pub fn mesh_fill(&mut self, sh: &DictRef, m: Affine) -> Res {
-        if let Some(node) = self.mesh_art(sh, m)? {
+        if let Some((node, mode)) = self.mesh_art(sh, m, None)? {
             let clips = self.g.clips.clone();
-            self.out.push(node, &clips);
+            self.out.push_colored(node, &clips, ColorCounts::of_mesh(mode));
         }
         Ok(())
     }
 
-    /// The object [`Self::mesh_fill`] adds; `None` when the shading has no mesh to draw.
-    pub fn mesh_art(&mut self, sh: &DictRef, m: Affine) -> Res<Option<Node>> {
+    /// The object [`Self::mesh_fill`] adds and the color mode its colors are in ([`Space::mode`]);
+    /// `None` when the shading has no mesh to draw. `mask`: where the image mask it paints, if any,
+    /// shows it.
+    pub fn mesh_art(&mut self, sh: &DictRef, m: Affine, mask: Option<Shown<'_>>) -> Res<Option<(Node, Option<ColorMode>)>> {
         let get = |k: &str| sh.borrow().get(&Key::name(k)).cloned();
         let kind = get("ShadingType").and_then(|o| o.as_num()).unwrap_or(0.0);
         let space = self.space_of(&get("ColorSpace").ok_or(PsError::Ps("undefined", "ColorSpace".into()))?, 0)?;
         let function = get("Function");
         let meshes = if kind == 1.0 { self.function_mesh(sh, &space, m)? } else { self.patch_mesh(sh, kind, &space, function.as_ref(), m)? };
         let Some(meshes) = meshes else {
+            // How far it reaches isn't known: all of what it is seen through counts.
+            self.note_art(mask.unwrap_or(Shown::Within(self.out.frame)))?;
             self.out.warn(TOO_MANY_PATCHES);
             return Ok(None);
         };
+        self.note_meshes(&meshes, mask)?;
         let mut nodes: Vec<Node> = meshes.into_iter().map(|g| Node::new(NodeId(0), NodeKind::Mesh(g))).collect();
-        Ok(match nodes.len() {
-            0 => None,
-            1 => Some(nodes.swap_remove(0)),
+        let node = match nodes.len() {
+            0 => return Ok(None),
+            1 => nodes.swap_remove(0),
             _ => {
                 let children = nodes
                     .into_iter()
@@ -145,9 +150,10 @@ impl Interp<'_> {
                         Arc::new(n)
                     })
                     .collect();
-                Some(Node::group(NodeId(0), children))
+                Node::group(NodeId(0), children)
             }
-        })
+        };
+        Ok(Some((node, space.mode())))
     }
 
     /// The colour of a vertex's values `v`: through the shading's function when it has one.

@@ -138,6 +138,74 @@ fn page_bounds_warn_when_placing_attached_art_snaps_it() {
     assert!((art.center().y - spine.y0).abs() < 1e-9, "{art:?} on {spine:?}");
 }
 
+/// Type with an inline symbol is laid out anew when the symbol gets wider. It stays centered on its place on the
+/// path, also in a group that the same edit adds.
+#[test]
+fn type_with_an_inline_symbol_stays_at_its_place_when_the_symbol_gets_wider() {
+    let mut s = session();
+    rect(&mut s, 20.0, 20.0, 20.0, 20.0);
+    let badge = id_of(&s.execute("symbol.new", &json!({"name": "Badge"})).unwrap());
+    s.execute("edit.clear", &json!({"ids": [badge.0]})).unwrap();
+    let text = id_of(&s.execute("text.create", &json!({"x": 10, "y": 200, "text": "Type", "size": 20})).unwrap());
+    s.execute("text.insertInline", &json!({"id": text.0, "at": 1, "symbol": "Badge"})).unwrap();
+    let path = line(&mut s, (50.0, 300.0), (350.0, 300.0));
+    let group = attach(&mut s, path, &[text], json!({"pivot": 4}));
+    let was = bounds(&s, text);
+
+    let copy = s
+        .edit("Widen", |d, _| {
+            std::sync::Arc::make_mut(&mut d.symbols[0].art).transform(craft_geom::Affine::scale_non_uniform(3.0, 1.0), false);
+            let source = d.node(group).unwrap().clone();
+            let copy = d.reid(&source);
+            let text = copy.children().unwrap().iter().find(|n| matches!(n.kind, NodeKind::Text(_))).unwrap().id;
+            let layer = d.layers[0].id;
+            d.insert(Some(layer), 0, copy).unwrap();
+            Ok(text)
+        })
+        .unwrap();
+    for id in [text, copy] {
+        let now = bounds(&s, id);
+        assert!(now.width() > was.width() + 30.0, "{was:?} {now:?}");
+        assert!((now.center() - was.center()).hypot() < 0.01, "{was:?} {now:?}");
+    }
+}
+
+#[test]
+fn inline_text_uses_the_edited_symbol_width_after_its_path_attachments_move() {
+    let mut s = session();
+    rect(&mut s, 20.0, 20.0, 20.0, 20.0);
+    let badge = id_of(&s.execute("symbol.new", &json!({"name": "Badge"})).unwrap());
+    s.execute("edit.clear", &json!({"ids": [badge.0]})).unwrap();
+    let wide = rect(&mut s, 20.0, 40.0, 120.0, 20.0);
+    let inside = id_of(&s.execute("text.create", &json!({"x": 10, "y": 200, "text": "Type", "size": 20})).unwrap());
+    s.execute("text.insertInline", &json!({"id": inside.0, "at": 1, "symbol": "Badge"})).unwrap();
+    let path = line(&mut s, (50.0, 300.0), (350.0, 300.0));
+    let group = attach(&mut s, path, &[inside], json!({"pivot": 4}));
+    // The symbol editor spreads the outer group onto its layer, keeping the attachment group intact.
+    let marker = rect(&mut s, 150.0, 298.0, 4.0, 4.0);
+    let card = id_of(&s.execute("symbol.new", &json!({"name": "Card", "ids": [group.0, marker.0]})).unwrap());
+    let outside = id_of(&s.execute("text.create", &json!({"x": 10, "y": 100, "text": "Label", "size": 20})).unwrap());
+    s.execute("text.insertInline", &json!({"id": outside.0, "at": 1, "symbol": "Card"})).unwrap();
+
+    let layer = NodeId(s.execute("symbol.edit", &json!({"id": card.0})).unwrap()["layer"].as_u64().unwrap());
+    let d = &s.doc().unwrap().doc;
+    let group = d.node(layer).unwrap().children().unwrap().iter().find_map(|n| n.extras().objects_on_path.as_deref()).unwrap();
+    let inside = group.members[0].id;
+    let was_inside = bounds(&s, inside);
+    let was_outside = bounds(&s, outside);
+
+    s.execute("symbol.update", &json!({"name": "Badge", "ids": [wide.0], "keepArt": true})).unwrap();
+
+    let now_inside = bounds(&s, inside);
+    assert!(now_inside.width() > was_inside.width());
+    assert!((now_inside.center() - was_inside.center()).hypot() < 0.01);
+    assert!(bounds(&s, outside).width() > was_outside.width());
+    let d = &s.doc().unwrap().doc;
+    let NodeKind::Text(text) = &d.node(outside).unwrap().kind else { panic!("expected outside text") };
+    let inline = text.runs.iter().find_map(|run| run.inline.as_ref()).unwrap();
+    assert_eq!(inline.bounds, d.inline_art_bounds("Card"));
+}
+
 #[test]
 fn objects_in_a_column_go_top_to_bottom() {
     let mut s = session();

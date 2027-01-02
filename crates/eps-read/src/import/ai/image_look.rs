@@ -8,14 +8,15 @@ use std::sync::Arc;
 
 use craft_geom::{Affine, Point};
 use vectorcraft_color::BlendMode;
+use vectorcraft_doc::random_transform::{self, flag, num};
 use vectorcraft_doc::{Appearance, Effect, ImageBlob, Node, NodeId, NodeKind, PatternDef};
 use vectorcraft_effects::EffectWork;
 
 use super::envelope::{Shared, Spent, copied_alike, copies, warped_alike};
 
-/// `object`, an image, with `appearance` as its drawn look shows it: with its geometry effects and
-/// without its opacity mask and its shadows, glows, feathers and blurs, which a drawn look doesn't
-/// hold. Its Transform effects keep the reference points they have with those effects.
+/// `object`, an image, with `appearance` as a drawn look without its shadows, glows, feathers and blurs
+/// shows it: with its geometry effects and without its opacity mask and those effects. Its Transform
+/// effects keep the reference points they have with those effects.
 pub fn without_raster_effects(object: &Node, appearance: &Appearance) -> Node {
     let mut n = object.clone();
     n.appearance = appearance.clone().into();
@@ -64,8 +65,8 @@ pub(super) fn can_compare(appearance: &Appearance, look: &Node) -> bool {
     if stores_too_many(appearance) {
         return false;
     }
-    let copying = appearance.effects.iter().filter(|e| e.visible && e.id == "distort.transform" && e.params["objects"].as_bool() != Some(false));
-    let asked = copying.fold(1_u64, |n, e| n.saturating_mul(e.params["copies"].as_u64().unwrap_or(0).saturating_add(1)));
+    let transforms = appearance.effects.iter().filter(|e| e.visible && e.id == "distort.transform");
+    let asked = transforms.fold(1_u64, |n, e| n.saturating_mul(random_transform::copies(&e.params) as u64 + 1));
     asked <= 1 || asked <= images_in(look)
 }
 
@@ -175,15 +176,15 @@ pub fn blurs_follow(appearance: &Appearance) -> bool {
     let mut grown = 1.0_f64;
     let mut later = LaterTransforms::default();
     for e in appearance.effects.iter().rev().filter(|e| e.visible) {
-        let number = |key: &str, default: f64| e.params[key].as_f64().unwrap_or(default);
+        let number = |key: &str, default: f64| num(&e.params, key, default);
         // The file rounds a length, so one read back can pass its limit by a little.
         let fits = |key: &str, largest: f64| grown <= 1.0 || number(key, 0.0).abs() * grown <= largest * (1.0 + 1e-4);
         let follows = match e.id.as_str() {
-            "distort.transform" if e.params["objects"].as_bool() != Some(false) => {
+            "distort.transform" if flag(&e.params, "objects", true) => {
                 let scale = (number("scaleH", 100.0) * number("scaleV", 100.0)).abs().sqrt() / 100.0;
                 let copies = number("copies", 0.0).clamp(0.0, 1000.0) as i32;
                 grown *= if copies > 0 { scale.max(1.0).powi(copies) } else { scale };
-                let flip = |key: &str| if e.params[key].as_bool() == Some(true) { -0.01 } else { 0.01 };
+                let flip = |key: &str| if flag(&e.params, key, false) { -0.01 } else { 0.01 };
                 let scales = [number("scaleH", 100.0) * flip("reflectX"), number("scaleV", 100.0) * flip("reflectY")];
                 later.add(scales, number("rotate", 0.0), copies);
                 true
@@ -384,6 +385,10 @@ mod tests {
             (vec![shadow(0.0, 12_000.0, 5000.0), stretched(50.0, 220.0, 0)], false),
             (vec![glow("stylize.innerGlow"), scaled(200.0, 0)], false),
             (vec![glow("stylize.outerGlow"), scaled(200.0, 0)], false),
+            // The same lengths and scales as text, and a switch as a number.
+            (vec![effect("blur.gaussian", json!({"radius": "501 px"})), scaled(200.0, 0)], false),
+            (vec![blur(501.0), effect("distort.transform", json!({"scaleH": "200 %", "scaleV": "200 %"}))], false),
+            (vec![blur(501.0), effect("distort.transform", json!({"scaleH": 200.0, "scaleV": 200.0, "objects": 0}))], true),
         ];
         for (effects, want) in cases {
             let ap = Appearance { effects, ..Appearance::default() };
@@ -461,5 +466,21 @@ mod tests {
         assert!(can_compare(&then_transforms(glow(true), 100), &look));
         assert!(can_compare(&then_transforms(glow(false), 4_000), &look));
         assert!(can_compare(&then_transforms(vec![], 4_000), &look));
+    }
+
+    /// Copies count as the Transform makes them, whichever way the file stores their number: a look without
+    /// an image is not what an image with copies draws.
+    #[test]
+    fn copies_stored_as_text_count_in_what_is_compared() {
+        let look = Node::group(NodeId(1), vec![]);
+        for (params, compared) in [
+            (json!({"copies": 0}), true),
+            (json!({"copies": 2.0}), false),
+            (json!({"copies": "2"}), false),
+            (json!({"copies": "2", "objects": 0}), true),
+        ] {
+            let ap = Appearance { effects: vec![Effect { params, ..effect("distort.transform", true) }], ..Appearance::default() };
+            assert_eq!(can_compare(&ap, &look), compared, "{:?}", ap.effects);
+        }
     }
 }

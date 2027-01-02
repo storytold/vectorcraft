@@ -73,7 +73,7 @@ pub fn open(app: &mut VectorcraftApp) {
         return;
     }
     let Some(ctx) = app.ui_ctx.clone() else {
-        app.status(tl!("There is no window to show Proof Setup in."));
+        app.status("There is no window to show Proof Setup in.");
         return;
     };
     let before = proof::view();
@@ -94,7 +94,7 @@ pub fn open(app: &mut VectorcraftApp) {
     let options = HeldOptions { cancel: Some(Box::new(cancel)), ..Default::default() };
     match open_held_with(app, dialog, |app, result: &ParamResult| confirm(app, &result.fields), options) {
         Some(id) => app.ui.proof_setup = Some(Open { id, opening: Arc::new(()), before, shown: None, sent: None }),
-        None => app.status(tl!("There is no window to show Proof Setup in.")),
+        None => app.status("There is no window to show Proof Setup in."),
     }
 }
 
@@ -294,8 +294,10 @@ fn act(app: &mut VectorcraftApp, id: DialogId, fields: &DialogFields, action: &s
 
 /// Save…: the dialog's settings go to the picked file, and the menu lists the saved setups again.
 fn save(app: &mut VectorcraftApp, fields: &DialogFields) {
-    let mut request =
-        PickRequest::save("proof-setups").file_name(format!("{}.{EXT}", tl!("Proof Setup"))).filter("Proof setups", &[EXT]).suggested_extension(EXT);
+    let mut request = PickRequest::save("proof-setups")
+        .file_name(format!("{}.{EXT}", tl!("Proof Setup")))
+        .filter(crate::file_asks::filter_name(crate::i18n::current(), "Proof setups"), &[EXT])
+        .suggested_extension(EXT);
     let mut p = params(fields);
     if let Some(o) = p.as_object_mut() {
         o.remove("proof");
@@ -353,7 +355,7 @@ fn save(app: &mut VectorcraftApp, fields: &DialogFields) {
 /// Load…: the picked file's settings fill the dialog `id` (Preview then shows them).
 fn load(app: &mut VectorcraftApp, id: DialogId) {
     let Some(opening) = app.ui.proof_setup.as_ref().filter(|open| open.id == id).map(|open| Arc::clone(&open.opening)) else { return };
-    let mut request = PickRequest::open("proof-setups").filter("Proof setups", &[EXT]);
+    let mut request = PickRequest::open("proof-setups").filter(crate::file_asks::filter_name(crate::i18n::current(), "Proof setups"), &[EXT]);
     // Before a setup is saved there is no folder, and the picker starts in its own default folder.
     if let Some(dir) = app.session.proof_setup_dir().filter(|dir| dir.is_dir()) {
         request = request.directory(dir);

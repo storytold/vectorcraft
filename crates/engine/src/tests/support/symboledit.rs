@@ -17,6 +17,19 @@ fn two_instances() -> (Session, NodeId, NodeId) {
     (s, first, second)
 }
 
+/// [`two_instances`] with a red square beside them. → the session, the first instance and the square.
+fn instance_and_red_square() -> (Session, NodeId, NodeId) {
+    let (mut s, first, _) = two_instances();
+    let square = id(&run(&mut s, "shape.rectangle", json!({"x": 20, "y": 200, "width": 40, "height": 40})));
+    run(&mut s, "paint.setFill", json!({"ids": [square.0], "color": "#ff0000"}));
+    (s, first, square)
+}
+
+/// The fill color of object `id`.
+fn fill_of(s: &Session, id: NodeId) -> String {
+    s.doc().unwrap().doc.node(id).unwrap().appearance.fill_paint().color().expect("a solid fill").to_hex()
+}
+
 /// Enter symbol editing over a rectangle undone before it, then undo the entering step. → the
 /// session and the document with the rectangle.
 fn undone_entry_over_a_redo_step() -> (Session, NodeId, std::sync::Arc<Document>) {

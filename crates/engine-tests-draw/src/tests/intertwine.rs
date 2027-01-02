@@ -1161,6 +1161,24 @@ fn wrapping_a_member_with_an_object_its_intertwine_group_cannot_hold_is_refused(
     refused(&mut s, "transparency.makeOpacityMask", json!({}), "a Repeat");
 }
 
+#[test]
+fn grouping_whole_clip_with_intertwine_member_refuses_a_hidden_repeat() {
+    let mut s = session();
+    let [art, mask] = [10, 20].map(|x| id_of(&s.execute("shape.rectangle", &json!({"x": x, "y": 0, "width": 30, "height": 30})).unwrap()));
+    let clip = id_of(&s.execute("object.clippingMask.make", &json!({"ids": [art.0, mask.0]})).unwrap());
+    let repeat = repeat_at(&mut s, 0.0);
+    s.edit("Hide the Repeat in the clip group", |doc, _| {
+        doc.move_node(repeat, Some(clip), 0)?;
+        doc.node_mut(repeat).unwrap().visible = false;
+        Ok(())
+    })
+    .unwrap();
+    let (_, _, top) = intertwined(&mut s);
+    select(&mut s, &[art, mask, top]);
+
+    refused(&mut s, "object.group", json!({}), "a Repeat");
+}
+
 /// Make Blend takes the keys of a blend among the objects as its own. A Repeat among those keys goes
 /// in the Intertwine group with them.
 #[test]

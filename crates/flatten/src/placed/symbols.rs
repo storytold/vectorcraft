@@ -12,7 +12,8 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use craft_geom::path::MAX_READ_ANCHORS;
-use craft_geom::{Affine, Rect};
+use craft_geom::{Affine, Rect, Vec2};
+use serde_json::Value;
 use vectorcraft_doc::pattern::{MaskScope, place_unlinked_masks, transform_pattern_paints};
 use vectorcraft_doc::{
     Appearance, AppearanceItem, ChangedMasks, CornerPieces, Document, InlineArt, InstancePieces, LiveShape, NineSliceMap, Node, NodeId, NodeKind,
@@ -20,7 +21,7 @@ use vectorcraft_doc::{
 };
 use vectorcraft_engine_art::{each_mut, each_mut_with, is_tiled, overrides_tiles, place_override_tiles};
 use vectorcraft_engine_base::{Result, bad};
-use vectorcraft_render::effects::scale_effect;
+use vectorcraft_render::effects::{SymbolLook, place_symbol_effects, placed_symbol_effects, symbol_looks};
 
 use crate::names::SymbolOptions;
 use crate::placed::adopt::used_symbols;
@@ -43,7 +44,8 @@ use weight::weight;
 /// Copies made only for cut corners take up to half of those limits, and the instances past that show live
 /// corners, or in a copy fitted for its 9-slice guides the corners of the symbol.
 /// Template Repeaters keep their original source label when a fitted dynamic symbol no longer
-/// supports its recorded swaps ([`name_changed_sources`]).
+/// supports its recorded swaps ([`name_changed_sources`]). Random effects take the values that they have
+/// in the file before they follow `m` ([`super::settle_symbol`]).
 pub fn fit(src: &mut Document, nodes: &mut [Node], m: Affine, cmd: &str) -> Result<()> {
     fit_all(src, nodes, &[m], &mut Spent::default(), cmd).map(|_| ())
 }
@@ -115,6 +117,9 @@ pub fn fit_all(src: &mut Document, nodes: &mut [Node], placements: &[Affine], sp
     let placements: Vec<Option<Placement>> = placements.iter().map(|m| Placement::of(*m)).collect();
     name_changed_sources(src, nodes);
     let Some(first) = placements.iter().flatten().next().filter(|_| !src.symbols.is_empty()) else { return Ok(fitted) };
+    if placements.iter().flatten().any(|p| p.m.with_translation(Vec2::ZERO) != Affine::IDENTITY) {
+        settle_used_symbols(src, nodes);
+    }
     let mut fitter = Fitter::new(src, first);
     fitter.copied.clone_from(&spent.copied);
     fitter.copied_again = spent.copied_again;
@@ -235,6 +240,18 @@ pub fn fit_all(src: &mut Document, nodes: &mut [Node], placements: &[Affine], sp
         rename_instances(n, &renames, &mut masks);
     }
     Ok(fitted)
+}
+
+/// Gives the random effects in the symbols of `src` that `nodes` use the values they have in the file
+/// ([`super::settle_symbol`]), before the symbols are fitted: the values decide how an effect follows a
+/// placement, and a blend that becomes a group can show more symbol instances. A blend that finds no room
+/// keeps its random keys, which [`super::adopt::adopt`] settles when it has room.
+fn settle_used_symbols(src: &mut Document, nodes: &mut [Node]) {
+    let used = used_symbols(src, nodes);
+    let mut room = vectorcraft_doc::live::max_generated();
+    for def in src.symbols.iter_mut().filter(|s| used.contains(&s.name)) {
+        super::settle_symbol(def, &mut room);
+    }
 }
 
 /// Name the unnamed sources of Template Repeaters that draw a variant after its base symbol
@@ -503,7 +520,7 @@ type CutKey = Vec<(Option<SliceCell>, Linear)>;
 type Linear = [u64; 4];
 
 /// A [`Copy`] with its size [`rounded`], to compare copies, and what its art takes of the placement:
-/// the transform when it draws in the file's coordinates, else the scale when that changes its
+/// the transform when it draws in the file's coordinates, else the number [`Fitter::takes`] has for its
 /// effects. The last is what its corners are cut for ([`Copy::corners`]).
 type Look = (usize, [u64; 2], Vec<Option<usize>>, Option<[u64; 6]>, Option<CutKey>);
 
@@ -541,6 +558,35 @@ fn linear(xf: Affine) -> Linear {
     [a, b, c, d].map(rounded)
 }
 
+/// The bytes of effect parameters that count as one more appearance in the work of fitting symbols
+/// ([`Fitter::work`]).
+const PARAMS_BYTES_PER_LOOK: usize = 4096;
+
+/// How long the parameters of the effects of `ap` are, written as JSON.
+fn params_bytes(ap: &Appearance) -> usize {
+    ap.effects.iter().chain(ap.items.iter().flat_map(|i| i.effects())).map(|e| e.params.to_string().len()).sum()
+}
+
+/// The SHA-256 of a text, which stands for the text in a comparison.
+type Digest = [u8; 32];
+
+/// The digest of the parameters of `effects` with their numbers [`rounded`], to compare the placed effects of
+/// one symbol. The parameters themselves can be long.
+fn effects_key(effects: &[vectorcraft_doc::Effect]) -> Digest {
+    use sha2::Digest as _;
+    fn rounded_numbers(v: &Value) -> Value {
+        match v {
+            Value::Number(n) => n.as_f64().map_or(Value::Null, |n| rounded(n).into()),
+            Value::Array(list) => list.iter().map(rounded_numbers).collect(),
+            Value::Object(map) => map.iter().map(|(key, v)| (key.clone(), rounded_numbers(v))).collect(),
+            _ => v.clone(),
+        }
+    }
+    let mut hash = sha2::Sha256::new();
+    effects.iter().for_each(|e| hash.update(rounded_numbers(&e.params).to_string()));
+    hash.finalize().into()
+}
+
 fn cut_key(cuts: &[(Option<SliceCell>, Affine)]) -> CutKey {
     cuts.iter().map(|(cell, xf)| (*cell, linear(*xf))).collect()
 }
@@ -575,8 +621,13 @@ struct Fitter<'a> {
     /// other guides are here.
     cell_copies: HashMap<(usize, [u64; 2], CutKey), Option<usize>>,
     read: HashMap<usize, Rc<Shows<'a>>>,
-    /// Whether scaling the effects in the art of a symbol by a scale, [`rounded`], changes them.
-    rescales: HashMap<(usize, u64), bool>,
+    /// The number in [`Self::placed_effects`] of the effects that a placement gives the art of a symbol, by the
+    /// bits of its linear coefficients; `None` when it does not change them.
+    effect_fits: HashMap<(usize, [u64; 4]), Option<u64>>,
+    /// A number for the effects of the art of each symbol as a placement changes them, by their [`effects_key`].
+    placed_effects: HashMap<(usize, Digest), u64>,
+    /// The appearances with effects in the art of each symbol, and the work that placing their effects takes.
+    looks: HashMap<usize, (Vec<SymbolLook<'a>>, usize)>,
     /// The frame of each symbol an instance was resolved for in this placement; `None` without
     /// guides.
     frames: HashMap<usize, Option<Frame>>,
@@ -610,7 +661,7 @@ struct Fitter<'a> {
     /// The maximum total weight of additional copies.
     copy_weight_limit: usize,
     /// The instances, and the objects split around them, gone through to fit symbols, the
-    /// appearances whose effects are scaled to see whether they change, and the objects measured
+    /// appearances whose effects are placed to see whether they change, and the objects measured
     /// where [`SymbolBoxes`] keeps no box.
     work: u64,
     /// The part of that work gone through only to look for copies with cut corners ([`Self::look`]), which
@@ -640,7 +691,9 @@ impl<'a> Fitter<'a> {
             keep_live: false,
             cell_copies: HashMap::new(),
             read: HashMap::new(),
-            rescales: HashMap::new(),
+            effect_fits: HashMap::new(),
+            placed_effects: HashMap::new(),
+            looks: HashMap::new(),
             frames: HashMap::new(),
             pieces: HashMap::new(),
             cell_corners: HashMap::new(),
@@ -809,17 +862,31 @@ impl<'a> Fitter<'a> {
         if shows.in_file {
             return Some(self.placement.m.as_coeffs().map(f64::to_bits));
         }
-        let k = self.placement.k.filter(|_| !shows.effects.is_empty())?;
-        let scale = rounded(k);
-        let rescales = if let Some(rescales) = self.rescales.get(&(index, scale)) {
-            *rescales
+        let m = self.placement.m;
+        let [a, b, c, d, ..] = m.as_coeffs();
+        if shows.effects.is_empty() || [a, b, c, d] == [1.0, 0.0, 0.0, 1.0] {
+            return None;
+        }
+        let map = [a, b, c, d].map(f64::to_bits);
+        let fit = if let Some(fit) = self.effect_fits.get(&(index, map)) {
+            *fit
         } else {
-            let first = shows.effects.iter().position(|ap| rescales(ap, k));
-            self.spend(first.map_or(shows.effects.len(), |i| i + 1));
-            self.rescales.insert((index, scale), first.is_some());
-            first.is_some()
+            let src = self.src;
+            let (looks, work) = self.looks.entry(index).or_insert_with(|| {
+                let bytes: usize = shows.effects.iter().map(|ap| params_bytes(ap)).sum();
+                (symbol_looks(&src.symbols[index].art), shows.effects.len() + bytes / PARAMS_BYTES_PER_LOOK)
+            });
+            // Placements that give the symbol the same effects share a copy.
+            let fit = placed_symbol_effects(looks, m).map(|effects| {
+                let next = self.placed_effects.len() as u64;
+                *self.placed_effects.entry((index, effects_key(&effects))).or_insert(next)
+            });
+            let work = *work;
+            self.spend(work);
+            self.effect_fits.insert((index, map), fit);
+            fit
         };
-        rescales.then_some([scale, 0, 0, 0, 0, 0])
+        fit.map(|fit| [fit, 0, 0, 0, 0, 0])
     }
 
     /// The frame of symbol `index`, `None` when it has no guides. The art is measured the first
@@ -1145,8 +1212,6 @@ fn reaches_alike(art: Rect, from: Rect, to: Rect) -> bool {
 #[derive(Clone, Copy)]
 struct Placement {
     m: Affine,
-    /// The mean scale, when it scales.
-    k: Option<f64>,
     /// The scale along the art's axes ([`axis_scales`]).
     size: (f64, f64),
 }
@@ -1155,7 +1220,7 @@ impl Placement {
     /// `None` when `m` leaves art where it is, or flattens it.
     fn of(m: Affine) -> Option<Self> {
         let size = axis_scales(m).filter(|_| m != Affine::IDENTITY && m.is_finite())?;
-        Some(Self { m, k: Scaling::factor(m), size })
+        Some(Self { m, size })
     }
 
     /// Whether it scales art by the same amount in every direction.
@@ -1178,22 +1243,14 @@ impl Placement {
     /// all the symbols placed.
     fn place(&self, art: &mut Node, masks: &mut PlacedMasks) {
         if masks.by != self.m {
-            (masks.by, masks.drawn) = (self.m, ChangedMasks::default());
+            (masks.by, masks.drawn, masks.followed) = (self.m, ChangedMasks::default(), ChangedMasks::default());
         }
         place_unlinked_masks(art, self.m, Scaling { stretch_corners: true, ..Default::default() }, &mut masks.moved);
         each_mut_with(art, &mut masks.drawn, &mut |n| {
             transform_pattern_paints(n, self.m);
             place_override_tiles(n, self.m);
-            let Some(k) = self.k else { return };
-            if has_effects(&n.appearance) {
-                n.appearance.scale_effects(k, scale_effect);
-            }
-            if let NodeKind::Text(t) = &mut n.kind
-                && let Some(ap) = t.type_path_paint.as_deref_mut()
-            {
-                ap.scale_effects(k, scale_effect);
-            }
         });
+        place_symbol_effects(art, self.m, &mut masks.followed);
     }
 }
 
@@ -1203,8 +1260,10 @@ impl Placement {
 struct PlacedMasks {
     /// The unlinked masks moved.
     moved: TransformedMasks,
-    /// The masks whose tiles and effects take the placement `by`.
+    /// The masks whose tiles take the placement `by`.
     drawn: ChangedMasks,
+    /// The masks whose effects follow the placement `by`.
+    followed: ChangedMasks,
     by: Affine,
 }
 
@@ -1215,13 +1274,6 @@ fn drawn_in_file(n: &Node, scope: MaskScope) -> bool {
         || has_tiles(&n.appearance.items)
         || matches!(&n.kind, NodeKind::Text(t) if t.type_path_paint.as_ref().is_some_and(|ap| has_tiles(&ap.items)))
         || overrides_tiles(n)
-}
-
-/// Whether scaling the effects of `ap` by `k` changes them.
-fn rescales(ap: &Appearance, k: f64) -> bool {
-    let mut scaled = ap.clone();
-    scaled.scale_effects(k, scale_effect);
-    scaled != *ap
 }
 
 /// Whether a fill or stroke of `items` has a pattern paint.
@@ -1486,6 +1538,269 @@ mod tests {
             shown = art(&d, shows(shown));
         }
         assert_eq!(shown.appearance.effects[0].params["radius"], json!(4.0));
+    }
+
+    fn with_effects(mut n: Node, effects: &[(&str, Value)]) -> Node {
+        n.appearance.effects.extend(effects.iter().map(|(id, params)| Effect { id: (*id).into(), params: params.clone(), visible: true }));
+        n
+    }
+
+    /// The numbers under `keys` in the parameters of effect `index` of `n`.
+    fn numbers<const N: usize>(n: &Node, index: usize, keys: [&str; N]) -> [f64; N] {
+        keys.map(|key| n.appearance.effects[index].params[key].as_f64().unwrap_or(f64::NAN))
+    }
+
+    fn assert_near<const N: usize>(got: [f64; N], want: [f64; N], what: &str) {
+        assert!(got.iter().zip(want).all(|(got, want)| (got - want).abs() < 1e-9), "{what}: {got:?}, expected {want:?}");
+    }
+
+    /// The effects in symbol art follow a turn and an uneven scale: a Transform effect moves along the
+    /// placed axes, a shadow falls to the placed side, and only a blur takes the mean scale.
+    #[test]
+    fn effects_in_symbol_art_follow_a_turn_and_an_uneven_scale() {
+        let quarter_turn = Affine::new([0.0, 1.0, -1.0, 0.0, 200.0, 0.0]);
+        for (m, moved, shadow, blur) in [
+            (Affine::scale_non_uniform(1.0, 4.0), [10.0, 12.0], [5.0, 8.0], 6.0),
+            (Affine::scale_non_uniform(2.0, 0.5), [20.0, 1.5], [10.0, 1.0], 3.0),
+            (quarter_turn, [-3.0, 10.0], [-2.0, 5.0], 3.0),
+        ] {
+            for place in ["object", "member", "mask"] {
+                let mut d = Document::new(100.0, 100.0);
+                let effects = [
+                    ("stylize.dropShadow", json!({"x": 5, "y": 2, "blur": 0})),
+                    ("blur.gaussian", json!({"radius": 3})),
+                    ("distort.transform", json!({"moveH": 10, "moveV": 3})),
+                ];
+                let mut n = with_effects(square(&mut d, Paint::solid(Color::BLACK)), &effects);
+                if place == "member" {
+                    n = Node::group(d.alloc_id(), vec![Arc::new(n)]);
+                } else if place == "mask" {
+                    n = masked(&mut d, 1, n).remove(0);
+                }
+                symbol(&mut d, "Star", n);
+                let mut nodes = vec![instance(&mut d, "Star")];
+                fit(&mut d, &mut nodes, m);
+                let star = art(&d, shows(&nodes[0]));
+                let star = match place {
+                    "member" => star.children().unwrap()[0].as_ref(),
+                    "mask" => mask_art(star).as_ref(),
+                    _ => star,
+                };
+                assert_near(numbers(star, 0, ["x", "y"]), shadow, &format!("{place}, {m:?}: shadow"));
+                assert_near(numbers(star, 1, ["radius"]), [blur], &format!("{place}, {m:?}: blur"));
+                assert_near(numbers(star, 2, ["moveH", "moveV"]), moved, &format!("{place}, {m:?}: move"));
+            }
+        }
+    }
+
+    /// A turn does not change a blur, so a symbol with only that stays as it is.
+    #[test]
+    fn a_turn_leaves_a_symbol_whose_effects_have_no_direction() {
+        let quarter_turn = Affine::new([0.0, 1.0, -1.0, 0.0, 200.0, 0.0]);
+        for (id, params, copied) in [("blur.gaussian", json!({"radius": 3}), false), ("stylize.dropShadow", json!({"x": 5, "y": 2}), true)] {
+            let mut d = Document::new(100.0, 100.0);
+            let n = with_effects(square(&mut d, Paint::solid(Color::BLACK)), &[(id, params)]);
+            symbol(&mut d, "Star", n);
+            let before = d.symbols[0].art.clone();
+            let mut nodes = vec![instance(&mut d, "Star")];
+            fit(&mut d, &mut nodes, quarter_turn);
+            assert_eq!(!Arc::ptr_eq(&d.symbols[0].art, &before), copied, "{id}");
+        }
+    }
+
+    /// The Transform effect of a group changes how a move in the group follows an uneven scale, also when the
+    /// scale changes neither of the two effects on its own. A random move has the length it has in the file.
+    #[test]
+    fn a_move_in_a_turned_group_of_symbol_art_follows_an_uneven_scale() {
+        for random in [false, true] {
+            let mut d = Document::new(100.0, 100.0);
+            let params = json!({"moveH": 10, "random": random});
+            let moved = with_effects(square(&mut d, Paint::solid(Color::BLACK)), &[("distort.transform", params)]);
+            let in_file = if random { 10.0 * vectorcraft_doc::random_transform::share(moved.id.0, 2) } else { 10.0 };
+            let turned = with_effects(Node::group(d.alloc_id(), vec![Arc::new(moved)]), &[("distort.transform", json!({"rotate": 45}))]);
+            symbol(&mut d, "Star", turned);
+            let m = Affine::scale_non_uniform(1.0, 4.0);
+            let turn = craft_geom::rotate_deg(-45.0);
+            let mut nodes = vec![instance(&mut d, "Star")];
+            fit(&mut d, &mut nodes, m);
+            let star = art(&d, "Star");
+            assert_eq!(numbers(star, 0, ["rotate"]), [45.0]);
+            let moved = &star.children().unwrap()[0];
+            assert_eq!(moved.appearance.effects[0].params["random"], json!(false));
+            let [x, y] = numbers(moved, 0, ["moveH", "moveV"]);
+            let (got, want) = (turn * Point::new(x, y), m * (turn * Point::new(in_file, 0.0)));
+            assert_near([got.x, got.y], [want.x, want.y], &format!("the move that the group turns, random {random}"));
+        }
+    }
+
+    /// A blur is the same whichever way the art is turned, so placements of one size share a copy.
+    #[test]
+    fn placements_that_give_the_same_effects_share_a_symbol() {
+        let turned = |degrees: f64| craft_geom::rotate_deg(degrees) * Affine::scale(2.0);
+        for (id, params, copies) in [("blur.gaussian", json!({"radius": 3}), 1), ("stylize.dropShadow", json!({"x": 5, "y": 2}), 3)] {
+            let mut d = Document::new(100.0, 100.0);
+            let n = with_effects(square(&mut d, Paint::solid(Color::BLACK)), &[(id, params)]);
+            symbol(&mut d, "Star", n);
+            let nodes = [instance(&mut d, "Star")];
+            let mut fitter = Fitter::new(&d, &Placement::of(turned(10.0)).unwrap());
+            let mut shown = Shows::default();
+            fitter.shows(&nodes[0], MaskScope::default(), false, &mut shown);
+            for degrees in [10.0, 20.0, 30.0] {
+                fitter.start(&Placement::of(turned(degrees)).unwrap());
+                fitter.resolve_all(&shown, Affine::IDENTITY, None, 0, false);
+            }
+            assert_eq!(fitter.copies.len(), copies, "{id}");
+        }
+    }
+
+    /// Objects of two symbols that share an opacity mask share its copy, whose effects follow the placement.
+    #[test]
+    fn a_mask_with_effects_stays_shared_by_the_symbols_it_is_in() {
+        let mut d = Document::new(100.0, 100.0);
+        let shadowed = with_effects(square(&mut d, Paint::solid(Color::BLACK)), &[("stylize.dropShadow", json!({"x": 5, "y": 2}))]);
+        let mut nodes = vec![];
+        for (name, n) in ["A", "B"].into_iter().zip(masked(&mut d, 2, shadowed)) {
+            symbol(&mut d, name, n);
+            nodes.push(instance(&mut d, name));
+        }
+        fit(&mut d, &mut nodes, Affine::scale_non_uniform(1.0, 4.0));
+        let [a, b] = ["A", "B"].map(|name| mask_art(art(&d, name)));
+        assert_near(numbers(a, 0, ["x", "y"]), [5.0, 8.0], "shadow");
+        assert!(Arc::ptr_eq(a, b));
+    }
+
+    /// Random takes its shares of a move along the axes of the file, and the move it gives turns with the art.
+    #[test]
+    fn a_random_move_in_symbol_art_turns_with_the_values_it_has_in_the_file() {
+        use vectorcraft_doc::random_transform::share;
+
+        let mut d = Document::new(100.0, 100.0);
+        let random = json!({"moveH": 40, "moveV": 10, "random": true});
+        let n = with_effects(square(&mut d, Paint::solid(Color::BLACK)), &[("distort.transform", random)]);
+        let (h, v) = (40.0 * share(n.id.0, 2), 10.0 * share(n.id.0, 3));
+        symbol(&mut d, "Star", n);
+        let mut nodes = vec![instance(&mut d, "Star")];
+        fit(&mut d, &mut nodes, Affine::new([0.0, 1.0, -1.0, 0.0, 200.0, 0.0]));
+        let star = art(&d, "Star");
+        assert_near(numbers(star, 0, ["moveH", "moveV"]), [0.0 - v, h], "move");
+        assert_eq!(star.appearance.effects[0].params["random"], json!(false));
+    }
+
+    /// A random turn follows a placement by the angle it has in the file. Placements that scale a quarter turn
+    /// differently do not share a symbol, though they give the effects the same mean scale.
+    #[test]
+    fn a_random_turn_in_symbol_art_follows_each_placement_by_its_own_angle() {
+        use vectorcraft_doc::random_transform::share;
+
+        let mut d = Document::new(100.0, 100.0);
+        let n = square(&mut d, Paint::solid(Color::BLACK));
+        let turn = json!({"rotate": 90.0 / share(n.id.0, 4), "random": true});
+        symbol(&mut d, "Star", with_effects(n, &[("blur.gaussian", json!({"radius": 3})), ("distort.transform", turn)]));
+        let mut nodes = vec![instance(&mut d, "Star")];
+        let placements = [Affine::scale_non_uniform(2.0, 4.0), Affine::scale_non_uniform(4.0, 2.0)];
+        fit_all(&mut d, &mut nodes, &placements, &mut Spent::default(), "object.expand").unwrap();
+        assert_eq!(names(&d), ["Star", "Star 2"]);
+        for (name, scales) in [("Star", [200.0, 50.0]), ("Star 2", [50.0, 200.0])] {
+            assert_near(numbers(art(&d, name), 1, ["scaleH", "scaleV"]), scales, name);
+        }
+    }
+
+    /// A blend with random keys that finds no room before its symbol is fitted takes its shares of the values in
+    /// the file when it becomes a group later.
+    #[test]
+    fn a_blend_that_becomes_a_group_after_the_turn_keeps_the_moves_of_the_file() {
+        use vectorcraft_doc::random_transform::share;
+
+        let mut d = Document::new(100.0, 100.0);
+        let mut blend = random_blend(&mut d, None);
+        let first = blend.children().unwrap()[0].id.0;
+        Placement::of(Affine::new([0.0, 1.0, -1.0, 0.0, 200.0, 0.0])).unwrap().place(&mut blend, &mut PlacedMasks::default());
+        symbol(&mut d, "Star", blend);
+        let mut nodes = vec![instance(&mut d, "Star")];
+        let mut out = Document::new(100.0, 100.0);
+        crate::placed::adopt::adopt(&mut out, &d, &mut nodes, "file.place").unwrap();
+        let children = art(&out, "Star").children().unwrap();
+        assert_near(numbers(&children[0], 0, ["moveH", "moveV"]), [-10.0 * share(first, 3), 40.0 * share(first, 2)], "key");
+        assert_near(numbers(&children[1], 0, ["moveH", "moveV"]), [-10.0 * share(0, 3), 40.0 * share(0, 2)], "step");
+    }
+
+    /// A blend with two steps between two keys that move at random: instances of the symbol `shown`, or squares.
+    fn random_blend(d: &mut Document, shown: Option<&str>) -> Node {
+        use vectorcraft_doc::{BlendSpacing, BlendSpec};
+
+        let random = json!({"moveH": 40, "moveV": 10, "random": true});
+        let keys = [0.0, 60.0].map(|x| {
+            let n = match shown {
+                Some(name) => Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: name.into(), xf: Affine::translate((x, 0.0)) }),
+                None => {
+                    let path = shapes::rectangle(Rect::new(x, 0.0, x + 10.0, 10.0));
+                    Node::path(d.alloc_id(), path, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0))
+                }
+            };
+            Arc::new(with_effects(n, &[("distort.transform", random.clone())]))
+        });
+        let spec = BlendSpec { spacing: BlendSpacing::Steps(2), ..Default::default() };
+        Node::new(d.alloc_id(), NodeKind::Blend { children: keys.to_vec(), spec: Box::new(spec) })
+    }
+
+    /// A blend whose keys move at random becomes a group in placed symbol art. Its keys and steps move as they
+    /// do in the file, and those moves turn with the art. The blend in a dynamic symbol stays a blend.
+    #[test]
+    fn a_blend_with_random_keys_in_symbol_art_turns_with_the_moves_it_has_in_the_file() {
+        use vectorcraft_doc::random_transform::share;
+
+        let quarter_turn = Affine::new([0.0, 1.0, -1.0, 0.0, 200.0, 0.0]);
+        for dynamic in [false, true] {
+            let mut d = Document::new(100.0, 100.0);
+            let blend = random_blend(&mut d, None);
+            let [first, last] = [0, 1].map(|key: usize| blend.children().unwrap()[key].id.0);
+            symbol(&mut d, "Star", blend);
+            d.symbols[0].dynamic = dynamic;
+            let mut nodes = vec![instance(&mut d, "Star")];
+            fit(&mut d, &mut nodes, quarter_turn);
+            let mut out = Document::new(100.0, 100.0);
+            for time in 1..=2 {
+                crate::placed::adopt::adopt(&mut out, &d, &mut nodes.clone(), "file.place").unwrap();
+                assert_eq!(names(&out), ["Star"], "dynamic {dynamic}, time {time}");
+            }
+            let star = art(&out, "Star");
+            assert_eq!(matches!(star.kind, NodeKind::Blend { .. }), dynamic);
+            if dynamic {
+                continue;
+            }
+            let children = star.children().unwrap();
+            assert_eq!(children.len(), 4);
+            // The steps of a blend take the shares of id 0.
+            for (n, id) in children.iter().zip([first, 0, 0, last]) {
+                let want = [-10.0 * share(id, 3), 40.0 * share(id, 2)];
+                assert_near(numbers(n, 0, ["moveH", "moveV"]), want, &format!("the move with the shares of {id}"));
+            }
+        }
+    }
+
+    /// The steps of a blend that becomes a group in placed symbol art show the symbols fitted for them, as the
+    /// objects after the blend do.
+    #[test]
+    fn steps_of_a_random_blend_show_the_fitted_symbols() {
+        let mut d = Document::new(100.0, 100.0);
+        for (name, radius) in [("Dot", 2), ("Ring", 5)] {
+            let blurred = with_effects(square(&mut d, Paint::solid(Color::BLACK)), &[("blur.gaussian", json!({"radius": radius}))]);
+            symbol(&mut d, name, blurred);
+        }
+        let (blend, ring) = (random_blend(&mut d, Some("Dot")), instance(&mut d, "Ring"));
+        let star = Node::group(d.alloc_id(), vec![Arc::new(blend), Arc::new(ring)]);
+        symbol(&mut d, "Star", star);
+        // The tiles keep the symbols as they are in the file, so the placed art shows copies.
+        let tile = [instance(&mut d, "Dot"), instance(&mut d, "Ring")].map(Arc::new).to_vec();
+        d.patterns.push(PatternDef::new("Dots", tile));
+        let mut nodes = vec![instance(&mut d, "Star"), square(&mut d, pattern_paint("Dots"))];
+
+        fit(&mut d, &mut nodes, Affine::scale(3.0));
+
+        let star = art(&d, "Star").children().unwrap();
+        let dots: Vec<&str> = star[0].children().unwrap().iter().map(|n| shows(n)).collect();
+        assert_eq!(dots, ["Dot 2"; 4]);
+        assert_eq!(shows(&star[1]), "Ring 2");
     }
 
     /// A symbol that a graph's design shows too keeps its definition for the design, which stores its

@@ -35,6 +35,23 @@ fn a_long_tracked_line_is_checked_in_time() {
     assert!(long <= 20 * short, "450 glyphs: {long} laid out; 45 glyphs: {short}");
 }
 
+/// A marquee at the corner of the bounds of a turned image does not reach the image.
+#[test]
+fn a_marquee_reaches_a_turned_image_only_where_the_image_lies() {
+    let quad = [(50.0, 0.0), (100.0, 50.0), (50.0, 100.0), (0.0, 50.0)].map(kurbo::Point::from);
+    let areas = [
+        ((0.0, 0.0, 20.0, 20.0), false),
+        ((85.0, 85.0, 120.0, 120.0), false),
+        ((110.0, 40.0, 120.0, 60.0), false),
+        ((0.0, 0.0, 30.0, 30.0), true),
+        ((45.0, 45.0, 55.0, 55.0), true),
+        ((-10.0, -10.0, 110.0, 110.0), true),
+    ];
+    for ((x0, y0, x1, y1), reached) in areas {
+        assert_eq!(super::quad_overlaps(&quad, kurbo::Rect::new(x0, y0, x1, y1)), reached, "{x0}, {y0}");
+    }
+}
+
 #[test]
 fn a_split_takes_a_shorter_run_when_the_longest_leaves_a_group_unmatched() {
     use kurbo::Shape;

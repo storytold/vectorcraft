@@ -517,6 +517,27 @@ fn an_angle_given_clockwise_is_turned_for_a_scribble_only() {
     assert_eq!(scribble.params["angle"].as_f64(), Some(-30.0));
 }
 
+/// `puckerBloatAmount: half` halves the amount a Pucker & Bloat takes, not another effect's; any other
+/// word but `full` is refused.
+#[test]
+fn an_amount_given_as_half_is_halved_for_a_pucker_and_bloat_only() {
+    for (effect, want) in [("distort.puckerBloat", 40.0), ("blur.radial", 80.0)] {
+        let (mut s, id) = session_with_rect();
+        s.execute("effect.apply", &json!({"effect": effect, "ids": [id.0], "item": null, "params": {"amount": 10}})).unwrap();
+        let edit = |word: serde_json::Value| json!({"index": 0, "params": {"amount": 80}, "ids": [id.0], "item": null, "puckerBloatAmount": word});
+        let amount = |s: &Session| node(s, id).appearance.effects[0].params["amount"].as_f64();
+        let err = s.execute("effect.setParams", &edit(json!("most"))).unwrap_err().to_string();
+        assert!(err.contains("`puckerBloatAmount` must be full or half"), "{err}");
+        assert_eq!(amount(&s), Some(10.0), "{effect}: a refused edit");
+        s.execute("effect.setParams", &edit(json!("half"))).unwrap();
+        assert_eq!(amount(&s), Some(want), "{effect}, half");
+        for word in [json!("full"), json!(null)] {
+            s.execute("effect.setParams", &edit(word.clone())).unwrap();
+            assert_eq!(amount(&s), Some(80.0), "{effect}, {word}");
+        }
+    }
+}
+
 fn effects_for_test(s: &Session, id: NodeId) -> vectorcraft_doc::Node {
     effects::revolve_art(&node(s, id)).unwrap()
 }
@@ -886,6 +907,19 @@ fn pathfinder_effect_on_loose_objects_groups_them_first() {
     let r = s.execute("effect.apply", &json!({"effect": "pathfinder.add"})).unwrap();
     assert!(r.get("grouped").is_none());
     assert_eq!(node(&s, a).appearance.effects.len(), 1);
+}
+
+/// On a clipping path and the art it clips, a Pathfinder effect combines them all: their group does not clip.
+#[test]
+fn pathfinder_effect_on_all_members_of_a_clip_group_makes_a_plain_group() {
+    let (mut s, a) = session_with_rect();
+    let b = NodeId(s.execute("shape.rectangle", &json!({"x": 150, "y": 100, "width": 100, "height": 100})).unwrap()["id"].as_u64().unwrap());
+    s.execute("object.clippingMask.make", &json!({"ids": [a.0, b.0]})).unwrap();
+    s.execute("select.set", &json!({"ids": [a.0, b.0]})).unwrap();
+    let r = s.execute("effect.apply", &json!({"effect": "pathfinder.add"})).unwrap();
+    let g = node(&s, NodeId(r["ids"][0].as_u64().unwrap()));
+    assert_eq!(g.children().unwrap().iter().map(|c| c.id).collect::<Vec<_>>(), [a, b]);
+    assert!(!g.clips() && vectorcraft_render::effects::has_pathfinder(&g));
 }
 
 #[test]

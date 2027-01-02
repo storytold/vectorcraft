@@ -31,6 +31,7 @@ mod library_linked;
 mod library_notes;
 mod library_roots;
 mod library_text;
+mod library_two_windows;
 mod library_type;
 pub(super) mod menucmds;
 #[cfg(not(target_arch = "wasm32"))]
@@ -95,6 +96,7 @@ mod step_subjects;
 mod store;
 mod toolsettings;
 mod type_selection;
+mod unchanged_edits;
 mod undo_during_drag;
 mod units;
 mod unused_items;
@@ -4386,7 +4388,7 @@ fn stale_current_layer_id_never_targets_a_reused_id() {
     assert!(s.doc().unwrap().doc.node(c).is_some());
 }
 
-/// An untagged PNG supplies display RGB, including when Mosaic turns it into gray tiles.
+/// A PNG marked as sRGB supplies display RGB, including when Mosaic turns it into gray tiles.
 fn mosaic_preserves_display_samples(gray: bool) {
     use vectorcraft_color::{Color, Paint, cms};
     let rgb = [200u8, 60, 40].map(|v| f32::from(v) / 255.0);
@@ -4400,7 +4402,7 @@ fn mosaic_preserves_display_samples(gray: bool) {
             [0, 255, 0, 0]
         }
     });
-    let png = raster.encode_png();
+    let png = vectorcraft_render::encode::png::with_srgb(raster.encode_png());
     for profile in [cms::SRGB, cms::PROPHOTO_RGB] {
         let settings = cms::ColorSettings { rgb: profile.into(), ..Default::default() };
         cms::with_active(std::sync::Arc::new(cms::Cms::new(&settings).unwrap()), || {
@@ -4414,7 +4416,7 @@ fn mosaic_preserves_display_samples(gray: bool) {
             };
             let source = &st.doc.images[&image.key];
             let (_, icc, _) = source.grid_samples_with_profile(1, 1).unwrap();
-            assert!(icc.is_none(), "the fixture is untagged");
+            assert!(icc.is_none(), "the fixture has no profile");
             let decoded = vectorcraft_trace::Raster::decode(&source.bytes).unwrap();
             assert_eq!(decoded.pixel(0, 0), [200, 60, 40, 255]);
             assert_eq!(decoded.pixel(4, 0), [200, 60, 40, 128]);

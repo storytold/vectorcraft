@@ -14,7 +14,9 @@ use vectorcraft_doc::live::MAX_GENERATED;
 use vectorcraft_doc::live::{charging_unreserved, reserve_placement_work, with_inner_placement_work};
 use vectorcraft_doc::{Document, Node, NodeKind};
 
-use super::{IN_REPEATER, INSTANCE_DEPTH, UNWRITTEN, charges_hidden, only_holds_members, reshapes_repeater_masks, subtree_makes_copies};
+use super::{
+    IN_REPEATER, IN_UNWRITTEN_MASK, INSTANCE_DEPTH, UNWRITTEN, charges_hidden, only_holds_members, reshapes_repeater_masks, subtree_makes_copies,
+};
 
 /// How many objects baking has added to written art and to omitted art, in that order.
 type Added = (usize, usize);
@@ -130,6 +132,18 @@ thread_local! {
     pub(super) static LIMIT: Cell<usize> = const { Cell::new(MAX_GENERATED) };
 }
 
+/// The lower limit that a test set on this thread ([`LIMIT`]), for the work of an export carried to another thread.
+#[cfg(test)]
+pub(super) fn lower_limit() -> usize {
+    LIMIT.get()
+}
+
+/// Sets [`lower_limit`] on this thread.
+#[cfg(test)]
+pub(super) fn set_lower_limit(limit: usize) {
+    LIMIT.set(limit);
+}
+
 /// The limit on the art of instances, on that of other objects, and on the copies in the steps and cells
 /// of a live object that stays live ([`super::bake_kept_members`]).
 pub(super) fn limit() -> usize {
@@ -146,10 +160,10 @@ fn count_of(instances: bool) -> usize {
     if in_omitted() { omitted } else { written }
 }
 
-/// Is baking in art that the export omits, or in a hidden object of a bake that does not know whether its
-/// caller writes it ([`charges_hidden`])?
+/// Is baking in art that the export omits, that of an opacity mask included ([`super::UnwrittenMask`]), or in
+/// a hidden object of a bake that does not know whether its caller writes it ([`charges_hidden`])?
 fn in_omitted() -> bool {
-    UNWRITTEN.get() || charges_hidden()
+    UNWRITTEN.get() || IN_UNWRITTEN_MASK.get() || charges_hidden()
 }
 
 /// Adds `more` to [`count_of`]. Does it fit? What does not fit counts too, so nothing more is made after

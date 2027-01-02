@@ -131,7 +131,7 @@ pub(super) fn alternates_bar(app: &mut VectorcraftApp, ui: &mut Ui, space: &Canv
     if !bounds.is_positive() {
         return;
     }
-    let source = found.source();
+    let source = found.source().in_text_color_of(ui);
     let (family, style) = (found.face().family.clone(), found.face().style.clone());
     let ctx = ui.ctx().clone();
     let popover = || Popover::new(tl!("Character Alternates"), Bind::given(true));

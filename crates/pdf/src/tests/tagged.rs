@@ -1008,12 +1008,14 @@ fn color_glyphs_drawn_as_art_have_actual_text() {
     for (font, family) in [(colour_bitmap_font(true), colour_bitmap_family(true)), (colr_font(false), colr_family(false))] {
         vectorcraft_text::FontDb::global().add_font(font.unwrap());
         let text = format!("{COLOUR_CHAR} F");
-        for (fill, actual) in [
-            (Paint::solid(Color::BLACK), None),
-            (Paint::None, Some(text.as_str())),
-            (vectorcraft_doc::pattern::pattern_paint("Tile"), Some(text.as_str())),
+        for (fill, fill_opacity, actual) in [
+            (Paint::solid(Color::BLACK), 1.0, None),
+            // A see-through fill doesn't fade the glyphs.
+            (Paint::solid(Color::BLACK), 0.5, Some(text.as_str())),
+            (Paint::None, 1.0, Some(text.as_str())),
+            (vectorcraft_doc::pattern::pattern_paint("Tile"), 1.0, Some(text.as_str())),
         ] {
-            let st = CharStyle { font_family: family.into(), fill, ..style() };
+            let st = CharStyle { font_family: family.into(), fill, fill_opacity, ..style() };
             let t = TextObject::point(Point::new(20.0, 60.0), &text, st);
             let mut d = doc(vec![Node::new(NodeId(0), NodeKind::Text(Box::new(t)))]);
             d.patterns.push(vectorcraft_doc::PatternDef::new("Tile", vec![Arc::new(rect(10.0))]));

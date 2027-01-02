@@ -137,6 +137,26 @@ impl Drop for TempDir {
     }
 }
 
+/// Runs `change`, which changes the file at `path`, until the file has another change time, one million
+/// times at most. Returns whether it got one. The system's clock for change times can move less often than
+/// `change` runs.
+#[cfg(unix)]
+#[must_use]
+pub fn edit_until_change_time_moves(path: &std::path::Path, mut change: impl FnMut()) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+
+    let change_time = || std::fs::metadata(path).map(|file| (file.ctime(), file.ctime_nsec()));
+    let Ok(before) = change_time() else { return false };
+    for _ in 0..1_000_000 {
+        change();
+        let Ok(after) = change_time() else { return false };
+        if after != before {
+            return true;
+        }
+    }
+    false
+}
+
 /// How many shapes an SVG draws: its `<path>` elements and the basic shapes SVG export writes
 /// simple shapes as (`<rect>`, `<circle>`, `<ellipse>`, `<line>`, `<polyline>`, `<polygon>`).
 pub fn svg_shapes(svg: &str) -> usize {

@@ -22,20 +22,22 @@ craft = { workspace = true, features = ["ui", "keymap", "automation", "platform"
 egui = { workspace = true }
 log = { workspace = true }
 serde_json = { workspace = true }
+# The fetched font files are checked against their SHA-256.
+sha2 = { version = "0.10", default-features = false }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 # `wgpu` pulls egui-wgpu's defaults: WebGPU plus the WebGL2 fallback.
 eframe = { workspace = true, features = ["default_fonts", "wgpu", "accesskit"] }
 vectorcraft-overlay-gpu = { workspace = true }
 # The page command API (storytold/craft-libs#413): the request plumbing behind window.vectorcraft.
-craft-web-api = { git = "https://github.com/storytold/craft-libs", rev = "03c2a2b24c2509ef9312a5245bae389d3a9d33b3", version = "0.1.0" }
+craft-web-api = { git = "https://github.com/storytold/craft-libs", rev = "96cff4a41b5dfd3f0704814b722b4bb439c2b79e", version = "0.1.0" }
 # The host messages a page that runs the app exchanges with it (storytold/craft-libs#358): files
 # in, saves out, unsaved changes; `host`.
-craft-web-host = { git = "https://github.com/storytold/craft-libs", rev = "03c2a2b24c2509ef9312a5245bae389d3a9d33b3", version = "0.1.0" }
+craft-web-host = { git = "https://github.com/storytold/craft-libs", rev = "96cff4a41b5dfd3f0704814b722b4bb439c2b79e", version = "0.1.0" }
 
 # The browser supplies randomness for PDF encryption and scripts.
 getrandom = { version = "0.4", features = ["wasm_js"] }
 wasm-bindgen = "0.2"
 wasm-bindgen-futures = "0.4"
 js-sys = "0.3"
-web-sys = { version = "0.3", features = ["Window", "Document", "Element", "HtmlElement", "HtmlCanvasElement", "HtmlInputElement", "KeyboardEvent", "HtmlIFrameElement", "HtmlAnchorElement", "Blob", "BlobPropertyBag", "ClipboardEvent", "DataTransfer", "File", "FileList", "Url", "Location", "CssStyleDeclaration", "Event", "EventTarget", "MouseEvent", "PointerEvent", "TouchEvent", "AddEventListenerOptions", "DomRect", "DragEvent", "Storage", "Navigator", "RequestInit", "RequestRedirect", "Crypto", "SubtleCrypto", "Response", "ReadableStream", "ReadableStreamDefaultReader", "AbortController", "AbortSignal", "Node", "Worker", "MessageEvent", "ErrorEvent", "Performance", "DomException", "IdbDatabase", "IdbFactory", "IdbObjectStore", "IdbOpenDbRequest", "IdbRequest", "IdbTransaction", "IdbTransactionMode"] }
+web-sys = { version = "0.3", features = ["Window", "Document", "Element", "HtmlElement", "HtmlCanvasElement", "HtmlInputElement", "KeyboardEvent", "HtmlIFrameElement", "HtmlAnchorElement", "Blob", "BlobPropertyBag", "ClipboardEvent", "DataTransfer", "File", "FileList", "Url", "Location", "CssStyleDeclaration", "Event", "EventTarget", "MouseEvent", "PointerEvent", "TouchEvent", "AddEventListenerOptions", "DomRect", "DragEvent", "Storage", "Navigator", "RequestInit", "RequestRedirect", "Headers", "Response", "ReadableStream", "ReadableStreamDefaultReader", "AbortController", "AbortSignal", "Node", "Worker", "MessageEvent", "ErrorEvent", "Performance", "DomException", "IdbDatabase", "IdbFactory", "IdbObjectStore", "IdbOpenDbRequest", "IdbRequest", "IdbTransaction", "IdbTransactionMode"] }

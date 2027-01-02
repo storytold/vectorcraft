@@ -1,5 +1,3 @@
-use craft_geom::Point;
-
 use super::entry::RgbInCmyk;
 use super::{
     Affine, Arc, BTreeSet, BezPath, BlendMode, Color, Compatibility, Document, Exporter, Fill, FillRule, HashMap, HashSet, NameLimit, Node,
@@ -95,6 +93,7 @@ impl<'a> Exporter<'a> {
             art_parts: vec![],
             art_clips: vec![],
             brushes: Default::default(),
+            brush_effects: Default::default(),
             brush_plate: doc.brush_plate.as_ref().filter(|plate| !plate.is_postscript()),
             brush_colors: None,
             mounted_origin: craft_geom::Vec2::ZERO,
@@ -188,23 +187,6 @@ impl<'a> Exporter<'a> {
     pub(super) fn on_page(&self, s: &Surface) -> Affine {
         Affine::scale(self.page_unit) * self.cell_space * ctm(s)
     }
-}
-
-/// Glyphs written together as real text: the same font, size and orientation on one layout line.
-pub(super) struct GlyphLine {
-    pub(super) face: u32,
-    pub(super) font: krilla::text::Font,
-    pub(super) size: f64,
-    /// The glyph space (krilla's, y down, at `size`) → text space, at the line's start.
-    pub(super) frame: Affine,
-    /// The layout line (or vertical column); offsets alone do not identify a line.
-    pub(super) layout_line: usize,
-    /// Glyph id, position and horizontal advance (in glyph space), and the characters it
-    /// stands for (bytes of the plain text, or of the list marker's text).
-    pub(super) glyphs: Vec<(u32, Point, f64, std::ops::Range<usize>)>,
-    /// The list marker the glyphs belong to, by its first glyph's index in the layout
-    /// ([`TextLayout::marker_of`]); `None` for glyphs of the plain text.
-    pub(super) marker: Option<usize>,
 }
 
 /// Most pixels along a side of a freeform gradient's image (its colour field is smooth).

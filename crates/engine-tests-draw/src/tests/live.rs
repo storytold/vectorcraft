@@ -291,7 +291,9 @@ fn blend_release_restores_keys() {
     assert_eq!(r["ids"].as_array().unwrap().len(), 2);
     let d = &s.doc().unwrap().doc;
     assert!(d.node(g).is_none() && d.node(a).is_some() && d.node(b).is_some());
-    assert!(s.execute("object.blend.release", &json!({})).is_ok() || s.execute("object.blend.release", &json!({})).is_err());
+    // The keys are selected now, and no blend is left to release.
+    let again = s.execute("object.blend.release", &json!({}));
+    assert!(matches!(&again, Err(EngineError::Disabled(..))), "{again:?}");
 }
 
 /// Release Blend of a blend and of a blend inside a group that is a key object of the first puts

@@ -147,6 +147,22 @@ fn the_exporter_is_given_the_native_file_s_json() {
     assert!(image.get("blob").is_some() && image.get("data").is_none(), "{image}");
 }
 
+/// An exporter is given a document whose artboard is larger than the canvas, which can't be saved to a
+/// native file.
+#[test]
+fn an_exporter_is_given_a_document_whose_artboard_is_larger_than_the_canvas() {
+    let mut s = Session::new();
+    let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="5000000" height="100"><rect width="10" height="10"/></svg>"#;
+    s.execute("document.open", &json!({"name": "wide.svg", "dataBase64": vectorcraft_format::base64_encode(svg.as_bytes())})).unwrap();
+    let doc = &s.doc().unwrap().doc;
+    let width = doc.artboards[0].rect.width();
+    assert!(vectorcraft_format::save_with(doc, &vectorcraft_format::SaveOptions::default()).is_err());
+    install(&mut s, &tpl::echo_exporter(&tpl::exporter("test.wide", r#"["tsw"]"#, "{}"), Echo::Input));
+    let r = s.execute("document.export", &json!({"format": "plugin.test.wide"})).unwrap();
+    let given: Value = serde_json::from_slice(&exported(&r)).unwrap();
+    assert_eq!(given["document"]["artboards"][0]["rect"]["x1"], width);
+}
+
 /// What filter plug-ins keep with the document reaches an exporter with the rest of the document:
 /// a plotter's exporter finds the pens a setup filter kept (`document.unknown.pluginData`, by
 /// plug-in id).
@@ -179,6 +195,14 @@ fn the_exporter_is_given_its_parameters_and_the_file_it_writes() {
     assert_eq!((&got["_context"]["mode"], &got["_context"]["extension"]), (&json!("export"), &json!("tsp")));
     let title = s.doc().unwrap().doc.title.clone();
     assert_eq!(got["_context"]["name"], json!(title));
+    // Data Recovery's name for a document has no extension: the exporter gets the name of the file.
+    let st = s.doc_mut().unwrap();
+    std::sync::Arc::make_mut(&mut st.doc).title = "logo.svg".into();
+    st.mark_recovered();
+    for cmd in ["document.export", "document.exportSelection", "document.serialize"] {
+        let r = s.execute(cmd, &json!({"format": "plugin.test.params"})).unwrap();
+        assert_eq!(sent(&r)["_context"]["name"], "logo.svg", "{cmd}");
+    }
 
     // Given ones, clamped as a filter's are, and the path's extension when the exporter lists it.
     let path = dir.join("Poster.tsq");

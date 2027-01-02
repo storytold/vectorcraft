@@ -343,6 +343,9 @@ pub mod dialogs {
         /// The dialog's key in the window's dialogs.
         pub const KEY: &str = crate::dialogs::repeater_options::KEY;
 
+        /// The reason Resize Changes Copy Count gives for a Repeater that has a template.
+        pub const RESIZE_COUNT_TEMPLATE_NOTE: &str = vectorcraft_ui_dialogs::panels::repeater::RESIZE_COUNT_TEMPLATE_NOTE;
+
         /// Opens the dialog on the first selected Repeater.
         pub fn open(app: &mut crate::VectorcraftApp) -> Result<(), String> {
             crate::dialogs::repeater_options::open(app)

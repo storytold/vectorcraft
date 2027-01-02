@@ -66,6 +66,13 @@ impl FontPreviewOwner {
 pub(crate) fn owns_preview(app: &VectorcraftApp) -> bool {
     app.font_preview_owner.is_some_and(|owner| owner.owns(app))
 }
+
+/// Whether a wheel run over a font family field ([`apply_family`]) previews on the text and made the last preview.
+pub(crate) fn wheel_previews(app: &VectorcraftApp) -> bool {
+    app.session.active().and_then(|state| state.interaction.as_ref()).is_some_and(|edit| edit.label == PREVIEW_LABEL)
+        && app.edit_previews.keys().any(|id| edits::removed_preview_may_commit(app, *id))
+}
+
 /// The sample a row shows when its family lacks the characters of the text.
 const FALLBACK_SAMPLE: &str = "Sample";
 /// What a sample is drawn on with Show samples on white.
@@ -419,12 +426,17 @@ pub(crate) fn end_previews(app: &mut VectorcraftApp, ended: &[egui::Id]) {
     }
 }
 
-/// Puts back the preview while the picker owns the last write, and clears the picker record.
+/// Puts back the preview while the picker owns the last write, and clears the picker record. Fonts that
+/// arrived during the preview are taken up in the next frame.
 pub(crate) fn cancel_preview(app: &mut VectorcraftApp) {
-    if app.font_preview_owner.take().is_some_and(|owner| owner.owns(app)) {
+    let Some(owner) = app.font_preview_owner.take() else { return };
+    if owner.owns(app) {
         // No interaction left to cancel is the state this wants.
         app.session.cancel_interaction().ok();
         app.sync_views();
+    }
+    if let Some(ctx) = &app.ui_ctx {
+        app.wake_waiting_fonts(ctx);
     }
 }
 

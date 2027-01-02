@@ -2,7 +2,7 @@
 //! fixed ones (`__params`, not shown) added. One row per parameter the command takes, its kind from the value the
 //! dialog opens with; the tables below say which are distances, choices and in what order.
 
-use std::{borrow::Cow, ops::Range, sync::Arc};
+use std::{ops::Range, sync::Arc};
 
 use craft::ui::dialog::DialogId;
 use craft::ui::patterns::form_dialogs::{DialogFields, FieldValue, HostedParamDialog, Param, ParamDialog, ParamKind};
@@ -12,9 +12,10 @@ use vectorcraft_doc::{NodeId, NodeKind, RepeatKind};
 use vectorcraft_engine::file_access::ScopeHandle;
 
 use super::centerline_preview::CenterlinePreview;
-use super::form;
+use super::form::{self, RecordedColors};
 use super::host::{HeldOptions, PreviewsOn as _, open_held_with, preview_canvas};
 use super::preview::LivePreview;
+use super::row_color::ColorForm;
 use crate::VectorcraftApp;
 use crate::i18n::Lang;
 
@@ -25,6 +26,8 @@ pub(crate) type UndoStep = (u64, u64, (u64, u64));
 /// the make's command id, for taking it and Cancel's Undo back out of the journal.
 struct CancelUndo {
     step: UndoStep,
+    /// The make left the document as it was and recorded no undo step: Cancel takes only its journal entry back.
+    unchanged: bool,
     journal: Range<usize>,
     /// The journal's rewrite count after the make. `journal` names the make's entries only while the count is the same.
     rewrites: u64,
@@ -68,6 +71,8 @@ struct Open {
     label: String,
     /// The values the dialog opened with: they give each row its kind and its first value.
     opening: Map<String, Value>,
+    /// The colors in `opening`, which the preview and OK keep until their rows are edited.
+    recorded: RecordedColors,
     /// Type on a Path Options: the spacing read from the selection when it falls outside the command's range.
     selected_spacing: Option<f64>,
     /// The fixed parameters (`__params`) sent with the dialog's own.
@@ -213,7 +218,9 @@ fn open_with_spacing(
     let previews = if repeat_targets.is_some() { first_selected_previews(app) } else { previews(command) };
     let reverts_of = doc.or_else(|| app.session.active().filter(|_| previews).map(|st| (st.uid, st.reverts)));
     let setting = Setting::of(app);
-    let fields = form::fields_of(&command_params(command, &params, setting), &params);
+    let rows = command_params(command, &params, setting);
+    let fields = form::fields_in(color_form(command), &rows, &params);
+    let recorded = RecordedColors::of(color_form(command), &rows, &params);
     let token = Arc::new(());
     let canvas = preview_canvas(app);
     let dialog = {
@@ -239,6 +246,7 @@ fn open_with_spacing(
         command: command.to_string(),
         label: label.to_string(),
         opening: params,
+        recorded,
         selected_spacing,
         fixed,
         fixed_scope,
@@ -277,17 +285,66 @@ pub(crate) fn standalone_undo_step(app: &VectorcraftApp) -> Option<UndoStep> {
 
 /// Makes Cancel in the open dialog also undo the make that opened it, when the make recorded an undo step of its own
 /// in the same document: `before` and `after` are [`standalone_undo_step`] around the make. Cancel undoes it only while
-/// that document is active and the step is still its last one. A dialog that replaces this one keeps the make.
-pub(crate) fn cancel_undoes(app: &mut VectorcraftApp, before: Option<UndoStep>, after: Option<UndoStep>, journal: Range<usize>, id: &str) {
+/// that document is active and the step is still its last one. A dialog that replaces this one keeps the make. A make
+/// that left the document `unchanged` recorded no step: a step between `before` and `after` is typing that it ended,
+/// which Cancel keeps.
+pub(crate) fn cancel_undoes(
+    app: &mut VectorcraftApp,
+    before: Option<UndoStep>,
+    after: Option<UndoStep>,
+    unchanged: bool,
+    journal: Range<usize>,
+    id: &str,
+) {
     if let (Some((uid, reverts, (previous, _))), Some(step @ (made_uid, made_reverts, (made, _)))) = (before, after)
         && (uid, reverts) == (made_uid, made_reverts)
-        && made != 0
-        && made != previous
+        && (unchanged || (made != 0 && made != previous))
     {
         let (rewrites, recording) = (app.session.journal.rewrites(), crate::panels::actions::recording_id(app));
         let Some(open) = app.command_dialog.open.as_mut() else { return };
-        open.undoes = Some(CancelUndo { step, journal, rewrites, recording, in_action: false, command: id.to_owned() });
+        open.undoes = Some(CancelUndo { step, unchanged, journal, rewrites, recording, in_action: false, command: id.to_owned() });
     }
+}
+
+/// Whether `make` is still the journal's last command, under the numbers noted after it.
+fn make_is_last(app: &VectorcraftApp, make: &CancelUndo) -> bool {
+    let journal = &app.session.journal;
+    journal.rewrites() == make.rewrites
+        && journal.len() == make.journal.end
+        && !make.journal.is_empty()
+        && journal.get(make.journal.end - 1).is_some_and(|(id, _)| id == &make.command)
+}
+
+/// Whether a recording in progress started after `make`. Taking the make out of the journal would number the
+/// recording's steps down past its start.
+fn recorded_after(app: &VectorcraftApp, make: &CancelUndo) -> bool {
+    crate::panels::actions::recording_start(app).is_some_and(|start| start > make.journal.start)
+}
+
+/// Has the recording in progress count its steps again before the next one: taking entries back keeps the journal's
+/// rewrite count.
+fn recount_recording(app: &mut VectorcraftApp) {
+    app.ui.recording_tail = None;
+    app.ui.recording_checked = None;
+}
+
+/// Takes `make`, which changed nothing and recorded no undo step, back out of the journal, so that a recording does
+/// not play a make the user canceled. The status bar tells when a recording keeps it: one already in an Action, or
+/// one in progress that recorded another step since.
+fn forget_unchanged_make(app: &mut VectorcraftApp, make: &CancelUndo) {
+    if !make.in_action {
+        if recorded_after(app, make) {
+            return;
+        }
+        if make_is_last(app, make) && app.session.take_back_journaled(make.journal.start, &make.command).is_some() {
+            recount_recording(app);
+            return;
+        }
+        if crate::panels::actions::recording_start(app).is_none() {
+            return;
+        }
+    }
+    app.status("Cancel did not undo the repeat because an Action has recorded it.");
 }
 
 /// After Stop Playing/Recording put the steps of the last recording in an Action: Cancel in the open dialog no longer
@@ -334,8 +391,7 @@ fn step(app: &mut VectorcraftApp, open: &mut Open) {
         open.centerline.stop(app);
         return;
     };
-    let params = command_params(&open.command, &open.opening, Setting::of(app));
-    let mut json = form::json_of(&params, &fields);
+    let mut json = row_values(app, open, &fields);
     let mut sets: Vec<(&str, FieldValue)> = Vec::new();
     // Area Type Options: a Row Gutter still as it opened follows the Gutter as it is changed.
     if let Some(linked) = open.linked
@@ -430,8 +486,7 @@ fn confirm(app: &mut VectorcraftApp, token: &Arc<()>, fields: &DialogFields) -> 
         app.command_dialog.open = Some(open);
         return Err(repeat_targets_refusal().into());
     }
-    let params = command_params(&open.command, &open.opening, Setting::of(app));
-    let value = call(&open, form::json_of(&params, fields));
+    let value = call(&open, row_values(app, &open, fields));
     let result = if open.previews {
         // Commit refuses OK during a gesture that suspended the preview, so nothing waits for a trace then.
         if open.command == crate::addons::pathtools::CENTERLINE && !app.session.dialog_preview_suspended() {
@@ -456,44 +511,45 @@ fn confirm(app: &mut VectorcraftApp, token: &Arc<()>, fields: &DialogFields) -> 
 /// ([`cancel_undoes`]) while that document is active and the make is still its last edit. The status bar explains
 /// when another document is active, the history changed after the make, another edit is in progress, or a
 /// stopped recording put the make in an Action. When both the make and Undo will be taken out of the journal, Cancel
-/// needs no free recording step.
+/// needs no free recording step. A make that changed nothing has no step to undo.
 fn cancel(app: &mut VectorcraftApp, token: &Arc<()>) {
     let Some(mut open) = app.command_dialog.open.take_if(|o| Arc::ptr_eq(&o.token, token)) else { return };
     open.centerline.stop(app);
     if on_document(app, &open) && !reverted(app, &open) {
         open.preview.cancel(app);
     }
-    let Some(CancelUndo { step: (uid, reverts, step), journal, rewrites, recording: _, in_action, command }) = open.undoes else { return };
+    let Some(make) = open.undoes else { return };
+    if make.unchanged {
+        forget_unchanged_make(app, &make);
+        return;
+    }
+    let (uid, reverts, step) = make.step;
     // An edit a tool computes on another thread is applied before the history is checked: Undo would apply it
     // first and then take it back instead of the make.
     let requests = app.session.finish_tool_edit();
     crate::canvas::apply_requests(app, requests);
     let Some(st) = app.session.active().filter(|st| st.uid == uid) else {
-        app.status(tl!("Cancel did not undo the repeat because another document is active."));
+        app.status("Cancel did not undo the repeat because another document is active.");
         return;
     };
     if st.reverts != reverts {
         return;
     }
     if st.history.step() != step {
-        app.status(tl!("Cancel did not undo the repeat because the history changed after it was made."));
+        app.status("Cancel did not undo the repeat because the history changed after it was made.");
         return;
     }
     if st.undo_group.is_some() || st.interaction.is_some() {
-        app.status(tl!("Cancel did not undo the repeat because another edit is in progress."));
+        app.status("Cancel did not undo the repeat because another edit is in progress.");
         return;
     }
-    if in_action {
-        app.status(tl!("Cancel did not undo the repeat because an Action has recorded it."));
+    if make.in_action {
+        app.status("Cancel did not undo the repeat because an Action has recorded it.");
         return;
     }
     let undo_at = app.session.journal.len();
-    // Whether the make is still the journal's last command, under the numbers noted after it.
-    let make_is_last = app.session.journal.rewrites() == rewrites
-        && undo_at == journal.end
-        && !journal.is_empty()
-        && app.session.journal.get(journal.end - 1).is_some_and(|(id, _)| id == &command);
-    let discard_recorded_steps = make_is_last && crate::panels::actions::recording_start(app).is_some_and(|start| start <= journal.start);
+    let make_is_last = make_is_last(app, &make);
+    let discard_recorded_steps = make_is_last && crate::panels::actions::recording_start(app).is_some_and(|start| start <= make.journal.start);
     // Neither step belongs in the recording in this case. Suspend its capacity checks during Undo
     // so a failed Undo can leave the original journal entry in place.
     let result = if discard_recorded_steps {
@@ -509,8 +565,8 @@ fn cancel(app: &mut VectorcraftApp, token: &Arc<()>) {
         return;
     }
     // A recording that started after the make keeps both commands in the journal and records Cancel's Undo as it
-    // records Edit > Undo: taking the make out would number the recording's steps down past its start.
-    if crate::panels::actions::recording_start(app).is_some_and(|start| start > journal.start) {
+    // records Edit > Undo.
+    if recorded_after(app, &make) {
         return;
     }
     // Remove both commands and the redo entry. The history check above identifies the make. Undo gives it a fresh
@@ -518,11 +574,9 @@ fn cancel(app: &mut VectorcraftApp, token: &Arc<()>) {
     if make_is_last
         && app.session.journal.len() == undo_at + 1
         && app.session.take_back_journaled(undo_at, "edit.undo").is_some()
-        && app.session.take_back_journaled(journal.start, &command).is_some()
+        && app.session.take_back_journaled(make.journal.start, &make.command).is_some()
     {
-        // Taking back entries preserves the journal's rewrite count. Recount before the next recorded step.
-        app.ui.recording_tail = None;
-        app.ui.recording_checked = None;
+        recount_recording(app);
         if let Some(st) = app.session.active_mut().filter(|st| st.uid == uid)
             && st.history.redo.last().is_some_and(|entry| entry.serial() != step.1)
         {
@@ -605,11 +659,13 @@ pub(super) fn step_rows(command: &str, params: &Map<String, Value>, setting: Set
         Some(Value::Bool(_) | Value::Number(_)) => !STEP_REFERENCES.contains(&row.key.as_str()) || is_step_value(command, &row.key),
         Some(Value::String(text)) => {
             (is_step_text(command, &row.key) && !is_step_value(command, &row.key))
-                || (hex_rgb(text).is_some() && is_color_param(command, &row.key))
+                || (is_hex_rgb(text) && is_color_param(command, &row.key))
                 || choices(command, &row.key).is_some()
                 || is_text_flow(command, &row.key)
                 || rasterize_color_models(command, &row.key, setting.cmyk).is_some()
         }
+        // A color recorded as its components.
+        Some(Value::Array(_) | Value::Object(_)) => matches!(row.kind, ParamKind::Color { .. }),
         _ => false,
     });
     let units_of = |key: &str| step_units(command, key, params, setting).filter(|_| params.get(key).is_some_and(Value::is_number));
@@ -643,7 +699,7 @@ fn is_color_param(command: &str, key: &str) -> bool {
     }
     key == "color"
         || key.ends_with("Color")
-        || matches!(key, "fill" | "stroke" | "hex" | "background" | "against" | "source" | "from" | "to" | "value")
+        || matches!(key, "fill" | "stroke" | "hex" | "background" | "matte" | "against" | "source" | "from" | "to" | "value")
 }
 
 /// Whether `key` of `command` holds text a person writes: one of [`STEP_TEXTS`], or the word that Check Spelling's
@@ -652,21 +708,13 @@ fn is_step_text(command: &str, key: &str) -> bool {
     STEP_TEXTS.contains(&key) || (command == "text.spelling.change" && key == "to")
 }
 
-/// The params of a recorded step as its dialog reads them: a color recorded as its components is its `#rrggbb`.
-pub(super) fn step_params(params: &Map<String, Value>) -> Cow<'_, Map<String, Value>> {
-    let recorded = params.get("color").filter(|color| !color.is_string()).and_then(vectorcraft_engine::cmd::color_value);
-    let Some(color) = recorded else { return Cow::Borrowed(params) };
-    let mut params = params.clone();
-    params.insert("color".into(), Value::String(color.to_hex()));
-    Cow::Owned(params)
-}
-
-/// The `#rrggbb` `picked` in the color model of the color `recorded` as its components; `None` for one that was
-/// recorded as text.
-pub(super) fn in_recorded_model(recorded: &Value, picked: &Value) -> Option<Value> {
+/// The components of the display color `picked` for the param `key`, which holds the color `recorded` as its components.
+/// A `color` keeps the recorded color model. An export's background or matte becomes RGB in the working space. `None` for
+/// a color that was recorded as text.
+pub(super) fn picked_components(key: &str, recorded: &Value, picked: [f32; 3]) -> Option<Value> {
     let recorded = Some(recorded).filter(|color| !color.is_string()).and_then(vectorcraft_engine::cmd::color_value)?;
-    let picked = vectorcraft_color::Color::from_display_rgb_in(hex_rgb(picked.as_str()?)?, recorded.model());
-    Some(crate::panels::color_json(&picked))
+    let color = if key == "color" { recorded.changed_to(picked) } else { vectorcraft_color::Color::from_display_rgb(picked) };
+    Some(crate::panels::color_json(&color))
 }
 
 /// The units of distance `key` of a recorded step of `command` with `params`, for the distances that [`lengths`] does
@@ -687,6 +735,7 @@ fn step_units(command: &str, key: &str, params: &Map<String, Value>, setting: Se
         "path.reshapeSegment" | "object.mesh.movePoint" | "object.mesh.movePoints" => &["dx", "dy"],
         "object.slice.create" | "object.slice.setRect" => &["x", "y", "width", "height"],
         "guide.add" | "guide.move" => &["pos", "dx", "dy"],
+        "guide.grid" => &["columnWidth", "columnGutter", "rowHeight", "rowGutter", "marginTop", "marginLeft", "marginBottom", "marginRight"],
         "object.setBounds" | "artboard.new" | "artboard.setProps" | "addon.arrange.size" => &["x", "y", "width", "height"],
         // Absolute scales are the size each object becomes.
         "object.transformEach" if params.get("relative").and_then(Value::as_bool) == Some(false) => &["moveH", "moveV", "scaleH", "scaleV"],
@@ -708,7 +757,7 @@ fn step_units(command: &str, key: &str, params: &Map<String, Value>, setting: Se
         "object.path.offsetPath" | "object.textWrap.make" | "addon.arrange.artboardGuides" => &["offset"],
         "object.path.simplify" => &["tolerance"],
         "object.rasterize" | "document.rasterEffectsSettings" => &["addAround"],
-        "text.setFormat" => &["leftIndent", "rightIndent", "firstLineIndent", "spaceBefore", "spaceAfter"],
+        "text.setFormat" => &["leftIndent", "rightIndent", "firstLineIndent", "leftIndentPosition", "firstLinePosition", "spaceBefore", "spaceAfter"],
         "object.repeat.radial" => &["radius"],
         "object.repeat.grid" => &["hSpacing", "vSpacing"],
         "object.repeat.mirror" => &["offset"],
@@ -957,20 +1006,22 @@ fn row(command: &str, key: &str, value: &Value, setting: Setting) -> Option<Para
             param
         }
         // Text that reads as a color is still text.
-        Value::String(s) => match hex_rgb(s).filter(|_| !is_step_text(command, key)) {
-            Some(rgb) => Param::new(key, label, ParamKind::color(Some(rgb))),
-            None if s.contains('\n') => Param::new(key, label, ParamKind::text(s.clone())).multiline(4),
-            None => Param::new(key, label, ParamKind::text(s.clone())),
-        },
+        Value::String(s) if is_hex_rgb(s) && !is_step_text(command, key) => {
+            Param::new(key, label, ParamKind::color(color_form(command).shown(value)))
+        }
+        Value::String(s) if s.contains('\n') => Param::new(key, label, ParamKind::text(s.clone())).multiline(4),
+        Value::String(s) => Param::new(key, label, ParamKind::text(s.clone())),
+        // A color as its components.
+        Value::Array(_) | Value::Object(_) if matches!(key, "color" | "background" | "matte") => {
+            Param::new(key, label, ParamKind::color(Some(color_form(command).shown(value)?)))
+        }
         _ => return None,
     })
 }
 
-/// `#rrggbb` as colour components.
-fn hex_rgb(s: &str) -> Option<[f32; 3]> {
-    let hex = s.strip_prefix('#').filter(|h| h.len() == 6)?;
-    let channel = |at: usize| u8::from_str_radix(hex.get(at..at + 2)?, 16).ok().map(|v| f32::from(v) / 255.0);
-    Some([channel(0)?, channel(2)?, channel(4)?])
+/// Whether `s` is `#rrggbb`.
+fn is_hex_rgb(s: &str) -> bool {
+    s.strip_prefix('#').is_some_and(|hex| hex.len() == 6 && hex.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
 /// The dialog's heading in the UI language.
@@ -1022,6 +1073,23 @@ fn first_selected_previews(app: &VectorcraftApp) -> bool {
     match spec.kind {
         RepeatKind::Grid { .. } | RepeatKind::Radial { .. } | RepeatKind::Mirror { .. } => true,
         RepeatKind::Repeater(_) => false,
+    }
+}
+
+/// The values of the dialog's rows in `fields`, as its command takes them.
+fn row_values(app: &VectorcraftApp, open: &Open, fields: &DialogFields) -> Map<String, Value> {
+    let rows = command_params(&open.command, &open.opening, Setting::of(app));
+    let mut values = form::json_in(color_form(&open.command), &rows, fields);
+    open.recorded.restore(&mut values, fields);
+    values
+}
+
+/// The form in which `command` takes the colors of its rows, which open on `#rrggbb` text. Remove Background and Color
+/// Mask compare them with the numbers of an image's pixels, which are sRGB in an image without a profile.
+pub(super) fn color_form(command: &str) -> ColorForm {
+    match command {
+        crate::addons::image::REMOVE_BACKGROUND | crate::addons::image::COLOR_MASK => ColorForm::DisplayText,
+        _ => ColorForm::WorkingText,
     }
 }
 
@@ -1280,6 +1348,19 @@ mod tests {
             let joined: Vec<&str> = rows.iter().filter(|row| **row == (*row).clone().beside_next()).map(|row| row.key.as_str()).collect();
             assert_eq!(joined, paired, "{command}: {params:?}");
         }
+    }
+
+    /// The indents and marker positions of a recorded format step are distances, and its other numbers are not.
+    #[test]
+    fn a_recorded_formats_marker_positions_are_distances() {
+        let app = VectorcraftApp::new(Session::new(), Default::default());
+        let Value::Object(params) = json!({"leftIndent": 6.0, "leftIndentPosition": 36.0, "firstLinePosition": 48.0, "hScale": 90.0}) else {
+            panic!("an object")
+        };
+        let mut distances: Vec<&String> =
+            params.keys().filter(|key| step_units("text.setFormat", key, &params, Setting::of(&app)).is_some()).collect();
+        distances.sort();
+        assert_eq!(distances, ["firstLinePosition", "leftIndent", "leftIndentPosition"]);
     }
 
     #[test]

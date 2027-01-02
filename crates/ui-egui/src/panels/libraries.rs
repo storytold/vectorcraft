@@ -219,7 +219,7 @@ fn ask(app: &mut VectorcraftApp, command: &'static str, title: &'static str, nam
         app.run(command, params).map(|_| ())
     });
     if opened.is_none() {
-        app.status(tl!("There is no window to show the dialog in"));
+        app.status("There is no window to show the dialog in");
     }
 }
 
@@ -1601,7 +1601,7 @@ pub(crate) fn import(app: &mut VectorcraftApp, p: Value) -> Result<Value, String
 /// Import Library…: a picked `.vclibrary` file becomes a new library (on the web, from the bytes
 /// the browser read).
 fn import_picked(app: &mut VectorcraftApp) -> Value {
-    let request = PickRequest::open("library").filter("Libraries", LIBRARY_EXTS);
+    let request = PickRequest::open("library").filter(crate::file_asks::filter_name(crate::i18n::current(), "Libraries"), LIBRARY_EXTS);
     crate::file_asks::ask(app, request, Owner::Free, |app, picked| match open_params(&picked) {
         Some(params) => import(app, Value::Object(params)),
         None => Ok(Value::Null),

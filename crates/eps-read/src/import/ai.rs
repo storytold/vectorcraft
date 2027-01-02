@@ -22,6 +22,7 @@ mod blend;
 mod brush;
 mod brushed_type;
 mod envelope;
+mod envelope_symbols;
 mod frames;
 mod image_look;
 mod lex;
@@ -94,15 +95,14 @@ pub use paint::{MAX_STOPS as MAX_GRADIENT_STOPS, STOP_MIDPOINTS};
 #[cfg(test)]
 pub(crate) use read::LOOKS_LIMIT;
 pub use read::MAX_AI_ART_COORD;
-#[cfg(any(test, feature = "work-count"))]
 pub use read::MAX_OUTLINE_LINES;
 #[cfg(any(test, feature = "work-count"))]
 pub use read::objects_read;
 #[cfg(test)]
 pub use read::read;
 pub(crate) use read::{
-    APPEARANCE_LEFT_OUT, DEFINITIONS_LEFT_OUT, FONT_NAMES_CUT, GROUP_CLIPS_NOT_JOINED, GROUP_FILLS_CUT, INSTANCE_CHANGES_LEFT_OUT,
-    NESTED_MASK_LEFT_OUT, PATH_EFFECTS_LEFT_OUT, PATHS_MASK_LEFT_OUT, TYPE_CUT, TYPE_MASK_LEFT_OUT, TYPE_STYLE_UNREAD,
+    APPEARANCE_LEFT_OUT, DRAWN_NOTES, FONT_NAMES_CUT, GROUP_CLIPS_NOT_JOINED, GROUP_FILLS_CUT, IN_PLACED_EPS, INSTANCE_CHANGES_LEFT_OUT,
+    NESTED_MASK_LEFT_OUT, PATH_EFFECTS_LEFT_OUT, PATHS_MASK_LEFT_OUT, READ_LOSSES, STYLES_PAST_LIMIT, TYPE_MASK_LEFT_OUT, TYPE_STYLE_UNREAD,
 };
 pub use read::{
     BLEND_BUDGET, MAX_ASSET_ARTS, MAX_ASSET_MEMBERS, MAX_ASSET_TAGGED, MAX_ASSETS, MAX_NODES as MAX_EDITING_OBJECTS, MAX_ON_PATH_IDS,
@@ -112,16 +112,17 @@ pub use read::{
 };
 pub use read::{
     BindingRef, Brushes, GraphicStyles, LINKED_PAGE_PICTURES, LINKED_PLACEHOLDERS, LINKED_PREVIEWS, PLACED_COPIES_LEFT_OUT, PaletteSwatches,
-    PlacedEps, PlacedPage, STYLES_UNREAD, Structure, Symbols, TypeFills, TypeLeftPlain, active_artboard, artboards, bindings_note, brushes,
-    graphic_styles, palette, read_beside, read_in, symbols, variables,
+    PlacedEps, PlacedPage, STYLES_UNREAD, Structure, Symbols, TypeFills, TypeLeftPlain, UnreadLink, active_artboard, artboards, bindings_note,
+    brushes, graphic_styles, palette, read_beside, read_in, symbols, variables,
 };
 pub use read::{HYPHENATION_LANGUAGES, MAX_LEGACY_SIZE, MAX_LEGACY_STORY_TABS, MAX_LEGACY_TAB_POSITION, MAX_LEGACY_TABS};
 pub use read::{MAX_FILE_LOOK_PAIRS, measure_with_strokes};
 pub(crate) use read::{
-    MAX_PLACED_ELSEWHERE, default_black, font_name, free_swatch_name, join_and, link_copies, linked_styles, listed_inks, program_artboard,
-    read_eps_locks, read_leaving_out, read_locks, read_over_page, read_program, scale_perspective, shortened_inks, slot_frame, slot_of, take_plane,
+    MAX_PLACED_ELSEWHERE, PLACED_FILES, canvas_scale, data_units, default_black, font_name, free_swatch_name, join_and, link_copies, linked_styles,
+    listed_inks, perspective_grid, program_artboard, read_eps_locks, read_leaving_out, read_locks, read_over_page, read_program, scale_perspective,
+    shortened_inks, slot_frame, slot_of, take_plane,
 };
-pub use read::{compared_in_mask, outlines_countable};
+pub use read::{compared_in_mask, effects_countable, outlines_countable};
 #[cfg(test)]
 pub(crate) use read::{with_image_limits, with_placed_document_limit};
 #[cfg(any(test, feature = "work-count"))]

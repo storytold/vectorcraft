@@ -456,10 +456,11 @@ fn a_file_read_for_a_parent_goes_into_it_after_a_drag() {
 }
 
 /// An undo, a canceled or replaced preview and symbol editing left with no change take back the group
-/// or layer they made: a file read for it goes nowhere, even when a new group has its id.
+/// or layer they made: a file read for it goes nowhere, even when a new group has its id, or when the
+/// layer that shows the symbol in a later edit of it does.
 #[test]
 fn a_file_read_for_a_parent_that_was_taken_back_is_not_placed() {
-    for made_by in ["a step", "a preview", "a replaced preview", "symbol editing"] {
+    for made_by in ["a step", "a preview", "a replaced preview", "symbol editing", "symbol editing entered again"] {
         let mut s = session();
         let parent = match made_by {
             "a step" => s.execute("object.newGroup", &json!({})).unwrap()["id"].clone(),
@@ -476,14 +477,23 @@ fn a_file_read_for_a_parent_that_was_taken_back_is_not_placed() {
             "a replaced preview" => {}
             _ => drop(s.execute("symbol.exitEditing", &json!({})).unwrap()),
         }
-        let next = if made_by == "a replaced preview" {
-            let group = s.preview("object.newGroup", &json!({})).unwrap()["id"].clone();
-            s.commit_interaction().unwrap();
-            group
-        } else {
-            s.execute("object.newGroup", &json!({})).unwrap()["id"].clone()
+        let next = match made_by {
+            "a replaced preview" => {
+                let group = s.preview("object.newGroup", &json!({})).unwrap()["id"].clone();
+                s.commit_interaction().unwrap();
+                group
+            }
+            "symbol editing entered again" => {
+                // The second entry joins the undo group's step, which a move of the instance began.
+                s.execute("edit.undoGroup.begin", &json!({})).unwrap();
+                s.execute("object.move", &json!({"dx": 5, "dy": 0})).unwrap();
+                let layer = s.execute("symbol.edit", &json!({"name": "Box"})).unwrap()["layer"].clone();
+                s.execute("edit.undoGroup.end", &json!({})).unwrap();
+                layer
+            }
+            _ => s.execute("object.newGroup", &json!({})).unwrap()["id"].clone(),
         };
-        assert_eq!(next, parent, "{made_by}: the next group takes the id");
+        assert_eq!(next, parent, "{made_by}: the next group or layer takes the id");
         let before = snapshot(&s);
         let err = s.place_read(read).unwrap_err();
         assert!(err.to_string().contains("the id may name another layer or group"), "{made_by}: {err}");
@@ -492,10 +502,9 @@ fn a_file_read_for_a_parent_that_was_taken_back_is_not_placed() {
 }
 
 /// An undo group's one step can enter symbol editing and make a group outside the symbol's layer.
-/// Leaving symbol editing with no change takes that step back: a file read for the group goes nowhere,
-/// even when a new group has its id.
+/// Leaving symbol editing keeps that group: a file read for it goes into it.
 #[test]
-fn a_file_read_for_a_parent_made_in_the_step_that_entered_symbol_editing_is_not_placed_after_leaving() {
+fn a_file_read_for_a_parent_made_in_the_step_that_entered_symbol_editing_goes_into_it_after_leaving() {
     for previewed in [false, true] {
         let mut s = session();
         s.execute("shape.rectangle", &json!({"x": 100, "y": 50, "width": 80, "height": 40})).unwrap();
@@ -515,13 +524,9 @@ fn a_file_read_for_a_parent_made_in_the_step_that_entered_symbol_editing_is_not_
         }
         s.execute("symbol.exitEditing", &json!({})).unwrap();
         s.execute("edit.undoGroup.end", &json!({})).unwrap();
-        assert!(s.doc().unwrap().doc.node(NodeId(parent.as_u64().unwrap())).is_none(), "previewed {previewed}: the group is gone");
-        let taken = (0..10).any(|_| s.execute("object.newGroup", &json!({})).unwrap()["id"] == parent);
-        assert!(taken, "previewed {previewed}: a new group takes the id");
-        let before = snapshot(&s);
-        let err = s.place_read(read).unwrap_err();
-        assert!(err.to_string().contains("the id may name another layer or group"), "previewed {previewed}: {err}");
-        assert!(snapshot(&s) == before, "previewed {previewed}: nothing placed, selected or journaled");
+        assert!(s.doc().unwrap().doc.symbol_edit.is_none(), "previewed {previewed}");
+        let placed = s.place_read(read).unwrap()["ids"][0].clone();
+        assert_eq!(node(&s, &parent).children().unwrap().last().map(|n| json!(n.id.0)), Some(placed), "previewed {previewed}");
     }
 }
 

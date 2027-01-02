@@ -32,6 +32,8 @@ mod drop_order;
 #[cfg(any(target_arch = "wasm32", test))]
 mod file_drops;
 #[cfg(any(target_arch = "wasm32", test))]
+mod font_download;
+#[cfg(any(target_arch = "wasm32", test))]
 mod font_manifest;
 #[cfg(any(target_arch = "wasm32", test))]
 mod font_records;

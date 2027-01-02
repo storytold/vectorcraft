@@ -519,7 +519,7 @@ font-technology	Variable	可變
 	Close All	全部關閉
 	Close Library	關閉資料庫
 	Close Path	封閉路徑
-	Close paths when ends are within:	端點相距在以下範圍內時封閉路徑：
+	Close paths when ends are within	端點相距在以下範圍內時封閉路徑
 	Cmd	Cmd
 	CMYK	CMYK
 	CMYK Color	CMYK 色彩
@@ -1075,7 +1075,9 @@ page-box	Trim	成品尺寸
 	Edit Pattern	編輯圖樣
 	Edit PDF Preset	編輯 PDF 預設集
 	Edit Print Preset	編輯列印預設集
-	Edit selected paths within:	在以下範圍內編輯選取的路徑：
+	Edit selected paths	編輯選取的路徑
+	Edit selected paths within	在以下範圍內編輯選取的路徑
+	Within:	範圍：
 	Edit Selection	編輯選取範圍
 	Edit Selection…	編輯選取範圍…
 	Edit Symbol	編輯符號
@@ -2199,10 +2201,10 @@ file-filter	Templates	範本
 	Join Tool	連接工具
 	Justification…	對齊設定…
 	Justify all lines	兩端對齊所有行
-	Align Top	靠上對齊
-	Align Center	垂直置中對齊
-	Align Bottom	靠下對齊
-	Justify Vertically	垂直齊行
+	Align Text to Top	靠上對齊
+	Center Text Vertically	垂直置中對齊
+	Align Text to Bottom	靠下對齊
+	Justify Text Vertically	垂直齊行
 	Justify with last line aligned center	兩端對齊，最後一行置中
 	Justify with last line aligned left	兩端對齊，最後一行靠左
 	Justify with last line aligned right	兩端對齊，最後一行靠右

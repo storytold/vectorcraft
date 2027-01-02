@@ -39,11 +39,11 @@ pub fn decode_stored(bytes: &[u8], limits: &craft_image_codecs::Limits) -> Resul
 pub fn without_orientation(bytes: &[u8]) -> Option<Vec<u8>> {
     use craft_image_codecs::{Format, exif_orientation, upright_exif};
     let format = craft_image_codecs::detect(bytes)?;
-    let blocks = match format {
+    let blocks: Vec<Range<usize>> = match format {
         Format::Tiff => return crate::cmyk::tiff_without_orientation(bytes),
-        Format::Png => png_exif_blocks(bytes),
-        Format::Jpeg => jpeg_exif_blocks(bytes),
-        Format::WebP => webp_exif_blocks(bytes),
+        Format::Png => png_blocks(bytes, b"eXIf", b"IEND").collect(),
+        Format::Jpeg => jpeg_exif_blocks(bytes).collect(),
+        Format::WebP => webp_exif_blocks(bytes).collect(),
         _ => return None,
     };
     let mut out = None;
@@ -63,73 +63,71 @@ pub fn without_orientation(bytes: &[u8]) -> Option<Vec<u8>> {
     out
 }
 
-/// Data ranges of `eXIf` chunks with valid CRCs, including chunks after the pixels. Stops at `IEND`
-/// or a truncated chunk.
-fn png_exif_blocks(bytes: &[u8]) -> Vec<Range<usize>> {
-    let mut found = Vec::new();
+/// Data ranges of the chunks of type `name` with valid CRCs in PNG `bytes`. Stops at the first chunk of
+/// type `until`, at `IEND` or at a truncated chunk.
+pub(crate) fn png_blocks<'a>(bytes: &'a [u8], name: &'a [u8; 4], until: &'a [u8; 4]) -> impl Iterator<Item = Range<usize>> + 'a {
     // Past the signature. Each chunk has its length and type before its data, and a CRC after it.
     let mut at = 8;
-    for (kind, data) in crate::ppi::png_chunks(bytes) {
+    let chunks = crate::ppi::png_chunks(bytes).take_while(move |(kind, _)| *kind != until && *kind != b"IEND");
+    let blocks = chunks.map_while(move |(kind, data)| {
         let start = at + 8;
         let end = start + data.len();
         at = end + 4;
-        if kind == b"IEND" || at > bytes.len() {
-            break;
-        }
-        if kind == b"eXIf" && bytes[end..at] == crate::ppi::crc32(&[kind, data]).to_be_bytes() {
-            found.push(start..end);
-        }
-    }
-    found
+        let crc = bytes.get(end..at)?;
+        Some((kind == name && crc == crate::ppi::crc32(&[kind, data]).to_be_bytes()).then_some(start..end))
+    });
+    blocks.flatten()
 }
 
 /// Where the data of the `EXIF` chunks of WebP `bytes` is, up to the end of its RIFF container or a
 /// chunk that is cut off.
-fn webp_exif_blocks(bytes: &[u8]) -> Vec<Range<usize>> {
-    let mut found = Vec::new();
-    let Some(&[l0, l1, l2, l3]) = bytes.get(4..8) else { return found };
+pub(crate) fn webp_exif_blocks(bytes: &[u8]) -> impl Iterator<Item = Range<usize>> {
+    let len = bytes.get(4..8).and_then(|len| len.try_into().ok()).map_or(0, u32::from_le_bytes) as usize;
     // The container's length counts what follows it.
-    let bytes = bytes.get(..(u32::from_le_bytes([l0, l1, l2, l3]) as usize).saturating_add(8)).unwrap_or(bytes);
+    let bytes = bytes.get(..len.saturating_add(8)).unwrap_or(bytes);
     // Past the RIFF header. A chunk of an odd length has a byte of padding.
     let mut at = 12;
-    while let Some(&[a, b, c, d, l0, l1, l2, l3]) = bytes.get(at..at + 8) {
-        let start = at + 8;
-        let len = u32::from_le_bytes([l0, l1, l2, l3]) as usize;
-        let Some(end) = start.checked_add(len).filter(|end| *end <= bytes.len()) else { break };
-        if [a, b, c, d] == *b"EXIF" {
-            found.push(start..end);
+    std::iter::from_fn(move || {
+        while let Some(&[a, b, c, d, l0, l1, l2, l3]) = bytes.get(at..at + 8) {
+            let start = at + 8;
+            let len = u32::from_le_bytes([l0, l1, l2, l3]) as usize;
+            let end = start.checked_add(len).filter(|end| *end <= bytes.len())?;
+            at = end + len % 2;
+            if [a, b, c, d] == *b"EXIF" {
+                return Some(start..end);
+            }
         }
-        at = end + len % 2;
-    }
-    found
+        None
+    })
 }
 
 /// Where the EXIF blocks of JPEG `bytes` are: the contents of its APP1 segments that start with
 /// `Exif`, up to the start of the scan or to the first segment that can't be read.
-fn jpeg_exif_blocks(bytes: &[u8]) -> Vec<Range<usize>> {
-    let mut found = Vec::new();
+pub(crate) fn jpeg_exif_blocks(bytes: &[u8]) -> impl Iterator<Item = Range<usize>> {
     let mut at = 2;
-    while bytes.get(at) == Some(&0xff) {
-        match bytes.get(at + 1) {
-            // A fill byte before the marker.
-            Some(0xff) => at += 1,
-            // TEM and the restart markers have no length.
-            Some(0x01 | 0xd0..=0xd7) => at += 2,
-            // The end of the image, or the start of the scan.
-            Some(0xd9 | 0xda) | None => break,
-            Some(marker) => {
-                let Some(&[hi, lo]) = bytes.get(at + 2..at + 4) else { break };
-                let start = at + 4;
-                let end = at + 2 + usize::from(u16::from_be_bytes([hi, lo]));
-                let Some(segment) = bytes.get(start..end) else { break };
-                if *marker == 0xe1 && segment.starts_with(b"Exif\0\0") {
-                    found.push(start..end);
+    std::iter::from_fn(move || {
+        while bytes.get(at) == Some(&0xff) {
+            match bytes.get(at + 1) {
+                // A fill byte before the marker.
+                Some(0xff) => at += 1,
+                // TEM and the restart markers have no length.
+                Some(0x01 | 0xd0..=0xd7) => at += 2,
+                // The end of the image, or the start of the scan.
+                Some(0xd9 | 0xda) | None => break,
+                Some(marker) => {
+                    let &[hi, lo] = bytes.get(at + 2..at + 4)? else { return None };
+                    let start = at + 4;
+                    let end = at + 2 + usize::from(u16::from_be_bytes([hi, lo]));
+                    let segment = bytes.get(start..end)?;
+                    at = end;
+                    if *marker == 0xe1 && segment.starts_with(b"Exif\0\0") {
+                        return Some(start..end);
+                    }
                 }
-                at = end;
             }
         }
-    }
-    found
+        None
+    })
 }
 
 thread_local! {

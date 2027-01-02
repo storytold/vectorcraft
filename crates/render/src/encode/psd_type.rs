@@ -49,7 +49,7 @@ pub(super) fn editable(n: &Node) -> Option<&TextObject> {
         // Caps) would be drawn with another. Breaks, joiners and variation selectors draw no glyph
         // of their own, nor does a mark that its letter composes with into a letter the font has.
         && runs.all(|r| face(&r.style).is_some())
-        && vectorcraft_text::undrawn_in_runs(&t.runs, face).is_empty();
+        && vectorcraft_text::undrawn_in_text(t, face).is_empty();
     plain.then_some(&**t)
 }
 
@@ -114,6 +114,7 @@ fn carried(s: &CharStyle) -> bool {
         v_scale: s.v_scale,
         fill: s.fill.clone(),
         stroke: s.stroke.clone(),
+        stroke_opacity: s.stroke_opacity,
         stroke_width: s.stroke_width,
         stroke_cap: s.stroke_cap,
         stroke_join: s.stroke_join,

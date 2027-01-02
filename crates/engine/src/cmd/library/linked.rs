@@ -8,7 +8,7 @@
 //! relies on one.
 //!
 //! Another window of the app can link, move or delete a graphic too. So the library files say which files
-//! a graphic has: every change of a library first takes them from its file ([`Libraries::refresh_links`]),
+//! a graphic has: every change of a library first takes them from its file ([`Libraries::take_changes`]),
 //! and a linked file that any library file names is not deleted.
 //!
 //! A library file copied in the folder names the linked files too. They stay with the library they belong
@@ -25,11 +25,13 @@ use serde_json::{Value, json};
 use vectorcraft_doc::NodeId;
 
 use super::super::{EngineError, Result, Session, bad, fileio, str_param};
+use super::outside::{EDITED_THERE, read_changes};
 use super::{
-    EditedItem, Imported, ItemKind, ItemRef, Libraries, Library, LibraryGraphic, LinkMove, Received, WriteFailed, end_edits, file_stem_for,
-    in_one_step, item_param, library_paths, open_to_edit, place_center, read_library, remove_file, stem_of,
+    EditedItem, Imported, ItemKind, ItemRef, Libraries, Library, LibraryGraphic, LinkMove, Received, WriteFailed, file_stem_for, in_one_step,
+    item_param, library_paths, place_center, read_library, remove_file, stem_of,
 };
 use crate::SourceStamp;
+use crate::store::LockedFile;
 
 /// The folder of the linked graphics' files, in the library folder.
 const LINKED_DIR: &str = "Linked Graphics";
@@ -136,11 +138,10 @@ impl Libraries {
         let name = name.to_lowercase();
         let mut loaded = vec![];
         for id in self.libs.iter().map(|(id, _)| id.clone()).collect::<Vec<_>>() {
-            let lib = self.read_again_noting(&id, |lib| {
-                if let Some((_, file)) = lib.naming(&id, &name) {
-                    loaded.push(lib.claim(&id, file));
-                }
-            });
+            let file = self.path(&id).and_then(|path| read_library(&path));
+            // The claim in the file, which the library can lose when its links are refreshed.
+            loaded.extend(file.as_ref().and_then(|lib| lib.naming(&id, &name).map(|(_, file)| lib.claim(&id, file))));
+            let lib = self.take_links(&id, file);
             if let Some((at, _)) = lib.as_ref().and_then(|lib| lib.naming(&id, &name)) {
                 return Some(at);
             }
@@ -266,17 +267,18 @@ impl Libraries {
         }
     }
 
-    /// Read library `id` and refresh its linked files here. When its file is gone, keep links nobody else
-    /// names. When it can't be read, keep all of them.
-    pub(super) fn read_again(&mut self, id: &str) -> Option<Library> {
-        self.read_again_noting(id, |_| {})
+    /// Read library `id` and refresh its linked files here ([`Self::take_links`]).
+    fn read_again(&mut self, id: &str) -> Option<Library> {
+        let file = read_library(&self.path(id)?);
+        self.take_links(id, file)
     }
 
-    /// Let the caller see the claims in the library file before resolving them.
-    fn read_again_noting(&mut self, id: &str, note: impl FnOnce(&Library)) -> Option<Library> {
-        let path = self.path(id)?;
+    /// Refresh the linked files library `id` has here from `file`, which its file was read as → `file` with the linked
+    /// files that stay with the library. Without `file`, when the library's file is gone, keep links nobody else names.
+    /// When it can't be read, keep all of them.
+    pub(super) fn take_links(&mut self, id: &str, file: Option<Library>) -> Option<Library> {
         let here = self.get(id)?;
-        let Some(mut lib) = read_library(&path) else {
+        let Some(mut lib) = file else {
             if here.graphics.iter().any(|g| !g.linked_files.is_empty()) && self.file_gone(id) {
                 let (named, _) = self.files_named(Some(id));
                 for g in self.libs.iter_mut().filter(|(i, _)| i == id).flat_map(|(_, lib)| &mut lib.graphics) {
@@ -286,7 +288,6 @@ impl Libraries {
             }
             return None;
         };
-        note(&lib);
         self.refresh_other_claims(id, &lib);
         let mut staying = self.links_to_keep(id, &lib, self.get(id)?);
         for g in &mut lib.graphics {
@@ -295,7 +296,7 @@ impl Libraries {
         lib.own_links(id);
         if let Some((_, here)) = self.libs.iter_mut().find(|(i, _)| i == id) {
             for g in &mut here.graphics {
-                // A change first looks for linked files that this leaves out ([`Self::missed_links`]).
+                // The linked files that this leaves out come with their graphics ([`Self::take_changes`]).
                 let there = lib.graphics.iter().find(|x| x.is_still(g));
                 g.linked_files = there.map(|x| x.linked_files.clone()).unwrap_or_default();
             }
@@ -360,23 +361,6 @@ impl Libraries {
             .collect()
     }
 
-    /// Give the graphics of library `id` the linked files that its file gives them ([`Self::read_again`]).
-    pub(super) fn refresh_links(&mut self, id: &str) {
-        self.read_again(id);
-    }
-
-    /// Reads library `id` again when a graphic with a linked file in its file is not here, or has another name
-    /// or other art here: another window added, linked, renamed or edited it, and a change from here would
-    /// drop the link or put the old art back → the items open for editing that differ there
-    /// ([`Self::replace`]). `None` when every linked graphic is the same here.
-    fn missed_links(&mut self, id: &str) -> Option<Vec<EditedItem>> {
-        let file = self.read_again(id)?;
-        let here = &self.get(id)?.graphics;
-        let same = |g: &LibraryGraphic| here.iter().any(|x| x.id == g.id && x.name == g.name && x.data == g.data);
-        let missed = file.graphics.iter().any(|g| !g.linked_files.is_empty() && !same(g));
-        missed.then(|| self.replace(id, file, None))
-    }
-
     /// Take the linked files `files` from the graphics of library `id`, here and not in its file.
     pub(super) fn forget_files(&mut self, id: &str, files: &[String]) {
         if let Some((_, lib)) = self.libs.iter_mut().find(|(i, _)| i == id) {
@@ -385,20 +369,25 @@ impl Libraries {
         }
     }
 
-    /// Write the art `data` (base64) to the linked graphic's file `file`, unless it has it already.
+    /// Write the art `data` (base64) to the linked graphic's file `file`, unless it has it already. `turn` began
+    /// before that art was compared with the library's file ([`Libraries::turn`]). When it is an error, another
+    /// window may be writing newer art, and the file stays as it is.
     /// The folder is the app's own: automation roots don't apply, as for the library files. A file that was
     /// written whole, though its folder could not be flushed, is written, as a library's is.
-    fn write_linked(&self, file: &str, data: &str) -> std::result::Result<(), WriteFailed> {
+    fn write_linked(&self, file: &str, data: &str, turn: &Result<Option<LockedFile>>) -> std::result::Result<(), WriteFailed> {
         let Some(path) = self.linked_path(file) else { return Ok(()) };
         let bytes = art_bytes(data).ok_or_else(|| EngineError::Other("the graphic's data is damaged".into()))?;
         crate::file_access::unconfined(|| {
             if fileio::read_file(&path).is_ok_and(|now| now == bytes) {
                 return Ok(());
             }
+            if let Err(e) = turn {
+                return Err(EngineError::Other(e.to_string()).into());
+            }
             if let Some(dir) = std::path::Path::new(&path).parent() {
                 fileio::create_dir(&dir.to_string_lossy())?;
             }
-            match fileio::write_file_leaving(&path, &bytes) {
+            match fileio::write_file_leaving(&path, &bytes, None) {
                 Err(e) if e.left == fileio::Left::Written => log::warn!("{}", e.error),
                 written => written?,
             }
@@ -435,17 +424,30 @@ impl Libraries {
         removed.err().map(|e| format!("the new linked file can't be deleted: {e}")).into_iter().collect()
     }
 
-    /// Write the linked files of graphic `at` that don't have its art, after a save of it. A save that
-    /// `changed` nothing writes them only while the library's file has the same art as here: another
-    /// window may have saved newer art. → a warning for each file that was not written: the library has the art
-    /// by then, and the next save tries again.
+    /// Write the linked files of graphic `at` that don't have its art, after a save of it. They are written only
+    /// while the library's file has the same art as here, since another window may have saved newer art. A graphic
+    /// that only has another name there has the same. A save that `changed` the graphic has taken over the files it
+    /// has in the library's file by then. → a warning for each file that was not written: the library has the art,
+    /// and the next save tries again.
     pub(super) fn write_links_of(&mut self, at: &EditedItem, changed: bool) -> Vec<String> {
-        if at.item.kind != ItemKind::Graphic || (!changed && self.read_again(&at.library).is_none_or(|file| file.stored(&at.item) != self.stored(at)))
-        {
+        if at.item.kind != ItemKind::Graphic {
             return vec![];
         }
-        let Some(g) = self.get(&at.library).and_then(|lib| lib.graphics.iter().find(|g| g.id == at.item.item)) else { return vec![] };
-        let failed = g.linked_files.iter().filter_map(|file| self.write_linked(file, &g.data).err());
+        let matches = |g: &&LibraryGraphic| g.id == at.item.item;
+        if changed && self.get(&at.library).and_then(|lib| lib.graphics.iter().find(matches)).is_none_or(|g| g.linked_files.is_empty()) {
+            return vec![];
+        }
+        #[cfg(test)]
+        if let Some(change) = super::BEFORE_FILE_CHECK.take() {
+            change();
+        }
+        let turn = self.turn(&at.library);
+        let Some(lib) = self.read_again(&at.library) else { return vec![] };
+        let Some(g) = self.get(&at.library).and_then(|lib| lib.graphics.iter().find(matches)) else { return vec![] };
+        if lib.graphics.iter().find(matches).is_none_or(|there| there.data != g.data) {
+            return vec![];
+        }
+        let failed = g.linked_files.iter().filter_map(|file| self.write_linked(file, &g.data, &turn).err());
         failed
             .map(|WriteFailed { left, error }| match left {
                 fileio::Left::Damaged => format!("the graphic was saved, but its linked file is damaged until the next save writes it: {error}"),
@@ -490,43 +492,15 @@ impl Session {
         let at = self.libraries.graphic_of_file(name).ok_or_else(|| EngineError::Other(gone.into()))?;
         // The id alone could be that of an earlier graphic here.
         let known = self.libraries.get(&at.library).is_some_and(|lib| lib.graphics.iter().any(|g| g.id == at.item.item && g.has_file(name)));
+        let open = known && self.docs.iter().any(|st| self.libraries.edited_in(st) == Some(&at));
+        let read = if open { self.libraries.file_of(&at.library).map(|_| None) } else { read_changes(self, &at.library) };
         let unreadable = "the library's file can't be read: the graphic opens as this window has it, and saving a change to it is an error until the file can be read";
-        let mut warning = None;
-        if known && self.docs.iter().any(|st| self.libraries.edited_in(st) == Some(&at)) {
-            if self.libraries.path(&at.library).is_some_and(|path| read_library(&path).is_none()) && !self.libraries.file_gone(&at.library) {
-                warning = Some(unreadable.to_string());
-            }
-        } else {
-            let differ = self.libraries.take_from_file(&at, true).unwrap_or_else(|_| {
-                warning = Some(unreadable.to_string());
-                vec![]
-            });
-            if differ.iter().any(|item| open_to_edit(self, item)) {
-                let why = "items open for editing were changed or deleted in the library's file, which was read again: save their documents to files of their own to keep them";
-                warning = Some(why.to_string());
-            }
-            for item in &differ {
-                end_edits(self, &item.library, Some(&item.item));
-            }
-        }
+        let warning = match read {
+            Ok(changes) => changes.filter(|changes| !changes.edited.is_empty()).map(|_| EDITED_THERE.to_string()),
+            Err(_) => Some(unreadable.to_string()),
+        };
         Ok(Some(LinkedGraphic { library: at.library, item: at.item.item, warning }))
     }
-}
-
-/// Before a change of library `id`: an error when the change would drop the link of a graphic that another
-/// window added or changed, or put its old art or name back ([`Libraries::missed_links`]). The library has
-/// been read again by then, so the next try starts from what that window saved.
-pub(super) fn keep_links(s: &mut Session, id: &str) -> Result<()> {
-    let Some(differ) = s.libraries.missed_links(id) else { return Ok(()) };
-    let edited = if differ.iter().any(|item| open_to_edit(s, item)) {
-        ". Items open for editing were changed or deleted there: save their documents to files of their own to keep them"
-    } else {
-        ""
-    };
-    for item in &differ {
-        end_edits(s, &item.library, Some(&item.item));
-    }
-    Err(EngineError::Other(format!("the library was changed outside this window and has been read again: try again{edited}")))
 }
 
 impl Library {
@@ -673,17 +647,11 @@ fn with_reasons(error: EngineError, left: &[String]) -> EngineError {
 }
 
 /// Read the library of graphic `at` again where its file has anything else than here: another window may
-/// have linked the graphic, or changed it or other items, and a save from here on would write over that. An
-/// error when an item open for editing here was changed or deleted there, and when the file is gone.
+/// have linked the graphic, or changed it or other items. An error when an item open for editing here was
+/// changed or deleted there, and when the file is gone.
 fn read_library_of(s: &mut Session, at: &EditedItem, cmd: &str) -> Result<()> {
-    let differ = s.libraries.take_from_file(at, true).map_err(|_| bad(cmd, "the library's file can't be read"))?;
-    if !differ.is_empty() {
-        // As a save does: one from here on would write over the other window's change.
-        for item in &differ {
-            end_edits(s, &item.library, Some(&item.item));
-        }
-        let why = "items open for editing were changed or deleted in the library's file, which was read again: save their documents to files of their own to keep them, and place the graphic again";
-        return Err(bad(cmd, why));
+    if read_changes(s, &at.library)?.is_some_and(|changes| !changes.edited.is_empty()) {
+        return Err(bad(cmd, format!("{EDITED_THERE}, and place the graphic again")));
     }
     // Its linked file may be deleted with it, and a write here would bring both back.
     if s.libraries.file_gone(&at.library) {
@@ -705,6 +673,8 @@ fn linked_file(s: &mut Session, p: &Value, cmd: &str) -> Result<(String, String,
         let why = "a graphic can be placed linked only where libraries are kept in a folder: the web app and sessions without a window have none";
         return Err(bad(cmd, why));
     }
+    // It ends before the library is saved with a new file, which takes one of its own.
+    let turn = s.libraries.turn(&at.library);
     read_library_of(s, &at, cmd)?;
     let g = s.libraries.get(&at.library).and_then(|lib| lib.graphics.iter().find(|g| g.id == at.item.item));
     let g = g.ok_or_else(|| bad(cmd, format!("the library has no item `{item}`")))?;
@@ -721,7 +691,7 @@ fn linked_file(s: &mut Session, p: &Value, cmd: &str) -> Result<(String, String,
     let path = s.libraries.linked_path(&file).ok_or_else(|| bad(cmd, "the library folder is gone"))?;
     // Nothing is written for a caller that may not read the file it would place.
     crate::file_access::check_read(&path).map_err(|e| bad(cmd, e))?;
-    if let Err(e) = s.libraries.write_linked(&file, &data) {
+    if let Err(e) = s.libraries.write_linked(&file, &data, &turn) {
         // One cut short would stay with no library that names it.
         let left = if is_new { s.libraries.remove_new(file, false) } else { vec![] };
         return Err(with_reasons(e.error, &left));
@@ -772,7 +742,7 @@ mod tests {
             for id in ["A", "B"] {
                 let mut named = FileClaims::new();
                 library(id, &[FILE]).add_claims(id, &mut named);
-                let stamp = SourceStamp { size: 1, modified: None, link_time: Some(1) };
+                let stamp = SourceStamp { link_time: Some(1), ..SourceStamp::new(1, None) };
                 libraries.other_claims.insert(id.into(), (stamp, named));
             }
             for id in ["A", "B"] {
@@ -787,7 +757,7 @@ mod tests {
     fn another_library_folder_starts_without_the_claims_of_the_one_before() {
         let dir = vectorcraft_testkit::TempDir::new("library-linked-other-folder");
         let mut libraries = Libraries::default();
-        let stamp = SourceStamp { size: 1, modified: None, link_time: Some(1) };
+        let stamp = SourceStamp { link_time: Some(1), ..SourceStamp::new(1, None) };
         libraries.other_claims.insert("Brand".into(), (stamp, FileClaims::new()));
         libraries.set_dir(Some(dir.to_string_lossy().into_owned()));
         assert_eq!(libraries.other_claims.len(), 0);

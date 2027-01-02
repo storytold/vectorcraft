@@ -19,6 +19,7 @@ fn space() -> PixelSpace {
         px: 1.0,
         center: Point::new(w / 2.0, w / 2.0),
         size: Vec2::new(w, w),
+        painted: None,
         channels: Channels::Rgb,
         line: 1.0,
         extent: 0.5 * w.hypot(w),

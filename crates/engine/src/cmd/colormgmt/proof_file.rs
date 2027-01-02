@@ -171,7 +171,7 @@ pub(super) fn save(s: &mut Session, p: &Value) -> Result<Value> {
         crate::file_access::check_write(&path).map_err(EngineError::Other)?;
         std::fs::create_dir_all(dir).map_err(|e| bad(C, format!("{}: {e}", dir.display())))?;
     }
-    fileio::write_file(&path, &bytes)?;
+    fileio::write_data_file(s, &path, &bytes, C)?;
     s.proof_setup_saves += 1;
     let mut r = setup_json(&setup);
     r.insert("path".into(), json!(path));

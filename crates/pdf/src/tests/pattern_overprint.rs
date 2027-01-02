@@ -405,6 +405,25 @@ fn tiles_that_cannot_overprint_with_their_colors_knock_out() {
     assert_eq!(cell_states(&overprinting(vec![square(0.0, 5.0, CYAN)]), &old), [Some(SET)], "tiles without overlaps need no group");
 }
 
+/// Type with a fill at zero opacity is written, so in a knockout group it would cut through the objects
+/// below it: the tile knocks out instead. Type without a fill leaves the tile as it is.
+#[test]
+fn clear_type_over_covered_objects_of_a_tile_knocks_out() {
+    let magenta = || Paint::solid(Color::cmyk(0.0, 1.0, 0.0, 0.0));
+    for (case, fill, fill_opacity, state) in [("a clear fill", magenta(), 0.0, RESET), ("no fill", Paint::None, 1.0, SET)] {
+        let style = CharStyle { size: 5.0, fill, fill_opacity, ..Default::default() };
+        let type_above = Node::new(NodeId(0), NodeKind::Text(Box::new(TextObject::point(Point::new(1.0, 7.0), "A", style))));
+        let d = overprinting(vec![square(0.0, 10.0, CYAN), square(0.0, 5.0, MAGENTA), type_above]);
+        assert_eq!(cell_states(&d, &options()), [Some(state)], "{case}");
+        let r = export_with_report(&d, &options()).unwrap();
+        assert_eq!((knocks_out(&r), text(&r).contains("/Ktrue")), (state == RESET, state == SET), "{case}: {:?}", r.warnings);
+        if state == RESET {
+            // Text rendering mode 0 fills the glyphs (ISO 32000-1, 9.3.6).
+            assert_eq!(cells(&r)[0].matches("BT 0 Tr").count(), 1, "{case}: the type is filled: {:?}", cells(&r));
+        }
+    }
+}
+
 /// The opacity of a see-through paint of several objects in a tile is a mask, which lets it overprint.
 #[test]
 fn see_through_paints_of_several_objects_in_a_tile_overprint() {

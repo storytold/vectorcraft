@@ -25,6 +25,7 @@ use std::rc::Rc;
 
 use crate::catalog::{self, FeatureId};
 use crate::directives::{self, IncludePaths};
+use crate::includes::followable;
 use crate::lex::{Lexer, T, Token, expr_after};
 use crate::report::{self, Acc, OutsideId};
 use sig::{
@@ -104,7 +105,12 @@ impl Known {
 
 /// What [`scan`] found besides the tallies it added to.
 pub(crate) struct Scan {
+    /// The file's first [`crate::Limits::entries`] `#include` lines.
     pub includes: Vec<IncludeRef>,
+    /// How many `#include` lines past the file's first 1,000 ([`crate::Limits::entries`]) have a
+    /// nonempty name that is not absolute, names no environment variable and is at most 4,096 bytes.
+    /// The folder the name leads to isn't checked, so `../outside.jsxinc` counts.
+    pub includes_cut: usize,
     /// The file is a JavaScript module (top-level `import` or `export`).
     pub module: bool,
     pub lines: usize,
@@ -149,13 +155,14 @@ pub(crate) fn scan<'s>(
     if let Some(line) = lexer.unclosed_xml {
         a.problem(report::UNTERMINATED_XML, line);
     }
+    let includes_cut = a.includes_cut;
     let (includes, module, known) = a.finish();
     acc.steps = acc.steps.saturating_add(lexer.steps);
     let b = lexer.breaks;
     if usize::from(b.lf) + usize::from(b.crlf) + usize::from(b.cr) > 1 {
         acc.problem(report::MIXED_LINE_ENDINGS, None, file, None);
     }
-    Scan { includes, module, lines: lexer.lines(), known }
+    Scan { includes, includes_cut, module, lines: lexer.lines(), known }
 }
 
 /// A `\u{…}` escape in a name, which ECMAScript 3 does not have: its line and its text.
@@ -833,6 +840,8 @@ struct Analyzer<'s, 'a, 'l> {
     module_candidate: features::ModuleStart,
     module: bool,
     includes: Vec<IncludeRef>,
+    /// [`Scan::includes_cut`].
+    includes_cut: usize,
     /// The folders the last `#includepath` named.
     paths: Rc<IncludePaths>,
     /// Code or an `#include` line was read.
@@ -905,6 +914,7 @@ impl<'s, 'a, 'l> Analyzer<'s, 'a, 'l> {
             module_candidate: features::ModuleStart::None,
             module: false,
             includes: vec![],
+            includes_cut: 0,
             paths,
             code_seen: false,
             engine_named: false,
@@ -1997,6 +2007,7 @@ impl<'s, 'a, 'l> Analyzer<'s, 'a, 'l> {
             "include" if self.includes.len() < self.acc.limits.entries => {
                 self.includes.push(IncludeRef { value: value.to_string(), line: t.line, paths: Rc::clone(&self.paths) });
             }
+            "include" => self.includes_cut += usize::from(followable(value)),
             "includepath" => self.paths = directives::include_paths(value).into(),
             _ => {}
         }

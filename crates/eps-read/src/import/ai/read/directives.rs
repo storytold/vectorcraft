@@ -10,7 +10,7 @@ use super::profile::Foreign;
 use super::raster::{end_hex, push_hex};
 use super::types::{
     APPEARANCE_LEFT_OUT, DEFINITIONS_LEFT_OUT, FLIP, Kind, MAX_DEPTH, MAX_LISTED, MAX_NOTE, MAX_PATTERNS, MAX_PLACED_FOLDER, MAX_STACK,
-    MAX_SUBREADERS, MAX_SYMBOLS, PatternHead, Place, Raster, SKIPPED, SymbolHead, VERSIONED_UNENDED,
+    MAX_SUBREADERS, MAX_SYMBOLS, PLACED_FILES, PatternHead, Place, Raster, SKIPPED, STYLES_PAST_LIMIT, SymbolHead, VERSIONED_UNENDED,
 };
 use super::{Affine, Arc, BrushArtColors, FillRule, Global, Lexer, Node, NodeKind, PatternDef, Reader, Rect, Tok, V, marker, obj, paint};
 use crate::import::ai::envelope::show_members;
@@ -20,6 +20,11 @@ use vectorcraft_effects::preview::{Measure, bounds_in_with};
 /// Maximum tolerance in points for pattern art extending past its tile, further limited to 1e-4
 /// of the tile's shorter side.
 const TILE_TOLERANCE: f64 = 1e-3;
+
+/// The notes of a pattern's tile whose art shows past the tile, in a file with too many objects or in art
+/// that is nested too deeply.
+pub(super) const TILE_NOT_CLIPPED: &str = "a pattern's tile could not clip its art within the object limit";
+pub(super) const DEEP_TILE_NOT_CLIPPED: &str = "a pattern's tile could not clip its art without nesting objects too deeply";
 
 /// The comment that declares a file's large canvas scale.
 const CANVAS_SCALE: &[u8] = b"%AI24_LargeCanvasScale:";
@@ -34,6 +39,16 @@ fn canvas_scale_in(v: &str) -> Option<f64> {
 /// stopped is left out like any that can't be read, without an error.
 fn definition_read() -> Result<(), String> {
     cancel::check().map_err(|e| e.to_string())
+}
+
+/// Records whether the definition `name`, read again or for the first time, `lost` something: `names` are
+/// those that did.
+fn note_loss(names: &mut HashSet<String>, name: &str, lost: bool) {
+    if lost {
+        names.insert(name.to_owned());
+    } else {
+        names.remove(name);
+    }
 }
 
 impl<'a> Reader<'a> {
@@ -59,15 +74,22 @@ impl<'a> Reader<'a> {
 
     /// Takes the header comment `c` when it is one that says how VectorCraft wrote the data.
     fn header_mark(&mut self, c: &[u8]) -> bool {
-        use crate::ai_editing::{PATTERN_RASTER_CANVAS, SCRIBBLE_ANGLES, TEMPLATE_LAYERS_FLAGGED};
+        use crate::ai_editing::{PATTERN_RASTER_CANVAS, SCRIBBLE_ANGLES, STRAIGHT_PREVIEWS, TEMPLATE_LAYERS_FLAGGED};
         let marks = [
             (PATTERN_RASTER_CANVAS, &mut self.pattern_raster_canvas),
             (TEMPLATE_LAYERS_FLAGGED, &mut self.template_layers_flagged),
             (SCRIBBLE_ANGLES, &mut self.scribble_angles_marked),
+            (STRAIGHT_PREVIEWS, &mut self.straight_previews_marked),
         ];
         let Some((_, mark)) = marks.into_iter().find(|(text, _)| c == text.as_bytes()) else { return false };
         *mark = true;
         true
+    }
+
+    /// Do the previews of placed files have straight alpha, by the header's own comment or by its creator? They
+    /// have colors multiplied by their alpha otherwise.
+    pub(super) fn previews_have_straight_alpha(&self) -> bool {
+        self.straight_previews_marked || self.straight_previews
     }
 
     /// Whether the comment `line` is a line of the hex record that follows a blend's or a brushed path's
@@ -236,7 +258,7 @@ impl<'a> Reader<'a> {
             // An `XG` outside a raster object names no image in it.
             self.image_link = None;
             self.count_open_image();
-            let next = Raster { hidden: self.gs.hidden && !self.in_compound(), ..Raster::default() };
+            let next = Raster { hidden: self.gs.hidden && !self.in_compound(), on_hidden_lines: hidden, ..Raster::default() };
             self.images_incomplete |= self.raster.replace(next).is_some();
         } else if line.starts_with("AI5_EndRaster") {
             // A file `XG` named in this raster object is no later one's.
@@ -258,16 +280,16 @@ impl<'a> Reader<'a> {
             }
         } else if line.starts_with("AI5_BeginPlace") {
             // One that is still open (no `~` ended it) isn't read.
-            let unseen = hidden || self.gs.hidden || !self.shown();
+            let unseen = hidden || self.gs.hidden || !self.containers_show();
             if let Some(open) = self.place.replace(Place { hidden: unseen, ..Place::default() }) {
                 // The state is the next file's by now, so this one counts whether or not it was hidden.
-                self.skipped += 1;
-                self.unreadable("placed files", open.hidden);
+                self.skip_whatever_shows(open.hidden);
+                self.unreadable(PLACED_FILES, open.hidden);
             }
         } else if line.starts_with("AI5_EndPlace") {
-            // One that `~` didn't end isn't read.
+            // No `~` ended it: its preview, or a box in its place, stands for it.
             if let Some(p) = self.place.as_mut() {
-                p.named = false;
+                p.unterminated = true;
                 self.end_place(hidden)?;
             }
         } else if m == "BeginPlacedRelativePath" {
@@ -362,7 +384,7 @@ impl<'a> Reader<'a> {
     /// same. What is left to read is searched once, up to the first layer or the end of the page,
     /// without the documents it includes (a placed file declares a scale of its own) and the
     /// sections whose comments [`Self::comment`] doesn't read.
-    fn scale_for_definitions(&mut self) -> f64 {
+    pub(super) fn scale_for_definitions(&mut self) -> f64 {
         if let Some(scale) = self.definitions_scale {
             return scale;
         }
@@ -654,6 +676,7 @@ impl<'a> Reader<'a> {
         sub.arrowheads = std::mem::take(&mut self.arrowheads);
         sub.nodes = self.nodes;
         sub.template = self.template;
+        let placed = self.placed_images.bytes;
         self.lend_budgets(&mut sub);
         let read = sub.open(Kind::Group, false).and_then(|()| sub.run());
         self.take_back_budgets(&mut sub);
@@ -671,7 +694,9 @@ impl<'a> Reader<'a> {
             && sub.hidden_unread.is_empty()
             && sub.text.is_none()
             && sub.frames.len() == 1;
-        self.keep_pattern(sub, whole, false);
+        if !self.keep_pattern(sub, whole, false) {
+            self.placed_images.forget_since(placed);
+        }
     }
 
     /// A definition in the version 7 form ([`legacy_pattern`]), read layer by layer into one group:
@@ -690,6 +715,7 @@ impl<'a> Reader<'a> {
         sub.arrowheads = std::mem::take(&mut self.arrowheads);
         sub.nodes = self.nodes;
         sub.template = self.template;
+        let placed = self.placed_images.bytes;
         self.lend_budgets(&mut sub);
         let mut read = sub.open(Kind::Group, false);
         for layer in &def.layers {
@@ -711,7 +737,9 @@ impl<'a> Reader<'a> {
             && sub.unread.is_empty()
             && sub.hidden_unread.is_empty()
             && sub.frames.len() == 1;
-        self.keep_pattern(sub, whole, true);
+        if !self.keep_pattern(sub, whole, true) {
+            self.placed_images.forget_since(placed);
+        }
     }
 
     /// One layer of a definition in the version 7 form, read into the definition's group.
@@ -797,8 +825,8 @@ impl<'a> Reader<'a> {
     }
 
     /// Keep the pattern `sub` read, when it read it `whole`, as a pattern swatch; `v7` when it was
-    /// defined in the version 7 form.
-    fn keep_pattern(&mut self, mut sub: Box<Reader<'_>>, whole: bool, v7: bool) {
+    /// defined in the version 7 form. Returns whether it is kept.
+    fn keep_pattern(&mut self, mut sub: Box<Reader<'_>>, whole: bool, v7: bool) -> bool {
         // A placed PDF left out makes the tile incomplete when the page's art can take the place of
         // what the pattern paints. Without page art, that would leave the whole file unread, so the
         // tile is kept without the PDF, with the warning.
@@ -808,7 +836,7 @@ impl<'a> Reader<'a> {
         // Type that lost its art style's drawing, and warped type, which is checked against its look on
         // the layers only, would draw otherwise.
         let whole = whole && sub.type_left_plain.is_empty() && sub.warped_type.is_empty();
-        let Some(head) = sub.pattern.take() else { return };
+        let Some(head) = sub.pattern.take() else { return false };
         // A graph after this one that names it as its design takes the design this one defines.
         self.graph_designs.remove(&head.name);
         self.design_art.remove(&head.name);
@@ -827,16 +855,17 @@ impl<'a> Reader<'a> {
             self.doc.patterns.retain(|p| p.name != shown);
             self.pattern_looks.remove(shown);
             self.pattern_appearance_left_out.remove(shown);
+            self.pattern_styles_past_limit.remove(shown);
             if head.tile.is_some() {
                 self.global_names.pattern_unread(head.name);
             }
             // Why the swatch is missing.
             if without_foreign {
-                for w in sub.warnings.iter().filter(|w| *w != APPEARANCE_LEFT_OUT) {
+                for w in sub.warnings.iter().filter(|w| *w != APPEARANCE_LEFT_OUT && *w != STYLES_PAST_LIMIT) {
                     self.warn(w);
                 }
             }
-            return;
+            return false;
         };
         let mut read: Vec<Arc<Node>> = frame.children.into_iter().map(Arc::new).collect();
         drop_commented_copies(&mut read, &sub.hidden_ids, &Default::default(), std::iter::empty());
@@ -880,13 +909,11 @@ impl<'a> Reader<'a> {
         }
         self.pattern_looks.insert(def.name.clone(), sub.drawn_looks);
         // Noted at the end of the reading, when no later definition has replaced this one.
-        if sub.warnings.iter().any(|w| w == APPEARANCE_LEFT_OUT) {
-            self.pattern_appearance_left_out.insert(def.name.clone());
-        } else {
-            self.pattern_appearance_left_out.remove(&def.name);
-        }
+        note_loss(&mut self.pattern_appearance_left_out, &def.name, sub.warnings.iter().any(|w| w == APPEARANCE_LEFT_OUT));
+        note_loss(&mut self.pattern_styles_past_limit, &def.name, sub.styles_past_limit());
         self.doc.patterns.push(def);
         self.mesh_link_bytes = sub.mesh_link_bytes;
+        self.style_room = sub.style_room;
         self.rgb_rasters.extend(sub.rgb_rasters);
         for (key, blob) in sub.doc.images {
             self.doc.images.entry(key).or_insert(blob);
@@ -897,9 +924,10 @@ impl<'a> Reader<'a> {
         self.cmyk_colors += sub.cmyk_colors;
         self.rgb_colors += sub.rgb_colors;
         self.mixed_inks |= sub.mixed_inks;
-        for w in sub.warnings.iter().filter(|w| *w != APPEARANCE_LEFT_OUT) {
+        for w in sub.warnings.iter().filter(|w| *w != APPEARANCE_LEFT_OUT && *w != STYLES_PAST_LIMIT) {
             self.warn(w);
         }
+        true
     }
 
     /// [`cut_to_tile`] within the object limit: past it, the art stays intact without the tile clip,
@@ -907,7 +935,7 @@ impl<'a> Reader<'a> {
     fn cut_to_tile(&mut self, art: Vec<Arc<Node>>, tile: Rect) -> Vec<Arc<Node>> {
         if self.nodes > self.node_room.most - 2 && !within_tile(&self.doc, &art, tile) {
             self.refused_nodes = self.refused_nodes.min(self.nodes.saturating_add(2).saturating_sub(self.design_objects));
-            self.warn("a pattern's tile could not clip its art within the object limit");
+            self.warn(TILE_NOT_CLIPPED);
             return art;
         }
         let (art, cut) = cut_to_tile(&mut self.doc, art, tile);
@@ -1050,6 +1078,7 @@ impl<'a> Reader<'a> {
         self.keep_symbol_parts(&named, &read_art, head.parts, &sub.looks_beside);
         self.doc.symbols.push(Symbol { name: named.clone(), art: Arc::new(art), dynamic });
         self.mesh_link_bytes = sub.mesh_link_bytes;
+        self.style_room = sub.style_room;
         if let Some(reg) = registration.and_then(symbol_registration) {
             self.doc.set_symbol_registration(&named, reg);
         }
@@ -1066,7 +1095,8 @@ impl<'a> Reader<'a> {
         if self.defs_only && sub.warnings.iter().any(|w| w == APPEARANCE_LEFT_OUT) {
             self.symbol_appearance_left_out.insert(named.clone());
         }
-        self.symbol_names.entry(name).or_insert(named);
+        note_loss(&mut self.symbol_styles_past_limit, &named, sub.styles_past_limit());
+        self.symbol_names.entry(name).or_insert_with(|| named.clone());
         self.rgb_rasters.extend(sub.rgb_rasters);
         for (key, blob) in sub.doc.images {
             self.doc.images.entry(key).or_insert(blob);
@@ -1078,8 +1108,16 @@ impl<'a> Reader<'a> {
         self.rgb_colors += sub.rgb_colors;
         self.mixed_inks |= sub.mixed_inks;
         self.drawn_looks += sub.drawn_looks;
-        for w in &sub.warnings {
-            self.warn(w);
+        self.symbol_notes.push((named, sub.warnings));
+    }
+
+    /// Adds the notes on the art of the symbols that are kept, once the symbols read are checked
+    /// ([`Self::check_symbols`]). Those on the art of symbols that went are dropped.
+    pub(super) fn note_kept_symbols(&mut self) {
+        let notes = std::mem::take(&mut self.symbol_notes);
+        let kept: HashSet<String> = self.doc.symbols.iter().map(|s| s.name.clone()).collect();
+        for note in notes.iter().filter(|(named, _)| kept.contains(named)).flat_map(|(_, notes)| notes) {
+            self.warn(note);
         }
     }
 
@@ -1370,9 +1408,12 @@ impl<'a> Reader<'a> {
         sub.global_names = std::mem::take(&mut self.global_names);
         sub.nodes = self.nodes;
         sub.template = self.template;
+        let placed = self.placed_images.bytes;
         self.lend_budgets(&mut sub);
         let read = sub.open(Kind::Group, false).and_then(|()| sub.run());
         self.take_back_budgets(&mut sub);
+        // Brush art with an image isn't kept.
+        self.placed_images.forget_since(placed);
         self.take_back_objects(&sub, &read);
         self.gradients = std::mem::take(&mut sub.gradients);
         self.styles = std::mem::take(&mut sub.styles);
@@ -1388,7 +1429,7 @@ impl<'a> Reader<'a> {
             && sub.unknown.is_empty()
             && sub.unread.is_empty()
             && sub.hidden_unread.is_empty()
-            && sub.warnings.iter().all(|w| w == MESH_LINKS_LIMIT || w == APPEARANCE_LEFT_OUT || w == DEFINITIONS_LEFT_OUT)
+            && sub.warnings.iter().all(|w| [MESH_LINKS_LIMIT, APPEARANCE_LEFT_OUT, DEFINITIONS_LEFT_OUT, STYLES_PAST_LIMIT].contains(&w.as_str()))
             && sub.frames.len() == 1
             && sub.doc.images.is_empty();
         let Some(frame) = sub.frames.pop().filter(|f| whole && !f.children.is_empty()) else { return };
@@ -1403,14 +1444,12 @@ impl<'a> Reader<'a> {
         self.brush_art_looks.insert(name.clone(), sub.drawn_looks);
         self.brush_art.insert(name.clone(), node);
         self.mesh_link_bytes = sub.mesh_link_bytes;
+        self.style_room = sub.style_room;
         if sub.warnings.iter().any(|w| w == MESH_LINKS_LIMIT) {
             self.warn(MESH_LINKS_LIMIT);
         }
-        if sub.warnings.iter().any(|w| w == APPEARANCE_LEFT_OUT) {
-            self.brush_art_appearance_left_out.insert(name.clone());
-        } else {
-            self.brush_art_appearance_left_out.remove(&name);
-        }
+        note_loss(&mut self.brush_art_appearance_left_out, &name, sub.warnings.iter().any(|w| w == APPEARANCE_LEFT_OUT));
+        note_loss(&mut self.brush_art_styles_past_limit, &name, sub.styles_past_limit());
         self.brushes_kept.art.remove(&name);
         let mut colors = BrushArtColors {
             spots: sub.spots,
@@ -1443,8 +1482,10 @@ impl<'a> Reader<'a> {
         rename(&mut self.brush_art, name, &aside);
         rename(&mut self.brush_art_looks, name, &aside);
         rename(&mut self.brush_art_colors, name, &aside);
-        if self.brush_art_appearance_left_out.remove(name) {
-            self.brush_art_appearance_left_out.insert(aside.clone());
+        for lost in [&mut self.brush_art_appearance_left_out, &mut self.brush_art_styles_past_limit] {
+            if lost.remove(name) {
+                lost.insert(aside.clone());
+            }
         }
         for (draft, taken) in self.brush_drafts.iter_mut().zip(&self.brushes_kept.taken) {
             if taken.get() {
@@ -1457,8 +1498,8 @@ impl<'a> Reader<'a> {
     /// checking envelopes, aligned dashes, outlines, Transform's copies, moved objects, brushes at a
     /// path's own settings, the colors of drawn looks, groups with drawn looks put back in them and
     /// groups whose own paint goes over live blends, envelopes or masked objects, listing the type
-    /// beside type that lost its look, finding the areas that compound paths with type clip to, keeping
-    /// placed PDFs in symbols, cutting type into horizontal blocks, the styles of its runs, its
+    /// beside type that lost its look, reading the styles of its objects (only a kept definition commits what
+    /// they hold), finding the areas that compound paths with type clip to, keeping placed PDFs in symbols, cutting type into horizontal blocks, the styles of its runs, its
     /// characters, the swatch names of gradient mesh points and what geometry effects make for the comparisons with
     /// drawn looks ([`Reader::take_back_budgets`] takes back what is left; only a kept definition
     /// commits its mesh link bytes), with the scale to compare the outlines at and the patterns and spot
@@ -1496,10 +1537,13 @@ impl<'a> Reader<'a> {
         sub.brush_checks = self.brush_checks;
         sub.look_comparisons = self.look_comparisons;
         sub.type_cut_work = self.type_cut_work;
+        sub.style_room = self.style_room;
         (sub.member_looks.left, sub.member_looks.paint_left) = (self.member_looks.left, self.member_looks.paint_left);
         std::mem::swap(&mut sub.symbol_pdfs, &mut self.symbol_pdfs);
+        self.placed_images.hold(std::mem::take(&mut self.doc.images));
+        std::mem::swap(&mut sub.placed_images, &mut self.placed_images);
         std::mem::swap(&mut sub.placed_parts, &mut self.placed_parts);
-        sub.straight_previews = self.straight_previews;
+        sub.straight_previews = self.previews_have_straight_alpha();
     }
 
     /// Take back from `sub`, which read a definition (`read`), its count of the objects read, after
@@ -1515,6 +1559,12 @@ impl<'a> Reader<'a> {
     /// The text attribute notes present in this reader's warnings.
     pub(super) fn definition_text_notes(&self) -> impl Iterator<Item = &'static str> + '_ {
         DEFINITION_TEXT_NOTES.into_iter().filter(|note| self.warnings.iter().any(|w| w.as_str() == *note))
+    }
+
+    /// Whether objects this reader read itself, or those of the symbols kept once they are checked, didn't
+    /// take their styles for a limit ([`STYLES_PAST_LIMIT`]). The patterns and brush art it defines have their own record.
+    pub(super) fn styles_past_limit(&self) -> bool {
+        self.warnings.iter().any(|w| w == STYLES_PAST_LIMIT)
     }
 
     /// The note [`DEFINITIONS_LEFT_OUT`], if definitions were left out for a limit.
@@ -1550,8 +1600,11 @@ impl<'a> Reader<'a> {
         self.brush_checks = sub.brush_checks;
         self.look_comparisons = sub.look_comparisons;
         self.type_cut_work = sub.type_cut_work;
+        self.style_room.take_reads(sub.style_room);
         (self.member_looks.left, self.member_looks.paint_left) = (sub.member_looks.left, sub.member_looks.paint_left);
         std::mem::swap(&mut sub.symbol_pdfs, &mut self.symbol_pdfs);
+        std::mem::swap(&mut sub.placed_images, &mut self.placed_images);
+        self.doc.images = self.placed_images.give_back();
         std::mem::swap(&mut sub.placed_parts, &mut self.placed_parts);
     }
 
@@ -1843,20 +1896,22 @@ fn paints_pattern(n: &Node, placed: Option<&PlacedParts>, depth: usize) -> bool 
 
 /// Does the paint of a pattern's art `art`, strokes and effects included, stay within its tile
 /// `tile`? Hidden art counts as if shown, and guides are left out. A brushed stroke counts as reaching
-/// as far as its brush's definition says, and the least room left for brush art when `doc` does not
-/// have its brush yet.
+/// as far as its brush's definition and the live effects in the brush's art say, and the least room left for
+/// brush art when `doc` does not have its brush yet.
 fn within_tile(doc: &Document, art: &[Arc<Node>], tile: Rect) -> bool {
     let measure = Measure { preview: true, glyphs: false };
     let tolerance = TILE_TOLERANCE.min(1e-4 * tile.width().min(tile.height()));
     let room = tile.inflate(tolerance, tolerance);
     let symbols = doc.symbol_boxes().with_brush_art(vectorcraft_brush::instance_reach);
+    let (brushes, brush_effects) = (vectorcraft_brush::BrushLookup::default(), vectorcraft_effects::BrushArtBaker::default());
     art.iter()
         .filter(|n| !n.is_guide())
         .filter_map(|n| {
             let mut shown = n.without_guides().unwrap_or_else(|| (**n).clone());
             shown.visible = true;
             show_members(&mut shown);
-            Some((bounds_in_with(&symbols, &shown, Affine::IDENTITY, measure)?, vectorcraft_brush::reach_within(&symbols, &shown)))
+            let brush = vectorcraft_brush::reach_within(&symbols, &shown) + brush_effects.reach(&symbols, &brushes, &shown);
+            Some((bounds_in_with(&symbols, &shown, Affine::IDENTITY, measure)?, brush))
         })
         .all(|(b, o)| b.x0 - o >= room.x0 && b.y0 - o >= room.y0 && b.x1 + o <= room.x1 && b.y1 + o <= room.y1)
 }
@@ -1877,7 +1932,7 @@ pub(crate) fn cut_to_tile(doc: &mut Document, art: Vec<Arc<Node>>, tile: Rect) -
     }
     let deepest = 1 + art.iter().map(|n| depth(n)).max().unwrap_or(0);
     if deepest > MAX_DEPTH || deepest > vectorcraft_doc::MAX_DEPTH {
-        return (art, Err("a pattern's tile could not clip its art without nesting objects too deeply"));
+        return (art, Err(DEEP_TILE_NOT_CLIPPED));
     }
     let clip = NodeKind::Path { path, rule: FillRule::NonZero, live: None, clipping: true, guide: false };
     let clip = Arc::new(Node::new(doc.alloc_id(), clip));
@@ -2062,15 +2117,19 @@ mod tests {
             assert_eq!(reader.warnings, [DEFINITIONS_LEFT_OUT], "{what}");
         }
         let mut full = Reader::new(b"");
-        full.brush_art_sections = brush::MAX_BRUSH_ART;
+        full.brush_art_sections = brush::MAX_BRUSH_ART - 1;
         full.define_brush_art(art.as_bytes());
-        assert_eq!((full.brush_art.len(), full.definitions_note()), (0, Some(DEFINITIONS_LEFT_OUT)));
+        assert_eq!((full.brush_art.len(), full.definitions_note()), (1, None), "the last brush art that fits");
+        full.define_brush_art(art.replace("(B)", "(C)").as_bytes());
+        assert_eq!((full.brush_art.len(), full.definitions_note()), (1, Some(DEFINITIONS_LEFT_OUT)));
         let mut full = Reader::new(b"");
         full.define_pattern(pattern.as_bytes());
         let tile = *full.pattern_tiles.get("P").expect("the pattern's tile");
-        full.pattern_tiles.extend((1..MAX_PATTERNS).map(|i| (format!("P{i}"), tile)));
+        full.pattern_tiles.extend((2..MAX_PATTERNS).map(|i| (format!("P{i}"), tile)));
         full.define_pattern(pattern.replace("(P)", "(Q)").as_bytes());
-        assert_eq!((full.doc.patterns.len(), full.definitions_note()), (1, Some(DEFINITIONS_LEFT_OUT)));
+        assert_eq!((full.doc.patterns.len(), full.definitions_note()), (2, None), "the last pattern that fits");
+        full.define_pattern(pattern.replace("(P)", "(R)").as_bytes());
+        assert_eq!((full.doc.patterns.len(), full.definitions_note()), (2, Some(DEFINITIONS_LEFT_OUT)));
     }
 
     /// The page's art within the box of a symbol left out stands for its instances. Type can be out of
@@ -2407,6 +2466,76 @@ mod tests {
         }
     }
 
+    /// A placed PDF outside symbols whose images there is no memory for is left out with a warning. Its
+    /// images count in the reader of the whole file, also when a pattern's definition holds it.
+    #[test]
+    fn a_placed_pdf_without_memory_for_its_images_is_left_out() {
+        use crate::import::ai::tests::{placed_pdf, tiny_pdf};
+        use vectorcraft_doc::source::{SPARE_MEMORY, with_free};
+        let pdf = tiny_pdf(10.0, "q 4 0 0 6 1 2 cm BI /W 2 /H 1 /BPC 8 /CS /RGB /F /AHx ID FF000000FF00> EI Q");
+        let section = format!("(P) 0 0 20 20\n0 A\n0 Xw\n0 Ae\n0 g\n0 0 m\n4 0 L\n4 4 L\nf\n{}E\n", placed_pdf(&pdf, 0.0, 30.0));
+        for kept in [true, false] {
+            let mut reader = Reader::new(b"");
+            if !kept {
+                reader.placed_images.free_of_checks = 0;
+            }
+            with_free(Some(SPARE_MEMORY - 1), None, || reader.define_pattern(section.as_bytes()));
+            let warned = reader.warnings.iter().any(|w| w.starts_with(super::super::types::NON_NATIVE_ART_UNREAD));
+            assert_eq!(warned, !kept, "{:?}", reader.warnings);
+            assert_eq!(reader.placed_images.bytes > 0, kept);
+        }
+    }
+
+    /// A placed PDF in a pattern whose image a symbol already keeps needs no more memory and is kept. One with
+    /// another image is left out.
+    #[test]
+    fn a_placed_pdf_in_a_pattern_reuses_the_image_of_a_symbol() {
+        use crate::import::ai::tests::{placed_pdf, tiny_pdf};
+        use vectorcraft_doc::source::{SPARE_MEMORY, with_free};
+        let pdf = |samples: &str| tiny_pdf(10.0, &format!("q 4 0 0 6 1 2 cm BI /W 2 /H 1 /BPC 8 /CS /RGB /F /AHx ID {samples}> EI Q"));
+        let (first, second) = (pdf("FF000000FF00"), pdf("0000FFFF0000"));
+        let mut reader = Reader::new(b"");
+        reader.placed_images.free_of_checks = 0;
+        reader.template = Some([100.5, 50.5, 100.5, 50.5]);
+        reader.define_symbol(symbol_section("Mark", &placed_pdf(&first, -8104.0, 8257.0)).as_bytes());
+        reader.template = None;
+        assert_eq!((reader.doc.symbols.len(), reader.doc.images.len(), reader.placed_images.bytes), (1, 1, 0));
+        for (name, pdf, without) in [("Same", &first, false), ("Other", &second, true)] {
+            let art = format!("0 A\n0 Xw\n0 Ae\n0 g\n0 0 m\n4 0 L\n4 4 L\nf\n{}", placed_pdf(pdf, 0.0, 30.0));
+            let section = format!("({name}) 0 0 20 20\n{art}E\n");
+            with_free(Some(SPARE_MEMORY - 1), None, || reader.define_pattern(section.as_bytes()));
+            let left_out = reader.warnings.iter().any(|w| w.starts_with(super::super::types::NON_NATIVE_ART_UNREAD));
+            assert_eq!(left_out, without, "{name}: {:?}", reader.warnings);
+            assert_eq!((reader.doc.images.len(), reader.placed_images.bytes), (1, 0), "{name}");
+        }
+    }
+
+    /// The images of the placed PDFs in a pattern or in brush art that isn't kept do not count, and those
+    /// of a pattern kept before it still do.
+    #[test]
+    fn the_images_of_definitions_that_are_not_kept_do_not_count() {
+        use crate::import::ai::tests::{placed_pdf, tiny_pdf};
+        let art = |samples: &str| {
+            let content = format!("q 4 0 0 6 1 2 cm BI /W 2 /H 1 /BPC 8 /CS /RGB /F /AHx ID {samples}> EI Q");
+            format!("0 A\n0 Xw\n0 Ae\n0 g\n0 0 m\n4 0 L\n4 4 L\nf\n{}", placed_pdf(&tiny_pdf(10.0, &content), 0.0, 30.0))
+        };
+        let (first, second) = (art("FF000000FF00"), art("0000FFFF0000"));
+        let mut reader = Reader::new(b"");
+        // An open group after the art leaves a definition incomplete.
+        reader.define_pattern(format!("(Open) 0 0 20 20\n{first}u\n").as_bytes());
+        assert_eq!((reader.doc.patterns.len(), reader.placed_images.bytes), (0, 0), "a pattern");
+        reader.define_brush_art(format!("(Art)\n{first}").as_bytes());
+        assert_eq!((reader.brush_art.len(), reader.placed_images.bytes), (0, 0), "brush art");
+        reader.define_pattern(format!("(Kept) 0 0 20 20\n{first}E\n").as_bytes());
+        let counted = reader.placed_images.bytes;
+        assert!(counted > 0, "the pattern kept has an image");
+        reader.define_pattern(format!("(Open) 0 0 20 20\n{second}u\n").as_bytes());
+        assert_eq!((reader.doc.patterns.len(), reader.placed_images.bytes), (1, counted), "after a pattern kept");
+        // The image kept is still known.
+        reader.define_pattern(format!("(Again) 0 0 20 20\n{first}E\n").as_bytes());
+        assert_eq!((reader.doc.patterns.len(), reader.placed_images.bytes), (2, counted), "the same image again");
+    }
+
     /// A reader opens 64 placed PDFs in symbols at most, also when they draw nothing: a PDF that
     /// draws is kept as the 64th and left out as the 65th.
     #[test]
@@ -2580,6 +2709,89 @@ mod tests {
         assert!(reader.blend_budget < super::super::types::BLEND_BUDGET, "a brush's blend");
     }
 
+    /// A square with a drawn look and its live style.
+    fn styled_square() -> (String, crate::import::ai::style::ArtStyle) {
+        use crate::import::ai::style::{ArtStyle, StyleItem};
+        let square = "0 0 m\n0 9 L\n9 9 L\n9 0 L\n";
+        let art = format!("u\n0 0 0 0 1 0 0 Xa\n{square}f\nU\n%_{}\n%_n\n1 (Red) XW\n", square.trim_end().replace('\n', "\n%_"));
+        let red = super::super::Paint::solid(vectorcraft_color::Color::rgb(1.0, 0.0, 0.0));
+        let style = ArtStyle { plain: true, simple: true, items: vec![StyleItem::Fill(red)], counted: 1, ..Default::default() };
+        (art, style)
+    }
+
+    /// Kept definitions share the page's style budget and pass along its limit note.
+    #[test]
+    fn readers_of_definitions_share_the_room_for_styles() {
+        let (art, style) = styled_square();
+        // A definition whose last group doesn't end isn't kept.
+        for (room, end, kept) in [(1, "E\n", 1), (1, "u\n", 0), (0, "E\n", 1), (0, "u\n", 0)] {
+            let mut reader = Reader::new(b"");
+            reader.style_room = super::super::types::StyleRoom::of(room);
+            reader.styles.insert("Red".into(), style.clone());
+            reader.define_pattern(format!("(P) 0 0 9 9\n0 A\n0 Xw\n0 Ae\n{art}{end}").as_bytes());
+            assert_eq!((reader.doc.patterns.len(), reader.style_room.held()), (kept, kept * room), "{end:?}, room {room}");
+            assert_eq!(reader.pattern_styles_past_limit.contains("P"), room == 0 && kept == 1, "{end:?}, room {room}");
+            assert!(!reader.styles_past_limit(), "the pattern may still be replaced: {end:?}, room {room}");
+        }
+    }
+
+    #[test]
+    fn brush_art_and_symbols_keep_their_drawn_looks_past_the_style_limit() {
+        let (art, style) = styled_square();
+        for brush in [true, false] {
+            let mut reader = Reader::new(b"");
+            reader.style_room = super::super::types::StyleRoom::of(0);
+            reader.styles.insert("Red".into(), style.clone());
+            let kept = if brush {
+                reader.define_brush_art(format!("(Art)\n0 A\n{art}").as_bytes());
+                &reader.brush_art["Art"]
+            } else {
+                reader.define_symbol(symbol_section("Art", &art).as_bytes());
+                let [symbol] = reader.doc.symbols.as_slice() else { panic!("expected one symbol") };
+                symbol.art.as_ref()
+            };
+            let mut filled_paths = 0;
+            kept.walk(&mut |node| {
+                if matches!(node.kind, NodeKind::Path { .. }) && node.appearance.fill().is_some_and(|fill| !fill.paint.is_none()) {
+                    filled_paths += 1;
+                }
+            });
+            assert_eq!(filled_paths, 1, "brush: {brush}");
+            assert_eq!(reader.style_room.held(), 0);
+            let past_limit = if brush { &reader.brush_art_styles_past_limit } else { &reader.symbol_styles_past_limit };
+            assert!(past_limit.contains("Art"), "brush: {brush}");
+            assert!(!reader.styles_past_limit(), "the symbol may still go, and no brush uses the art yet: {brush}");
+            reader.check_symbols();
+            assert_eq!(reader.styles_past_limit(), !brush, "brush: {brush}");
+        }
+    }
+
+    #[test]
+    fn discarded_definitions_spend_style_reads() {
+        let (art, style) = styled_square();
+        let incomplete = format!("(P) 0 0 9 9\n0 A\n0 Xw\n0 Ae\n{art}u\n");
+        let mut reader = Reader::new(art.as_bytes());
+        reader.style_room = super::super::types::StyleRoom::of(1);
+        reader.styles.insert("Red".into(), style);
+        // Each discarded pattern reads one part and holds none of the reader's room.
+        for _ in 0..super::super::types::STYLE_READS {
+            reader.define_pattern(incomplete.as_bytes());
+        }
+        assert!(reader.doc.patterns.is_empty());
+        assert_eq!(reader.style_room.held(), 0);
+        assert!(!reader.styles_past_limit() && reader.pattern_styles_past_limit.is_empty());
+
+        // The art is read as a definition's is, in a group of its own.
+        reader.subreader_depth = 1;
+        reader.open(Kind::Group, false).unwrap();
+        reader.run().unwrap();
+        let [look] = reader.frames.last().unwrap().children.as_slice() else { panic!("expected one look") };
+        let [square] = look.children().unwrap().as_slice() else { panic!("expected the drawn square") };
+        assert!(square.appearance.fill().is_some_and(|fill| !fill.paint.is_none()));
+        assert_eq!(reader.style_room.held(), 0);
+        assert!(reader.styles_past_limit());
+    }
+
     /// The readers of definitions, one inside another too, take what geometry effects make for their
     /// comparisons from the import's one budget.
     #[test]
@@ -2634,6 +2846,8 @@ mod tests {
             let read: Vec<Option<usize>> = reader.doc.symbols.iter().map(|s| links(&s.art)).collect();
             assert_eq!(read, linked, "{left} bytes left");
             assert_eq!(reader.mesh_link_bytes, MAX_LINK_BYTES - left + spent);
+            // The notes on the symbols' art come once the symbols are checked.
+            reader.check_symbols();
             let warned = reader.warnings.iter().any(|w| w == MESH_LINKS_LIMIT);
             assert_eq!(warned, spent == one, "{:?}", reader.warnings);
         }
@@ -2733,22 +2947,40 @@ mod tests {
         assert_eq!(read_in(moved_tapered(1.0), 2), (true, 1), "one check for a masked path, its centered widths included");
     }
 
-    /// Envelopes in symbols' definitions are checked within the import's one count of checks.
+    /// Envelopes in symbols' definitions are checked within the import's one count of checks. One whose grid
+    /// can't be placed, in a file without a template box, isn't checked.
     #[test]
     fn envelopes_in_symbol_definitions_spend_the_imports_checks() {
-        use crate::import::ai::tests::{drawn_content, envelope_content, envelope_of, straight_mesh, warp_keys};
+        use crate::import::ai::tests::{drawn_box, envelope_content, envelope_of, straight_mesh, warp_keys};
         use vectorcraft_doc::live::EnvelopeKind;
-        let want = EnvelopeKind::Warp { style: "arc".into(), bend: 50.0, h: 0.0, v: 0.0, horizontal: true, version: vectorcraft_doc::live::WARP_NET };
-        let envelope =
-            envelope_of(&straight_mesh(1, 1, (120.0, 60.0)), &warp_keys(1, 0.5, 0.0, 0.0, 0), &envelope_content(), 1, &drawn_content(&want));
-        let mut reader = Reader::new(b"");
-        reader.define_symbol(symbol_section("One", &envelope).as_bytes());
-        assert_eq!(reader.envelope_checks, crate::import::ai::envelope::MAX_CHECKED - 1);
-        let mut reader = Reader::new(b"");
-        reader.envelope_checks = 1;
-        reader.define_symbol(symbol_section("One", &envelope).as_bytes());
-        reader.define_symbol(symbol_section("Two", &envelope).as_bytes());
-        assert_eq!(reader.envelope_checks, 0);
+        // With art space's origin at (0, 50) on the canvas, the contents (y down about it) and the grid (y up
+        // about it) are both on the box 40 -30 160 30 of the definition. What the envelope draws is written
+        // in the definition's own space, y down: for `drawn_box`, which writes y up, upside down.
+        let center = crate::import::ate::CANVAS_CENTRE;
+        let template = Some([center, 50.0 - center, center, 50.0 - center]);
+        let mirrored =
+            EnvelopeKind::Warp { style: "arc".into(), bend: -50.0, h: 0.0, v: 0.0, horizontal: true, version: vectorcraft_doc::live::WARP_NET };
+        let on = Rect::new(40.0, 70.0, 160.0, 130.0);
+        let (grid, keys) = (straight_mesh(1, 1, (120.0, 60.0)), warp_keys(1, 0.5, 0.0, 0.0, 0));
+        let envelope = envelope_of(&grid, &keys, &envelope_content(), 1, &drawn_box(&mirrored, on, on));
+        // How many of `checks` are left after the definitions `names`, in a file with the template box
+        // `template`, and how many envelopes are live.
+        let define = |checks: usize, template: Option<[f64; 4]>, names: &[&str]| {
+            let mut reader = Reader::new(b"");
+            (reader.template, reader.envelope_checks) = (template, checks);
+            for name in names {
+                reader.define_symbol(symbol_section(name, &envelope).as_bytes());
+            }
+            let mut live = 0;
+            for symbol in &reader.doc.symbols {
+                symbol.art.walk(&mut |n| live += usize::from(matches!(n.kind, NodeKind::Envelope { .. })));
+            }
+            (reader.envelope_checks, live)
+        };
+        let all = crate::import::ai::envelope::MAX_CHECKED;
+        assert_eq!(define(all, template, &["One"]), (all - 1, 1));
+        assert_eq!(define(1, template, &["One", "Two"]), (0, 1));
+        assert_eq!(define(all, None, &["One"]), (all, 0));
     }
 
     /// Outlines in symbols' definitions are checked within the import's one total: with what one

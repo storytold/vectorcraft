@@ -4304,7 +4304,7 @@ mod tests {
         s
     }
 
-    /// Export over the document's own file or its target, then rename an artboard to collide with that write.
+    /// Save a copy over the document's own file or its target, then rename an artboard to collide with that write.
     #[cfg(unix)]
     fn batch_export_after_link_write(s: &mut Session, dest: &Path, earlier: &Path) {
         let saved = std::rc::Rc::new(std::cell::RefCell::new(None));
@@ -4322,7 +4322,7 @@ mod tests {
                     "source": "datasets", "datasetFileNaming": "dataSetName",
                     "destinationFolder": dest,
                     "commands": [
-                        {"command": "file.print", "params": {"path": earlier, "format": "pdf"}},
+                        {"command": "file.saveCopy", "params": {"path": earlier, "format": "svg"}},
                         {"command": "artboard.rename", "params": {"index": 0, "name": "A"}},
                         {"command": "document.export", "params": {"format": "svg", "artboards": [0, 1]}}
                     ],
@@ -4336,7 +4336,7 @@ mod tests {
         assert_eq!(results[2]["path"], json!(dest.join("Alpha-2-A.svg")), "{result}");
         assert_eq!(results[2]["files"], json!([dest.join("Alpha-2-A.svg"), dest.join("Alpha-2-C.svg")]));
         let bytes = std::fs::read(earlier).unwrap();
-        assert!(bytes.starts_with(b"%PDF"), "{result}");
+        assert!(String::from_utf8_lossy(&bytes).contains("<svg"), "{result}");
         assert_eq!(bytes, saved.borrow_mut().take().unwrap());
     }
 
@@ -4745,16 +4745,43 @@ mod tests {
     fn batch_save_and_close_over_data_sets_saves_each_over_the_template_and_warns() {
         let path = tmp("save-close-sets").join("template.vectorcraft");
         let mut s = saved_with_two_data_sets(&path);
-        std::fs::write(&path, b"stale").unwrap();
+        let before = std::fs::read(&path).unwrap();
+        s.execute("shape.ellipse", &json!({"x": 1, "y": 1, "width": 5, "height": 5})).unwrap();
         let r = save_and_close_over_data_sets(&mut s).unwrap();
         assert_eq!((r["count"].as_u64(), r["failed"].as_u64()), (Some(2), Some(0)), "{r}");
         assert_eq!(r["warning"], ONE_FILE_WARNING, "{r}");
-        assert_ne!(std::fs::read(&path).unwrap(), b"stale", "the template's file is saved over");
+        let after = std::fs::read(&path).unwrap();
+        assert_ne!(after, before, "the template's file is saved over");
+        let written = vectorcraft_format::load(&after).unwrap();
+        assert_eq!(written.variables.active_dataset.as_deref(), Some("B"), "the template's file has the last data set");
         assert_eq!(file_names(path.parent().unwrap()), ["template.vectorcraft"], "{r}");
         let st = s.doc().unwrap();
         assert_eq!(st.doc.variables.active_dataset.as_deref(), Some("B"), "the last data set is applied");
         assert_eq!(st.path.as_deref(), Some(path.to_string_lossy().as_ref()), "the template stays open");
         assert!(!st.is_dirty(), "the last data set is saved");
+    }
+
+    /// The batch asks nobody: it stops at a template that another program changed and leaves that version.
+    #[test]
+    fn batch_save_and_close_keeps_another_programs_version_of_the_template() {
+        let path = tmp("save-close-changed").join("template.vectorcraft");
+        let mut s = saved_with_two_data_sets(&path);
+        std::fs::write(&path, b"another program's version").unwrap();
+        let r = save_and_close_over_data_sets(&mut s).unwrap();
+        assert_eq!((r["count"].as_u64(), r["failed"].as_u64()), (Some(1), Some(1)), "{r}");
+        assert_eq!(r["processed"][0]["error"], crate::EngineError::ChangedOnDisk.to_string(), "{r}");
+        assert_eq!(std::fs::read(&path).unwrap(), b"another program's version");
+    }
+
+    #[test]
+    fn batch_save_and_close_over_data_sets_keeps_a_template_that_another_program_changed() {
+        let path = tmp("save-close-other-version").join("template.vectorcraft");
+        let mut s = saved_with_two_data_sets(&path);
+        std::fs::write(&path, b"another program's version").unwrap();
+        let r = save_and_close_over_data_sets(&mut s).unwrap();
+        assert!(r["failed"].as_u64() > Some(0), "{r}");
+        assert!(r["processed"][0]["error"].as_str().is_some_and(|e| e.contains(crate::CHANGED_ON_DISK)), "{r}");
+        assert_eq!(std::fs::read(&path).unwrap(), b"another program's version");
     }
 
     #[test]

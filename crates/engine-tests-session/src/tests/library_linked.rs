@@ -299,16 +299,14 @@ fn an_older_copy_of_the_library_leaves_the_links_alone() {
     run(&mut stale, "document.save", json!({}));
     assert_eq!(std::fs::read(&files(&dir)[0]).unwrap(), art);
 
-    // The graphic is in Client by now: the file is that one's.
-    for delete in [json!(["library.removeItem", {"library": "Brand", "kind": "graphic", "item": g}]), json!(["library.delete", {"library": "Brand"}])]
-    {
-        let mut stale = session(&dir);
-        if delete[0] == "library.removeItem" {
-            run(&mut fresh, "library.moveItems", json!({"library": "Brand", "items": [{"kind": "graphic", "item": g}], "to": "Client"}));
-        }
-        run(&mut stale, delete[0].as_str().unwrap(), delete[1].clone());
-        assert_eq!(files(&dir).len(), 1, "{delete}");
-    }
+    // The graphic is in Client by now: the file is that one's, also once the window that showed it in Brand deletes that.
+    let mut stale = session(&dir);
+    run(&mut fresh, "library.moveItems", json!({"library": "Brand", "items": [{"kind": "graphic", "item": g}], "to": "Client"}));
+    let e = stale.execute("library.removeItem", &json!({"library": "Brand", "kind": "graphic", "item": g})).unwrap_err().to_string();
+    assert!(e.contains("`Logo` was changed or deleted"), "{e}");
+    assert_eq!(files(&dir).len(), 1);
+    run(&mut stale, "library.delete", json!({"library": "Brand"}));
+    assert_eq!(files(&dir).len(), 1);
     let mut fresh = session(&dir);
     widen(&mut fresh, "Client", "Logo");
     assert_ne!(std::fs::read(&files(&dir)[0]).unwrap(), art);
@@ -317,12 +315,12 @@ fn an_older_copy_of_the_library_leaves_the_links_alone() {
     let mut stale = session(&dir);
     run(&mut fresh, "library.renameItem", json!({"library": "Client", "kind": "graphic", "item": "Logo", "name": "Mark"}));
     widen(&mut fresh, "Client", "Mark");
-    let change = json!({"library": "Client", "name": "New"});
-    assert!(stale.execute("library.createGroup", &change).unwrap_err().to_string().contains("try again"));
-    run(&mut stale, "library.createGroup", change);
-    assert!(std::fs::read_to_string(dir.join("Client.vclibrary")).unwrap().contains("linkedFiles"));
+    let saved = library_file(&dir, "Client");
+    assert!(saved["graphics"][0]["linkedFiles"].is_array(), "{saved}");
+    run(&mut stale, "library.createGroup", json!({"library": "Client", "name": "New"}));
+    assert_eq!(library_file(&dir, "Client")["graphics"], saved["graphics"]);
 
-    // A window that never saw the link can't tell: its change is refused once, and starts from the file then.
+    // A window where the graphic is open for editing says so before it changes the library.
     run(&mut s, "library.create", json!({"name": "Late"}));
     let g = add(&mut s, "Logo", 40.0);
     let mut stale = session(&dir);
@@ -371,17 +369,30 @@ fn a_first_linked_placement_keeps_what_another_session_changed() {
     assert!(e.contains("place the graphic again"), "{e}");
 }
 
-/// Deleting a library deletes the linked files of the graphics that only its file has.
+/// Deleting a library deletes the linked files that another window made for its graphics. A graphic that window
+/// added is shown before the library is deleted with it.
 #[test]
 fn a_deleted_library_takes_the_files_another_session_linked() {
-    let dir = TempDir::new("library-linked-delete-stale");
-    let (mut s, _) = placed(&dir);
-    let mut stale = session(&dir);
-    let added = add(&mut s, "Added", 40.0);
-    run(&mut s, "library.use", json!({"kind": "graphic", "item": added, "place": "linked"}));
-    assert_eq!(files(&dir).len(), 2);
-    assert_eq!(run(&mut stale, "library.delete", json!({"library": "Brand"})), Value::Null);
-    assert!(files(&dir).is_empty());
+    let delete = json!({"library": "Brand"});
+    for added in [false, true] {
+        let dir = TempDir::new("library-linked-delete-stale");
+        let mut s = session(&dir);
+        run(&mut s, "library.create", json!({"name": "Brand"}));
+        let logo = add(&mut s, "Logo", 20.0);
+        let mut stale = session(&dir);
+        run(&mut s, "library.use", json!({"kind": "graphic", "item": logo, "place": "linked"}));
+        if added {
+            let added = add(&mut s, "Added", 40.0);
+            run(&mut s, "library.use", json!({"kind": "graphic", "item": added, "place": "linked"}));
+            let e = stale.execute("library.delete", &delete).unwrap_err().to_string();
+            assert!(e.contains("delete it again"), "{e}");
+            assert!(dir.join("Brand.vclibrary").exists());
+        }
+        let count = 1 + usize::from(added);
+        assert_eq!((stale.libraries.get("Brand").unwrap().graphics.len(), files(&dir).len()), (count, count));
+        assert_eq!(run(&mut stale, "library.delete", delete.clone()), Value::Null);
+        assert!(files(&dir).is_empty());
+    }
 }
 
 /// A placement that fails leaves no linked file that it made, and keeps one that was there.
@@ -686,11 +697,8 @@ fn an_unrelated_change_in_another_session_keeps_the_new_art() {
     let (saved, art) = (library_file(&dir, "Brand"), std::fs::read(&files(&dir)[0]).unwrap());
     assert_ne!(art, old);
 
-    let group = json!({"library": "Brand", "name": "New"});
-    let e = other.execute("library.createGroup", &group).unwrap_err().to_string();
-    assert!(e.contains("try again"), "{e}");
-    assert_eq!(library_file(&dir, "Brand"), saved);
-    run(&mut other, "library.createGroup", group);
+    run(&mut other, "library.createGroup", json!({"library": "Brand", "name": "New"}));
+    assert_eq!(library_file(&dir, "Brand")["graphics"], saved["graphics"]);
     run(&mut other, "library.use", json!({"kind": "graphic", "item": g, "place": "linked"}));
     assert_eq!(library_file(&dir, "Brand")["graphics"], saved["graphics"]);
     assert_eq!(std::fs::read(&files(&dir)[0]).unwrap(), art);

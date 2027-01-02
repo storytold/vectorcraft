@@ -1460,7 +1460,7 @@ antiAlias	Sharp	날카롭게
 	Clipboard as Text	텍스트로 클립보드 사용
 	Close Library	라이브러리 닫기
 	Close Path	패스 닫기
-	Close paths when ends are within:	끝점이 다음 거리 이내이면 패스 닫기:
+	Close paths when ends are within	끝점이 다음 거리 이내이면 패스 닫기
 	Collate	한 부씩 인쇄
 	Collect in New Layer	새 레이어에 모으기
 	Color Burn	색상 번
@@ -1824,7 +1824,9 @@ page-box	Trim	재단
 	Edit Symbol	심볼 편집
 	Exit Symbol Editing Mode	심볼 편집 모드 종료
 	Edit Theme	테마 편집
-	Edit selected paths within:	다음 범위 안의 선택한 패스 편집:
+	Edit selected paths	선택한 패스 편집
+	Edit selected paths within	다음 범위 안의 선택한 패스 편집
+	Within:	다음 거리 이내:
 	Edit or Apply Color Group	색상 그룹 편집 또는 적용
 	Edit or Apply Color Group…	색상 그룹 편집 또는 적용…
 	Edit or Apply Colors	색상 편집 또는 적용
@@ -4659,10 +4661,10 @@ file-filter	Templates	템플릿
 	Installed plug-in {}	플러그인 {}을(를) 설치했습니다
 	Internal CSS	내부 CSS
 	Justify all lines	모든 줄 양끝 맞춤
-	Align Top	위쪽 정렬
-	Align Center	세로 가운데 정렬
-	Align Bottom	아래쪽 정렬
-	Justify Vertically	세로 양끝 맞춤
+	Align Text to Top	위쪽 정렬
+	Center Text Vertically	세로 가운데 정렬
+	Align Text to Bottom	아래쪽 정렬
+	Justify Text Vertically	세로 양끝 맞춤
 	Justify with last line aligned center	마지막 줄 가운데 정렬 양끝 맞춤
 	Justify with last line aligned left	마지막 줄 왼쪽 정렬 양끝 맞춤
 	Justify with last line aligned right	마지막 줄 오른쪽 정렬 양끝 맞춤

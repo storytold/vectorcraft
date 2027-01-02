@@ -2,7 +2,7 @@
 //! keys (`drawn`): the edited points land where they are sent, the others stay where they are
 //! drawn, and each edit is one undo step.
 
-use craft_geom::Point;
+use craft_geom::{Affine, Point};
 use serde_json::{Value, json};
 use vectorcraft_doc::hit::drawn_object;
 
@@ -99,6 +99,79 @@ fn a_preview_is_marked_drawn_by_the_objects_it_edits() {
         }
         assert_eq!(p, want, "{cmd}");
     }
+}
+
+/// With `keyObjectEach`, a turned blend key scales along the canvas's axes about the center it is drawn at, as the key
+/// object of the selection does about its own.
+#[test]
+fn a_turned_key_transforms_about_its_own_center_where_it_is_drawn() {
+    let mut s = session();
+    let bar = quarter_turned_bar(&mut s);
+    let key = rect(&mut s, (500.0, 450.0), (40.0, 20.0));
+    s.execute("select.set", &json!({"ids": [bar.0, key.0]})).unwrap();
+    s.execute("select.key", &json!({"id": key.0})).unwrap();
+    let (bar_at, key_at) = (drawn(&s, bar), drawn(&s, key));
+    // Three times as wide about the key object's center.
+    s.execute("object.transform", &json!({"matrix": [3, 0, 0, 1, -1000, 0], "keyObjectEach": true, "drawn": true})).unwrap();
+    let widened = |at: &[Point], x: f64| at.iter().map(|p| Point::new(x + 3.0 * (p.x - x), p.y)).collect::<Vec<_>>();
+    assert_at(&drawn(&s, key), &widened(&key_at, 500.0), "the key object");
+    assert_at(&drawn(&s, bar), &widened(&bar_at, 250.0), "the turned key");
+}
+
+/// A recorded canvas turn follows the drawn center of the key object when its blend turns it elsewhere.
+#[test]
+fn a_recorded_turn_follows_the_drawn_key_objects_center() {
+    let (mut s, key, turn) = record_turn_of_drawn_key_object();
+    assert_played_turn_uses_drawn_center(&mut s, key, &turn);
+}
+
+/// A recorded canvas turn uses the drawn selection box when playback has only one object.
+#[test]
+fn a_recorded_turn_follows_the_drawn_center_without_a_key_object() {
+    let (mut s, key, turn) = record_turn_of_drawn_key_object();
+    s.execute("select.set", &json!({"ids": [key.0]})).unwrap();
+    assert_played_turn_uses_drawn_center(&mut s, key, &turn);
+}
+
+fn quarter_turn(at: Point) -> Affine {
+    Affine::new([0.0, 1.0, -1.0, 0.0, at.x + at.y, at.y - at.x])
+}
+
+/// Record a turn and bend the blend spine to move the drawn pivot.
+fn record_turn_of_drawn_key_object() -> (Session, NodeId, Value) {
+    let mut s = session();
+    let first = rect(&mut s, (50.0, 50.0), (20.0, 20.0));
+    let frame = rect(&mut s, (250.0, 250.0), (160.0, 160.0));
+    let key = rect(&mut s, (270.0, 250.0), (12.0, 8.0));
+    s.execute("select.set", &json!({"ids": [frame.0, key.0]})).unwrap();
+    s.execute("object.group", &json!({})).unwrap();
+    let group = s.doc().unwrap().selection.objects[0];
+    let blend = blend_round(&mut s, (first, Point::new(50.0, 50.0)), (group, Point::new(250.0, 250.0)), &[Point::new(250.0, 50.0)]);
+    let other = rect(&mut s, (500.0, 450.0), (40.0, 20.0));
+    s.execute("select.set", &json!({"ids": [key.0, other.0]})).unwrap();
+    s.execute("select.key", &json!({"id": key.0})).unwrap();
+
+    let at = s.kept_box(&[key]).unwrap().center();
+    s.execute("actionStudio.setRecording", &json!({"paused": false})).unwrap();
+    s.execute("object.transform", &json!({"matrix": quarter_turn(at).as_coeffs(), "drawn": true, "keyObjectEach": true})).unwrap();
+    let studio = s.execute("actionStudio.list", &json!({})).unwrap();
+    let entry = studio["actionStudio"]["nodes"].as_array().unwrap().iter().find(|n| n["command"] == "object.transform").unwrap();
+    let turn = entry["id"].clone();
+    s.execute("actionStudio.setRecording", &json!({"paused": true})).unwrap();
+
+    s.execute("object.blend.spine.moveAnchor", &json!({"id": blend.0, "anchor": 1, "x": 50, "y": 250})).unwrap();
+    let now = s.kept_box(&[key]).unwrap().center();
+    assert!(now.distance(at) > 1.0);
+    (s, key, turn)
+}
+
+fn assert_played_turn_uses_drawn_center(s: &mut Session, key: NodeId, turn: &Value) {
+    let now = s.kept_box(&[key]).unwrap().center();
+    assert!(now.distance(s.transform_box(&[key]).unwrap().center()) > 1.0);
+    let want: Vec<_> = drawn(s, key).into_iter().map(|p| quarter_turn(now) * p).collect();
+    s.execute("actionStudio.play", &json!({"id": turn})).unwrap();
+    assert!(s.kept_box(&[key]).unwrap().center().distance(now) < 1e-6);
+    assert_at(&drawn(s, key), &want, "the object turns where the blend draws it");
 }
 
 /// A command run while type is being typed first keeps the typing as its own step. The turned key it

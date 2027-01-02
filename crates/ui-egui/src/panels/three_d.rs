@@ -32,13 +32,15 @@ use vectorcraft_effects::{
     BEVEL_NAME, BEVEL_PROFILE, CLASSIC_EXTRUDE, CLASSIC_REVOLVE, EXTRUDE, INFLATE, THREE_D_TYPES, default_params, exports_three_d, is_three_d,
     merged_params,
 };
+use vectorcraft_engine::{EffectSlot, effect_at};
 
 use super::{Live, live_run};
 use crate::VectorcraftApp;
 use crate::dialogs::form;
 use crate::dialogs::revolve::{self, Place};
+use crate::dialogs::row_color::{asked, same_color, stored_text};
 use crate::dialogs::three_d as host;
-use crate::dialogs::three_d_classic::{SHADING_CUSTOM, parse_shading_color};
+use crate::dialogs::three_d_classic::{SHADING_CUSTOM, parse_shading_color, shading_shows_as, shown_shading_color};
 use crate::dialogs::three_d_materials as materials;
 use crate::tab_picks::picked_tab;
 
@@ -70,9 +72,6 @@ const EDIT_BEVELS: &str = "__editBevels";
 const LIGHT_COLOR: &str = "lightColor";
 /// The preference Trace Strokes as Single Lines sets, beside Expand as Wireframes.
 const SINGLE_LINES: &str = "wireframesTraceStrokesAsLines";
-
-/// One converted 3D effect: (document uid, object id, appearance item, effect index).
-type RememberedSlot = (u64, u64, Option<usize>, usize);
 
 /// Remembered per-type settings for one 3D effect slot, tagged with the document's revert
 /// generation so closing, reverting, removing, or moving the effect invalidates it while Undo and
@@ -110,12 +109,12 @@ pub(crate) struct Model {
     before: Value,
     /// [`crate::state::UiState::status_sets`] when the gesture began: a live warning shown after it is the gesture's own.
     began_sets: u64,
-    /// Each 3D type's last settings for each converted object, keyed by [`RememberedSlot`]
+    /// Each 3D type's last settings for each converted object, keyed by the effect's place
     /// and then by type (`plane`, `extrude`, …): switching types drops the settings the new
     /// type doesn't take, so switching back seeds them again (#14013). Entries are invalidated
-    /// whenever the document closes or reverts, or the 3D effect at the slot is removed or
-    /// moved ([`prune_remembered`]).
-    remembered: HashMap<RememberedSlot, RememberedEntry>,
+    /// whenever the document closes or reverts, or the 3D effect at the slot is removed,
+    /// replaced or moved ([`prune_remembered`]).
+    remembered: HashMap<EffectSlot, RememberedEntry>,
 }
 
 /// Whether a drag of one of the panel's controls is previewing a change: the canvas then draws
@@ -197,8 +196,8 @@ pub(crate) fn set_type(app: &mut VectorcraftApp, kind: &str) -> Result<(), Strin
     let found: Vec<(u64, Option<Target>)> = subjects(app).map(|n| (n.id.0, find(n))).collect();
     // What each converted object leaves behind, and the seed each one takes: stored only once
     // the switch succeeds, so a refused switch leaves the cache as it was.
-    let mut outgoing: Vec<(RememberedSlot, String, Map<String, Value>)> = Vec::new();
-    let mut seeds: HashMap<RememberedSlot, Map<String, Value>> = HashMap::new();
+    let mut outgoing: Vec<(EffectSlot, String, Map<String, Value>)> = Vec::new();
+    let mut seeds: HashMap<EffectSlot, Map<String, Value>> = HashMap::new();
     for (id, t) in &found {
         let Some(t) = t else { continue };
         let Some(from) = type_of(&t.effect) else { continue };
@@ -267,34 +266,28 @@ pub(crate) fn set_type(app: &mut VectorcraftApp, kind: &str) -> Result<(), Strin
             let entry = app.three_d.remembered.entry(slot).or_insert_with(|| RememberedEntry { reverts, by_type: HashMap::new() });
             entry.reverts = reverts;
             entry.by_type.insert(from, merged);
+            app.session.watch_effect(slot);
         }
     }
     prune_remembered(app);
     result
 }
 
-/// The 3D object type at `(id, item, index)` in `doc`, or `None` when the object, item, or 3D
-/// effect is no longer there.
-fn slot_effect_type(doc: &vectorcraft_doc::Document, id: u64, item: Option<usize>, index: usize) -> Option<&'static str> {
-    let n = doc.node(NodeId(id))?;
-    let fx = match item {
-        None => n.appearance.effects.get(index)?,
-        Some(k) => n.appearance.items.get(k)?.effects().get(index)?,
-    };
-    type_of(&fx.id)
-}
-
-/// Drops remembered 3D settings whose document closed or reverted, or whose slot no longer holds
-/// a 3D effect (removed or shifted to another slot). Undo/Redo of type switches keeps the entry
-/// because a 3D effect remains at the slot.
+/// Drops remembered 3D settings whose document closed or reverted, whose effect a command replaced
+/// ([`vectorcraft_engine::Session::watches_effect`]), or whose slot no longer holds a 3D effect (removed or
+/// shifted to another slot). Undo/Redo of type switches keeps the entry because a 3D effect remains at the slot.
 fn prune_remembered(app: &mut VectorcraftApp) {
     if app.three_d.remembered.is_empty() {
         return;
     }
-    let docs = app.session.documents();
-    app.three_d.remembered.retain(|&(uid, id, item, index), entry| {
-        docs.iter().find(|d| d.uid == uid).is_some_and(|st| st.reverts == entry.reverts && slot_effect_type(&st.doc, id, item, index).is_some())
+    let (session, remembered) = (&mut app.session, &mut app.three_d.remembered);
+    let docs = session.documents();
+    remembered.retain(|slot, entry| {
+        let st = docs.iter().find(|st| st.uid == slot.0 && st.reverts == entry.reverts);
+        let effect = st.and_then(|st| effect_at(&st.doc, slot));
+        session.watches_effect(slot) && effect.is_some_and(|fx| type_of(&fx.id).is_some())
     });
+    session.retain_watched_effects(|slot| remembered.contains_key(slot));
 }
 
 /// Commits the gesture in progress, when the panel has one.
@@ -430,19 +423,22 @@ pub(crate) fn send(app: &mut VectorcraftApp, changed: Map<String, Value>, phase:
     }
 }
 
-/// A color row of the panel that a Color Picker answers, as it was when the picker opened.
+/// A color row of this panel or of the Appearance panel that a Color Picker answers, as it was when the picker opened.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum ColorRow {
     /// The setting `key` of the selected objects' 3D effects; for the light's color, of those with a single light.
-    Setting { targets: Vec<(u64, Target)>, key: String },
+    /// `opened` is the display color that a custom shading color had, which another RGB profile of the document changes.
+    Setting { targets: Vec<(u64, Target)>, key: String, opened: Option<Srgba> },
     /// Light `index` of the light lists of the selected objects' 3D effects that [`share_light_color`] with the first.
     Light { targets: Vec<(u64, Target)>, index: usize },
     /// The base color of a document material.
     Material(Box<MaterialPreset>),
+    /// A color of an effect, in its editor in the Appearance panel.
+    Effect(Box<super::appearance::EffectColor>),
 }
 
 impl ColorRow {
-    /// Reports an active edit, a change to the opening 3D effect target or material surface, or a light that cannot take a color.
+    /// Reports an active edit, a change to the opening effect or material surface, or a light that cannot take a color.
     pub(crate) fn problem(&self, app: &VectorcraftApp) -> Option<&'static str> {
         if app.session.in_interaction() {
             return Some(tl!("Finish the active edit first."));
@@ -454,6 +450,7 @@ impl ColorRow {
                 let kept = doc.material(&opened.name).is_some_and(|preset| preset.surface == opened.surface);
                 return (!kept).then_some(tl!("The material changed while the Color Picker was open. Open it again to continue."));
             }
+            Self::Effect(opened) => return opened.problem(app),
         };
         let kept = targets.iter().all(|(id, opened)| doc.node(NodeId(*id)).and_then(find).is_some_and(|now| now == *opened));
         if !kept {
@@ -523,10 +520,11 @@ fn light_color(t: &Target, index: usize) -> Srgba {
 }
 
 /// Opens the Color Picker on the first selected 3D effect's color for this row.
-/// OK gives every target the color shown in the picker, even when confirmed without a color edit.
+/// OK gives every target the color shown in the picker, also without a color edit when the targets have different colors.
 fn pick_color(app: &mut VectorcraftApp, mut request: ColorRequest) {
     // The settings as the pass's own edits left them.
     finish(app);
+    request.key = asked(&request.key).0.to_owned();
     let mut targets: Vec<(u64, Target)> = subjects(app).filter_map(|n| Some((n.id.0, find(n)?))).collect();
     let Some(first) = targets.first().map(|(_, t)| t.clone()) else { return };
     let row = if let Some(index) = revolve::LIGHT_PICKS.iter().position(|key| request.key == *key) {
@@ -535,26 +533,30 @@ fn pick_color(app: &mut VectorcraftApp, mut request: ColorRequest) {
         request.color = Some(light_color(&first, index));
         targets.retain(|(_, t)| share_light_color(&first, t, index));
         if light_list(&first.params).is_empty() {
-            ColorRow::Setting { targets, key: request.key.clone() }
+            ColorRow::Setting { targets, key: request.key.clone(), opened: None }
         } else {
             ColorRow::Light { targets, index }
         }
     } else {
         let settings = vectorcraft_effects::merged_params(&first.effect, &first.params);
         let stored = settings.get(&request.key).and_then(Value::as_str);
-        request.color = if request.key == SHADING_CUSTOM {
+        let color = stored.and_then(revolve::parse_rgb_hex);
+        let opened = if request.key == SHADING_CUSTOM {
             targets.retain(|(_, t)| vectorcraft_effects::default_params(&t.effect).is_some_and(|takes| takes.get(SHADING_CUSTOM).is_some()));
-            Some(parse_shading_color(stored))
+            request.color = Some(shown_shading_color(stored));
+            // OK replaces a malformed color, also by the black that it shows as.
+            request.color.filter(|_| color.is_some())
         } else {
-            stored.and_then(Srgba::from_hex)
+            request.color = color;
+            None
         };
-        ColorRow::Setting { targets, key: request.key.clone() }
+        ColorRow::Setting { targets, key: request.key.clone(), opened }
     };
     crate::dialogs::color_picker::open_for_panel(app, request, row);
 }
 
-/// Writes `color`, the Color Picker's answer, to the panel's color row `row` as one undo step; a color the row already
-/// has changes nothing. An error, and no change, when the row has a [`ColorRow::problem`].
+/// Writes `color`, the Color Picker's answer, to the color row `row` as one undo step; a color the row already has, or the
+/// one it had as the picker opened, changes nothing. An error, and no change, when the row has a [`ColorRow::problem`].
 pub(crate) fn answer_color(app: &mut VectorcraftApp, row: &ColorRow, color: Srgba) -> Result<(), String> {
     if let Some(problem) = row.problem(app) {
         return Err(problem.to_owned());
@@ -562,15 +564,24 @@ pub(crate) fn answer_color(app: &mut VectorcraftApp, row: &ColorRow, color: Srgb
     let hex = color.with_alpha(1.0).to_hex();
     let same = |stored: &str| stored.eq_ignore_ascii_case(&hex);
     match row {
-        ColorRow::Setting { targets, key } => {
-            // Objects with different colors all take the picked one, also when the first already has it.
-            let has =
-                |t: &Target| vectorcraft_effects::merged_params(&t.effect, &t.params).get(key).is_none_or(|stored| stored.as_str().is_some_and(same));
-            if targets.iter().all(|(_, t)| has(t)) {
+        ColorRow::Setting { targets, key, opened } => {
+            // The custom shading color holds numbers of the working RGB space, and a light's color display sRGB.
+            let (shading, rgb) = (key == SHADING_CUSTOM, color.to_rgb_array());
+            let is_picked = |stored: &str| if shading { shading_shows_as(stored, rgb) } else { same(stored) };
+            let stored: Vec<Value> =
+                targets.iter().filter_map(|(_, t)| vectorcraft_effects::merged_params(&t.effect, &t.params).get(key).cloned()).collect();
+            let unedited = opened.is_some_and(|opened| same_color(opened.to_rgb_array(), rgb));
+            // Hex text in another letter case is the same color.
+            let read = |value: &Value| value.as_str().and_then(revolve::parse_rgb_hex);
+            let alike = stored.windows(2).all(|pair| pair[0] == pair[1] || read(&pair[0]).is_some_and(|color| read(&pair[1]) == Some(color)));
+            if (unedited && alike) || stored.iter().all(|value| value.as_str().is_some_and(is_picked)) {
                 return Ok(());
             }
+            // Objects with different colors all take the picked one, in the text of an object that has it already.
+            let held = stored.iter().filter_map(Value::as_str).find(|text| shading && is_picked(text));
+            let picked = held.map_or_else(|| if shading { stored_text(rgb) } else { hex }, str::to_owned);
             let ids: Vec<u64> = targets.iter().map(|(id, _)| *id).collect();
-            send_to(app, Map::from_iter([(key.clone(), json!(hex))]), &ids)
+            send_to(app, Map::from_iter([(key.clone(), json!(picked))]), &ids)
         }
         ColorRow::Light { targets, index } => {
             // Each object keeps its own list, with the picked color in this light.
@@ -591,6 +602,7 @@ pub(crate) fn answer_color(app: &mut VectorcraftApp, row: &ColorRow, color: Srgb
             run_steps(app, &steps)
         }
         ColorRow::Material(opened) => material_library::set_base_color(app, opened, color),
+        ColorRow::Effect(opened) => opened.answer(app, color),
     }
 }
 
@@ -811,7 +823,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
 /// The panel's rows for the applied effect `t` and the values they show: the effect's settings over the panel's view
 /// state, the settings another selected effect has with another value marked mixed.
 fn rows(app: &VectorcraftApp, t: &Target) -> (Vec<Param>, DialogFields) {
-    let merged = vectorcraft_effects::merged_params(&t.effect, &t.params).as_object().cloned().unwrap_or_default();
+    let merged = vectorcraft_effects::drawn_params(&t.effect, &t.params).as_object().cloned().unwrap_or_default();
     let data = host::data(app, Some(&t.effect), &merged);
     let mut json = merged;
     // The light rows read the settings a light leaves out from the effect's defaults.
@@ -1116,15 +1128,18 @@ fn quick_actions_shown(effect: &str, page: &str) -> bool {
     page != "lighting" && (!object_tab || page != "rotation")
 }
 
+const EXPAND_WIREFRAMES_HELP: &str = tl_later!("Replace the selected 3D objects with the edges of their faces, as stroked paths.");
+
 /// Quick Actions: Expand as Wireframes, dimmed unless `enabled`, and the preference that tells how it traces strokes,
 /// which can be set at any time.
 fn quick_actions(app: &mut VectorcraftApp, ui: &mut Ui, enabled: bool) {
     Text::new(tl!("Quick Actions")).show(ui);
-    let tip = tl!("Replace the selected 3D objects with the edges of their faces, as stroked paths.");
+    let help = tl!(EXPAND_WIREFRAMES_HELP);
+    let tip = crate::menus::help_with_keys(app, tl!("Expand as Wireframes"), help, &crate::keymap::command_of("effect.expandAsWireframes"));
     let single = app.session.prefs.wireframes_trace_strokes_as_lines;
     let (mut expand, mut picked) = (false, None);
     Row::new().wrap(true).show(ui, |ui, _| {
-        expand = clicked(&Button::new(tl!("Expand as Wireframes")).tooltip(tip).enabled(enabled).show(ui));
+        expand = clicked(&Button::new(tl!("Expand as Wireframes")).tooltip(tip.clone()).enabled(enabled).show(ui));
         picked = Checkbox::new(Bind::given(single))
             .label(tl!("Trace Strokes as Single Lines"))
             .tooltip(crate::prefs_dialog::moved::description(SINGLE_LINES))
@@ -1160,7 +1175,7 @@ pub(crate) fn expand_as_wireframes(app: &mut VectorcraftApp) -> Result<(), Strin
 /// [`revolve::LIGHT_PICKS`].
 pub(crate) fn mark_mixed(app: &VectorcraftApp, fields: &mut DialogFields) {
     let targets: Vec<Target> = subjects(app).filter_map(find).collect();
-    let effects: Vec<_> = targets.iter().map(|t| vectorcraft_effects::merged_params(&t.effect, &t.params)).collect();
+    let effects: Vec<_> = targets.iter().map(|t| vectorcraft_effects::drawn_params(&t.effect, &t.params)).collect();
     for (field, key, default) in materials::MATERIAL_KEYS {
         let mut values =
             effects.iter().filter_map(|p| p.get(vectorcraft_effects::MATERIAL)).map(|m| m.get(key).and_then(Value::as_f64).unwrap_or(default));

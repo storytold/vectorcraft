@@ -134,10 +134,20 @@ mod tests {
         let file = vectorcraft_affinity::synth::container(&[], Some(png.get_ref()));
         let source = Source::Borrowed(&file);
         assert!(import("art.af", source).unwrap().preview_only);
-        let result = with_free(Some(SPARE_MEMORY - 1), None, || {
-            import_in_chunks("art.af", source, Limits::default(), CHUNK_BYTES, |_| Some(MemoryCheck::due()))
-        });
-        assert_eq!(result.err().unwrap().to_string(), SourceError::Memory.to_string());
+        // The import with `free` bytes of free memory, which are checked once, when `due` bytes are taken.
+        let checked = |free, due| {
+            let memory = |_| Some(MemoryCheck::due_in(due));
+            with_free(Some(free), None, || import_in_chunks("art.af", source, Limits::default(), CHUNK_BYTES, memory))
+                .map(|i| i.preview_only)
+                .map_err(|e| e.to_string())
+        };
+        let refused = Err(SourceError::Memory.to_string());
+        // The reader's first allocation needs more than the reserve.
+        assert_eq!(checked(SPARE_MEMORY, 1), refused);
+        assert_eq!(checked(2 * SPARE_MEMORY, 1), Ok(true));
+        // A read needs only the reserve, for its buffer is allocated by then.
+        let read = (2..2 * file.len() as u64).find(|&due| checked(SPARE_MEMORY, due).is_ok()).unwrap();
+        assert_eq!(checked(SPARE_MEMORY - 1, read), refused);
     }
 
     #[test]

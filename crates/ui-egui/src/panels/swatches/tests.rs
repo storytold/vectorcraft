@@ -2014,6 +2014,27 @@ fn a_pattern_swatch_is_drawn_again_when_the_color_mode_changes() {
     assert!(pattern_key(&rgb, &cms, "Missing", 24).is_none(), "no key for a pattern the document lacks");
 }
 
+/// A pattern swatch shows pure CMYK black as the canvas does.
+#[test]
+fn a_pattern_swatch_follows_the_black_on_screen() {
+    use crate::testing::black_on_screen;
+    use craft::ui::primitives::textures::ThumbRender;
+    use vectorcraft_doc::pattern::PatternDef;
+
+    if !crate::testing::in_own_process("panels::swatches::tests::a_pattern_swatch_follows_the_black_on_screen") {
+        return;
+    }
+    let mut doc = black_on_screen::page();
+    let mut def = PatternDef::new("Black", vec![doc.layers[0].children().unwrap()[0].clone()]);
+    def.tile = craft_geom::Rect::new(0.0, 0.0, 20.0, 20.0);
+    doc.patterns.push(def);
+    let (doc, cms) = (Arc::new(doc), vectorcraft_color::cms::active());
+    black_on_screen::assert_followed(|| {
+        let key = pattern_key(&doc, &cms, "Black", 24).expect("a key").0;
+        (key, ThumbRender::Ready(pattern_image(&doc, "Black", 24).expect("the pattern draws")))
+    });
+}
+
 /// A swatch library's tiles show out-of-gamut colors as printable ones while a CMYK document is active. They repaint
 /// when the document's color mode or the CMYK profile changes.
 #[test]
@@ -2323,7 +2344,7 @@ fn a_replayed_panel_keeps_its_pattern_pictures_past_the_limit() {
     let shown = drawn_patterns(&mut panel);
     for px in 0..4 {
         // As another view asks for a pattern swatch it has no picture of.
-        let other: PatternKey = (String::new(), Vec::new(), 0, String::new(), (false, false), (0, 0), 0, px);
+        let other: PatternKey = (String::new(), Vec::new(), 0, String::new(), (false, false), 0, 0, px);
         PATTERN_IMAGES.with(|c| assert!(c.borrow_mut().get(&ctx, &other, |_| true).is_none()));
         assert_eq!(drawn_patterns(&mut panel), shown, "frame {px}");
     }

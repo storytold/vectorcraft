@@ -45,7 +45,7 @@ use std::collections::HashSet;
 use craft_geom::{Affine, Point, Shape, Vec2, constrain_angle_from};
 use serde_json::{Value, json};
 use vectorcraft_color::cms;
-use vectorcraft_color::gradient::{duplicate_stop, insert_stop, midpoint_from_pos, midpoint_pos, move_stop, remove_stop, set_midpoint};
+use vectorcraft_color::gradient::{duplicate_stop, insert_stop, midpoint_from_pos, midpoint_pos, move_stop, remove_stop};
 use vectorcraft_color::{Gradient, GradientGeom, GradientKind, GradientStop, Paint};
 use vectorcraft_doc::appearance::SharedStack;
 use vectorcraft_doc::hit::hit_test;
@@ -612,6 +612,11 @@ impl GradientTool {
     fn stops_params(cx: &ToolContext, stops: &[GradientStop]) -> Value {
         json!({ "stops": crate::params::stops_json(stops), "stroke": !cx.fill_active, "keepModel": true, "skipFreeform": true })
     }
+    /// The params that set `field` (`offset` or `midpoint`) of stop `index` to `value`. Each selected gradient changes its
+    /// own stop with that index and keeps its other stops; freeform art stays, as with [`Self::stops_params`].
+    fn stop_params(cx: &ToolContext, index: usize, field: &str, value: f32) -> Value {
+        json!({ "stop": { "index": index, field: value, "skipFreeform": true }, "stroke": !cx.fill_active, "keepModel": true })
+    }
     fn select_stop(i: usize) -> Action {
         Action::Exec("gradient.selectStop".into(), json!({ "index": i }))
     }
@@ -746,20 +751,21 @@ impl GradientTool {
                 let t = t.clamp(0.0, 1.0) as f32;
                 let stops = &from.gradient.stops;
                 let removed = (!copy && d.abs() > cx.tol(OFF_BAR)).then(|| remove_stop(stops, *index)).flatten();
-                let (stops, at) = match removed {
-                    Some(v) => (v, None),
-                    None => {
-                        let (v, i) = if *copy { duplicate_stop(stops, *index, t) } else { move_stop(stops, *index, t) };
-                        (v, Some(i))
+                let (params, at) = match removed {
+                    Some(v) => (Self::stops_params(cx, &v), None),
+                    None if *copy => {
+                        let (v, i) = duplicate_stop(stops, *index, t);
+                        (Self::stops_params(cx, &v), Some(i))
                     }
+                    None => (Self::stop_params(cx, *index, "offset", t), Some(move_stop(stops, *index, t).1)),
                 };
                 g.stop = Some(at);
-                ("paint.editGradient", Self::stops_params(cx, &stops))
+                ("paint.editGradient", params)
             }
             Grab::Mid { index, from } => {
                 let stops = &from.gradient.stops;
                 let m = midpoint_from_pos(stops, *index, from.project(p).0.clamp(0.0, 1.0) as f32).unwrap_or(0.5);
-                ("paint.editGradient", Self::stops_params(cx, &set_midpoint(stops, *index, m)))
+                ("paint.editGradient", Self::stop_params(cx, *index, "midpoint", m))
             }
         };
         out.push(Action::Preview(cmd.into(), params));
@@ -933,21 +939,19 @@ impl Tool for GradientTool {
         }
         let (Some(a), Some(i)) = (Annotator::of(cx), cx.gradient_stop) else { return vec![] };
         let stops = &a.gradient.stops;
-        let (new, sel) = match key {
+        let (params, sel) = match key {
             // Never below two stops: Delete then does nothing.
             ToolKey::Delete | ToolKey::Backspace => match remove_stop(stops, i) {
-                Some(v) => {
-                    let sel = i.min(v.len() - 1);
-                    (v, sel)
-                }
+                Some(v) => (Self::stops_params(cx, &v), i.min(v.len() - 1)),
                 None => return vec![],
             },
             _ => {
                 let step = if mods.shift { NUDGE_BIG } else { NUDGE };
-                move_stop(stops, i, stops[i].offset + if key == ToolKey::Left { -step } else { step })
+                let offset = (stops[i].offset + if key == ToolKey::Left { -step } else { step }).clamp(0.0, 1.0);
+                (Self::stop_params(cx, i, "offset", offset), move_stop(stops, i, offset).1)
             }
         };
-        vec![Action::Exec("paint.editGradient".into(), Self::stops_params(cx, &new)), Self::select_stop(sel)]
+        vec![Action::Exec("paint.editGradient".into(), params), Self::select_stop(sel)]
     }
 
     fn overlays(&self, cx: &ToolContext) -> Vec<Overlay> {

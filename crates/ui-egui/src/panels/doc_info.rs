@@ -573,8 +573,7 @@ pub(crate) fn save_report(app: &mut VectorcraftApp, p: &Value) -> Result<Value, 
     }
     let r = app.session.with_layout_now(|s| s.execute("document.info", &q)).map_err(|e| e.to_string())?;
     let text = r["text"].as_str().unwrap_or_default();
-    let title = app.session.active().map(|d| d.title()).unwrap_or_default();
-    let stem = std::path::Path::new(&title).file_stem().map_or_else(|| "Untitled".into(), |s| s.to_string_lossy().into_owned());
+    let stem = app.session.active().map_or_else(|| "Untitled".into(), |d| d.save_stem());
     let path = p.get("path").and_then(Value::as_str).map(str::to_string);
     crate::io::write_named(app, path, &format!("{stem} Info.txt"), text.as_bytes().to_vec(), |app, path| {
         app.status(format!("Saved {path}"));

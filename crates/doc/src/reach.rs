@@ -3408,8 +3408,28 @@ mod tests {
         }
     }
 
-    /// Where the inner side of a loop's corner steps from one width to another, the stroke paints a
-    /// triangle that reaches past the curve, to a side on which the profile has no width.
+    /// What `st` paints along `bp`, as a file holds it.
+    fn drawn_region(bp: &BezPath, st: &StrokeLayer) -> BezPath {
+        crate::stroke_geometry::outline_region(&PathData::from_bezpath(bp), FillRule::NonZero, st).to_bezpath()
+    }
+
+    /// Check that `st`, which paints `drawn` along `bp`, paints at `p` when `painted`, and that a click
+    /// and a short line there hit just then.
+    fn check_drawn_click(bp: &BezPath, (st, drawn): (&StrokeLayer, &BezPath), p: (f64, f64), painted: bool, what: &str) {
+        assert_eq!(fill_contains(drawn, FillRule::EvenOdd, p.into()), painted, "{what}: the outline at {p:?}");
+        check_click(bp, st, p, painted, what);
+    }
+
+    /// Check that the line from `a` to `b` crosses an edge of `drawn`, which `st` paints along `bp`, when
+    /// `painted`, and that it hits just then.
+    fn check_drawn_line(bp: &BezPath, (st, drawn): (&StrokeLayer, &BezPath), [a, b]: [(f64, f64); 2], painted: bool, what: &str) {
+        let line = Line::new(a, b);
+        assert_eq!(drawn.segments().any(|s| !s.intersect_line(line).is_empty()), painted, "{what}: the outline along {line:?}");
+        assert_eq!(st.hits_segment(bp, FillRule::NonZero, line.p0, line.p1), painted, "{what}: {line:?}");
+    }
+
+    /// Where the width steps at a loop's corner, each end keeps its own width up to the corner. The
+    /// narrow end's reaches past the curve there, to a side on which the profile has no width.
     #[test]
     fn clicks_hit_the_step_at_the_corner_of_a_loop_of_one_curve() {
         let bp = large_teardrop(1.0);
@@ -3417,19 +3437,42 @@ mod tests {
         let halfway = WidthProfile { points: vec![(0.0, 0.0, 0.7), (0.5, 0.0, 0.4), (0.5, 0.0, 1.0), (1.0, 0.0, 0.7)] };
         for (name, profile, start) in [("at the profile's ends", step, 0.0), ("in the profile", halfway, 0.5)] {
             let st = stroke(40.0, |s| (s.profile, s.profile_start) = (Some(profile.clone()), start));
-            let hits = |x: f64, y: f64| st.hits(&bp, FillRule::NonZero, Point::new(x, y), 0.1);
-            assert!(hits(8.0, -8.8), "{name}: in the step");
-            assert!(!hits(8.0, -18.0) && !hits(1.6, -4.0) && !hits(14.4, -13.6), "{name}: beside it");
-            let line = |a: (f64, f64), b: (f64, f64)| st.hits_segment(&bp, FillRule::NonZero, a.into(), b.into());
-            assert!(line((1.6, -4.0), (14.4, -13.6)), "{name}: a line across it");
-            assert!(!line((4.0, -18.0), (18.0, -24.0)), "{name}: a line past it");
+            let drawn = drawn_region(&bp, &st);
+            let at = (&st, &drawn);
+            check_drawn_click(&bp, at, (4.6, -5.2), true, &format!("{name}, in the step"));
+            // The second is where the end would paint at the start's width.
+            for p in [(8.0, -18.0), (8.0, -8.8), (1.6, -4.0), (14.4, -13.6)] {
+                check_drawn_click(&bp, at, p, false, &format!("{name}, beside the step"));
+            }
+            check_drawn_line(&bp, at, [(-0.2, -1.6), (12.6, -11.2)], true, &format!("{name}, across the step"));
+            check_drawn_line(&bp, at, [(-1.4, -3.2), (11.4, -12.8)], false, &format!("{name}, past the step"));
 
             // As wide, but painted on the outer side of the loop only, where the step has a part.
             let st = stroke(20.0, |s| (s.align, s.profile, s.profile_start) = (StrokeAlign::Outside, Some(profile), start));
-            let line = |a: (f64, f64), b: (f64, f64)| st.hits_segment(&bp, FillRule::NonZero, a.into(), b.into());
-            assert!(line((6.0, -38.0), (6.0, 0.0)), "{name}: a line through the outer part, ending in the loop");
-            assert!(!line((6.0, -38.0), (6.0, -10.0)), "{name}: a line that ends before it");
-            assert!(!line((6.0, -2.0), (6.0, 2.0)), "{name}: a line in the loop");
+            let drawn = drawn_region(&bp, &st);
+            let at = (&st, &drawn);
+            check_drawn_line(&bp, at, [(6.0, -38.0), (6.0, 0.0)], true, &format!("{name}, through the outer part into the loop"));
+            check_drawn_line(&bp, at, [(6.0, -38.0), (6.0, -10.0)], false, &format!("{name}, ending before the outer part"));
+            check_drawn_line(&bp, at, [(6.0, -2.0), (6.0, 2.0)], false, &format!("{name}, in the loop"));
+        }
+    }
+
+    /// Where the width steps at a loop's corner, the wide end paints and hits up to the corner, past the
+    /// line that halves it, and no farther than its width: with a thin stroke too, and the same with the
+    /// inner lobes of tight turns trimmed.
+    #[test]
+    fn clicks_hit_the_wide_end_of_a_loop_of_one_curve_up_to_its_corner() {
+        let bp = large_teardrop(1.0);
+        for (weight, by) in [(4.0, 1.0), (16.0, 4.0)] {
+            let st = stroke(weight, |s| s.profile = Some(WidthProfile { points: vec![(0.0, 1.0, 1.0), (1.0, 0.1, 0.1)] }));
+            for trim in [false, true] {
+                crate::stroke_geometry::with_trim_inner_lobes(trim, || {
+                    let drawn = drawn_region(&bp, &st);
+                    for (x, y, painted) in [(1.5, -0.5, true), (1.25, 0.375, true), (3.2, 0.5, false), (0.5, 1.2, false)] {
+                        check_drawn_click(&bp, (&st, &drawn), (x * by, y * by), painted, &format!("{weight} pt, trimming {trim}"));
+                    }
+                });
+            }
         }
     }
 
@@ -3452,25 +3495,32 @@ mod tests {
         }
     }
 
-    /// The inner sides of a thin stroke's two ends meet on the line that halves the corner, so the
-    /// wide end stops there and the step between the widths paints nothing past the curve. So do
-    /// those of a 16 pt stroke at 100%, where the outline is flattened into longer pieces than in a
-    /// written file.
+    /// A `weight` pt stroke on the inner side of a loop only, as wide at both ends of its curve.
+    fn even_inner_side(weight: f64) -> StrokeLayer {
+        stroke(weight, |s| s.profile = Some(WidthProfile { points: vec![(0.0, 0.0, 1.0), (0.5, 0.0, 0.9), (1.0, 0.0, 1.0)] }))
+    }
+
+    /// Does `st`, a centered stroke with a width profile, paint `p` along `bp` in each of the two outlines
+    /// that a click at a corner is tested against: a file's, and the canvas's at 100%? What both paint hits.
+    fn outlines_paint(bp: &BezPath, st: &StrokeLayer, p: (f64, f64)) -> [bool; 2] {
+        use crate::stroke_geometry::{OUTLINE_TOL, trims_inner_lobes, width_outline};
+        let profile = st.profile.as_ref().unwrap();
+        let paints = |tol: f64| fill_contains(&width_outline(bp, st.width, profile, st, tol), FillRule::NonZero, p.into());
+        [OUTLINE_TOL, if trims_inner_lobes() { OUTLINE_TOL } else { 0.25 }].map(paints)
+    }
+
+    /// The inner sides of a thin stroke's two ends, as wide as each other, meet on the line that halves
+    /// the corner, so neither paints past the curve. So do those of a 16 pt stroke at 100%, where the
+    /// outline is flattened into longer pieces than in a written file, in which they run on.
     #[test]
     fn clicks_at_the_corner_of_a_thin_loop_of_one_curve_miss_past_where_its_ends_meet() {
         let bp = large_teardrop(1.0);
-        let both = WidthProfile { points: vec![(0.0, 1.0, 1.0), (1.0, 0.1, 0.1)] };
-        let one_side = WidthProfile { points: vec![(0.0, 0.0, 1.0), (1.0, 0.0, 0.4)] };
-        for (name, weight, profile, painted, past) in [
-            ("both sides", 4.0, both.clone(), (1.5, -0.5), (1.5, 0.5)),
-            ("one side", 4.0, one_side, (0.8, -0.2), (0.8, -0.88)),
-            ("both sides, wider", 16.0, both, (5.0, -2.0), (5.0, 1.5)),
-        ] {
-            let st = stroke(weight, |s| s.profile = Some(profile));
-            for (at, want) in [(painted, true), (past, false)] {
-                let p = Point::from(at);
-                assert_eq!(st.hits(&bp, FillRule::NonZero, p, 0.1), want, "{name}: {p:?}");
-                assert_eq!(st.hits_segment(&bp, FillRule::NonZero, p, p + Vec2::new(0.01, 0.0)), want, "{name}: a short line at {p:?}");
+        for (weight, by, runs_on_in_a_file) in [(4.0, 1.0, false), (16.0, 4.0, true)] {
+            let st = even_inner_side(weight);
+            for (x, y, painted) in [(2.0, 0.0, true), (1.15, 1.3, false), (1.15, -1.3, false)] {
+                let p = (x * by, y * by);
+                assert_eq!(outlines_paint(&bp, &st, p), [painted || runs_on_in_a_file, painted], "{weight} pt: the outlines at {p:?}");
+                check_click(&bp, &st, p, painted, &format!("{weight} pt"));
             }
         }
     }
@@ -3556,17 +3606,17 @@ mod tests {
     }
 
     /// With the inner lobes of tight turns trimmed, the canvas flattens a stroke as finely as a
-    /// written file, and the wide end of a 16 pt stroke runs on through the corner.
+    /// written file, and both ends of a 16 pt stroke, as wide as each other, run on through the corner.
     #[test]
     fn clicks_at_the_corner_of_a_loop_of_one_curve_follow_the_trimming_of_inner_lobes() {
         use crate::stroke_geometry::with_trim_inner_lobes;
         let bp = large_teardrop(1.0);
-        let st = stroke(16.0, |s| s.profile = Some(WidthProfile { points: vec![(0.0, 1.0, 1.0), (1.0, 0.1, 0.1)] }));
+        let st = even_inner_side(16.0);
         for trim in [false, true, false] {
             with_trim_inner_lobes(trim, || {
-                let p = Point::new(5.0, 1.5);
-                assert_eq!(st.hits(&bp, FillRule::NonZero, p, 0.1), trim, "trimming {trim}");
-                assert_eq!(st.hits_segment(&bp, FillRule::NonZero, p, p + Vec2::new(0.01, 0.0)), trim, "a short line, trimming {trim}");
+                let p = (4.6, 5.2);
+                assert_eq!(outlines_paint(&bp, &st, p), [true, trim], "the outlines, trimming {trim}");
+                check_click(&bp, &st, p, trim, &format!("trimming {trim}"));
             });
         }
     }

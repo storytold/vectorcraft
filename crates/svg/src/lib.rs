@@ -117,7 +117,9 @@
 //! `<textPath>` becomes type on a path (`startOffset`, `side`), vertical `writing-mode` type on a
 //! vertical path; per-character `x`/`y`/`dx`/`dy`/`rotate`, `baseline-shift`, numeric weights,
 //! letter and word spacing become character attributes (line breaks, kerning, baseline shift,
-//! rotation and style names).
+//! rotation and style names). Positions, `textLength` and stroke lengths in percent are of the
+//! viewport around the text, including a nested `<svg>` or a `<symbol>` sized by its `<use>`. A top-level
+//! `<use>` that shows a text joins the layer below it, as a top-level `<text>` does.
 #![forbid(unsafe_code)]
 #![doc(test(attr(forbid(unsafe_code))))]
 
@@ -360,17 +362,20 @@ pub struct ExportOptions {
     pub encoding: Encoding,
     pub profile: Profile,
     /// Embed the fonts type uses as `@font-face` rules, each subset to the characters used where
-    /// its licence allows (whole where it forbids subsetting, left out where it forbids
-    /// embedding). Not with outlined text or the Tiny profile. Type in a font only the document
-    /// carries is written as outlines, with a warning, unless the font is embedded here with every
-    /// glyph the type uses. Bidirectional type that needs the kerning, ligatures or joined, mirrored
-    /// or placed glyphs a subset leaves out, or that uses a font left out of the file, is written as
-    /// outlines, with a warning, too.
+    /// its licence allows (whole where it forbids subsetting or the type has the marks of a script
+    /// written from left to right, such as Thai or an Indic script, the joined letters of Mongolian or
+    /// Phags-pa, an accent on a letter the font has no composed form for, or an old Korean syllable in
+    /// jamo, which a subset can't set, left out where it forbids embedding). Not with outlined text or the
+    /// Tiny profile. Type in a font only the document carries is written as outlines, with a warning,
+    /// unless the font is embedded here with every glyph the type uses. Bidirectional type that needs
+    /// the kerning, ligatures or joined, mirrored or placed glyphs a subset leaves out, or that uses a
+    /// font left out of the file, is written as outlines, with a warning, too.
     pub embed_fonts: bool,
     /// Whether a font [`Self::embed_fonts`] can only embed whole may be: one it refuses is left out
-    /// with a warning, and bidirectional type that uses it is written as outlines. `None` embeds them
-    /// all. A font only the document carries is not one of them: it has just some of its font's glyphs,
-    /// so its type is written as outlines where the license forbids subsetting. Callers set it, so it
+    /// with a warning, and bidirectional type that uses it is written as outlines. A font it refuses
+    /// that would be whole for such marks and letters alone, and that can be subset, is subset with a warning.
+    /// `None` embeds them all. A font only the document carries is not one of them: it has just some of
+    /// its font's glyphs, so its type is written as outlines where the license forbids subsetting. Callers set it, so it
     /// is not deserialized.
     #[serde(skip)]
     pub may_embed_whole: Option<WholeFontCheck>,
@@ -566,9 +571,20 @@ pub fn export_full_observing_image_sources(
     native: Option<&[u8]>,
     observe: Option<&ImageSourceObserver<'_>>,
 ) -> Output {
+    export_full_with_image_checks(doc, opts, native, observe, None)
+}
+
+/// Export SVG with an observer and a check for links whose source still has its recorded hash.
+pub fn export_full_with_image_checks(
+    doc: &Document,
+    opts: &ExportOptions,
+    native: Option<&[u8]>,
+    observe: Option<&ImageSourceObserver<'_>>,
+    verified: Option<&dyn Fn(&vectorcraft_doc::LinkInfo) -> bool>,
+) -> Output {
     // Type in the document's composite fonts is drawn in them, whether or not an app has the document open.
     let _lent = vectorcraft_text::FontDb::global().lend_composite_fonts(&doc.composite_fonts);
-    export::export(doc, opts, native, observe)
+    export::export(doc, opts, native, (observe, verified))
 }
 
 /// The XML namespace of the editing data [`ExportOptions::preserve_editing`] embeds.

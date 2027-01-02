@@ -131,7 +131,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Find and Replace…",
             ["Edit"],
             None,
-            "{find, replace?: \"\", matchCase?: false, wholeWord?: false, hiddenLayers?: false, lockedLayers?: false, ids?} replace every match in the type the search reaches (or in ids, whatever their layers), as one undo step → {count (every match), replaced (the matches that did not already read as `replace`)}. The search reaches visible, unlocked type on visible, unlocked layers, off locked artboards; hiddenLayers adds the type of hidden layers and sublayers and lockedLayers that of locked ones, while a hidden or locked object or group keeps its type out. Matches never span style runs. When nothing matches, or every match already reads as `replace`, nothing changes and no undo step is recorded.",
+            "{find?, replace?: \"\", matchCase?: false, wholeWord?: false, hiddenLayers?: false, lockedLayers?: false, ids?, query?} replace every match in the type the search reaches (or in ids, whatever their layers), as one undo step → {count (every match), replaced (the matches that did not already read as `replace`)}; or, when `query` is given, run a structured multi-condition Search & Replace query with structured `replace` (text, fill/stroke color or swatch, stroke weight, opacity, font, font size, name, or a fitted shape template) → {matched, updated, skipped}. The structured search has 1 to 5 conditions. When `and` joins a text condition with style conditions, every style run that a text hit touches must meet them. A shape template that is not a plain path is skipped for objects inside compounds. The legacy `find` form keeps each text match inside one style run. The legacy form reaches visible, unlocked type on visible, unlocked layers, off locked artboards; hiddenLayers adds the type of hidden layers and sublayers and lockedLayers that of locked ones, while a hidden or locked object or group keeps its type out. When nothing matches, or every match already reads as `replace`, nothing changes and no undo step is recorded.",
             has_doc,
             find_replace
         ),
@@ -2484,8 +2484,9 @@ impl Query {
 /// which drops empty runs and joins runs of one style. The paragraph styles and the ruby follow
 /// the edit, as `text.editRange` moves them, and so does the look of the characters that a
 /// paragraph break put in or taken out moves to another paragraph (`styles`: the document's type
-/// styles). The caller refreshes the bounds.
-fn replace_match(t: &mut TextObject, start: usize, end: usize, rep: &str, styles: &TypeStyles) {
+/// styles). Text in place of an inline graphic is plain text, without the leading that made room for
+/// the art. The caller refreshes the bounds.
+pub(crate) fn replace_match(t: &mut TextObject, start: usize, end: usize, rep: &str, styles: &TypeStyles) {
     let mut base = 0;
     let run = t.runs.iter().position(|r| {
         let holds = start < base + r.text.len();
@@ -2496,6 +2497,10 @@ fn replace_match(t: &mut TextObject, start: usize, end: usize, rep: &str, styles
     });
     let (Some(run), Some(a), Some(b)) = (run, start.checked_sub(base), end.checked_sub(base)) else { return };
     if !t.runs.get(run).is_some_and(|r| a <= b && r.text.is_char_boundary(a) && r.text.is_char_boundary(b)) {
+        return;
+    }
+    if t.runs.get(run).is_some_and(|r| r.inline.is_some()) {
+        vectorcraft_text::edit::replace_plain(t, start, end, rep, styles);
         return;
     }
     let breaks = rep.contains('\n') || t.runs.get(run).and_then(|r| r.text.get(a..b)).is_some_and(|m| m.contains('\n'));
@@ -2511,6 +2516,9 @@ fn replace_match(t: &mut TextObject, start: usize, end: usize, rep: &str, styles
 }
 
 fn find_replace(s: &mut Session, p: &Value) -> Result<Value> {
+    if p.get("query").is_some() {
+        return super::search_replace::run_structured_find_replace(s, p);
+    }
     const C: &str = "edit.findReplace";
     let q = Query::of(p, C)?;
     let rep = text_param(p, "replace", C)?.unwrap_or("").to_string();

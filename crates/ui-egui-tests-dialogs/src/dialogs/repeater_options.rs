@@ -2,11 +2,12 @@ use craft::ui::dialog::dialog_id;
 use serde_json::{Value, json};
 use vectorcraft_ui_egui::{
     VectorcraftApp,
-    testing::steps::dialogs::repeater_options::{KEY, open},
+    testing::steps::dialogs::repeater_options::{KEY, RESIZE_COUNT_TEMPLATE_NOTE, open},
 };
 
 mod tests {
     use craft::behavior::Mixed;
+    use craft::ui::contract::Role;
     use craft::ui::dialog::HeldOk;
     use vectorcraft_engine::Session;
     use vectorcraft_ui_egui::testing::steps::AppSteps;
@@ -27,6 +28,11 @@ mod tests {
         app.run(shape, source).unwrap();
         app.run("select.all", json!({})).unwrap();
         app.run("object.repeater.make", options).unwrap();
+        opened_over(app)
+    }
+
+    /// The window's dialogs over `app`, with Repeat Options open on its selected Repeater.
+    fn opened_over(app: VectorcraftApp) -> Panel {
         let mut panel = Panel::new(app, |app, ui| {
             *app.ui_ctx_mut() = Some(ui.ctx().clone());
             if let Some(dialogs) = app.dialogs() {
@@ -375,6 +381,73 @@ mod tests {
         assert!(near(&panel, "extentW", 5.0) && near(&panel, "extentH", 10.0));
         ok(&mut panel);
         assert!(near(&panel, "extentW", 5.0) && near(&panel, "extentH", 10.0));
+    }
+
+    /// The scale limits and Tone Rotation take input only while Scaling and Rotate by Tone use them, as in the panel.
+    #[test]
+    fn an_option_that_has_no_effect_is_dimmed_until_its_setting_uses_it() {
+        let mut panel = adjusting(json!({}));
+        for (name, dimmed, key, value, off) in [
+            ("Minimum Scale", "scaleMin", "scaling", json!("backdropContent"), json!("none")),
+            ("Maximum Scale", "scaleMax", "scaling", json!("backdropContent"), json!("none")),
+            ("Tone Rotation", "toneRotation", "rotateByTone", json!(true), json!(false)),
+        ] {
+            assert!(!panel.enabled_role(name, Role::SPIN_BUTTON), "{name}");
+            assert_refused(&mut panel, dimmed, json!(30.0));
+            set(&mut panel, key, value);
+            assert!(panel.enabled_role(name, Role::SPIN_BUTTON), "{name}");
+            set(&mut panel, dimmed, json!(30.0));
+            assert_eq!(option(&panel, dimmed), json!(30.0), "{name}");
+            set(&mut panel, key, off);
+        }
+        let mut along_path = adjusting(json!({ "geometry": "alongPath" }));
+        assert!(!along_path.enabled_role("Rotation", Role::SPIN_BUTTON));
+        assert_refused(&mut along_path, "angle", json!(30.0));
+    }
+
+    /// Asserts that the dimmed row `key` takes no `value` and that the Repeater keeps its own.
+    fn assert_refused(panel: &mut Panel, key: &str, value: Value) {
+        let (before, ctx) = (option(panel, key), panel.ctx().clone());
+        assert_ne!(before, value, "{key}");
+        let set = panel.app().dialogs().unwrap().with(|host| host.set_json_field(&ctx, dialog_id(KEY), key, value));
+        assert!(set.is_err(), "{key} takes no value while it is dimmed");
+        panel.frame();
+        assert_eq!(option(panel, key), before, "{key}");
+    }
+
+    /// Resize Changes Copy Count is dimmed for a Grid Repeater that has a template, and its tooltip gives the reason.
+    #[test]
+    fn the_resize_option_is_dimmed_for_a_template_and_says_why() {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
+        let [boundary, source, area] = [(0, 100), (150, 10), (170, 20)].map(|(x, side)| {
+            let made = app.run("shape.rectangle", json!({"x": x, "y": 0, "width": side, "height": side})).unwrap();
+            let id = made["id"].as_u64().unwrap();
+            app.session
+                .edit("Name", |doc, _| {
+                    doc.node_mut(vectorcraft_doc::NodeId(id)).unwrap().name = Some("Tile".to_owned());
+                    Ok(())
+                })
+                .unwrap();
+            id
+        });
+        let group = app.run("object.group", json!({"ids": [area]})).unwrap()["id"].as_u64().unwrap();
+        let make = json!({"ids": [boundary, source, group], "boundary": boundary, "geometry": "grid", "templateId": group});
+        let repeater = app.run("object.repeater.make", make).unwrap()["id"].as_u64().unwrap();
+        app.run("select.set", json!({"ids": [repeater]})).unwrap();
+        let mut panel = opened_over(app);
+        assert_eq!(option(&panel, "templateAreas"), json!(1));
+
+        let name = "Resize Changes Copy Count";
+        assert!(!panel.enabled_role(name, Role::CHECK_BOX));
+        let on = option(&panel, "resizeChangesCount").as_bool().unwrap();
+        assert_refused(&mut panel, "resizeChangesCount", json!(!on));
+        panel.hover(name);
+        panel.advance(2.0);
+        panel.frame();
+        panel.frame();
+        let texts = panel.texts();
+        assert!(texts.iter().any(|(text, _)| text.contains(RESIZE_COUNT_TEMPLATE_NOTE)), "{texts:?}");
     }
 
     #[test]

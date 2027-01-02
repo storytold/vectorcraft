@@ -2,7 +2,8 @@
 //! Star, Line Segment, Arc and Spiral tool options, and the two grids (size, divider counts and skews, switches).
 //! The Line Segment, Arc and grid dialogs are also their tools' Tool Options (a double-click on the
 //! tool, [`open_options`]), and so is the Ellipse dialog without its size: OK then sets the options the tool's next
-//! drag and click use, and draws nothing. Arc Segment Tool Options also shows a picture of the arc its fields describe.
+//! drag and click use, and draws nothing. The Tool Options have a Reset button, which puts the tool's defaults in the
+//! fields. Arc Segment Tool Options also shows a picture of the arc its fields describe.
 //!
 //! Two switches show and set a preference ([`KeptSwitch`]): the Arc's `easeEnds` (Ease Arc Ends Toward the Chord,
 //! `easeArcEnds`) and the Ellipse's `live` (Keep Ellipses with Other Anchor Counts Live, `keepEllipseAnchorsLive`), under
@@ -28,7 +29,7 @@ use vectorcraft_color::Paint;
 use super::form;
 use super::host::{HeldOk, open_held};
 use super::tool_options::{
-    KeptSwitch, ToolRows, kept_value, length_of, reference_index, reference_param, set_length, set_options, set_options_and_kept,
+    KeptSwitch, ToolRows, default_options, kept_value, length_of, reference_index, reference_param, set_length, set_options, set_options_and_kept,
 };
 use crate::VectorcraftApp;
 use crate::canvas::rulers::general_lengths;
@@ -108,7 +109,7 @@ pub(crate) fn open(app: &mut VectorcraftApp, kind: &str, click: Option<Click>) {
             values.insert("constrain".into(), json!(app.object_dialogs.shape_link));
         }
         let Some((document, reverts)) = app.session.active().map(|doc| (doc.uid, doc.reverts)) else {
-            app.status(tl!("Open a document before drawing a shape").to_string());
+            app.status("Open a document before drawing a shape");
             return;
         };
         values.insert("x".into(), json!(click.at.x));
@@ -148,9 +149,18 @@ fn build(
     let (key, title) = (kind.to_owned(), title(kind, tool_options));
     let switch = KeptSwitch::of(app, kind);
     let shown = switch.clone();
+    // A click on the page with the Arc or the Line Segment tool also opens its Tool Options.
+    let resets = tool_options || matches!(kind, "arc" | "lineSegment");
+    let defaults = if resets { dialog_values(kind, &default_options(kind), app.session.prefs.corner_radius, tool_options) } else { Map::new() };
+    let defaults = form::fields_of(&params, &defaults);
     let dialog = HostedParamDialog::new(ctx, kind, fields, move |fields: &mut DialogFields| {
+        // Reset gives the tool's options their defaults, and the preference's switch its current value.
+        let mut back = defaults.clone();
         let current = shown.as_ref().map(|switch| switch.follow(fields)).unwrap_or_default();
-        ParamDialog::new(key.clone(), title.clone(), params.clone()).values(Bind::bound(fields)).reset_to(current)
+        for (key, value) in current.iter() {
+            back.set(key, value.clone());
+        }
+        ParamDialog::new(key.clone(), title.clone(), params.clone()).values(Bind::bound(fields)).reset_to(back).reset_button(resets)
     });
     let kind = kind.to_owned();
     let ok = move |app: &mut VectorcraftApp, result: &ParamResult| {
@@ -220,7 +230,11 @@ fn start_values(app: &VectorcraftApp, kind: &str, tool_options: bool) -> Map<Str
 /// as numbers in points. A key with no value is left out, so its row opens on its default. `tool_options` for the tool's
 /// Tool Options: the Ellipse's have no size.
 fn saved_values(app: &vectorcraft_ui_dialogs::VectorcraftApp, kind: &str, tool_options: bool) -> Map<String, Value> {
-    let o = app.session().tool_options_of(kind);
+    dialog_values(kind, &app.session().tool_options_of(kind), app.session().prefs.corner_radius, tool_options)
+}
+
+/// The options `o` of the `kind` tool as the rows of its dialog hold them ([`saved_values`]).
+fn dialog_values(kind: &str, o: &Value, corner_radius: f64, tool_options: bool) -> Map<String, Value> {
     let kept = |key: &str, default: Value| o.get(key).cloned().unwrap_or(default);
     let size = |key: &str, default: f64| json!(o.get(key).and_then(Value::as_f64).filter(|n| n.is_finite()).unwrap_or(default));
     let flag = |key: &str, default: bool| o.get(key).and_then(Value::as_bool).unwrap_or(default);
@@ -229,7 +243,7 @@ fn saved_values(app: &vectorcraft_ui_dialogs::VectorcraftApp, kind: &str, tool_o
         "ellipse" if tool_options => json!({"anchors": kept("anchors", Value::Null)}),
         "ellipse" => json!({"width": 100.0, "height": 100.0, "anchors": kept("anchors", Value::Null)}),
         // The radius starts at General › Corner Radius, which OK sets to the radius typed.
-        "roundedRectangle" => json!({"width": 100.0, "height": 100.0, "radius": app.session().prefs.corner_radius}),
+        "roundedRectangle" => json!({"width": 100.0, "height": 100.0, "radius": corner_radius}),
         "polygon" => json!({"radius": 50.0, "sides": kept("sides", Value::Null), "sizeByEdge": false, "edgeLength": 50.0}),
         "star" => json!({"radius1": 50.0, "radius2": 25.0, "points": kept("points", Value::Null), "sizeByEdge": false, "edgeLength": 50.0}),
         "lineSegment" => json!({
@@ -1565,8 +1579,8 @@ mod tests {
         assert_eq!((kept["length"].as_f64(), kept["angle"].as_f64()), (Some(100.0), Some(180.0)), "{kept}");
     }
 
-    /// With Alt held, Cancel is Reset: it puts the switch back to the preference, also when that changed while the dialog
-    /// was open, and the switch follows the preference again.
+    /// Reset puts the switch back to the preference, also when that changed while the dialog was open, and the switch
+    /// follows the preference again.
     #[test]
     fn reset_puts_the_switch_back() {
         let (mut app, mut fx) = shown();
@@ -1575,11 +1589,12 @@ mod tests {
         app.run("prefs.set", json!({"key": "easeArcEnds", "value": true})).unwrap();
         settle(&mut app, &mut fx);
         set(&app, &fx, "arc", "easeEnds", json!(false)).unwrap();
-        fx.hold(egui::Modifiers::ALT).idle(2);
-        let reset = fx.by_label("Reset").expect("Alt turns Cancel into Reset");
+        set(&app, &fx, "arc", "lengthX", json!(33.0)).unwrap();
+        fx.idle(2);
+        let reset = fx.by_label("Reset").expect("the Tool Options have a Reset button");
         fx.click(&reset);
-        fx.hold(egui::Modifiers::NONE);
         settle(&mut app, &mut fx);
+        assert_eq!(open_fields(&app, "arc").number("lengthX"), Some(100.0), "the tool's default");
         assert_eq!(open_fields(&app, "arc").bool("easeEnds"), Some(true));
         assert!(is_open(&app, "arc"));
 
@@ -1593,6 +1608,22 @@ mod tests {
         assert_eq!(open_fields(&app, "arc").bool("easeEnds"), Some(true));
         press_ok(&mut app, &mut fx, "arc");
         assert!(app.session.prefs.ease_arc_ends);
+    }
+
+    /// Reset in the options a click on the page opens gives the tool's defaults and keeps the click, where OK draws.
+    #[test]
+    fn reset_in_a_click_dialog_keeps_the_click() {
+        let (mut app, mut fx) = shown();
+        app.run("tool.setOption", json!({"tool": "lineSegment", "values": {"length": 44, "angle": 30}})).unwrap();
+        open(&mut app, "lineSegment", Some(Click { at: Point::new(40.0, 60.0), alt: false }));
+        settle(&mut app, &mut fx);
+        assert_eq!(open_fields(&app, "lineSegment").number("length"), Some(44.0));
+        let reset = fx.by_label("Reset").expect("the options have a Reset button");
+        fx.click(&reset);
+        settle(&mut app, &mut fx);
+        press_ok(&mut app, &mut fx, "lineSegment");
+        let bounds = app.session.doc().unwrap().doc.layers[0].children().unwrap()[0].geometric_bounds().unwrap();
+        assert_eq!((bounds.x0, bounds.width(), bounds.height()), (40.0, 100.0, 0.0));
     }
 
     fn says(fx: &Fixture, text: &str) -> bool {

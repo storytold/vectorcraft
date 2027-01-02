@@ -572,7 +572,8 @@ impl Session {
                 let previous = self.plate_scan.as_ref().filter(|scan| scan.same_origin(st)).map(|scan| (Arc::clone(&scan.content), scan.checked_at));
                 (Arc::clone(&st.doc), previous)
             });
-        self.link_checks_requested = false;
+        // While an earlier comparison runs, the request stays for a look after it.
+        self.link_checks_requested = requested && comparison.is_none();
         self.link_update_asked.remove(&uid);
         let previous = document_stamps(self, uid);
         if links.is_empty() {

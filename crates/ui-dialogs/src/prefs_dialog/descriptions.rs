@@ -318,6 +318,10 @@ pub const DESCRIPTIONS: &[(&str, &str)] = &[
         "hideAnchorsWithSelectionAndShapeTools",
         "With the Selection, Rectangle, Rounded Rectangle, Ellipse, Polygon and Star tools, objects selected whole show their outline and bounding box without anchor points; anchors picked with the Direct Selection tool and single points still show.",
     ),
+    (
+        "markPathStart",
+        "Draws a red ring around the first anchor of each selected path, with any tool. While a tool draws on from an end of an open path, the ring marks its other end even if the path is unselected.",
+    ),
     ("hideCornerWidgetAbove", "Corner widgets hide on corners whose angle is greater than this many degrees."),
     ("penRubberBand", "The Pen tool previews the next segment from the last anchor to the pointer before you click."),
     ("curvatureRubberBand", "The Curvature tool previews the curve to the pointer before you place the next point."),
@@ -528,7 +532,7 @@ pub const DESCRIPTIONS: &[(&str, &str)] = &[
     ),
     (
         "addToolSubmenus",
-        "The Add Tool… menu of a toolbar you made lists its tools in an Add Tool submenu, beside Add Command and Add Menu Item; off, the menu lists the tools itself.",
+        "The Add Tool… menu of a toolbar you made lists the tools in an Add Tool submenu, with a submenu for each heading, beside Add Command and Add Menu Item; off, the menu lists the tools itself.",
     ),
     ("uiToolIcons", "The pictures the tools are shown with: Classic, based on the tool icons of version 0.24, or Current."),
     (

@@ -91,6 +91,19 @@ fn arrow_navigation_changes_which_javascript_file_remove_unlinks() {
     assert_eq!(panel.app().session.active().unwrap().doc.svg_scripts, ["scripts/first.js"]);
 }
 
+/// Once no document is open, automation still gets the selected file by its file name alone when it may not read it, and
+/// a web link whole.
+#[test]
+fn the_selected_file_is_named_without_its_folder_when_no_document_is_open() {
+    let app = VectorcraftApp::new(Session::new(), Default::default());
+    let none = vectorcraft_engine::file_access::AutomationRoots::none();
+    for (selected, shown) in [("/clients/private/menu.js", "menu.js"), ("https://example.com/lib/menu.js", "https://example.com/lib/menu.js")] {
+        let mut dialogs = json!([{"id": dialog_id(KEY).value().to_string(), "fields": {"selected": selected}}]);
+        vectorcraft_engine::file_access::confine(Some(&none), || show_selected(&app, &mut dialogs));
+        assert_eq!(dialogs[0]["fields"]["selected"], shown);
+    }
+}
+
 /// In a frame drawn with read roots in force, the list names a linked file outside them by its
 /// file name alone, and that name unlinks it; the person sees the whole path.
 #[test]

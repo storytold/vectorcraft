@@ -467,6 +467,14 @@ pub(super) fn line_indents(para: &ParaStyle, first: bool, mirror: bool) -> (f64,
     if mirror { (para.right_indent, start) } else { (start, para.right_indent) }
 }
 
+/// The left and the right indent ([`line_indents`]) that the first paragraph of `t`, whose text is `text`,
+/// sets the lines after its first line at.
+pub(crate) fn later_line_indents(t: &TextObject, text: &str) -> (f64, f64) {
+    let para = t.para_at(0);
+    let rtl = crate::paragraph_is_rtl(text, para.direction);
+    line_indents(para, false, mirrors_indents(para, rtl, t.vertical))
+}
+
 /// Flow paragraphs `paras` (byte ranges) of `t`, each with its own paragraph attributes
 /// (alignment, indents, spacing, direction, mojikumi, leading model…).
 pub(super) fn flow(cx: &mut Ctx<'_>, paras: &[Range<usize>], t: &TextObject, regions: Option<&[Region]>) {

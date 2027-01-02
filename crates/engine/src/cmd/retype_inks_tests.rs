@@ -1,6 +1,6 @@
 //! Images with dark and light lettering, built here.
 
-use kurbo::{Affine, BezPath, Point, Rect, Shape as _};
+use kurbo::{Affine, BezPath, Point, Rect, Shape as _, Vec2};
 use serde_json::{Value, json};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{Appearance, NodeId};
@@ -847,6 +847,37 @@ fn a_low_letter_across_the_side_of_an_area_is_told_by_the_letters_beside_it() {
     assert_eq!(across(vec![l(8.0, 8.0), speck]), (vec![1], false), "a speck away from the letters");
 }
 
+/// The side of the area passes between the dot of an i and its stem, or cuts only the banner below them.
+#[test]
+fn a_letter_whose_parts_lie_on_both_sides_of_the_side_of_an_area_is_across_it() {
+    let (dot, stem) = (Rect::new(20.0, 10.0, 24.0, 14.0).to_path(0.1), Rect::new(20.0, 18.0, 24.0, 34.0).to_path(0.1));
+    let mut banner = Rect::new(5.0, 5.0, 55.0, 55.0).to_path(0.1);
+    banner.extend(dot.iter().chain(stem.iter()));
+    let raster = Raster::from_fn(60, 60, |_, _| WHITE);
+    for (side, across) in [(16.0, true), (40.0, false)] {
+        let keep = |b: Rect| InCrop { across: b.y0 < side && b.y1 > side, ..InCrop::WHOLE };
+        let found = inks::letters_from_outlines(&raster, Ink::dark(128), &[banner.clone()], vec![dot.clone(), stem.clone()], keep).unwrap();
+        assert_eq!((found.groups.iter().map(Vec::len).collect::<Vec<_>>(), found.across), (vec![1], across), "{side}");
+    }
+}
+
+/// Squares on one banner, with the side of the area through the first one or between the first two. More of them than are
+/// grouped may hide a letter there when one of them lies across the side. A group that is grouped shows that it has none.
+#[test]
+fn a_group_too_large_to_look_through_across_the_side_of_an_area_is_reported() {
+    let square = |i: usize| (Rect::new(10.0, 10.0, 17.0, 17.0) + Vec2::new(20.0 * i as f64, 0.0)).to_path(0.1);
+    let mut banner = Rect::new(5.0, 5.0, 20.0 * (MAX_PARTS + 2) as f64, 22.0).to_path(0.1);
+    banner.extend(square(0).iter());
+    let raster = Raster::from_fn(8, 8, |_, _| WHITE);
+    // The banner takes one of the places for parts, so `MAX_PARTS` squares are not read but still looked through.
+    for (count, side, across) in [(100, 12.0, false), (MAX_PARTS, 12.0, false), (MAX_PARTS + 1, 12.0, true), (MAX_PARTS + 1, 20.0, false)] {
+        let squares: Vec<BezPath> = (0..count).map(square).collect();
+        let keep = |b: Rect| InCrop { across: b.x0 < side && b.x1 > side, ..InCrop::WHOLE };
+        let found = inks::letters_from_outlines(&raster, Ink::dark(128), &[banner.clone()], squares, keep).unwrap();
+        assert_eq!((found.groups.len(), found.across), (0, across), "{count} squares, side at {side}");
+    }
+}
+
 /// An L that touches the edge of the crop and lies across a side of the area. Among clear pixels it may be a light
 /// letter. In an opaque image it is the paper.
 #[test]
@@ -855,10 +886,13 @@ fn a_light_letter_on_no_ground_at_the_edge_of_a_crop_is_reported_among_clear_pix
     let mut ring = Rect::new(30.0, 30.0, 50.0, 50.0).to_path(0.1);
     ring.extend(Rect::new(35.0, 35.0, 45.0, 45.0).to_path(0.1).iter());
     let bar = Rect::new(0.0, 10.0, 3.0, 30.0).to_path(0.1);
+    // White paper with a clear hole. It covers a corner of the crop.
+    let mut paper = Rect::new(0.0, 0.0, 58.0, 58.0).to_path(0.1);
+    paper.extend(Rect::new(8.0, 8.0, 16.0, 16.0).to_path(0.1).iter());
     // `cut`: the letter goes on past the crop, as one across the sides of the area and of its margin does.
     for cut in [false, true] {
         let keep = |b: Rect| InCrop { whole: !cut || b.x0 >= 1.0, goes_on: cut && b.x0 < 1.0, across: b.x0 < 1.0, ..InCrop::WHOLE };
-        for (ground, part, across) in [(CLEAR, &letter, true), (CLEAR, &bar, false), (WHITE, &letter, false)] {
+        for (ground, part, across) in [(CLEAR, &letter, true), (CLEAR, &bar, false), (CLEAR, &paper, false), (WHITE, &letter, false)] {
             let raster = Raster::from_fn(60, 60, |_, _| ground);
             let found = inks::letters_from_outlines(&raster, Ink::dark(128), &[ring.clone()], vec![part.clone()], keep).unwrap();
             assert_eq!((found.groups.len(), found.across), (0, across), "{ground:?}, cut {cut}: {part:?}");
@@ -877,6 +911,18 @@ fn a_letter_cut_off_from_the_groups_of_the_area_alone_is_reported() {
             groups.keep_round(inks::Groups { limited: true, across, ..inks::Groups::default() }, false);
             assert_eq!((groups.groups.len(), groups.truncated()), (1, truncated), "alone: {alone}, across: {across}, round {round}");
         }
+    }
+}
+
+/// The margin tells whether a letter lies across the side of an area traced alone, unless a limit left letters out of it.
+#[test]
+fn a_margin_that_hit_a_limit_keeps_what_the_area_alone_shows_of_a_letter_across_its_side() {
+    for (alone, margin, limited, across) in
+        [(true, false, true, true), (true, false, false, false), (false, false, true, false), (false, true, true, true), (false, true, false, true)]
+    {
+        let mut groups = inks::Groups { alone: true, across: alone, ..inks::Groups::default() };
+        groups.take_across(&inks::Groups { across: margin, limited, ..inks::Groups::default() });
+        assert_eq!(groups.truncated(), across, "alone: {alone}, margin: {margin}, limited: {limited}");
     }
 }
 

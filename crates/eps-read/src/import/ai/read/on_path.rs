@@ -169,7 +169,7 @@ pub(super) fn apply(doc: &mut Document, found: &OnPath) {
     }
 }
 
-fn apply_one(doc: &mut Document, found: &OnPath, at: &HashMap<NodeId, Vec<usize>>, tried: &mut HashSet<NodeId>, r: &Record) -> Option<()> {
+fn apply_one(doc: &mut Document, found: &OnPath, at: &vectorcraft_doc::IdMap<Vec<usize>>, tried: &mut HashSet<NodeId>, r: &Record) -> Option<()> {
     // The one object still in the document with the id `uuid` (a commented copy may have gone).
     let resolve = |uuid: &str| -> Option<(NodeId, &Vec<usize>)> {
         let mut live = found.ids.get(uuid)?.iter().filter_map(|id| at.get(id).map(|p| (*id, p)));

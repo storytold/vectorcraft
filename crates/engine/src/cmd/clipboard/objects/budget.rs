@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use craft_geom::{Affine, FillRule, PathData, Rect};
 use vectorcraft_color::Color;
-use vectorcraft_doc::blend::{KeyPlacing, MAX_BLEND_STEPS, blend_steps_at, member_pairs_of, most_blend_steps_at, most_step_anchors};
+use vectorcraft_doc::blend::{KeyPlacing, MAX_BLEND_STEPS, blend_steps_at, member_pairs_of, most_blend_steps_at, most_step_anchors_at};
 use vectorcraft_doc::image_quad::max_stretch;
 use vectorcraft_doc::intertwine::tier_areas;
 use vectorcraft_doc::pattern::in_solid_colors;
@@ -726,7 +726,7 @@ impl SymbolBudget {
             if let [a, b] = pair
                 && made > 0
             {
-                let step = self.step(doc, a, b, copied);
+                let step = self.step(doc, a, b, copied, how.uneven);
                 between = between.saturating_add(step.saturating_mul(made as u64));
                 heaviest = step.max(heaviest);
             }
@@ -739,12 +739,13 @@ impl SymbolBudget {
     }
 
     /// What a step between keys `a` and `b` of a Blend counts as at most: the members that pair up, in a
-    /// group, or else the larger of the two keys. The opacity masks that a step leaves out count too.
-    fn step(&mut self, doc: &Document, a: &Node, b: &Node, how: Counted) -> u64 {
+    /// group, or else the larger of the two keys. The opacity masks that a step leaves out count too. `how`
+    /// is for what the step copies, and `uneven` is whether the keys themselves can be stretched unevenly.
+    fn step(&mut self, doc: &Document, a: &Node, b: &Node, how: Counted, uneven: bool) -> u64 {
         if let Some(pairs) = member_pairs_of(a, b) {
             return pairs.into_iter().fold(u64::from(how.own), |all, pair| {
                 all.saturating_add(match pair {
-                    (Some(a), Some(b)) => self.step(doc, a, b, how),
+                    (Some(a), Some(b)) => self.step(doc, a, b, how, uneven),
                     // It grows out of a point, or shrinks to one.
                     (Some(alone), None) | (None, Some(alone)) => self.count(doc, alone, how),
                     (None, None) => 0,
@@ -756,7 +757,7 @@ impl SymbolBudget {
         let how = if even { how } else { Counted { shear: Shear::UNKNOWN, ..how } };
         let key = self.count(doc, a, how.resized(a_stretch)).max(self.count(doc, b, how.resized(b_stretch)));
         // The contours of a step can have the anchor points of both keys.
-        let anchors = if how.own { most_step_anchors(a, b) } else { 0 };
+        let anchors = if how.own { most_step_anchors_at(a, b, uneven) } else { 0 };
         if anchors == 0 {
             return key;
         }

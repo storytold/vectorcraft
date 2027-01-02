@@ -7,7 +7,8 @@
 The app starts in a settings folder of its own that holds start-check-config.toml, the settings a
 release saved. A document opens over the control channel, the app has to answer for 10 more seconds, and
 then it has to quit without an error. The environment has no VECTORCRAFT_* variable but the settings
-folder and the channel's token, and no signing secret. On Linux the window opens on an Xvfb display.
+folder and the channel's token, and no signing secret. On Linux the window opens on an Xvfb display. A
+machine without Xvfb or the window's libraries skips the check; on GitHub Actions that is an error.
 
 --save-settings starts with an empty folder instead and copies the settings the app saved to that file.
 package.sh and package.ps1 run the check. A nightly build has no control channel, so it can't run there.
@@ -268,14 +269,18 @@ def check(program, save_settings=None):
         settings = folder / "settings"
         settings.mkdir()
         if save_settings is None:
-            shutil.copyfile(SETTINGS, settings / "config.toml")
+            # The app answers only with paths inside its folders, so the recent file is one in this folder.
+            name = json.dumps(folder.as_posix(), ensure_ascii=False)[1:-1]
+            text = SETTINGS.read_text(encoding="utf-8").replace("/start-check/", f"{name}/")
+            (settings / "config.toml").write_bytes(text.encode())
         document = folder / DOCUMENT
         document.write_text(DRAWING, encoding="utf-8")
         port, token = free_port(), secrets.token_hex(32)
         env = app_environment(folder, token)
         with display(folder, env):
             with (folder / "output.log").open("wb") as log:
-                app = subprocess.Popen([str(program), "--control", str(port)], stdout=log, stderr=log, env=env, cwd=folder)
+                command = [str(program), "--control", str(port), "--automation-read-root", str(folder), "--automation-write-root", str(folder)]
+                app = subprocess.Popen(command, stdout=log, stderr=log, env=env, cwd=folder)
             try:
                 exercise(app, port, token, document, saved=save_settings is None)
             except Failed as error:
@@ -286,7 +291,9 @@ def check(program, save_settings=None):
             # The recent file is named without this machine's temporary folder, which can hold the user's name.
             text = (settings / "config.toml").read_text(encoding="utf-8")
             for name in (json.dumps(str(folder), ensure_ascii=False)[1:-1], str(folder)):
-                text = text.replace(name, "/start-check")
+                # A Windows path goes on with `\`, which a TOML string can hold as `\\`.
+                for separator in ("\\\\", "\\", ""):
+                    text = text.replace(name + separator, "/start-check" + ("/" if separator else ""))
             save_settings.write_bytes(text.encode())
     finally:
         shutil.rmtree(folder, ignore_errors=True)
@@ -302,8 +309,9 @@ def main():
     except Skipped as reason:
         if args.save_settings is not None:
             sys.exit(f"error: no settings saved: {reason}")
-        mark = "::warning::" if os.environ.get("GITHUB_ACTIONS") else "warning: "
-        print(f"{mark}skipped the start check of {args.program}: {reason}")
+        if os.environ.get("GITHUB_ACTIONS"):
+            sys.exit(f"error: {args.program}: the start check can't run: {reason}")
+        print(f"warning: skipped the start check of {args.program}: {reason}")
         return
     except (Failed, OSError) as error:
         sys.exit(f"error: {args.program}: {error}")

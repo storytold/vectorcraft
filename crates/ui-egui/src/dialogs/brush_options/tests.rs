@@ -863,6 +863,19 @@ fn new_pattern_brush_keeps_a_tile_swatch_choice() {
     assert_eq!(def["side_frame"], json!(Rect::new(0.0, 0.0, 10.0, 4.0)));
 }
 
+/// The name that a new brush starts with has a number when a stored brush that this version can't read has that name,
+/// and OK makes the brush under it.
+#[test]
+fn a_new_brush_is_not_named_like_one_that_cant_be_read() {
+    let mut app = app();
+    let doc = std::sync::Arc::make_mut(&mut app.session.doc_mut().unwrap().doc);
+    doc.unknown.insert(vectorcraft_brush::DOC_KEY.into(), json!([{"name": "New Bristle Brush", "type": "later"}]));
+    super::open_new(&mut app, "bristle", None).unwrap();
+    assert_eq!(fields_of(&app).text("name"), Some("New Bristle Brush 2"));
+    confirm(&mut app).unwrap();
+    assert_eq!(app.run("brush.get", json!({"name": "New Bristle Brush 2"})).unwrap()["type"], "bristle");
+}
+
 /// A pattern brush with art for one kind of corner draws it at both kinds. Its other corner tile
 /// shows that art as Original, and OK keeps it there when the first corner tile changes.
 #[test]

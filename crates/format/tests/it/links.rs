@@ -6,7 +6,7 @@ use std::sync::Arc;
 use craft_geom::Affine;
 use serde_json::Value;
 use vectorcraft_brush::{Brush, BrushKind, PatternBrush, Scatter};
-use vectorcraft_doc::{Document, ImageBlob, ImageObject, LinkInfo, Node, NodeId, NodeKind};
+use vectorcraft_doc::{Document, ImageBlob, ImageObject, LinkInfo, LinkedPixels, Node, NodeId, NodeKind};
 use vectorcraft_format::{SaveOptions, base64_decode, load, save, save_with};
 
 fn image(d: &mut Document, key: &str, link: Option<LinkInfo>) {
@@ -27,6 +27,7 @@ fn link_details_round_trip_and_linked_only_images_save_their_preview() {
         modified: Some(1_700_000_000_000),
         size: Some(4),
         hash: Some("img0123456789abcdef".into()),
+        pixels: LinkedPixels::Numbers { rgb: "Display P3".into() },
         ..LinkInfo::new("/work/art/photo.jpg")
     };
     d.images.insert("linked".into(), blob(&[1, 2, 3, 4], Some(&[9, 9])));
@@ -37,6 +38,8 @@ fn link_details_round_trip_and_linked_only_images_save_their_preview() {
     image(&mut d, "both", None);
     image(&mut d, "small", Some(LinkInfo::new("/work/s.jpg")));
     let bytes = save(&d, false);
+    let written = String::from_utf8_lossy(&bytes).matches("\"numbers\"").count();
+    assert_eq!(written, 1, "a link that shows its file's own colors stores no choice");
     let v: Value = serde_json::from_slice(&bytes).unwrap();
     let saved = |k: &str| {
         (

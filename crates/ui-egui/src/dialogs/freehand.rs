@@ -25,14 +25,12 @@ use craft::behavior::{EditEvent, EditEvents};
 use craft::draw::ui::brush_settings::{TipAngle, TipEllipse};
 use craft::ui::choice::Checkbox;
 use craft::ui::contract::{Bind, Props as _, Show as _, ShowContainer as _};
-use craft::ui::dialog::dialog_id;
 use craft::ui::display::{Picture, PictureSize, Shade, Text};
 use craft::ui::layout_components::{Row, Stack};
 use craft::ui::list::{ThumbAspect, ThumbSize};
 use craft::ui::patterns::form_dialogs::{CustomContext, DialogFields, FieldValue, HostedParamDialog, Param, ParamDialog, ParamKind, ParamResult};
 use craft::ui::primitives::{ContentPainterCx, PaintShape};
 use craft::ui::runtime::env::UnitKind;
-use craft::ui::sections::{DialogRole, FooterButton};
 use craft::ui::text::{NumberField, NumberOutput};
 use craft::ui::value_drag::{Slider, SliderScale};
 use egui::{Response, Ui};
@@ -48,9 +46,6 @@ use crate::VectorcraftApp;
 
 /// The dialog kind of the freehand tools' Tool Options.
 pub const KIND: &str = tool_options::FREEHAND;
-
-/// Footer button action id for resetting the dialog back to the tool's default options.
-const RESET_ACTION: &str = "reset";
 
 /// Top of the "Within:" slider for Edit selected paths / Close paths, in screen pixels; the
 /// number field still takes up to 100 px (and 0 turns the option off).
@@ -458,7 +453,7 @@ fn params(tool: &str, present: &[&str]) -> Vec<Param> {
 
 /// Default fields for freehand tool `tool`, for the Reset footer button and Alt-Reset.
 fn default_fields(tool: &str, present: &[&str], rows: &[Param]) -> DialogFields {
-    let default_opts = vectorcraft_tools::create(tool).options();
+    let default_opts = tool_options::default_options(tool);
     let mut values: Map<String, Value> = present.iter().filter_map(|key| Some((key.to_string(), default_opts.get(*key)?.clone()))).collect();
     values.insert("tool".into(), json!(tool));
     form::fields_of(rows, &values)
@@ -482,17 +477,6 @@ pub(crate) fn rows(app: &VectorcraftApp, tool: &str) -> ToolRows {
     let params = params(tool, &present);
     let fields = form::fields_of(&params, &values);
     ToolRows::new(params, fields, tool_options::set_options_and_kept)
-}
-
-/// Once a frame: runs the Reset button of an open freehand Tool Options dialog.
-pub(super) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
-    let Some(dialogs) = app.dialogs() else { return };
-    let id = dialog_id(KIND);
-    dialogs.with(|host| {
-        if host.get_mut_by_id::<HostedParamDialog>(id).and_then(HostedParamDialog::take_action).as_deref() == Some(RESET_ACTION) {
-            let _ = host.reset_by_id(ctx, id);
-        }
-    });
 }
 
 /// Open the options of freehand tool `tool` with their current values.
@@ -525,11 +509,7 @@ pub(crate) fn dialog(app: &VectorcraftApp, ctx: &egui::Context, tool: &str) -> (
             for (key, value) in current.iter() {
                 back.set(key, value.clone());
             }
-            let reset = FooterButton::new(tl!("Reset"), DialogRole::Other).stays_open(true);
-            ParamDialog::new(KIND, tool_options::title(&tool), params(&tool, &present))
-                .values(Bind::bound(fields))
-                .reset_to(back)
-                .extra_buttons(vec![(RESET_ACTION.to_owned(), reset)])
+            ParamDialog::new(KIND, tool_options::title(&tool), params(&tool, &present)).values(Bind::bound(fields)).reset_to(back).reset_button(true)
         })
     };
     let tool = tool.to_owned();

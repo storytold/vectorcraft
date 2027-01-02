@@ -12,6 +12,7 @@
 
 use craft_geom::{BezPath, FillRule, Point, hit};
 use serde_json::{Value, json};
+use vectorcraft_doc::random_transform::{num, number};
 use vectorcraft_doc::{Node, NodeKind};
 
 use crate::{Action, Cursor, Mods, Overlay, PointerEvent, PointerKind, Tool, ToolContext, ToolKey};
@@ -48,10 +49,11 @@ fn base_of(n: &Node) -> Option<Base> {
     }
 }
 
-/// The Offset Path distance of a Contour (a shape that carries the effect).
+/// The Offset Path distance that a Contour (a shape that carries the effect) draws with: 10 when the
+/// effect stores none.
 fn contour_offset(n: &Node) -> Option<f64> {
     let e = n.appearance.effects.iter().rev().find(|e| e.id == EFFECT)?;
-    Some(e.params.get("offset").and_then(Value::as_f64).unwrap_or(0.0))
+    Some(num(&e.params, "offset", 10.0))
 }
 
 /// The corner style and miter limit of a Contour's Offset Path effect, as `addon.contour.set` takes
@@ -64,7 +66,7 @@ fn contour_style(n: &Node) -> Option<Value> {
         _ => "sharp",
     };
     let mut style = json!({ "corners": corners });
-    if let Some(m) = e.params.get("miterLimit").and_then(Value::as_f64) {
+    if let Some(m) = number(&e.params, "miterLimit") {
         // The effect can store a limit outside its range, which it draws at the nearest end.
         style["miterLimit"] = json!(m.clamp(1.0, 500.0));
     }
@@ -278,5 +280,19 @@ mod tests {
             n.appearance.effects = vec![Effect { id: EFFECT.into(), params: json!({"offset": 5.0, "miterLimit": stored}), visible: true }];
             assert_eq!(contour_style(&n), Some(json!({"corners": "sharp", "miterLimit": sent})), "{stored}");
         }
+    }
+
+    /// A drag starts from the distance that the effect draws with, also when a file stores it as text or
+    /// not at all.
+    #[test]
+    fn a_contour_stands_at_the_distance_its_effect_draws() {
+        let mut n = Node::path(NodeId(10), shapes::rectangle(Rect::new(0.0, 0.0, 50.0, 50.0)), Appearance::default());
+        assert_eq!(contour_offset(&n), None);
+        for (params, at) in [(json!({"offset": -3}), -3.0), (json!({"offset": "12 pt", "miterLimit": "6"}), 12.0), (json!({}), 10.0)] {
+            n.appearance.effects = vec![Effect { id: EFFECT.into(), params, visible: true }];
+            assert_eq!(contour_offset(&n), Some(at));
+        }
+        n.appearance.effects[0].params = json!({"miterLimit": "6"});
+        assert_eq!(contour_style(&n), Some(json!({"corners": "sharp", "miterLimit": 6.0})));
     }
 }

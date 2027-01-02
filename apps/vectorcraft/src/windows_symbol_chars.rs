@@ -4,10 +4,10 @@
 //! Such a tool posts each byte of the font's 8-bit encoding as a `WM_CHAR` holding U+F000 plus the
 //! byte, Windows' convention for symbol fonts. Those are Private Use Area characters, which
 //! egui-winit drops as unprintable (`is_printable_char`), so the Type tool gets nothing (the tool's
-//! Backspace presses, which it sends to rewrite a syllable, still arrive). [`message`] notes the
-//! characters in order with the other characters and key presses the window gets (it is fed by
-//! `windows_alt_codes::msg_hook`, which already reads each `MSG`), and [`raw_input_hook`] hands
-//! them to the frame unchanged, each in its place among the frame's text and key events. A symbol
+//! Backspace presses, which it sends to rewrite a syllable, still arrive). [`SymbolChars::message`]
+//! notes the characters in order with the other characters and key presses the window gets (it is fed
+//! by `windows_input::msg_hook`), and [`SymbolChars::drain`] hands them to that window's frame
+//! unchanged, each in its place among the frame's text and key events. A symbol
 //! font maps exactly these code points (its Windows cmap is (3,0) at U+F020..=U+F0FF), so they draw
 //! as typed; turning them into the bytes' Latin-1 characters instead would make byte 0xAD
 //! (SR-Tamil's ஷ) a soft hyphen, which the text engine never draws, and bytes 0x80..=0x9F control
@@ -15,7 +15,6 @@
 
 #![cfg_attr(not(windows), allow(dead_code))]
 
-use std::cell::RefCell;
 use std::collections::VecDeque;
 
 use egui::Event;
@@ -23,17 +22,13 @@ use egui::Event;
 const WM_KEYDOWN: u32 = 0x0100;
 const WM_CHAR: u32 = 0x0102;
 const WM_SYSKEYDOWN: u32 = 0x0104;
+const WM_SYSCHAR: u32 = 0x0106;
 /// `VK_PACKET` (`winuser.h`): the key press a keyboard tool's injected character comes with, which
 /// egui reports as no key.
 const VK_PACKET: usize = 0xE7;
 /// U+F020..=U+F0FF: a symbol font's bytes 0x20..=0xFF.
 const SYMBOL_FIRST: u32 = 0xF020;
 const SYMBOL_LAST: u32 = 0xF0FF;
-
-thread_local! {
-    /// The UI thread's sequence: [`message`] and [`raw_input_hook`] both run on it.
-    static TYPED: RefCell<SymbolChars> = RefCell::new(SymbolChars::default());
-}
 
 /// A keyboard message that becomes an egui event, in the order the window got it.
 #[derive(Debug, PartialEq)]
@@ -46,8 +41,9 @@ enum Typed {
     Key,
 }
 
+/// The symbol-font characters typed in one window, among its other characters and key presses.
 #[derive(Default)]
-struct SymbolChars {
+pub(crate) struct SymbolChars {
     typed: VecDeque<Typed>,
     /// A high surrogate waiting for its low half.
     high: Option<u16>,
@@ -83,21 +79,44 @@ fn symbols_before(typed: &mut VecDeque<Typed>, is_match: impl Fn(&Typed) -> bool
         .collect()
 }
 
+/// Whether `e` is the press winit makes up for a character that came without a key press of its own,
+/// such as an Alt code's: it has no physical key, `next` is the character's text,
+/// and that character is the first entry of `typed` that egui reports.
+fn is_made_up(e: &Event, next: Option<&Event>, typed: &VecDeque<Typed>) -> bool {
+    let (Event::Key { pressed: true, physical_key: None, .. }, Some(Event::Text(text))) = (e, next) else {
+        return false;
+    };
+    let first = typed.iter().find(|t| !matches!(t, Typed::Symbol(_)));
+    matches!(first, Some(Typed::Char(c)) if text.starts_with(*c))
+}
+
+/// Take the symbols at the front of `typed`.
+fn leading_symbols(typed: &mut VecDeque<Typed>) -> String {
+    let mut symbols = String::new();
+    while let Some(Typed::Symbol(c)) = typed.front() {
+        symbols.push(*c);
+        typed.pop_front();
+    }
+    symbols
+}
+
 impl SymbolChars {
     /// Note a keyboard message `message` with `wparam` (the virtual-key code, or a UTF-16 unit).
-    fn message(&mut self, message: u32, wparam: usize) {
+    /// Returns whether it added a symbol-font character.
+    pub(crate) fn message(&mut self, message: u32, wparam: usize) -> bool {
         match message {
             WM_KEYDOWN | WM_SYSKEYDOWN if wparam != VK_PACKET => self.typed.push_back(Typed::Key),
-            WM_CHAR => {
+            WM_CHAR | WM_SYSCHAR => {
                 let unit = u16::try_from(wparam & 0xffff).unwrap_or_default();
                 if (0xd800..0xdc00).contains(&unit) {
                     self.high = Some(unit);
-                    return;
+                    return false;
                 }
                 let units: Vec<u16> = self.high.take().into_iter().chain([unit]).collect();
                 for c in char::decode_utf16(units).filter_map(Result::ok) {
                     if let Some(s) = symbol_char(u32::from(c)) {
                         self.typed.push_back(Typed::Symbol(s));
+                        return true;
                     } else if is_text(c) {
                         self.typed.push_back(Typed::Char(c));
                     }
@@ -105,11 +124,12 @@ impl SymbolChars {
             }
             _ => {}
         }
+        false
     }
 
     /// Hand the frame `events` the symbol-font characters typed since the last frame, as typed
     /// text, each before the text or key press that followed it.
-    fn drain(&mut self, events: &mut Vec<Event>) {
+    pub(crate) fn drain(&mut self, events: &mut Vec<Event>) {
         let mut typed = std::mem::take(&mut self.typed);
         if !typed.iter().any(|t| matches!(t, Typed::Symbol(_))) {
             return;
@@ -119,10 +139,15 @@ impl SymbolChars {
             return;
         }
         let mut out = Vec::with_capacity(events.len() + 1);
-        for e in events.drain(..) {
+        let mut events_left = events.drain(..).peekable();
+        while let Some(e) = events_left.next() {
             match e {
                 Event::Key { pressed: true, .. } => {
-                    let symbols = symbols_before(&mut typed, |t| *t == Typed::Key);
+                    let symbols = if is_made_up(&e, events_left.peek(), &typed) {
+                        leading_symbols(&mut typed)
+                    } else {
+                        symbols_before(&mut typed, |t| *t == Typed::Key)
+                    };
                     if !symbols.is_empty() {
                         out.push(Event::Text(symbols));
                     }
@@ -149,6 +174,7 @@ impl SymbolChars {
                 e => out.push(e),
             }
         }
+        drop(events_left);
         let rest: String = typed
             .into_iter()
             .filter_map(|t| match t {
@@ -161,25 +187,6 @@ impl SymbolChars {
         }
         *events = out;
     }
-}
-
-/// Note a keyboard message of the UI thread's queue. `windows_alt_codes::msg_hook` calls this for
-/// each message winit's message hook gets.
-pub fn message(message: u32, wparam: usize) {
-    TYPED.with(|t| {
-        if let Ok(mut t) = t.try_borrow_mut() {
-            t.message(message, wparam);
-        }
-    });
-}
-
-/// Before egui reads the main window's frame: the symbol-font characters typed, as text.
-pub fn raw_input_hook(raw: &mut egui::RawInput) {
-    TYPED.with(|t| {
-        if let Ok(mut t) = t.try_borrow_mut() {
-            t.drain(&mut raw.events);
-        }
-    });
 }
 
 #[cfg(test)]
@@ -274,6 +281,39 @@ mod tests {
             events,
             vec![key(Key::ArrowLeft, true), key(Key::ArrowLeft, false), text("\u{F0E3}"), key(Key::ArrowLeft, true), key(Key::ArrowLeft, false)]
         );
+    }
+
+    /// An Alt code's character comes without a key press, and winit makes one up with no physical
+    /// key. A symbol typed after it stays after it, so Backspace takes the symbol out.
+    #[test]
+    fn a_symbol_after_an_alt_codes_character_stays_after_it() {
+        let made_up = Event::Key { key: Key::A, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::default() };
+        for posted in [WM_CHAR, WM_SYSCHAR] {
+            let mut c = SymbolChars::default();
+            injected(&mut c, 0xF05B);
+            c.message(posted, usize::from(b'A'));
+            injected(&mut c, 0xF0E3);
+            c.message(WM_KEYDOWN, VK_BACK);
+            let mut events = vec![made_up.clone(), text("A"), key(Key::Backspace, true)];
+            c.drain(&mut events);
+            assert_eq!(events, vec![text("\u{F05B}"), made_up.clone(), text("A"), text("\u{F0E3}"), key(Key::Backspace, true)]);
+        }
+    }
+
+    /// A real key can have no physical key too, when egui does not map it, such as the Ro key of a
+    /// Japanese keyboard (`VK_OEM_102`, scan code 0x73). A symbol typed before it stays before it,
+    /// also after a character that egui reported no text for.
+    #[test]
+    fn a_symbol_goes_before_a_real_key_without_a_physical_key() {
+        let mut c = SymbolChars::default();
+        c.message(WM_CHAR, usize::from(b'x'));
+        injected(&mut c, 0xF0E3);
+        c.message(WM_KEYDOWN, 0xE2);
+        c.message(WM_CHAR, usize::from(b'\\'));
+        let unmapped = Event::Key { key: Key::Backslash, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::default() };
+        let mut events = vec![unmapped.clone(), text("\\")];
+        c.drain(&mut events);
+        assert_eq!(events, vec![text("\u{F0E3}"), unmapped, text("\\")]);
     }
 
     #[test]

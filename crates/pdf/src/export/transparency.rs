@@ -17,7 +17,7 @@ use vectorcraft_doc::symbol_overrides::{instance_art, part, scales_art_strokes, 
 use vectorcraft_doc::{ImageBlob, ImageObject, PatternDef, StandIn, SymbolBoxes};
 
 use super::exporter::{address, covers, rects_share_area};
-use super::nodes::{OPACITY_KNOCKS_OUT, character_overprints};
+use super::nodes::{OPACITY_KNOCKS_OUT, art_overprint_paint, character_overprints};
 use super::paint::{drawn_about, may_move_object, may_move_tiles, tile_origin, writes_tiling};
 use super::parts::{Whole, marker_runs, run_paints};
 use super::{
@@ -84,7 +84,7 @@ impl Exporter<'_> {
         let characters = art.painted_box(|run| {
             own || art.text.runs.get(run).is_none_or(|r| {
                 let stroke = || r.style.has_stroke().then(|| r.style.stroke_layer());
-                self.paint_shows(&r.style.fill, 1.0) || stroke().is_some_and(|st| self.paint_shows(&st.paint, st.opacity))
+                self.paint_shows(&r.style.fill, r.style.fill_opacity) || stroke().is_some_and(|st| self.paint_shows(&st.paint, st.opacity))
             })
         });
         let characters_reach = art.text.char_paint_reach_of(|paint, opacity| self.paint_shows(paint, opacity));
@@ -349,12 +349,14 @@ fn plain_path_box(n: &Node) -> Option<Rect> {
     vectorcraft_brush::node_bezpath(n).map(|path| path.bounding_box())
 }
 
-fn transparent_gradient(p: &Paint) -> bool {
-    vectorcraft_doc::coverage::paint_shows_below(p)
+/// Whether a fill or stroke with paint `p` at `opacity` shows what is below it.
+fn transparent_paint(p: &Paint, opacity: f32) -> bool {
+    (opacity < 1.0 && !p.is_none()) || vectorcraft_doc::coverage::paint_shows_below(p)
 }
 
 fn transparent_run(r: &vectorcraft_doc::TextRun) -> bool {
-    transparent_gradient(&r.style.fill) || (r.style.stroke_width > 0.0 && transparent_gradient(&r.style.stroke))
+    transparent_paint(&r.style.fill, r.style.fill_opacity)
+        || (r.style.stroke_width > 0.0 && transparent_paint(&r.style.stroke, r.style.stroke_opacity))
 }
 
 fn run_draws_art(r: &vectorcraft_doc::TextRun, sought: Sought) -> bool {
@@ -367,7 +369,7 @@ fn run_draws_art(r: &vectorcraft_doc::TextRun, sought: Sought) -> bool {
 /// The laid-out outlines shared by appearance rows, character paints and brush expansion.
 struct TextArt<'a> {
     text: Cow<'a, TextObject>,
-    layout: TextLayout,
+    layout: Arc<TextLayout>,
     bars: Vec<(usize, BezPath)>,
 }
 
@@ -742,7 +744,7 @@ impl<'s, 'a> Search<'s, 'a> {
         let image = matches!(n.kind, NodeKind::Image(_));
         // A symbol instance's fill stains its art and is not drawn.
         let rows = if matches!(n.kind, NodeKind::SymbolInstance { .. }) { &[][..] } else { &n.appearance.items[..] };
-        rows.iter().any(|i| i.overprint() && (!image || image_row_draws(i)) && self.row_overprints(i))
+        rows.iter().any(|i| i.overprint() && (!image || image_row_draws(i)) && self.row_overprints(n, i))
             || ((ex.overprint || ex.darken_overprints) && matches!(&n.kind, NodeKind::Text(t) if self.type_overprints(t)))
             || (ex.overprint
                 && n.colorize_overprints()
@@ -750,28 +752,38 @@ impl<'s, 'a> Search<'s, 'a> {
                 && !refuses_colorize(n, &ex.doc.images))
     }
 
-    /// Whether the overprinting fill or stroke `row` overprints where it is drawn
+    /// Whether the overprinting fill or stroke `row` of `n` overprints where it is drawn
     /// ([`Exporter::overprinting`]). A brushed stroke does so on a plate through its brush art, in the
-    /// inks of its own paint and not in the plate's gray, which can be white.
-    fn row_overprints(&mut self, row: &AppearanceItem) -> bool {
+    /// inks of its own paint and not in the plate's gray, which can be white. Under a white stroke, the marks of
+    /// the brush can decide ([`super::nodes::art_overprint_paint`]).
+    fn row_overprints(&mut self, n: &Node, row: &AppearanceItem) -> bool {
         let ex = self.ex;
         if !row.visible() || row.opacity() <= 0.0 {
             return false;
         }
+        let mut paint = Cow::Borrowed(row.paint());
         if let AppearanceItem::Stroke(st) = row {
             if st.width <= 0.0 {
                 return false;
             }
-            if ex.brush_plate.is_some() && ex.brushes.stroke(ex.doc, st).is_some() {
-                return !st.plate_source.as_deref().unwrap_or(&st.paint).is_none();
+            if let Some(brush) = ex.brushes.stroke(ex.doc, st) {
+                if ex.brush_plate.is_some() {
+                    return !st.plate_source.as_deref().unwrap_or(&st.paint).is_none();
+                }
+                let marks = |white: &mut dyn FnMut(&Paint) -> bool| brush.marks_overprint(ex.doc, n, st, white);
+                paint = art_overprint_paint(st, &mut |p| self.discards_white(p), marks);
             }
         }
-        ex.overprint && !row.paint().is_none() && !self.discards_white(row.paint())
+        ex.overprint && !paint.is_none() && !self.discards_white(&paint)
     }
 
     /// Whether the characters, decorations or a list marker of `t` overprint. A run that paints no
-    /// characters or decorations can overprint through its paragraph's list marker.
+    /// characters or decorations can overprint through its paragraph's list marker. Type in which color
+    /// glyphs and inline graphics darken what is below them counts whether or not it has any.
     fn type_overprints(&mut self, t: &TextObject) -> bool {
+        if t.runs.iter().any(|r| r.style.outlines_darken) {
+            return true;
+        }
         let mut may_overprint_marker = false;
         for r in t.runs.iter().filter(|r| self.style_overprints(&r.style)) {
             if run_paints(r) {
@@ -790,8 +802,9 @@ impl<'s, 'a> Search<'s, 'a> {
     /// ([`Exporter::char_overprinting`]).
     fn style_overprints(&mut self, c: &vectorcraft_doc::CharStyle) -> bool {
         let ex = self.ex;
-        let mut inks = |on, p: &Paint| ex.paint_shows(p, 1.0) && character_overprints(on, p, ex.brush_plate.is_some(), |p| self.discards_white(p));
-        inks(c.overprint_fill, &c.fill) || (c.has_stroke() && inks(c.overprint_stroke, &c.stroke))
+        let mut inks =
+            |on, p: &Paint, opacity| ex.paint_shows(p, opacity) && character_overprints(on, p, ex.brush_plate.is_some(), |p| self.discards_white(p));
+        inks(c.overprint_fill, &c.fill, c.fill_opacity) || (c.has_stroke() && inks(c.overprint_stroke, &c.stroke, c.stroke_opacity))
     }
 
     /// Whether paint `p` loses its overprint to Discard White Overprint.
@@ -841,8 +854,12 @@ impl<'s, 'a> Search<'s, 'a> {
             let Some(brush) = ex.brushes.stroke(ex.doc, st) else { return false };
             let mut used = 0;
             let mut budget = vectorcraft_brush::BrushSymbolBudget::new(&mut used, ex.symbol_limit);
+            let effects = |pieces| ex.brush_effects.measure(ex.doc, pieces);
+            budget.effects = Some(&effects);
             let geometry = (self.mounted_origin, None);
-            let (pieces, _) = vectorcraft_brush::drawing_pieces_with_budget(ex.doc, &brush, &bp, st, ex.brush_plate, geometry, &mut budget);
+            let (pieces, _) = vectorcraft_brush::without_counting_cuts(|| {
+                vectorcraft_brush::drawing_pieces_with_budget(ex.doc, &brush, &bp, st, ex.brush_plate, geometry, &mut budget)
+            });
             budget.left_out || pieces.iter().any(|piece| meets(ex.painted_box(piece)))
         })
     }
@@ -898,6 +915,10 @@ impl<'s, 'a> Search<'s, 'a> {
             ![bounds.x0, bounds.y0, bounds.x1, bounds.y1].iter().all(|v| v.is_finite()) || super::exporter::rects_overlap(bounds, page)
         };
         if !n.appearance.effects.is_empty() || n.appearance.items.iter().any(|i| !i.effects().is_empty()) || n.extras().perspective.is_some() {
+            return true;
+        }
+        // The room for brush art past the glyphs doesn't count what live effects in it add.
+        if vectorcraft_effects::draws_live_brush_art(&self.ex.symbols, &self.ex.brushes, n) {
             return true;
         }
         if let Some(shape) = n.type_path_shape()
@@ -1196,12 +1217,13 @@ impl<'s, 'a> Search<'s, 'a> {
             let bounds = outline.bounding_box();
             // Cover projecting caps and miter spikes, including an outside-aligned stroke.
             let reach = (r.style.stroke_width + r.style.stroke.contour_outset()) * r.style.stroke_miter_limit.max(std::f64::consts::SQRT_2);
-            let paint =
-                |search: &mut Self, p: &Paint| (search.sought == Sought::Transparency && transparent_gradient(p)) || search.paint(p, 1.0, inside);
+            let paint = |search: &mut Self, p: &Paint, opacity: f32| {
+                (search.sought == Sought::Transparency && transparent_paint(p, opacity)) || search.paint(p, opacity, inside)
+            };
             // An outward contour gradient paints around the outline.
             let outset = r.style.fill.contour_outset();
-            (meets(bounds.inflate(outset, outset)) && paint(search, &r.style.fill))
-                || (r.style.stroke_width > 0.0 && meets(bounds.inflate(reach, reach)) && paint(search, &r.style.stroke))
+            (meets(bounds.inflate(outset, outset)) && paint(search, &r.style.fill, r.style.fill_opacity))
+                || (r.style.stroke_width > 0.0 && meets(bounds.inflate(reach, reach)) && paint(search, &r.style.stroke, r.style.stroke_opacity))
         };
         if art.outlines().any(|(run, outline)| paints(self, run, outline)) {
             return true;
@@ -1352,15 +1374,12 @@ impl<'s, 'a> Search<'s, 'a> {
         });
         let mut used = 0;
         let mut budget = vectorcraft_brush::BrushSymbolBudget::new(&mut used, self.ex.symbol_limit);
-        let (pieces, _) = vectorcraft_brush::drawing_pieces_with_budget(
-            self.ex.doc,
-            &brush,
-            &bp,
-            st,
-            self.ex.brush_plate,
-            (self.mounted_origin, source),
-            &mut budget,
-        );
+        let effects = |pieces| self.ex.brush_effects.measure(self.ex.doc, pieces);
+        budget.effects = Some(&effects);
+        let geometry = (self.mounted_origin, source);
+        let (pieces, _) = vectorcraft_brush::without_counting_cuts(|| {
+            vectorcraft_brush::drawing_pieces_with_budget(self.ex.doc, &brush, &bp, st, self.ex.brush_plate, geometry, &mut budget)
+        });
         pieces.iter().any(|piece| !self.charge(piece) || self.node(piece, Some(page), at))
     }
 
@@ -1539,6 +1558,37 @@ mod tests {
         art.appearance.fill_mut().unwrap().opacity = 0.5;
         d.symbols.push(Symbol { dynamic: false, name: "Art".into(), art: Arc::new(art) });
         Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: "Art".into(), xf: Affine::IDENTITY })
+    }
+
+    /// Searching a page for the art of a brush stroke cut at its limit counts no cut: writing the art does.
+    #[test]
+    fn a_search_of_brush_art_counts_no_cut_stroke() {
+        use craft_geom::{Anchor, PathData, SubPath};
+        use vectorcraft_brush::{Brush, Scatter, store, strokes_cut};
+        use vectorcraft_doc::OpacityMask;
+
+        let square = shapes::rectangle(Rect::new(0.0, 0.0, 1.0, 1.0));
+        let mut art = Node::path(NodeId(0), square, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+        art.appearance.fill_mut().unwrap().blend = BlendMode::Multiply;
+        // The disabled mask paints nothing, and its anchors count toward the limit: about 200 copies reach it.
+        let anchors = (0..10_000).map(|i| Anchor::corner((f64::from(i % 100) / 100.0, f64::from(i / 100) / 100.0).into())).collect();
+        let mask = Node::path(NodeId(0), PathData::single(SubPath::new(anchors, false)), Appearance::default_art());
+        art.extras_mut().mask = Some(Box::new(OpacityMask { disabled: true, linked: false, ..OpacityMask::new(mask, true) }));
+        let mut d = Document::new(100.0, 400.0);
+        store(&mut d, &[Brush { name: "Stamp".into(), kind: BrushKind::Scatter(Scatter { art, spacing: (20.0, 20.0), ..Default::default() }) }]);
+        let mut look = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+        look.stroke_mut().unwrap().brush = Some("Stamp".into());
+        let line = Node::path(NodeId(1), shapes::line((10.0, 20.0).into(), (90.0, 20.0).into()), look);
+
+        let set = crate::PdfSettings::default();
+        let ex = Exporter::new(&d, &set);
+        let mut search = Search::new(&ex, Sought::Blending, vectorcraft_doc::MAX_SYMBOL_NODES);
+        let (near, far) = (Rect::new(0.0, 0.0, 100.0, 100.0), Rect::new(0.0, 300.0, 100.0, 400.0));
+        let before = strokes_cut();
+        let stroke = line.appearance.stroke().unwrap();
+        let blends = [near, far].map(|page| search.stroke(&line, stroke, Some(page), At::default(), None));
+        assert_eq!((blends, strokes_cut() - before), ([true, false], 0), "the stroke's art");
+        assert_eq!((search.brush_art_reaches(&line, Some(far), At::default()), strokes_cut() - before), (false, 0), "its reach");
     }
 
     /// A writer that draws overprinting characters with Darken does not isolate a see-through group that
@@ -2104,7 +2154,7 @@ mod tests {
             let mut t = TextObject::point(craft_geom::Point::ZERO, "A", vectorcraft_doc::CharStyle::default());
             t.xf = Affine::translate((50.0, 50.0)) * type_scale;
             let mut text = TextArt::new(&d, &t);
-            let glyph = &mut text.layout.glyphs[0];
+            let glyph = &mut Arc::make_mut(&mut text.layout).glyphs[0];
             (glyph.colour, glyph.xf) = (Some(line.clone()), glyph_xf);
             for (x, shows) in pages {
                 let mut search = Search::new(&ex, Sought::Transparency, vectorcraft_doc::MAX_SYMBOL_NODES);

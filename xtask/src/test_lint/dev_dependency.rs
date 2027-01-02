@@ -51,7 +51,7 @@ pub(super) fn since(root: &Path, base: &str, files: &[String]) -> Result<Vec<Hit
     let mut sources = read_all(root, &own)?;
     sources.retain(|(path, src)| has_a_name(&names, path, src) || is_named_root(&names, path));
     let paths: Vec<String> = sources.iter().map(|(path, _)| path.clone()).collect();
-    let cfgs = module_cfgs(&paths, &read, &with_root_routes(discover_path_overrides(root, None, &read), files));
+    let cfgs = module_cfgs(&paths, &read, &with_root_routes(discover_path_overrides(root, None, &read)?, files));
     Ok(hits(&sources, &names, &cfgs, &read))
 }
 

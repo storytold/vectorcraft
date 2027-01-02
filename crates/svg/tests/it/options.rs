@@ -4,8 +4,11 @@
 use std::sync::Arc;
 
 use craft_geom::{Affine, FillRule, Point, Rect, shapes};
+use craft_svg::tree::usvg::roxmltree;
 use vectorcraft_color::{Color, Paint};
-use vectorcraft_doc::{Appearance, AppearanceItem, CharStyle, Document, ImageBlob, ImageObject, Node, NodeKind, TextKind, TextObject, TextRun};
+use vectorcraft_doc::{
+    Appearance, AppearanceItem, CharStyle, Document, ImageBlob, ImageObject, Node, NodeKind, TextKind, TextObject, TextRun, Variable, VariableKind,
+};
 use vectorcraft_svg::{ExportOptions, ImageMode, ObjectIds, Styling, export, export_full, import};
 
 /// A red rectangle with an awkward name, point type and area type of two paragraphs each.
@@ -27,6 +30,29 @@ fn doc() -> Document {
     let i = d.alloc_id();
     d.insert(Some(l), usize::MAX, Node::new(i, NodeKind::Text(Box::new(t)))).unwrap();
     d
+}
+
+/// A text variable names the element of its type. Type without characters is not in the file, and its
+/// variable names no element.
+#[test]
+fn a_variable_of_type_that_is_left_out_names_no_element() {
+    let mut d = Document::new(300.0, 200.0);
+    let layer = d.layers[0].id;
+    for (name, text) in [("Empty", ""), ("Full", "Alice")] {
+        let style = CharStyle { font_family: "Source Sans 3".into(), fill: Paint::None, ..CharStyle::default() };
+        let mut n = Node::new(d.alloc_id(), NodeKind::Text(Box::new(TextObject::point(Point::new(20.0, 120.0), text, style))));
+        n.appearance = Appearance::basic(Paint::solid(Color::rgb8(255, 0, 0)), Paint::solid(Color::BLACK), 2.0).into();
+        let id = d.insert(Some(layer), usize::MAX, n).unwrap();
+        d.variables.variables.push(Variable { name: name.into(), kind: VariableKind::Text });
+        assert!(d.variables.bind(id, name));
+    }
+    let svg = export(&d, &ExportOptions { variable_data: true, ..Default::default() });
+    let xml = roxmltree::Document::parse(&svg).unwrap();
+    let variables = xml.descendants().filter(|n| n.tag_name().name() == "variable");
+    let named: Vec<_> = variables.map(|n| (n.attribute("varName").unwrap(), n.attribute("docRef"))).collect();
+    let [("Empty", None), ("Full", Some(element))] = named[..] else { panic!("{named:?}: {svg}") };
+    let id = element.strip_prefix("id('").and_then(|id| id.strip_suffix("')")).unwrap();
+    assert_eq!(xml.descendants().filter(|n| n.attribute("id") == Some(id)).count(), 1, "{element}: {svg}");
 }
 
 /// A large palette should create one class per distinct declaration, preserving first-use

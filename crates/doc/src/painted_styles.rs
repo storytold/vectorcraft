@@ -1,7 +1,6 @@
 //! Art with the built-in painted styles of VectorCraft 0.27 and earlier. Since 0.28 the filters of
-//! those styles, with the settings they had, leave a flat shape black, white or without a texture.
-//! An appearance that is exactly one of those looks
-//! takes the look of the style of that name today when its document opens
+//! those styles, with the settings they had, leave a flat shape black, white or without a texture, or
+//! fade it toward one side. An appearance that is exactly one of those looks takes the look of the style of that name today when its document opens
 //! ([`Document::migrate_painted_styles`]) or its graphic style library file (`.vcstyles`, before
 //! version 3) is read ([`crate::style_libs::read`]). Any other appearance stays as it is, a painted
 //! style with another color or setting too.
@@ -38,6 +37,23 @@ static LOOKS: LazyLock<Vec<(Appearance, Shared<Appearance>)>> = LazyLock::new(||
             "Bristle Ochre",
             vec![F(fill("#c4975a")), S(stroke("#76533d", 1.0))],
             fx("artistic.dryBrush", json!({"brushSize": 4.0, "brushDetail": 7.0, "texture": 2.0})),
+        ),
+        look(
+            "painted-sketched",
+            "Pastel Heather",
+            vec![F(fill("#a78ca5"))],
+            fx(
+                "artistic.roughPastels",
+                json!({
+                    "strokeLength": 8.0,
+                    "strokeDetail": 9.0,
+                    "texture": "canvas",
+                    "scaling": 100.0,
+                    "relief": 5.0,
+                    "lightDirection": "topLeft",
+                    "invert": false
+                }),
+            ),
         ),
         look(
             "painted-sketched",
@@ -209,7 +225,7 @@ mod tests {
 
     #[test]
     fn earlier_painted_styles_take_their_looks_of_today_everywhere() {
-        assert_eq!(LOOKS.len(), 6);
+        assert_eq!(LOOKS.len(), 7);
         for (before, now) in LOOKS.iter() {
             let mut d = document(before);
             d.migrate_painted_styles(|| Some(EARLIER.into()));

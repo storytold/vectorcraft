@@ -1869,6 +1869,7 @@ fn leaves_dots_free(doc: &Document, n: &Node, h: &Halftone) -> bool {
         whole: &|s| s.brush.is_none(),
         brush_reach: &|_, _| 0.0,
         symbol_brush_reach: |_, _, _, _, _| 0.0,
+        live_brush_reach: &|_, _| 0.0,
     };
     // Measures a brushed path as a solid stroke because pattern brushes ignore dashes.
     let solid_brush = |path: &PathData, stroke: &StrokeLayer, _: &mut usize| {

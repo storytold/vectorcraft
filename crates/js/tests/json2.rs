@@ -9,8 +9,8 @@
 //! The samples leave out U+2028 and U+2029: the polyfill escapes them, and section 15.12.3 does not
 //! escape them.
 //!
-//! The polyfill uses `Date`, `String.prototype.replace` and regular expression `test`. While the
-//! interpreter lacks any of them, the test prints that it skipped and passes.
+//! The polyfill uses `Date`, `String.prototype.replace` and regular expression `test`. The test
+//! fails when the interpreter lacks one of them.
 
 use std::path::{Path, PathBuf};
 
@@ -20,7 +20,8 @@ fn json2_file() -> Option<PathBuf> {
     if let Ok(path) = std::env::var("VECTORCRAFT_JSON2") {
         return Some(PathBuf::from(path));
     }
-    let corpus = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../corpus/json2");
+    let krate = std::env::var_os("CARGO_MANIFEST_DIR").unwrap_or_else(|| env!("CARGO_MANIFEST_DIR").into());
+    let corpus = Path::new(&krate).join("../../corpus/json2");
     let mut dirs: Vec<PathBuf> =
         std::fs::read_dir(corpus).ok()?.filter_map(|e| e.ok().map(|e| e.path().join("json2.js"))).filter(|p| p.is_file()).collect();
     dirs.sort();

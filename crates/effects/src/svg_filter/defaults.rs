@@ -132,6 +132,7 @@ mod tests {
             px: 1.0,
             center: Point::new(wd / 2.0, wd / 2.0),
             size: craft_geom::Vec2::new(wd, wd),
+            painted: None,
             channels: Channels::Rgb,
             line: 1.0,
             extent: 0.5 * wd.hypot(wd),

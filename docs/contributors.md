@@ -22,7 +22,7 @@ the AI models named in `Co-Authored-By` trailers.
 
 ## In VectorCraft
 
-- The About window is `crates/ui-egui/src/dialogs/about.rs` (Help ▸ About VectorCraft). The labels are
+- `crates/ui-egui/src/credits.rs` opens the About window (Help ▸ About VectorCraft). The labels are
   translated like the rest of the UI (`tl!`, `crates/ui-egui/src/i18n`); names and numbers are data.
 
 ## Credit yourself

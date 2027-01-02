@@ -39,9 +39,17 @@ pub fn set_natural_size(d: &mut Document, name: &str, size: Option<(f64, f64)>) 
 pub fn expanded_instance(d: &mut Document, inst: &Node, solid: bool) -> Option<Node> {
     let NodeKind::SymbolInstance { symbol, xf } = &inst.kind else { return None };
     let sym = d.symbols.iter().find(|s| &s.name == symbol)?;
-    let art = vectorcraft_doc::symbol_overrides::instance_art(&sym.art, inst);
-    let art = d.place_symbol_art_for_angle(symbol, &art, *xf, inst.bbox_angle)?;
-    let mut art = d.reid_with_connectors(&art);
+    let own = sym.art.clone();
+    let art = vectorcraft_doc::symbol_overrides::instance_art(&own, inst);
+    let placed = d.place_symbol_art_for_angle(symbol, &art, *xf, inst.bbox_angle)?;
+    let mut art = d.reid_with_connectors(&placed);
+    if d.symbol_nine_slice(symbol).is_some() {
+        // The guides change the distances in a symbol set, so its copy takes the Symbol Set Density of the
+        // set in the symbol here. A density under the id of an object on a layer is that object's.
+        let mut densities = d.set_densities_of(std::slice::from_ref(&*own));
+        densities.retain(|id, _| d.node(*id).is_none());
+        d.carry_set_densities(&placed, &art, &densities);
+    }
     art.keep_connector_routes();
     let mask = &inst.extras().mask;
     let effects = vectorcraft_doc::symbol_overrides::art_effects(inst);
@@ -209,7 +217,7 @@ pub fn expand_in_place(d: &mut Document, id: NodeId) -> Result<bool> {
     let Some(inst) = d.node(id).cloned() else { return Ok(false) };
     let Some(mut art) = expanded_instance(d, &inst, false) else { return Ok(false) };
     let (par, idx, _) = d.position(id).ok_or(EngineError::NoNode(id))?;
-    art.id = id;
+    d.take_instance_id(&mut art, id);
     take_instance_wrap(&mut art, &inst);
     art.visible &= inst.visible;
     art.locked |= inst.locked;

@@ -35,6 +35,7 @@ mod kashida;
 mod kept;
 mod layout;
 pub mod letter_shapes;
+mod output_layouts;
 pub mod retype;
 mod sfnt;
 mod shape;
@@ -49,13 +50,16 @@ pub mod thread;
 
 pub use bitmap::GlyphImage;
 pub use by_run::ByRun;
+pub use colr::ColourContent;
 pub use context_alternates::{
     ContextAlternate, ContextAlternates, FeatureChange, alternate_changes, alternates_in_context, glyph_drawn_at, is_alternate_feature,
     shaped_features,
 };
-pub use craft_fonts::{CRAFT_FONTS, EmbeddedFace, FOLDER_FONTS, INTERFACE_FACES, LANGUAGE_NAME_FACES, PACKED_FONTS, PackedFace, WEB_FONTS, WebFont};
 #[cfg(target_arch = "wasm32")]
-pub use craft_fonts::{SERVED_FONTS, ServedFace};
+pub use craft_fonts::SERVED_FONTS;
+pub use craft_fonts::{
+    CRAFT_FONTS, EmbeddedFace, FOLDER_FONTS, INTERFACE_FACES, LANGUAGE_NAME_FACES, PACKED_FONTS, PackedFace, ServedFace, WEB_FONTS, WebFont,
+};
 /// The shared craft-fonts manifest reader, also used by the web font loader.
 pub use craft_fonts_build::parse_manifest as parse_font_manifest;
 pub use drawn_fonts::{FontName, WrittenType};
@@ -73,9 +77,9 @@ pub use fontdb::{
     FALLBACK_FAMILY, FaceRequest, FontClass, FontDb, FontFace, FontLikeness, FontMatch, FontTraits, FontWait, FontWaitGuard, GENERIC_FAMILIES,
     GlyphAlternate, GlyphCategory, GlyphCategoryKind, GlyphOrigin, HostIndexError, IcfMargins, InstalledFace, JoiningPosition, LACKING_GLYPHS_NOTE,
     LentCompositeFonts, LigatureText, LookedAt, MAX_FILE_FACES, MISSING_FONTS_NOTE, MISSING_STYLES_NOTE, OTHER_FACES_NOTE, OpenedFont, OutlineFormat,
-    PlatformFontFiles, RECENTLY_ADDED_WITHIN, RecentlyAdded, Refusal, SavedFontDirs, Settled, StylisticSet, Substitution, SubstitutionKind,
-    TYPE1_FONTS_NOTE, UnavailableFonts, UnloadedFile, WantedFont, WantedFonts, app_font_dir, css_style_name, for_each_text, is_font_file,
-    is_generic_family, is_suitcase, save_user_font_dirs, set_app_font_dir, set_platform_font_files, set_platform_font_files_complete,
+    PlatformFontFiles, PostscriptCandidates, RECENTLY_ADDED_WITHIN, RecentlyAdded, Refusal, SavedFontDirs, Settled, StylisticSet, Substitution,
+    SubstitutionKind, TYPE1_FONTS_NOTE, UnavailableFonts, UnloadedFile, WantedFont, WantedFonts, app_font_dir, css_style_name, for_each_text,
+    is_font_file, is_generic_family, is_suitcase, save_user_font_dirs, set_app_font_dir, set_platform_font_files, set_platform_font_files_complete,
     set_saved_font_list_dir, set_user_font_dirs, set_user_font_dirs_confined, style_weight, system_font_dirs, take_back_user_font_dirs,
     user_font_dirs, with_deep_stack,
 };
@@ -91,12 +95,13 @@ pub use svg_glyph::{SvgGlyphReader, set_svg_glyph_reader};
 pub use kept::{KeptLayoutsFrame, LayoutSharing, LayoutStamp, keep_layout, share_layout, shared_layout, take_kept_layout};
 use kurbo::{Affine, BezPath, Point, Rect, Shape, Vec2};
 pub use layout::{
-    decorations, drawn, fit_first_line, fit_lines, fit_source_lines, in_file_fonts, layout, layout_and_ink, layout_for_proof, layout_with, scaled,
-    take_source_composer, uses_shaped_frame, wraps_by_box,
+    MirroredBytes, decorations, drawn, fit_first_line, fit_lines, fit_source_lines, in_file_fonts, layout, layout_and_ink, layout_for_proof,
+    layout_with, scaled, take_source_composer, uses_shaped_frame, wraps_by_box,
 };
+pub use output_layouts::{OutputLayouts, laid_out};
 pub use shape::{
     aki_space, cased_chars, cased_text, drawn_chars, drawn_clusters, has_single_ligature_segment, inseparable, is_cjk, is_east_asian_character,
-    is_mark, kinsoku_set_from, line_breaks, line_start_space, repeat_base, shaped_texts, spacing_scale, undrawn_chars, undrawn_in_runs,
+    is_mark, kinsoku_set_from, line_breaks, line_start_space, repeat_base, shaped_texts, spacing_scale, undrawn_chars, undrawn_in_text,
     upright_spacing_scale,
 };
 pub use vectorcraft_doc::TextObject;
@@ -289,18 +294,35 @@ pub struct PositionedGlyph {
 }
 
 /// How a glyph on a path is bent along it: a point of its pen space (x along its advance from its
-/// left end, y down from the baseline) goes to `P(s + x · step / advance) + (y + rise) · N` there,
-/// `P` the path's point at a distance along it and `N` its normal on the glyph's lower side.
+/// left end, y down from the baseline) goes to `P(s + x · step / advance) + (y + rise) · D`.
+/// `P` is the path's point at a distance along it, held within the letter's subpath on a compound path.
+/// `D` is the unit vector down the glyph's vertical edges there ([`Self::edges`]). A mark uses its own
+/// pen position and its letter's step and advance, or 1 for both if it has no letter.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct GlyphBend {
-    /// Where the glyph's left end is along the path.
+    /// Where the glyph's pen is along the path.
     pub s: f64,
-    /// How far along the path the glyph runs.
+    /// How far along the path the glyph runs, or its letter's step for a mark.
     pub step: f64,
-    /// The glyph's advance.
+    /// The glyph's advance, or its letter's advance for a mark.
     pub advance: f64,
     /// How far down the type moves off the path (Align to Path).
     pub rise: f64,
+    /// Where the glyph's vertical edges point.
+    pub edges: BendEdges,
+}
+
+/// Where the vertical edges of a glyph bent along a path point, at each point of the path.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum BendEdges {
+    /// Across the path (Rainbow).
+    Across,
+    /// Down the text space's y axis (Skew).
+    Upright,
+    /// Along the line from this point, the path's center, with the glyph on the same side of the path
+    /// as with [`Self::Across`] (Gravity). Across the path where the path runs straight through the
+    /// center or nearly so. Where a curve only passes through it, the edges lie along the path.
+    Center(Point),
 }
 
 impl PositionedGlyph {
@@ -1395,6 +1417,175 @@ pub fn logical_order(visual: &str) -> Option<(Vec<usize>, bool)> {
     // of the visual text is its logical order.
     let levels = bidi.reordered_levels_per_char(para, para.range.clone());
     Some((unicode_bidi::BidiInfo::reorder_visual(&levels), para.level.is_rtl()))
+}
+
+/// The order the characters of paragraph `text` are drawn in from left to right on one line (indices into
+/// `text.chars()`), with the paragraph's `direction` (None: from its first strong character).
+pub fn drawn_order(text: &str, direction: Option<vectorcraft_doc::ParaDirection>) -> Vec<usize> {
+    let bidi = layout::para_bidi(text, direction);
+    let Some((bidi, para)) = bidi.as_ref().and_then(|bidi| Some((bidi, bidi.paragraphs.first()?))) else {
+        return (0..text.chars().count()).collect();
+    };
+    unicode_bidi::BidiInfo::reorder_visual(&bidi.reordered_levels_per_char(para, para.range.clone()))
+}
+
+/// The character that Unicode pairs with `c` as its mirror image, such as `)` with `(`: the shaper draws
+/// `c` with that one's glyph where it is set right to left and the font has it. `None` for a character
+/// without such a pair.
+pub fn mirrored_char(c: char) -> Option<char> {
+    // `get_mirrored` finds the first character of every pair, and of some pairs, such as `≤` and `≥`, not the
+    // second one. Each pair is kept both ways here. They are all in the Basic Multilingual Plane.
+    static MIRRORED: std::sync::LazyLock<std::collections::HashMap<char, char>> = std::sync::LazyLock::new(|| {
+        let pairs = ('\0'..='\u{FFFF}').filter_map(|c| Some((c, unicode_bidi_mirroring::get_mirrored(c)?)));
+        pairs.flat_map(|(c, mirror)| [(c, mirror), (mirror, c)]).collect()
+    });
+    MIRRORED.get(&c).copied()
+}
+
+/// Whether layout treats this character as a space it can leave out at the end of a line.
+pub fn is_line_space(c: char) -> bool {
+    matches!(c, ' ' | '\t' | '\u{3000}' | '\u{2002}'..='\u{200B}')
+}
+
+/// Which characters of paragraph `text` are set right to left, with the paragraph's `direction` (None: from
+/// its first strong character). A bracket set right to left is drawn as its mirror. Returns an empty vector
+/// when nothing in the text needs right-to-left handling. Otherwise returns one value per character, which
+/// can all be false.
+pub fn set_right_to_left(text: &str, direction: Option<vectorcraft_doc::ParaDirection>) -> Vec<bool> {
+    let Some(bidi) = layout::para_bidi(text, direction) else { return vec![] };
+    let Some(para) = bidi.paragraphs.first() else { return vec![] };
+    bidi.reordered_levels_per_char(para, para.range.clone()).iter().map(|level| level.is_rtl()).collect()
+}
+
+/// A line stored in visual order, put in logical order ([`reading_order`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReadingOrder {
+    /// The order of its units: indices into those of the visual line.
+    pub order: Vec<usize>,
+    /// Its paragraph runs right to left.
+    pub right_to_left: bool,
+    /// For each unit of the visual line, whether it is set right to left.
+    pub turned: Vec<bool>,
+}
+
+/// [`logical_order`] for a whole line of `units`, from the left: characters, or texts that are in logical
+/// order already and move whole. Its paragraph runs in the direction that draws the units in the order they
+/// came in. Where both do, or neither, that is the direction of its first strong character, except that a line
+/// both draw, with left-to-right text on the left and right-to-left text on the right, runs right to left when
+/// it has more right-to-left letters than others. `None` when no unit is right to left.
+pub fn reading_order<S: AsRef<str>>(units: &[S]) -> Option<ReadingOrder> {
+    use vectorcraft_doc::ParaDirection::{LeftToRight, RightToLeft};
+    // An empty unit orders like a space.
+    let chars: Vec<char> = units.iter().map(|unit| direction_char(unit.as_ref()).unwrap_or(' ')).collect();
+    let visual: String = chars.iter().collect();
+    // Next to letters, digits and the space at the end of a unit may go another way in a paragraph of the
+    // other direction. A bracket set right to left is typed as its mirror, and pairs with others as that one.
+    let typed = |unit: &str, turned: bool| {
+        let mut chars = unit.chars();
+        match (chars.next(), chars.next()) {
+            (Some(c), None) if turned => mirrored_char(c).unwrap_or(c).to_string(),
+            _ => unit.to_string(),
+        }
+    };
+    let draws = |read: &ReadingOrder| {
+        let mut text = String::new();
+        let mut placed: Vec<Vec<usize>> = vec![vec![]; units.len()];
+        let mut start = 0;
+        for &i in &read.order {
+            let (Some(unit), Some(placed)) = (units.get(i), placed.get_mut(i)) else { return false };
+            *placed = drawn_order(unit.as_ref(), None).into_iter().map(|at| start + at).collect();
+            start += unit.as_ref().chars().count();
+            text.push_str(&typed(unit.as_ref(), read.turned.get(i) == Some(&true)));
+        }
+        drawn_order(&text, Some(if read.right_to_left { RightToLeft } else { LeftToRight })) == placed.concat()
+    };
+    let first = reading_order_in(&visual, None)?;
+    let turn = (starts_left_and_ends_right(&visual) && mostly_right_to_left(units)) || !draws(&first);
+    let other = if first.right_to_left { LeftToRight } else { RightToLeft };
+    let turned = if turn { reading_order_in(&visual, Some(other)).filter(draws) } else { None };
+    Some(turned.unwrap_or(first))
+}
+
+/// Is the first strong character of `visual` left to right and its last right to left?
+fn starts_left_and_ends_right(visual: &str) -> bool {
+    use unicode_bidi::BidiClass::{AL, L, R};
+    let mut strong = visual.chars().map(unicode_bidi::bidi_class).filter(|class| matches!(class, L | R | AL));
+    strong.next() == Some(L) && matches!(strong.next_back(), Some(R | AL))
+}
+
+/// Do `units` have more right-to-left letters than left-to-right ones?
+fn mostly_right_to_left<S: AsRef<str>>(units: &[S]) -> bool {
+    use unicode_bidi::BidiClass::{AL, L, R};
+    let (mut left, mut right) = (0usize, 0usize);
+    for class in units.iter().flat_map(|unit| unit.as_ref().chars()).map(unicode_bidi::bidi_class) {
+        match class {
+            L => left += 1,
+            R | AL => right += 1,
+            _ => {}
+        }
+    }
+    right > left
+}
+
+/// [`reading_order`] in a paragraph of `direction` (None: from its first strong character).
+fn reading_order_in(visual: &str, direction: Option<vectorcraft_doc::ParaDirection>) -> Option<ReadingOrder> {
+    let bidi = layout::para_bidi(visual, direction)?;
+    let para = bidi.paragraphs.first()?;
+    let levels = bidi.reordered_levels_per_char(para, para.range.clone());
+    Some(ReadingOrder {
+        order: unicode_bidi::BidiInfo::reorder_visual(&levels),
+        right_to_left: para.level.is_rtl(),
+        turned: levels.iter().map(|level| level.is_rtl()).collect(),
+    })
+}
+
+/// The character that tells how `text`, set as one unit, orders with the text around it: its first
+/// strong character, else its first digit, else its first character. A line break counts as a space.
+fn direction_char(text: &str) -> Option<char> {
+    use unicode_bidi::{BidiClass, bidi_class};
+    let of = |wanted: &[BidiClass]| text.chars().find(|c| wanted.contains(&bidi_class(*c)));
+    of(&[BidiClass::L, BidiClass::R, BidiClass::AL])
+        .or_else(|| of(&[BidiClass::EN, BidiClass::AN]))
+        .or_else(|| text.chars().next())
+        .map(|c| if bidi_class(c) == BidiClass::B { ' ' } else { c })
+}
+
+/// Is `c` of a script whose letters join, so that a font has several forms of it?
+pub fn joins_letters(c: char) -> bool {
+    use unicode_script::UnicodeScript;
+    shape::joins(c.script())
+}
+
+/// The glyphs `face` draws `c` with. In a script whose letters join, these are the ones it has alone and
+/// joined to a letter before it, after it or on both sides, each part of a letter that the font draws in
+/// parts included. The face must be from the global font database. Empty when the face lacks the character.
+pub fn letter_forms(face: &FontFace, c: char) -> Vec<u32> {
+    let nominal = face.glyph_for(c);
+    if nominal == 0 {
+        return vec![];
+    }
+    let mut forms = vec![nominal];
+    if !joins_letters(c) {
+        return forms;
+    }
+    let style = vectorcraft_doc::CharStyle {
+        font_family: face.family.clone(),
+        font_style: face.style.clone(),
+        font_version: Some(face.version.clone()),
+        ..Default::default()
+    };
+    let mut seen = std::collections::HashSet::from([nominal]);
+    for (before, after) in [("", ""), ("", "\u{200D}"), ("\u{200D}", "\u{200D}"), ("\u{200D}", "")] {
+        let laid = layout(FontDb::global(), &TextObject::point(Point::ORIGIN, &format!("{before}{c}{after}"), style.clone()));
+        // A font without the joiner draws it as an empty glyph.
+        let drawn = |glyph: &PositionedGlyph| glyph.font_id == face.id() && glyph.gid != 0 && !glyph.outline.elements().is_empty();
+        for glyph in laid.glyphs.iter().filter(|glyph| drawn(glyph)) {
+            if seen.insert(glyph.gid) {
+                forms.push(glyph.gid);
+            }
+        }
+    }
+    forms
 }
 
 /// Line metrics of the font at `index` of `data`, at its default axis settings, in font units:

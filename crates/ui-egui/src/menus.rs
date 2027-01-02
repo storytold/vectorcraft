@@ -95,8 +95,8 @@ use slots::RECENT_FONT_IDS;
 #[cfg(test)]
 pub(crate) use state::WHY_OFF_ASKED;
 pub(crate) use state::{
-    all_shortcuts_of, command_chords, command_shortcuts, control_enabled, covered_document, hidden_by_home, home_covers_document, reveal_changed,
-    reveal_covered_changes, shown_document, shown_state_with, toggle_on, why_off,
+    all_shortcuts_of, command_chords, command_shortcuts, control_enabled, covered_document, help_with_keys, hidden_by_home, home_covers_document,
+    name_with_keys, reveal_changed, reveal_covered_changes, shown_document, shown_state_with, toggle_on, why_off,
 };
 pub use state::{checked, enabled, plugin_revision, shortcut_of, shown_state};
 pub(crate) use submenus::PATH_EFFECTS;

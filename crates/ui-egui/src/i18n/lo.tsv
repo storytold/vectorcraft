@@ -1039,7 +1039,7 @@
 	Clipboard as Text	ຄລິບບອດເປັນຂໍ້ຄວາມ
 	Close Library	ອັດຄັງເກັບ
 	Close Path	ອັດເສັ້ນທາງ
-	Close paths when ends are within:	ອັດເສັ້ນທາງເມື່ອປາຍເສັ້ນຢູ່ໃນໄລຍະ:
+	Close paths when ends are within	ອັດເສັ້ນທາງເມື່ອປາຍເສັ້ນຢູ່ໃນໄລຍະ
 	Collate	ຈັດເປັນຊຸດ
 	Collect in New Layer	ຮວບຮວມໃສ່ເລເຢີໃໝ່
 	Color Burn	ສີໄໝ້
@@ -1305,7 +1305,9 @@ page-box	Trim	ຂະໜາດຫຼັງຕັດເຈ້ຍ
 	Edit Print Preset	ແກ້ໄຂຄ່າຕັ້ງໄວ້ລ່ວງໜ້າການພິມ
 	Edit Symbol	ແກ້ໄຂສັນຍະລັກ
 	Edit Theme	ແກ້ໄຂຮູບແບບສີສັນ
-	Edit selected paths within:	ແກ້ໄຂເສັ້ນທາງທີ່ເລືອກພາຍໃນ:
+	Edit selected paths	ແກ້ໄຂເສັ້ນທາງທີ່ເລືອກ
+	Edit selected paths within	ແກ້ໄຂເສັ້ນທາງທີ່ເລືອກພາຍໃນ
+	Within:	ພາຍໃນ:
 	Edit or Apply Color Group	ແກ້ໄຂ ຫຼື ນຳໃຊ້ກຸ່ມສີ
 	Edit or Apply Color Group…	ແກ້ໄຂ ຫຼື ນຳໃຊ້ກຸ່ມສີ…
 	Edit or Apply Colors	ແກ້ໄຂ ຫຼື ນຳໃຊ້ສີ

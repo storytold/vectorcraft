@@ -59,6 +59,22 @@ fn an_unfinished_link_field_weight_does_not_reach_another_line() {
     assert_eq!((stroke_of(&app, a).width, stroke_of(&app, b).width), (2.0, 1.0), "b takes 1 pt, not 3+1, and a keeps 2 pt");
 }
 
+/// The arrowhead Scale field applies each digit as it is typed and takes the next one after it, also in a panel that
+/// measures itself between the digits (#11437).
+#[test]
+fn the_arrowhead_scale_keeps_every_digit_typed_in_a_panel_that_measures_itself() {
+    let (app, a, _) = two_lines();
+    let mut p = Panel::measured(app, stroke::show);
+    p.click_role("Scale 1", Role::SPIN_BUTTON);
+    p.key(Key::A, Modifiers::COMMAND);
+    for (digit, scale) in [("5", 5.0), ("0", 50.0)] {
+        p.type_text(digit);
+        assert_eq!(stroke_of(&p.app(), a).arrow_scale, (scale, 100.0), "after typing {digit}");
+    }
+    p.key(Key::Enter, Modifiers::NONE);
+    assert_eq!(stroke_of(&p.app(), a).arrow_scale, (50.0, 100.0));
+}
+
 #[test]
 fn an_unfinished_weight_is_dropped_when_another_appearance_row_becomes_active() {
     let (mut app, a, _) = two_lines();

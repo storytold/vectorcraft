@@ -953,5 +953,67 @@ fn artboard_move(s: &mut Session, p: &Value) -> Result<Value> {
         }
         Ok((index, moved))
     })?;
+    let mut again = json!({ "copy": copy, "moveArt": move_art, "patterns": sc.patterns, "lockedAndHidden": locked_art });
+    let matched = p.get("matchedArt").and_then(Value::as_u64).filter(|id| !copy && moved.contains(&NodeId(*id)));
+    if let Some(id) = matched {
+        again["matchedArt"] = json!(id);
+    }
+    repeat_artboards(s, &index, dv, again)?;
     Ok(json!({ "index": index.first(), "indices": index, "moved": moved.iter().map(|i| i.0).collect::<Vec<_>>() }))
 }
+
+/// Can `command` move or copy artboards in a way that Transform Again repeats ([`repeat_artboards`])?
+pub(crate) fn repeats_artboards(command: &str) -> bool {
+    matches!(command, "artboard.move" | "artboard.duplicate" | "object.transformAgain")
+}
+
+/// Has Transform Again repeat a move of artboards by `dv` that left them, or their copies, at `index`. `params` are
+/// the options of `artboard.move`, with the values that the move used. A move by zero without `copy` leaves the
+/// last transform as it was. During a drag, the repeat waits until the drag is committed.
+pub(crate) fn repeat_artboards(s: &mut Session, index: &[usize], dv: Vec2, mut params: Value) -> Result<()> {
+    let copy = super::switch_or(&params, "copy", false, "artboard.move")?;
+    if dv == Vec2::ZERO && !copy {
+        return Ok(());
+    }
+    let in_batch = s.batch_stash.is_some();
+    let st = s.doc_mut()?;
+    (params["dx"], params["dy"]) = (json!(dv.x), json!(dv.y));
+    let ids = index.iter().filter_map(|i| st.doc.artboards.get(*i)).map(|a| a.id).collect();
+    let again = crate::ArtboardsAgain::new(st, in_batch, ids, params);
+    if let Some(it) = &mut st.interaction {
+        it.artboards_again = Some(again.clone());
+    }
+    let again = crate::LastTransform::Artboards(Box::new(again));
+    crate::history::TransformAgain::record_step(st, in_batch, true, Some(again), None);
+    Ok(())
+}
+
+/// Transform Again after a move or copy of artboards: moves or copies the artboards that the last one left, whatever
+/// their places in the list are now. The true or false values in `given` replace the options of the last one. When
+/// those artboards have all been deleted, it is an error.
+pub(crate) fn artboards_again(s: &mut Session, again: &crate::ArtboardsAgain, given: &Value) -> Result<Value> {
+    let d = &s.doc()?.doc;
+    let indices: Vec<usize> = again.ids.iter().filter_map(|id| d.artboards.iter().position(|a| a.id == *id)).collect();
+    if indices.is_empty() {
+        return Err(EngineError::Other(ARTBOARDS_GONE_ERR.into()));
+    }
+    let mut p = again.params.clone();
+    for key in ["copy", "patterns", "lockedAndHidden"] {
+        if let Some(on) = given.get(key).filter(|v| v.is_boolean()) {
+            p[key] = on.clone();
+        }
+    }
+    // The matched art can have been deleted or moved off the artboards since.
+    let matched = p.get("matchedArt").and_then(Value::as_u64).and_then(|id| d.bounds_of(&[NodeId(id)], false));
+    let on_board = |b: Rect| indices.iter().filter_map(|i| d.artboards.get(*i)).any(|a| b.overlaps(a.rect));
+    if !matched.is_some_and(on_board)
+        && let Some(o) = p.as_object_mut()
+    {
+        o.remove("matchedArt");
+    }
+    p["indices"] = json!(indices);
+    artboard_move(s, &p)
+}
+
+/// The error of Transform Again when the artboards of the last artboard move or copy have been deleted.
+pub(crate) const ARTBOARDS_GONE_ERR: &str = "the artboards that Transform Again would move have been deleted";

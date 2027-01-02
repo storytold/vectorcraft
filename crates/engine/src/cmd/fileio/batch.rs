@@ -7,7 +7,9 @@ use std::sync::Arc;
 use serde_json::{Value, json};
 use vectorcraft_doc::Document;
 
+use super::super::actionstudio::{StepOrigins, record_step, take_origin};
 use super::super::prefscmds::SavedPrefs;
+use super::super::relative_point::RelativePoint;
 use super::super::{Result, Session, bad};
 use crate::interaction::BatchStash;
 use crate::{BatchStepGroups, DocState, EngineError};
@@ -38,6 +40,54 @@ pub(crate) const REPEAT_COMMITTED_TRANSFORM: &str = "repeatCommittedTransform";
 /// recent colors. A kept preview remembered only its last paint, as did every batch of an older version, so a replay of
 /// an entry without it does too. Only a replay reads it.
 pub(crate) const REMEMBERS_EACH_PAINT: &str = "remembersEachPaint";
+/// Journal metadata for a batch that plays on in an action that plays in several batches: its Transform Again steps can
+/// repeat a transform of the batches before it. Only a replay reads it.
+pub(crate) const CONTINUES_ACTION: &str = "continuesAction";
+
+/// Whether the batch with params `p` plays on in an action that an earlier batch began ([`Session::set_action_art`]),
+/// and a transform of an earlier batch is there to repeat.
+fn continues_action(s: &Session, p: &Value) -> bool {
+    s.docs.iter().any(|st| st.batch_transform_again.is_some())
+        && s.action_art.as_ref().map_or_else(|| s.replaying && p[CONTINUES_ACTION] == true, crate::action_art::ActionArt::has_played)
+}
+
+/// Notes in the journal entry of a batch whether it `continues` an action.
+fn note_continued_action(entry: &mut Value, continues: bool) {
+    if continues {
+        entry[CONTINUES_ACTION] = json!(true);
+    } else if let Some(o) = entry.as_object_mut() {
+        o.remove(CONTINUES_ACTION);
+    }
+}
+
+/// Sets aside the transforms that the steps of earlier batches made as a batch starts, unless it runs as a step of
+/// another one or `continues` their action: its Transform Again steps do not repeat them. Returns them with the
+/// document ([`DocState::uid`]) of each. The first batch of a new action drops them.
+fn set_aside_batch_transforms(s: &mut Session, continues: bool) -> Vec<(u64, crate::history::TransformAgain)> {
+    if s.batch_stash.is_some() || continues {
+        return Vec::new();
+    }
+    let starts_action = s.action_art.is_some();
+    let taken = s.docs.iter_mut().filter_map(|st| Some((st.uid, st.batch_transform_again.take()?)));
+    let taken: Vec<_> = taken.collect();
+    if starts_action { Vec::new() } else { taken }
+}
+
+/// Puts back what [`set_aside_batch_transforms`] returned, for an action that was paused while the batch with params
+/// `p` ran. A document that the batch transformed keeps the new transform, unless the batch is a preview.
+fn put_back_batch_transforms(s: &mut Session, p: &Value, aside: Vec<(u64, crate::history::TransformAgain)>) {
+    let preview = s.previewing || (s.replaying && p[DISCARDED_PREVIEW] == true);
+    if preview && s.batch_stash.is_none() {
+        for st in &mut s.docs {
+            st.batch_transform_again = None;
+        }
+    }
+    for (uid, again) in aside {
+        if let Some(st) = s.docs.iter_mut().find(|st| st.uid == uid) {
+            st.batch_transform_again.get_or_insert(again);
+        }
+    }
+}
 
 /// The selection commands emitted when recording a restored selection.
 pub(crate) fn restores_selection(id: &str) -> bool {
@@ -254,6 +304,8 @@ fn batch_impl(s: &mut Session, p: &Value, keep_shape_selection: bool, hook: impl
     let start = s.docs.clone();
     let graphic_saves = s.libraries.saves();
     let active = s.active;
+    let continues = continues_action(s, p);
+    let earlier_transforms = set_aside_batch_transforms(s, continues);
     // A font scan may reflow the Type selection into another frame. On error the old drawing
     // comes back, but the available fonts do not. Keep the original tool range for that rollback.
     let font_selection =
@@ -271,15 +323,13 @@ fn batch_impl(s: &mut Session, p: &Value, keep_shape_selection: bool, hook: impl
     let item_docs = start.iter().filter(|st| s.libraries.opened(st)).map(|st| st.uid).collect();
     let outer_stash = s.batch_stash.replace(BatchStash { remembers_each_paint, item_docs, ..BatchStash::of(&start) });
     let mut grouped = Vec::new();
-    if s.previewing && outer_stash.is_none() {
-        s.preview_effect_origins.clear();
-    }
-    let mut live_cmds = (!s.previewing && !keep_shape_selection && s.action_studio_recording()).then(LiveSteps::default);
+    // Recording can be on again when a preview is committed.
+    let mut live_steps = (!keep_shape_selection && (s.previewing || s.action_studio_recording())).then(LiveSteps::default);
     // The Type tool keeps what the steps' Undo and Redo change in it, to put back on a rollback.
     s.notify_text_tool("batch.begin");
     let options = StepOptions { artboard, require_save_path, keep_shape_selection };
     let (r, panic) = run_unwinding(s, |s| {
-        crate::file_access::confine(no_files.as_ref(), || run_steps(s, &label, options, &mut cmds, &mut grouped, live_cmds.as_mut(), hook))
+        crate::file_access::confine(no_files.as_ref(), || run_steps(s, &label, options, &mut cmds, &mut grouped, live_steps.as_mut(), hook))
     });
     let stash = s.batch_stash.take().unwrap_or_default();
     if r.is_ok() {
@@ -292,6 +342,7 @@ fn batch_impl(s: &mut Session, p: &Value, keep_shape_selection: bool, hook: impl
             if let Some(outer) = &mut s.batch_stash {
                 outer.include(stash);
             }
+            put_back_batch_transforms(s, p, earlier_transforms);
             s.notify_text_tool("batch.end");
             if !keep_shape_selection {
                 s.batch_steps = Some(grouped);
@@ -346,10 +397,10 @@ fn batch_impl(s: &mut Session, p: &Value, keep_shape_selection: bool, hook: impl
             return Err(e);
         }
     };
-    let committed_transform = (s.replaying && p[REPEAT_COMMITTED_TRANSFORM] == true && p[DISCARDED_PREVIEW] != true)
-        .then(|| cmds.first().filter(|step| step["command"] == "object.transform"))
-        .flatten()
-        .and_then(|step| crate::session::committed_matrix_transform(&step["params"]));
+    let committed = (s.replaying && p[REPEAT_COMMITTED_TRANSFORM] == true && p[DISCARDED_PREVIEW] != true).then(|| cmds.first()).flatten();
+    let committed_transform =
+        committed.filter(|step| step["command"] == "object.transform").and_then(|step| crate::session::committed_matrix_transform(&step["params"]));
+    let committed_artboards = committed.and_then(|step| step["command"].as_str()).is_some_and(crate::cmd::repeats_artboards);
     let committed_doc = active.and_then(|index| start.get(index)).map(|st| st.uid);
     // Each document the steps edited keeps them as one undo step.
     if !s.previewing {
@@ -368,16 +419,20 @@ fn batch_impl(s: &mut Session, p: &Value, keep_shape_selection: bool, hook: impl
                 // color-mode step.
                 if let Some((_, after)) = it.color_mode_paints.as_mut().filter(|_| restored != Some(st.uid)) {
                     after.clone_from(&s.paint);
-                    s.batch_paint_docs.push(st.uid);
                 }
-                let changed = !Arc::ptr_eq(&it.doc, &st.doc);
+                let batch_replaced_doc = !Arc::ptr_eq(&it.doc, &st.doc);
+                st.settle_unchanged_interaction(&it);
+                let edited = !Arc::ptr_eq(&it.doc, &st.doc);
+                s.batch_paint_docs.extend((edited && it.color_mode_paints.is_some() && restored != Some(st.uid)).then_some(st.uid));
                 let perspective_again = it.perspective_again.take();
+                let artboards = it.artboards_again.take().filter(|_| committed_artboards);
                 st.keep_interaction(it);
+                let artboards = artboards.map(|again| crate::LastTransform::Artboards(Box::new(again)));
                 if Some(st.uid) == committed_doc
-                    && changed
-                    && let Some(transform) = &committed_transform
+                    && batch_replaced_doc
+                    && let Some(transform) = committed_transform.clone().or(artboards)
                 {
-                    crate::history::TransformAgain::record(st, true, Some(transform.clone()), perspective_again);
+                    crate::history::TransformAgain::record(st, edited, Some(transform), perspective_again);
                 }
             }
         }
@@ -432,6 +487,7 @@ fn batch_impl(s: &mut Session, p: &Value, keep_shape_selection: bool, hook: impl
     }
     if s.previewing || keep_shape_selection {
         // The preview or shape trail records the resolved steps in its own journal entry.
+        s.step_origins = live_steps.map(|live| live.origins).unwrap_or_default();
         s.note_journal("commands", Value::Array(cmds));
     } else {
         // The batch journals itself, whichever document it ends in.
@@ -445,11 +501,12 @@ fn batch_impl(s: &mut Session, p: &Value, keep_shape_selection: bool, hook: impl
                 o.remove(REMEMBERS_EACH_PAINT);
             }
         }
+        note_continued_action(&mut entry, continues);
         s.note_shape_drawn("command.batch", &entry);
         s.journal.push(("command.batch".into(), entry.clone()));
         let art_before = crate::action_art::next_ids(&start);
         s.note_entry_art(&art_before, s.journal.len() - 1);
-        let live = if let Some(LiveSteps { commands, made }) = live_cmds {
+        let live = if let Some(LiveSteps { commands, made, .. }) = live_steps {
             let mut e = entry;
             if let Some(o) = e.as_object_mut() {
                 o.insert("commands".into(), Value::Array(commands));
@@ -457,6 +514,8 @@ fn batch_impl(s: &mut Session, p: &Value, keep_shape_selection: bool, hook: impl
             let stroke_before = s.active().and_then(|st| start.iter().find(|before| before.uid == st.uid)).and_then(|before| {
                 crate::cmd::actionstudio::StrokeSelectionSnapshot::capture(before, &before.doc, &before.selection, "command.batch")
             });
+            // Its steps already hold their origins.
+            s.step_origins.clear();
             s.record_action_studio_after("command.batch", &e, stroke_before, None, &art_before, made)
         } else {
             None
@@ -799,14 +858,6 @@ fn name_artboards(s: &Session, id: &str, params: &mut Value, artboard: Option<u6
     fit_unnamed
 }
 
-/// The steps of a batch as the Action Studio list records them.
-#[derive(Default)]
-struct LiveSteps {
-    commands: Vec<Value>,
-    /// The type that steps made, when a later step can name it ([`crate::action_art::links_own_steps`]).
-    made: Vec<vectorcraft_doc::MadeArt>,
-}
-
 /// Run the steps → their results. Each runs inside an interaction of the document active when it
 /// starts (one for all the steps in that document), so a step may open, switch or close documents.
 /// A step that acts on the active artboard ([`crate::ON_ACTIVE_ARTBOARD`]) and names none gets
@@ -831,7 +882,7 @@ fn run_steps(
     options: StepOptions,
     cmds: &mut Vec<Value>,
     grouped: &mut Vec<BatchStepGroups>,
-    mut live_cmds: Option<&mut LiveSteps>,
+    mut live: Option<&mut LiveSteps>,
     mut hook: impl FnMut(Step<'_>),
 ) -> Result<Vec<Value>> {
     let StepOptions { artboard, require_save_path, keep_shape_selection } = options;
@@ -844,9 +895,9 @@ fn run_steps(
     // An action that plays in several batches gives each one the art of the steps before it.
     let (mut art, paced) = s.begin_action_batch();
     s.begin_step_art();
-    let links_steps = live_cmds.is_some() && crate::action_art::links_own_steps(cmds);
+    let links_steps = !s.previewing && live.is_some() && crate::action_art::links_own_steps(cmds);
     let mut results = Vec::with_capacity(cmds.len());
-    let mut resolved: Vec<(Value, BatchStepGroups)> = Vec::with_capacity(cmds.len());
+    let mut resolved: Vec<ResolvedStep> = Vec::with_capacity(cmds.len());
     for mut c in std::mem::take(cmds) {
         let id = c.get("command").and_then(Value::as_str).unwrap_or("").to_string();
         if id == "command.batch" {
@@ -896,14 +947,6 @@ fn run_steps(
         // Record restoration before a tab switch when the step can run after the departing
         // selection is restored. New Document from State reads art and history, but no selection.
         s.batch_step_prefix = opens_or_activates(&id).then(Vec::new);
-        // Taken before the step runs: it, or a later step, can select other art.
-        let relative = |s: &Session| crate::cmd::actionstudio::relative_effect_params(s, &id, &params);
-        let pre_effect_rel = live_cmds.as_ref().and_then(|_| relative(s));
-        if s.previewing
-            && let Some(relative) = relative(s)
-        {
-            s.preview_effect_origins.push((results.len(), c["params"].clone(), relative));
-        }
         s.restoring_selection = restored;
         let step = crate::file_access::confine(no_files.as_ref(), || {
             if s.replaying() && c[PREVIEW_OUTPUT_RECORDED] == true {
@@ -912,13 +955,6 @@ fn run_steps(
             s.execute_step(&id, &params)
         });
         s.restoring_selection = false;
-        let rotate_rel = if live_cmds.is_some()
-            && matches!(id.as_str(), "object.rotate" | "object.scale" | "object.reflect" | "object.shear" | "object.transform")
-        {
-            s.rotate_pivot_rel.take()
-        } else {
-            None
-        };
         let prefix = s.batch_step_prefix.take().unwrap_or_default();
         let step_succeeded = step.is_ok();
         if !step_succeeded && let Some(stash) = &mut s.batch_stash {
@@ -986,7 +1022,7 @@ fn run_steps(
         if !ending_groups.is_empty() {
             // Closing a group can undo its selection before the batch has journaled it. A
             // selection that survived the close must also lose its old undo-group ownership.
-            resolved.retain_mut(|(_, step)| {
+            resolved.retain_mut(|(_, step, _)| {
                 let BatchStepGroups::Selection(group @ Some(_)) = step else { return true };
                 let Some(&(uid, restores)) = ending_groups.iter().find(|&&(uid, _)| Some(uid) == *group) else { return true };
                 *group = None;
@@ -996,10 +1032,10 @@ fn run_steps(
         for (group, (command, params)) in prefix {
             let groups = selection_step_group(&command, group);
             let step = json!({ "command": command, "params": params, (RESTORED_SELECTION): true });
-            if let Some(live) = live_cmds.as_deref_mut() {
+            if let Some(live) = live.as_deref_mut() {
                 live.commands.push(step.clone());
             }
-            resolved.push((step, groups));
+            resolved.push((step, groups, None));
         }
         if crate::command_sets::svg_source_unchanged(&id, &v) {
             results.push(v);
@@ -1021,17 +1057,21 @@ fn run_steps(
         {
             c.insert("params".into(), noted);
         }
+        let origin = live.as_ref().and_then(|_| take_origin(s, &id, &c["params"]));
         // A restoration that was skipped left the selection alone, so Action Studio has nothing of it to play.
-        if step_succeeded && let Some(live) = live_cmds.as_deref_mut() {
+        if step_succeeded
+            && !s.previewing
+            && let Some(live) = live.as_deref_mut()
+        {
             if links_steps {
                 live.made.extend(s.step_made_type(&step_art, live.commands.len()));
             }
-            push_live_step(&mut live.commands, &id, &c, rotate_rel, pre_effect_rel);
+            live.commands.push(recorded_batch_step(&c, origin));
         }
-        resolved.push((c, groups));
+        resolved.push((c, groups, origin));
         results.push(v);
     }
-    (*cmds, *grouped) = resolved.into_iter().unzip();
+    keep_resolved(resolved, cmds, grouped, live);
     if let Some((uid, selection, appearance_item)) = opening_selection {
         // Draw Behind needs each step's normal selection as the next step's insertion point.
         // Restore only after the last shape, while the batch's undo step is still open.
@@ -1048,39 +1088,36 @@ fn step_note_request(s: &Session, requested: Option<&Value>, prepared: &Value, a
     art.resolved_request(requested?, prepared)
 }
 
-/// Normalize a recorded batch step for Action Studio playback (relativizing transform origins and
-/// effect origins) and append it to `live`.
-fn push_live_step(live: &mut Vec<Value>, id: &str, step: &Value, rotate_rel: Option<[f64; 2]>, pre_effect_rel: Option<Value>) {
-    let mut live_step = step.clone();
-    let step_params = live_step.get("params").filter(|v| !v.is_null()).cloned().unwrap_or_else(|| json!({}));
-    if id == "object.transform"
-        && let Some(rotated) = crate::cmd::actionstudio::rotate_params_from_transform(&step_params, rotate_rel)
-        && let Some(obj) = live_step.as_object_mut()
-    {
-        obj.insert("command".into(), Value::String("object.rotate".into()));
-        obj.insert("params".into(), rotated);
-    } else if id == "object.transform"
-        && step_params.get("ids").is_none_or(Value::is_null)
-        && step_params.get("anchors").and_then(Value::as_bool) != Some(true)
-        && let Some([rx, ry]) = rotate_rel
-        && let Some(obj) = live_step.get_mut("params").and_then(Value::as_object_mut)
-    {
-        obj.insert("originRel".into(), json!([rx, ry]));
-    } else if matches!(id, "object.rotate" | "object.scale" | "object.reflect" | "object.shear")
-        && let Some(obj) = live_step.get_mut("params").and_then(Value::as_object_mut)
-        && obj.remove("origin").is_some()
-        && let Some([rx, ry]) = rotate_rel
-        && (rx.abs() > 1e-9 || ry.abs() > 1e-9)
-    {
-        obj.insert("originRel".into(), json!([rx, ry]));
-    } else if let Some(rel) = pre_effect_rel
-        && let Some(rel_val) = rel.get("params").and_then(|p| p.get("originRel")).cloned()
-        && let Some(inner) = live_step.get_mut("params").and_then(|p| p.get_mut("params")).and_then(Value::as_object_mut)
-    {
-        inner.remove("origin");
-        inner.insert("originRel".into(), rel_val);
+/// What a batch keeps for the Action Studio list while its steps run.
+#[derive(Default)]
+struct LiveSteps {
+    /// The steps as the list keeps them. A preview's are made from its journal entry when it is committed.
+    commands: Vec<Value>,
+    /// The type that steps made, when a later step can name it ([`crate::action_art::links_own_steps`]).
+    made: Vec<vectorcraft_doc::MadeArt>,
+    /// The origins that a preview's steps gave, by the step's place in its journal entry.
+    origins: StepOrigins,
+}
+
+/// A step that ran, the undo groups it belongs to and the origin it gave.
+type ResolvedStep = (Value, BatchStepGroups, Option<RelativePoint>);
+
+/// Moves the steps a batch ran into `cmds` and `grouped`, and their origins into `live`.
+fn keep_resolved(resolved: Vec<ResolvedStep>, cmds: &mut Vec<Value>, grouped: &mut Vec<BatchStepGroups>, mut live: Option<&mut LiveSteps>) {
+    for (step, groups, origin) in resolved {
+        if let (Some(live), Some(origin)) = (live.as_deref_mut(), origin) {
+            live.origins.push((cmds.len(), origin));
+        }
+        cmds.push(step);
+        grouped.push(groups);
     }
-    live.push(live_step);
+}
+
+/// `step` as the Action Studio list keeps it ([`record_step`]).
+fn recorded_batch_step(step: &Value, origin: Option<RelativePoint>) -> Value {
+    let mut step = step.clone();
+    record_step(&mut step, origin);
+    step
 }
 
 /// Why the save command `id` wrote no file, from its `reply`, which holds the bytes instead; none

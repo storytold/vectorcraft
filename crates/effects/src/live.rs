@@ -106,9 +106,9 @@ pub(crate) fn outline_placed(doc: Option<&Document>, n: &Node, clip_slices: bool
 /// Bake the geometry effects of a clipping member, marked as a clipping path or not, while keeping
 /// a path's paints and clipping geometry. A group or layer keeps its members, and type becomes the
 /// glyph outlines its effects reshape, both without paint, as they clip without effects. An image,
-/// gradient mesh or placed document with geometry effects becomes one path of its reshaped region; an
-/// image with a fill or stroke of its own that paints a shape ([`crate::has_item_geometry`]) stays an
-/// image, as that path would not paint it.
+/// gradient mesh or placed document with geometry effects becomes one path of its reshaped region. The
+/// shapes that an image's own fills and strokes paint ([`crate::has_item_geometry`]) are not part of that
+/// region, and a clipping path does not paint them ([`Node::clip_paint`]).
 pub fn bake_clip_appearance(n: &Node) -> Option<Node> {
     bake_clip_appearance_reserving(n, None)
 }
@@ -116,12 +116,17 @@ pub fn bake_clip_appearance(n: &Node) -> Option<Node> {
 /// [`bake_clip_appearance`] with the art it generates, such as the patches of a gradient mesh, charged
 /// to `reserve`. `None` after a refusal.
 pub(crate) fn bake_clip_appearance_reserving(n: &Node, reserve: Option<&dyn Fn(usize) -> bool>) -> Option<Node> {
-    let bakes = match n.kind {
-        NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. } | NodeKind::PlacedDocument(_) => true,
-        NodeKind::Group { .. } | NodeKind::Layer { .. } | NodeKind::Text(_) => true,
-        NodeKind::Image(_) | NodeKind::Mesh(_) => !crate::has_item_geometry(n),
-        _ => false,
-    };
+    let bakes = matches!(
+        n.kind,
+        NodeKind::Path { guide: false, .. }
+            | NodeKind::Compound { .. }
+            | NodeKind::Group { .. }
+            | NodeKind::Layer { .. }
+            | NodeKind::Text(_)
+            | NodeKind::Image(_)
+            | NodeKind::Mesh(_)
+            | NodeKind::PlacedDocument(_)
+    );
     if !bakes {
         return None;
     }
@@ -226,6 +231,28 @@ pub(crate) fn makes_solid(n: &Node) -> bool {
     crate::has_solid(n) || crate::has_revolve(n)
 }
 
+/// Type `n` with a 3D effect on a fill or stroke of its own, as the one path that the effect builds from
+/// outside an envelope ([`crate::solids::type_as_path`]), painted by the type's own fills and strokes. A
+/// Pathfinder effect of the type then combines what all of them draw. `None` for other objects and for type
+/// that draws its characters ([`draws_item_solids`]).
+pub(crate) fn type_with_item_solid(doc: Option<&Document>, n: &Node) -> Option<Node> {
+    if draws_item_solids(doc, n) { crate::solids::type_as_path(n) } else { None }
+}
+
+/// Is `n` type with a 3D effect on a fill or stroke of its own and none on the type itself, which its own
+/// fills and strokes alone paint, without the paint of its characters and frame? Not type whose 3D effect
+/// builds nothing before the bend, which draws as its outlines, nor what clipping type paints, nor type
+/// whose shapes something takes ([`crate::reshape::PathShapes`]), which builds no faces from them.
+pub fn draws_item_solids(doc: Option<&Document>, n: &Node) -> bool {
+    let three_d = |fx: &[vectorcraft_doc::Effect]| fx.iter().any(|e| e.visible && crate::is_three_d(&e.id));
+    let on_item = matches!(n.kind, NodeKind::Text(_)) && n.appearance.items.iter().any(|i| crate::paints(i) && three_d(i.effects()));
+    on_item
+        && !three_d(&n.appearance.effects)
+        && !n.extras().clip_type_paint
+        && !crate::reshape::PathShapes::on()
+        && crate::bake::bends_with_three_d_art(doc, n)
+}
+
 /// `n`, the group that the pieces of one object's fills and strokes make, with the object's own geometry
 /// effects run on it. The 3D effects of the fills and strokes run after those, as on the page.
 fn piece_group_effects(doc: Option<&Document>, n: &Node) -> Option<Node> {
@@ -251,6 +278,9 @@ fn with_hooks_for<R>(doc: Option<&Document>, origin: Vec2, visible_only: bool, f
     let in_tile = Cell::new(false);
     let here = || if in_tile.get() { Vec2::ZERO } else { origin };
     let outline = |n: &Node| {
+        if let Some(whole) = type_with_item_solid(doc, n) {
+            return Some(whole);
+        }
         let mut art = outline_rebased(doc, n, here())?;
         // The effects of what an instance in perspective shows run on the flat art, before its plane.
         if n.projection().is_some() && matches!(n.kind, NodeKind::SymbolInstance { .. }) && crate::group::holds_undrawn(&art) {
@@ -553,11 +583,8 @@ pub(crate) fn expand_live_taking(n: &Node, take: &dyn Fn(&Node, bool) -> bool) -
                 || crate::has_revolve(n)
                 || crate::bake::bakes_container(None, n)
         };
-        let clips = |n: &Node| match n.kind {
-            NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. } => true,
-            NodeKind::Image(_) | NodeKind::Mesh(_) => !crate::has_item_geometry(n),
-            _ => false,
-        };
+        let clips =
+            |n: &Node| matches!(n.kind, NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. } | NodeKind::Image(_) | NodeKind::Mesh(_));
         let taken = |n: &Node| !bakes(n) || take(n, false);
         let appearance = |n: &Node| h.appearance.filter(|_| taken(n)).and_then(|hook| hook(n));
         let type_appearance = |n: &Node| h.type_appearance.filter(|_| taken(n)).and_then(|hook| hook(n));
@@ -606,7 +633,7 @@ pub fn expanded_clipping_live_group(doc: &Document, n: &Node, frame_placed: bool
     let appearance = |n: &Node| {
         // The shapes an image's own fills and strokes paint would add to the region its frame gives.
         if matches!(n.kind, NodeKind::Image(_)) && crate::has_item_geometry(n) {
-            return None;
+            return bake_clip_appearance(n);
         }
         let mut instances = false;
         // Only 3D effects draw the art of the instances in their object.
@@ -686,6 +713,31 @@ pub fn expanded_live_group_for_drawing(doc: Option<&Document>, n: &Node) -> Node
 /// [`expand_live_deep_mounted`].
 pub fn expand_live_deep(doc: Option<&Document>, n: &Node) -> Node {
     files_that_fit(|| with_hooks(doc, Vec2::ZERO, |h| live::expand_deep_hooks(n, h)), |_| true)
+}
+
+/// The art of [`expand_live_deep`] for a writer that looks at it and does not write it, so making it
+/// gives no warnings. Its objects and anchors come off `left`, copies and the objects of placed files
+/// before they are made. `None` when they do not fit.
+pub fn expand_live_deep_to_check(doc: &Document, n: &Node, left: &mut usize) -> Option<Node> {
+    let most = *left;
+    let expand = || {
+        // The limit counts the art of a placed file once it is made, so what a hook is asked for has
+        // the same room of its own. A request past it refuses all the art.
+        let room = Cell::new(most);
+        let reserve = |count: usize| {
+            let rest = room.get().checked_sub(count);
+            room.set(rest.unwrap_or(0));
+            live::fits_placement_work(if rest.is_some() { 0 } else { usize::MAX })
+        };
+        with_hooks(Some(doc), Vec2::ZERO, |h| live::expand_deep_hooks(n, Hooks { reserve: Some(&reserve), ..h }))
+    };
+    let mut art = None;
+    // An attempt that fails takes back the warnings it gave.
+    let _: Result<(), ()> = undoing(|| {
+        art = live::with_placement_size(left, || files_that_fit(expand, |_| true));
+        Err(())
+    });
+    art
 }
 
 /// [`expand_live_deep`] for a writer that draws the art under `placed` (in an instance or a
@@ -790,7 +842,7 @@ pub(crate) fn expand_live_deep_showing(doc: Option<&Document>, n: &Node, visible
     let clip_region = |n: &Node| crate::HiddenArt::bake(|| crate::clip::live_clip_region(n));
     let separate_clip_paint = |n: &Node| bake(&|| crate::reshape::separate_clip(n));
     let origin = ORIGIN.get();
-    let outline = |n: &Node| outline_showing(doc, n);
+    let outline = |n: &Node| type_with_item_solid(doc, n).or_else(|| outline_showing(doc, n));
     let live_member = |m: &Node, _: usize| {
         let has_effects = m.appearance.effects.iter().any(|e| e.visible);
         has_effects.then(|| crate::reshape::bent_member_art(doc, m, visible_only, nodes)).flatten()

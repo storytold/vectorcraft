@@ -166,6 +166,136 @@ fn an_svg_names_the_missing_font_of_warped_type_beside_live_type_in_one_symbol()
     }
 }
 
+/// Copies that a Transform effect makes of live type do not make up for warped type in the same missing
+/// font, in the art of a symbol or of a symbol inside it. Live mask type also cannot stand in for the
+/// warped type. Without warped type no font is named.
+#[test]
+fn an_svg_names_the_missing_font_of_warped_type_beside_live_copies_in_one_symbol() {
+    const FONT: &str = "No Such Svg Copied Symbol Family";
+    for (warped, nested, masked) in [(true, false, false), (true, true, false), (false, false, false), (false, true, false), (true, false, true)] {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 400, "height": 400})).unwrap();
+        let mut create = |y: u32| {
+            let create = json!({"x": 40, "y": y, "text": "Ab", "size": 40, "font": FONT});
+            s.execute("text.create", &create).unwrap()["id"].as_u64().unwrap()
+        };
+        let ids = [create(60), create(160)];
+        let copies = json!({"moveH": 60, "copies": 2});
+        s.execute("effect.apply", &json!({"id": ids[0], "effect": "distort.transform", "params": copies, "item": null})).unwrap();
+        if masked {
+            let mask = s.execute("text.create", &json!({"x": 50, "y": 160, "text": "Mask", "size": 40, "font": FONT})).unwrap()["id"].clone();
+            s.execute("transparency.makeOpacityMask", &json!({"ids": [ids[1], mask], "clip": false})).unwrap();
+            // An unlinked mask stays straight when the object's type bends.
+            s.execute("transparency.unlinkOpacityMask", &json!({"ids": [ids[1]]})).unwrap();
+        }
+        if warped {
+            s.execute("effect.apply", &json!({"id": ids[1], "effect": "warp.arc", "item": null})).unwrap();
+        }
+        let inner = s.execute("symbol.new", &json!({"name": "Sign", "ids": ids})).unwrap()["id"].as_u64().unwrap();
+        if nested {
+            s.execute("symbol.new", &json!({"name": "Holder", "ids": [inner]})).unwrap();
+        }
+        let (svg, warnings) = super::encode::encode_with_warnings(&s.doc().unwrap().doc, "svg", &json!({})).unwrap();
+        let svg = String::from_utf8(svg).unwrap();
+        let live = svg.matches("<text").count();
+        assert!(live >= 3 + usize::from(masked), "CONTROL: the copies and any mask type stay live, {live}");
+        if masked {
+            let (_, mask) = svg.split_once("<mask ").unwrap();
+            assert!(mask.split_once("</mask>").unwrap().0.contains("<text"), "CONTROL: the mask contains live type");
+        }
+        let named = warnings.iter().filter(|w| w.contains(FONT)).count();
+        assert_eq!(named, usize::from(warped), "warped {warped}, nested {nested}, masked {masked}: {warnings:?}");
+    }
+}
+
+/// Type in the opacity mask of a painted clipping path clips nothing and stays live, so in a symbol that
+/// is written as other art, for the live copies in it, it names no font. A hidden clipping path draws no
+/// mask and names none.
+#[test]
+fn an_svg_names_no_missing_font_of_live_type_in_the_mask_of_a_clipping_path() {
+    const FONT: &str = "No Such Svg Clip Mask Family";
+    for visible in [true, false] {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 400, "height": 400})).unwrap();
+        let create = |s: &mut Session, y: u32| {
+            let create = json!({"x": 40, "y": y, "text": "Ab", "size": 40, "font": FONT});
+            s.execute("text.create", &create).unwrap()["id"].as_u64().unwrap()
+        };
+        let square = |s: &mut Session, x: u32| {
+            let square = json!({"x": x, "y": 150, "width": 100, "height": 80});
+            s.execute("shape.rectangle", &square).unwrap()["id"].as_u64().unwrap()
+        };
+        let copied = create(&mut s, 60);
+        let copies = json!({"moveH": 60, "copies": 2});
+        s.execute("effect.apply", &json!({"id": copied, "effect": "distort.transform", "params": copies, "item": null})).unwrap();
+        let (content, clip) = (square(&mut s, 60), square(&mut s, 30));
+        // The topmost object becomes the mask.
+        let mask = create(&mut s, 200);
+        s.execute("transparency.makeOpacityMask", &json!({"ids": [clip, mask], "clip": false})).unwrap();
+        let set = s.execute("object.clippingMask.make", &json!({"ids": [content, clip]})).unwrap()["id"].as_u64().unwrap();
+        s.edit("Paint the clipping path", |d, _| {
+            let clip = d.node_mut(vectorcraft_doc::NodeId(clip)).unwrap();
+            clip.appearance = vectorcraft_doc::Appearance::default_art().into();
+            clip.visible = visible;
+            assert!(clip.extras().mask.is_some(), "CONTROL: the clipping path has its opacity mask");
+            Ok(())
+        })
+        .unwrap();
+        s.execute("symbol.new", &json!({"name": "Sign", "ids": [copied, set]})).unwrap();
+        let (svg, warnings) = super::encode::encode_with_warnings(&s.doc().unwrap().doc, "svg", &json!({})).unwrap();
+        let svg = String::from_utf8(svg).unwrap();
+        let in_mask = svg.split_once("<mask ").is_some_and(|(_, mask)| mask.split_once("</mask>").unwrap().0.contains("<text"));
+        assert_eq!(in_mask, visible, "CONTROL: the file has the live mask type when the clipping path paints");
+        assert_eq!(warnings.iter().filter(|w| w.contains(FONT)).count(), 0, "visible {visible}: {warnings:?}");
+    }
+}
+
+/// In the art of a symbol, warped type names its missing font only when it draws: not outside the
+/// clipping path around it, and not for characters that don't fit their frame. The live type beside it,
+/// with and without copies, uses the same font.
+#[test]
+fn an_svg_names_no_missing_font_of_warped_type_that_a_symbol_does_not_draw() {
+    const FONT: &str = "No Such Svg Undrawn Symbol Family";
+    const MIX: &str = "Svg Undrawn Symbol Mix";
+    for (clipped, drawn) in [(true, true), (true, false), (false, true), (false, false)] {
+        for (copied, nested) in [(true, false), (false, false), (true, true)] {
+            let mut s = Session::new();
+            s.execute("file.new", &json!({"width": 400, "height": 400})).unwrap();
+            let font = json!({"name": MIX, "parts": {"kanji": {"font": "Source Sans 3"}, "roman": {"font": FONT}}});
+            s.execute("type.compositeFonts.set", &json!({"fonts": [font]})).unwrap();
+            let mut create = |p: Value| s.execute("text.create", &p).unwrap()["id"].as_u64().unwrap();
+            let live = create(json!({"x": 40, "y": 60, "text": "Ab", "size": 40, "font": FONT}));
+            let warped = if clipped {
+                create(json!({"x": 40, "y": 160, "text": "Ab", "size": 40, "font": FONT}))
+            } else {
+                let area = json!({"width": if drawn { 300 } else { 50 }, "height": 60});
+                create(json!({"x": 40, "y": 160, "text": "漢字Ab", "size": 40, "font": MIX, "area": area}))
+            };
+            if copied {
+                let copies = json!({"moveH": 60, "copies": 2});
+                s.execute("effect.apply", &json!({"id": live, "effect": "distort.transform", "params": copies, "item": null})).unwrap();
+            }
+            s.execute("effect.apply", &json!({"id": warped, "effect": "warp.arc", "item": null})).unwrap();
+            let other = if clipped {
+                let clip = json!({"x": 30, "y": if drawn { 140 } else { 300 }, "width": 80, "height": 40});
+                let clip = s.execute("shape.rectangle", &clip).unwrap()["id"].as_u64().unwrap();
+                s.execute("object.clippingMask.make", &json!({"ids": [warped, clip]})).unwrap()["id"].as_u64().unwrap()
+            } else {
+                warped
+            };
+            let inner = s.execute("symbol.new", &json!({"name": "Sign", "ids": [live, other]})).unwrap()["id"].as_u64().unwrap();
+            if nested {
+                s.execute("symbol.new", &json!({"name": "Holder", "ids": [inner]})).unwrap();
+            }
+            let (svg, warnings) = super::encode::encode_with_warnings(&s.doc().unwrap().doc, "svg", &json!({})).unwrap();
+            let live = String::from_utf8(svg).unwrap().matches("<text").count();
+            assert!(live >= if copied { 3 } else { 1 }, "CONTROL: the plain type stays live, {live}");
+            let named = warnings.iter().filter(|w| w.contains(FONT)).count();
+            assert_eq!(named, usize::from(drawn), "clipped {clipped}, drawn {drawn}, copied {copied}, nested {nested}: {warnings:?}");
+        }
+    }
+}
+
 /// Warped type outside the clipping path around it draws nothing, so the live type in the same missing
 /// font is all that uses it. Inside the clipping path the warped type names the font.
 #[test]
@@ -186,6 +316,77 @@ fn an_svg_names_no_missing_font_of_warped_type_outside_its_clipping_path() {
         let (svg, warnings) = super::encode::encode_with_warnings(&s.doc().unwrap().doc, "svg", &json!({})).unwrap();
         assert!(String::from_utf8(svg).unwrap().contains("<text"), "CONTROL: the plain type stays live");
         assert_eq!(warnings.iter().filter(|w| w.contains(FONT)).count(), named, "clip at {clip_y}: {warnings:?}");
+    }
+}
+
+/// An effect moves a linked opacity mask with its object, so warped type in the mask of an object that a
+/// Transform moves into the clipping path around it names its missing font. Without the effect the object
+/// is outside the clipping path and names none, and so it is with a Transform by zero, stored whole or left
+/// out.
+#[test]
+fn an_svg_names_the_missing_font_of_a_mask_that_an_effect_moves_into_its_clipping_path() {
+    const FONT: &str = "No Such Svg Moved Mask Family";
+    let transforms = [Some(json!({"moveV": -150})), None, Some(json!({"moveH": 0, "moveV": 0})), Some(json!({}))];
+    for (transform, in_symbol) in transforms.iter().flat_map(|t| [(t, false), (t, true)]) {
+        let moved = transform.as_ref().is_some_and(|t| t["moveV"] == -150);
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 400, "height": 400})).unwrap();
+        let live = json!({"x": 40, "y": 60, "text": "Ab", "size": 40, "font": FONT});
+        let live = s.execute("text.create", &live).unwrap()["id"].as_u64().unwrap();
+        let square = json!({"x": 60, "y": 300, "width": 120, "height": 60});
+        let square = s.execute("shape.rectangle", &square).unwrap()["id"].as_u64().unwrap();
+        // The topmost object becomes the mask.
+        let mask = json!({"x": 70, "y": 345, "text": "Ab", "size": 40, "font": FONT});
+        let mask = s.execute("text.create", &mask).unwrap()["id"].as_u64().unwrap();
+        s.execute("effect.apply", &json!({"id": mask, "effect": "warp.arc", "item": null})).unwrap();
+        s.execute("transparency.makeOpacityMask", &json!({"ids": [square, mask], "clip": false})).unwrap();
+        if let Some(params) = transform {
+            s.execute("effect.apply", &json!({"id": square, "effect": "distort.transform", "params": params, "item": null})).unwrap();
+            let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+            let stored = &mut doc.node_mut(vectorcraft_doc::NodeId(square)).unwrap().appearance.effects;
+            assert_eq!(stored.len(), 1);
+            stored[0].params = params.clone();
+        }
+        let clip = json!({"x": 30, "y": 140, "width": 200, "height": 80});
+        let clip = s.execute("shape.rectangle", &clip).unwrap()["id"].as_u64().unwrap();
+        let set = s.execute("object.clippingMask.make", &json!({"ids": [square, clip]})).unwrap()["id"].as_u64().unwrap();
+        if in_symbol {
+            s.execute("symbol.new", &json!({"name": "Sign", "ids": [live, set]})).unwrap();
+        }
+        let (svg, warnings) = super::encode::encode_with_warnings(&s.doc().unwrap().doc, "svg", &json!({})).unwrap();
+        assert!(String::from_utf8(svg).unwrap().contains("<text"), "CONTROL: the plain type stays live");
+        let named = warnings.iter().filter(|w| w.contains(FONT)).count();
+        assert_eq!(named, usize::from(moved), "{transform:?}, in a symbol {in_symbol}: {warnings:?}");
+    }
+}
+
+/// An opacity mask draws nothing without its object: warped type in a mask that lies inside the clipping path
+/// names its missing font only when the masked object, a path or a group, is inside too.
+#[test]
+fn an_svg_names_no_missing_font_of_a_mask_whose_object_is_outside_its_clipping_path() {
+    const FONT: &str = "No Such Svg Masked Outside Family";
+    for (y, grouped, named) in [(150, false, 1), (300, false, 0), (150, true, 1), (300, true, 0)] {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 400, "height": 400})).unwrap();
+        let live = json!({"x": 40, "y": 60, "text": "Ab", "size": 40, "font": FONT});
+        s.execute("text.create", &live).unwrap();
+        let square = json!({"x": 60, "y": y, "width": 120, "height": 60});
+        let mut masked = s.execute("shape.rectangle", &square).unwrap()["id"].as_u64().unwrap();
+        if grouped {
+            s.execute("select.set", &json!({"ids": [masked]})).unwrap();
+            masked = s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap();
+        }
+        let mask = json!({"x": 70, "y": 195, "text": "Ab", "size": 40, "font": FONT});
+        let mask = s.execute("text.create", &mask).unwrap()["id"].as_u64().unwrap();
+        s.execute("effect.apply", &json!({"id": mask, "effect": "warp.arc", "item": null})).unwrap();
+        s.execute("transparency.makeOpacityMask", &json!({"ids": [masked, mask], "clip": false})).unwrap();
+        let clip = json!({"x": 30, "y": 140, "width": 200, "height": 80});
+        let clip = s.execute("shape.rectangle", &clip).unwrap()["id"].as_u64().unwrap();
+        s.execute("object.clippingMask.make", &json!({"ids": [masked, clip]})).unwrap();
+        let (svg, warnings) = super::encode::encode_with_warnings(&s.doc().unwrap().doc, "svg", &json!({})).unwrap();
+        assert!(String::from_utf8(svg).unwrap().contains("<text"), "CONTROL: the plain type stays live");
+        let found = warnings.iter().filter(|w| w.contains(FONT)).count();
+        assert_eq!(found, named, "object at {y}, grouped {grouped}: {warnings:?}");
     }
 }
 

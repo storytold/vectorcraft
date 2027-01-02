@@ -279,7 +279,7 @@ fn brush_definition_coverage(doc: &Document, kind: &BrushKind, page: Tiles) -> B
     match kind {
         BrushKind::Art(brush) => BrushArtCoverage { body: vectorcraft_brush::art_brush_placeable(brush) && bent(&brush.art), ..Default::default() },
         BrushKind::Scatter(brush) => {
-            let width = vectorcraft_brush::scatter_art_width(brush);
+            let width = vectorcraft_brush::scatter_art_width_in(doc, brush);
             BrushArtCoverage { body: width.is_some() && stamped(&brush.art), scatter_width: width.unwrap_or_default(), ..Default::default() }
         }
         BrushKind::Pattern(brush) => {

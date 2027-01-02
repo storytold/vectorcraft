@@ -4,8 +4,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use serde_json::{Value, json};
-use vectorcraft_color::cms::{Cms, ColorSettings, Policy, WIDE_GAMUT_RGB, with_active};
-use vectorcraft_doc::{Document, LinkInfo};
+use vectorcraft_color::cms::{Cms, ColorSettings, DISPLAY_P3, Policy, WIDE_GAMUT_RGB, with_active};
+use vectorcraft_doc::{Document, LinkInfo, LinkedPixels, NodeKind};
 
 use crate::cmd::fileio;
 use crate::cmd::links::{LinkBase, Status, resolve_with_first_read, statuses, with_limit};
@@ -73,6 +73,38 @@ fn a_linked_file_past_the_limit_opens_as_its_preview_and_updates_later() {
 
     s.execute("links.update", &json!({})).unwrap();
     assert_eq!(linked_images(&s.doc().unwrap().doc), read);
+}
+
+/// A file is decoded once for each way in which its links make the colors, so each of them needs room.
+#[test]
+fn a_file_linked_with_two_color_rules_takes_room_for_each() {
+    let dir = Folder::new("link-limit-color-rules");
+    let (doc, photo) = (dir.file("doc.vectorcraft"), dir.file("photo.png"));
+    let file = png(300, 20, RED);
+    write(&photo, &file);
+    let mut s = session();
+    let ids = [place(&mut s, &photo), place(&mut s, &photo)];
+    let art = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let NodeKind::Image(im) = &mut art.node_mut(ids[1]).unwrap().kind else { panic!("an image") };
+    im.link.as_mut().unwrap().pixels = LinkedPixels::Numbers { rgb: DISPLAY_P3.to_owned() };
+    assert_eq!(art.images.len(), 1, "both links start with one preview");
+    save(&mut s, &doc);
+
+    let opened = |limit| {
+        let mut s = Session::new();
+        let r = with_limit(limit, || open(&mut s, &doc));
+        let previews: Vec<bool> = linked_images(&s.doc().unwrap().doc).into_iter().map(|(_, preview)| preview).collect();
+        (s, previews, warnings_naming(&r, "photo.png").len())
+    };
+    let (_, previews, warned) = opened(u64::MAX);
+    assert_eq!((previews, warned), (vec![false, false], 0));
+    // Room for the first image, and for none after it.
+    let (mut s, previews, warned) = opened(file.len() as u64);
+    assert_eq!((previews, warned), (vec![false, true], 1));
+
+    s.execute("links.update", &json!({})).unwrap();
+    let read = linked_images(&s.doc().unwrap().doc);
+    assert_eq!(read.iter().map(|(_, preview)| *preview).collect::<Vec<_>>(), [false, false]);
 }
 
 #[test]

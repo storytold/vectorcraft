@@ -454,6 +454,27 @@ fn a_white_stroke_is_drawn_solid_over_black_dots() {
     }
 }
 
+/// A white stroke over brush art that only the live effects in the art bring under it stays above the
+/// dots of that art, with the brushed path alone and in a symbol.
+#[test]
+fn a_white_stroke_over_the_live_effects_of_brush_art_stays_above_the_dots() {
+    let ht = Halftone::from_params(&json!({"frequency": 18}));
+    for (kind, mut d, _) in vectorcraft_testkit::fixtures::brushed_from_off_the_page() {
+        let brushed = Node::clone(&d.layers[0].children().unwrap()[0]);
+        d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Held".into(), art: Arc::new(brushed.clone()) });
+        let placed = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Held".into(), xf: Affine::IDENTITY });
+        for (holder, art) in [("alone", brushed), ("in a symbol", placed)] {
+            let tick = Node::path(
+                NodeId(900),
+                shapes::rectangle(Rect::new(1.0, 98.0, 3.0, 102.0)),
+                Appearance { items: vec![white_stroke()], ..Default::default() },
+            );
+            let (parts, _) = super::separated(&d, vec![Node::group(NodeId(901), vec![Arc::new(art), Arc::new(tick)])], &ht, true);
+            assert_eq!((parts.below.len(), parts.above.len()), (0, 1), "{kind} brush {holder}");
+        }
+    }
+}
+
 #[test]
 fn a_white_stroke_under_the_fill_is_drawn_under_the_dots() {
     let d = Document::new(200.0, 200.0);

@@ -26,7 +26,7 @@ use vectorcraft_render::effects::stroke::{STROKE_OUTLINE_LOBES, trims_inner_lobe
 use vectorcraft_text::FontDb;
 
 use super::fileio::pdf::{merge, pdf_error};
-use super::fileio::{extension, write_or_return};
+use super::fileio::{extension, write_kept_or_return};
 use super::flatten::{FlattenOptions, live_instance_warning};
 use super::fonts::{PrintedImage, PrintedObjects};
 use super::printadvanced::JobFormat;
@@ -169,6 +169,7 @@ impl Session {
     /// The default print settings, those of the [Default] print preset: on the region's paper
     /// ([`Session::use_print_region`]), whose size a custom paper given no size takes.
     pub fn default_print_settings(&self) -> PrintSettings {
+        // test-lint: allow letter-paper the region's paper goes over it below
         let default = PrintSettings::default();
         let (width, height) = self.region_paper.size().unwrap_or((default.width, default.height));
         PrintSettings { media: self.region_paper, width, height, ..default }
@@ -516,9 +517,9 @@ pub fn document_inks(s: &Session, p: &Value, cache: &mut PreviewArtCache) -> Res
 
 fn preview_layout(s: &Session, p: &Value, cache: Option<&mut PreviewArtCache>) -> Result<PreviewArtwork> {
     let _output = vectorcraft_doc::placed_document::OutputReads::begin();
-    let (result, fallback) = with_lobe_fallback(|| preview_job(s, p, cache));
+    let (result, notes) = with_stroke_notes(|| preview_job(s, p, cache));
     let (mut preview, art) = result?;
-    add_print_lobe_warning(&mut preview, fallback);
+    add_stroke_notes(&mut preview, notes);
     Ok((preview, art))
 }
 
@@ -770,6 +771,7 @@ pub(super) fn fallback_warnings(fallbacks: &super::fonts::PrintedFallbacks) -> V
     super::place::document::warn_placed_previews(fallbacks.placed.len(), &mut warnings);
     let limited = fallbacks.placed_read_limit.len() + fallbacks.placed_left_out.len();
     super::place::document::warn_placed_preview_limit(limited, &mut warnings);
+    super::place::document::warn_placed_without_file(fallbacks.placed_without_file.len(), &mut warnings);
     warnings
 }
 
@@ -864,23 +866,36 @@ fn print(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 pub(crate) fn print_with_art(s: &mut Session, p: &Value, preview: Option<&PreviewArtwork>) -> Result<Value> {
-    with_print_lobe_warning(|| print_job(s, p, preview))
+    with_print_stroke_warnings(|| super::fileio::over_own_file_at(s, p, |s| print_job(s, p, preview)))
 }
 
-/// Report a fallback during preparation or writing once, preserving a writer's existing warning.
-fn with_print_lobe_warning(run: impl FnOnce() -> Result<Value>) -> Result<Value> {
+/// The warnings about strokes that a print job drew another way or in part.
+type StrokeNotes = [Option<&'static str>; 2];
+
+/// What `run` returns, with [`STROKE_OUTLINE_LOBES`] when an outline kept its inner lobes and
+/// [`vectorcraft_brush::STROKE_CUT`] when a brush stroke was cut at its limit.
+fn with_stroke_notes<R>(run: impl FnOnce() -> R) -> (R, StrokeNotes) {
+    let cut_before = vectorcraft_brush::strokes_cut();
     let (result, fallback) = with_lobe_fallback(run);
+    (result, [fallback.then_some(STROKE_OUTLINE_LOBES), super::rasterfx::cut_brush_warning(cut_before)])
+}
+
+/// Report what [`with_stroke_notes`] finds during preparation or writing once, preserving a writer's
+/// existing warning.
+fn with_print_stroke_warnings(run: impl FnOnce() -> Result<Value>) -> Result<Value> {
+    let (result, notes) = with_stroke_notes(run);
     let mut result = result?;
-    add_print_lobe_warning(&mut result, fallback);
+    add_stroke_notes(&mut result, notes);
     Ok(result)
 }
 
-fn add_print_lobe_warning(result: &mut Value, fallback: bool) {
-    if fallback
-        && let Some(warnings) = result.get_mut("warnings").and_then(Value::as_array_mut)
-        && !warnings.iter().any(|w| w.as_str() == Some(STROKE_OUTLINE_LOBES))
-    {
-        warnings.push(json!(STROKE_OUTLINE_LOBES));
+/// Add to the `warnings` of `result` those of `notes` that it does not have.
+fn add_stroke_notes(result: &mut Value, notes: StrokeNotes) {
+    let Some(warnings) = result.get_mut("warnings").and_then(Value::as_array_mut) else { return };
+    for note in notes.into_iter().flatten() {
+        if !warnings.iter().any(|w| w.as_str() == Some(note)) {
+            warnings.push(json!(note));
+        }
     }
 }
 
@@ -906,7 +921,11 @@ fn print_job(s: &mut Session, p: &Value, preview: Option<&PreviewArtwork>) -> Re
     }
     let ComposedPrint { bytes, reply } = compose(request)?;
     match bytes {
-        Some(bytes) => write_or_return(path, &bytes, reply),
+        Some(bytes) => {
+            let written = if reply["format"] == "postscript" { "ps" } else { "pdf" };
+            let lossy = super::fileio::lossy_source(s.doc()?, p).map(|source| source.writing(Some(written)));
+            write_kept_or_return(path, &bytes, reply, lossy.as_ref(), PRINT)
+        }
         None => Ok(reply),
     }
 }
@@ -980,9 +999,9 @@ impl PrintTask {
         let source = request.source.clone();
         let _lent = FontDb::global().lend_document_composite_fonts(&source.composite_fonts);
         let run = || RetainedProfile::with_lookups(profiles, || cms::with_active(cms, || compose(request)));
-        let (composed, fallback) = with_trim_inner_lobes(trim_inner_lobes, || with_lobe_fallback(run));
+        let (composed, notes) = with_trim_inner_lobes(trim_inner_lobes, || with_stroke_notes(run));
         let mut composed = composed?;
-        add_print_lobe_warning(&mut composed.reply, fallback);
+        add_stroke_notes(&mut composed.reply, notes);
         Ok(composed)
     }
 }
@@ -1105,6 +1124,7 @@ fn pages_by_artboards(doc: &Document, set: &PrintSettings) -> Result<Option<usiz
 /// Prepare the document of `request` and make its PDF or PostScript job.
 fn compose(request: PrintRequest) -> Result<ComposedPrint> {
     let _output = vectorcraft_doc::placed_document::OutputReads::begin();
+    let _layouts = vectorcraft_text::OutputLayouts::begin();
     let PrintRequest {
         source,
         link_paths,
@@ -1291,8 +1311,11 @@ fn compose(request: PrintRequest) -> Result<ComposedPrint> {
         })
     };
     let write = || vectorcraft_eps::print_preparing(&pages, &plan.order, &job, flatten);
+    // The plates hold the same outlines in other colors.
+    let regions = (plate_flattener.is_some() && plan.plates.len() > 1).then(vectorcraft_flatten::RegionRoom::take);
     // Colors made while the page is written (images, brushes) convert as those of plates do.
     let out = if in_rip { vectorcraft_pdf::in_separation_spaces(&plan.doc, &options.settings, write) } else { write() };
+    drop(regions);
     vectorcraft_doc::cancel::check()?;
     if let Some(e) = flatten_error {
         return Err(e);
@@ -1519,7 +1542,7 @@ fn print_reports_a_lobe_fallback_during_preparation() {
 
     with_trim_inner_lobes(true, || {
         for writer_fallback in [false, true] {
-            let reply = with_print_lobe_warning(|| {
+            let reply = with_print_stroke_warnings(|| {
                 note_lobe_fallback();
                 let (_, fallback) = with_lobe_fallback(|| {
                     if writer_fallback {
@@ -1533,4 +1556,22 @@ fn print_reports_a_lobe_fallback_during_preparation() {
             assert_eq!(reply["warnings"], json!([STROKE_OUTLINE_LOBES]));
         }
     });
+}
+
+/// A brush stroke cut at its limit while a job is made reaches the reply once.
+#[cfg(test)]
+#[test]
+fn print_reports_a_cut_brush_stroke() {
+    use vectorcraft_brush::{STROKE_CUT, restore_strokes_cut, strokes_cut};
+
+    for given in [json!([]), json!([STROKE_CUT])] {
+        let reply = with_print_stroke_warnings(|| {
+            restore_strokes_cut(strokes_cut() + 1);
+            Ok(json!({ "warnings": given }))
+        })
+        .unwrap();
+        assert_eq!(reply["warnings"], json!([STROKE_CUT]));
+    }
+    let whole = with_print_stroke_warnings(|| Ok(json!({ "warnings": [] }))).unwrap();
+    assert_eq!(whole["warnings"], json!([]));
 }

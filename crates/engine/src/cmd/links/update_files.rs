@@ -116,15 +116,25 @@ impl FileToUpdate {
             Ok(Ok(read)) => Ok(Updated::Read(Box::new(read))),
             Ok(Err(e)) => Ok(Updated::Refused(e.to_string())),
             Err(EngineError::Cancelled) => Err(EngineError::Cancelled),
-            // Unreadable as an image (or a document) counts as missing.
-            Err(_) => Ok(Updated::Missing),
+            Err(e) => Ok(Updated::Unreadable(reason(e))),
         }
+    }
+}
+
+/// Why `error` refuses an update that no caller gave parameters for: its text without the name of a command.
+pub(super) fn reason(error: EngineError) -> String {
+    match error {
+        EngineError::BadParams { msg, .. } => msg,
+        error => error.to_string(),
     }
 }
 
 /// What became of a [`FileToUpdate`], or of a part of its objects.
 pub(super) enum Updated {
     Missing,
+    /// The file is there but can't be read as an image or as the document shown, or no longer has the
+    /// artboard or page shown: why. The reply of `links.update` counts it as missing.
+    Unreadable(String),
     /// The document shows the file as it is.
     Unchanged,
     Read(Box<Read>),

@@ -8,6 +8,7 @@
 //! the stack. The canvas preview and the one-undo OK are the same batch: [`pump`] previews it through
 //! the dialog's [`LivePreview`] and OK commits it there.
 
+use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
@@ -36,15 +37,18 @@ use craft::ui::sections::{DialogRole, FooterButton};
 use craft_geom::{Affine, Point};
 use egui::{Context, Ui};
 use serde_json::{Map, Value, json};
+use vectorcraft_color::Color;
+use vectorcraft_color::value::hex_with_alpha;
 use vectorcraft_doc::Selection;
 use vectorcraft_effects::pixel::TEXTURE_IMAGE;
 use vectorcraft_effects::{EffectInfo, PIXEL_EFFECTS, PixelSpace};
 
 use super::effect;
-use super::effect_params::{EffectCx, color_numbers, effect_params};
-use super::form::json_of;
+use super::effect_params::{EffectCx, effect_params};
+use super::form::{RecordedColors, json_of};
 use super::host::{HeldOptions, open_held_with, preview_canvas};
 use super::preview::LivePreview;
+use super::row_color::ColorForm;
 use crate::VectorcraftApp;
 use crate::file_asks::Owner;
 
@@ -325,12 +329,15 @@ fn default_params(id: &str) -> Map<String, Value> {
 struct Catalog {
     categories: Vec<FilterCategory>,
     filters: Vec<GalleryFilter>,
+    /// The default colors of the filters with a color row, which a layer keeps until its row is edited.
+    colors: HashMap<String, RecordedColors>,
 }
 
 impl Catalog {
     fn new(app: &VectorcraftApp) -> Self {
         let mut categories = Vec::new();
         let mut filters = Vec::new();
+        let mut colors = HashMap::new();
         for (at, (name, _)) in CATEGORIES.iter().enumerate() {
             let ids: Vec<&str> = effects_in_category(at).into_iter().map(|e| e.id).collect();
             if ids.is_empty() {
@@ -339,11 +346,15 @@ impl Catalog {
             for id in &ids {
                 // The rows do not depend on the values: a texture row reads the loaded texture each pass.
                 let cx = EffectCx::new(app, id, false);
-                filters.push(GalleryFilter::new(*id, Label::from(effect_label(id)), *name, effect_params(&cx, &DialogFields::new())));
+                let params = effect_params(&cx, &DialogFields::new());
+                if params.iter().any(|param| matches!(param.kind, ParamKind::Color { .. })) {
+                    colors.insert((*id).to_owned(), RecordedColors::of(ColorForm::Working, &params, &default_params(id)));
+                }
+                filters.push(GalleryFilter::new(*id, Label::from(effect_label(id)), *name, params));
             }
             categories.push(FilterCategory::new(*name, Label::from(tl!(name).to_string()), ids.into_iter().map(str::to_owned).collect()));
         }
-        Catalog { categories, filters }
+        Catalog { categories, filters, colors }
     }
 }
 
@@ -408,16 +419,17 @@ fn thumbnail(id: &str, side: u32) -> egui::ColorImage {
 
 /// The layers as the engine's batch takes them, bottom first; with `visible_only` the hidden layers are left out.
 /// A layer whose filter the catalog lacks is left out too.
-fn entries_of(layers: &[EffectLayer], index: &FilterIndex, visible_only: bool) -> Vec<StackEntry> {
+fn entries_of(layers: &[EffectLayer], catalog: &Catalog, index: &FilterIndex, visible_only: bool) -> Vec<StackEntry> {
     layers
         .iter()
         .filter(|layer| layer.visible || !visible_only)
         .filter_map(|layer| {
             let filter = index.filter(&layer.filter)?;
-            let Value::Object(params) = vectorcraft_effects::upgrade_params(&layer.filter, &Value::Object(json_of(&filter.params, &layer.fields)))
-            else {
-                return None;
-            };
+            let mut params = json_of(&filter.params, &layer.fields);
+            if let Some(colors) = catalog.colors.get(&layer.filter) {
+                colors.restore(&mut params, &layer.fields);
+            }
+            let Value::Object(params) = vectorcraft_effects::upgrade_params(&layer.filter, &Value::Object(params)) else { return None };
             Some(StackEntry { effect: layer.filter.clone(), visible: layer.visible, params })
         })
         .collect()
@@ -485,7 +497,7 @@ impl EffectGalleryDialog {
 
     /// The layers as the batch takes them.
     fn entries(&self, visible_only: bool) -> Vec<StackEntry> {
-        entries_of(&self.session.effects, &self.index, visible_only)
+        entries_of(&self.session.effects, &self.catalog, &self.index, visible_only)
     }
 
     /// Writes the picked texture into the layer that asked while it still has its filter.
@@ -514,14 +526,15 @@ impl EffectGalleryDialog {
         self.texturing = texturing;
     }
 
-    /// Reads the text of a color parameter of `effect` (`#rrggbb`, `#rgb` or a name) as the color its row shows. Hex text
-    /// with alpha, which a row cannot hold, and text that names no color stay as they are.
+    /// Reads the text of a color parameter of `effect` (`#rrggbb`, `#rgb` or a name) as the color its row shows: display
+    /// sRGB, as the row's `[r, g, b]` and the color picker's hex code are. Hex text with alpha, which a row cannot hold,
+    /// and text that names no color stay as they are.
     fn type_colors(&self, effect: &mut EffectLayer) {
         let Some(filter) = self.index.filter(&effect.filter) else { return };
         for param in filter.params.iter().filter(|param| matches!(param.kind, ParamKind::Color { .. })) {
-            let text = effect.fields.text(&param.key).filter(|text| text.trim().trim_start_matches('#').len() != 8);
-            if let Some(color) = text.and_then(|text| color_numbers(&json!(text))) {
-                effect.fields.set(param.key.clone(), FieldValue::Color(color));
+            let text = effect.fields.text(&param.key).filter(|text| !hex_with_alpha(text));
+            if let Some(Color::Rgb { r, g, b }) = text.and_then(Color::from_hex) {
+                effect.fields.set(param.key.clone(), FieldValue::Color([r, g, b]));
             }
         }
     }
@@ -584,14 +597,14 @@ impl StackDialog for EffectGalleryDialog {
 
     fn show(&mut self, ui: &mut Ui, _: &DialogStack) -> Option<DialogResult<Value>> {
         let words = Env::of(ui).words::<CommonWords>();
-        let EffectGalleryDialog { open, index, session, selected, preview_on, held, asked, color_request, canvas, drawn_colors, .. } = self;
+        let EffectGalleryDialog { open, catalog, index, session, selected, preview_on, held, asked, color_request, canvas, drawn_colors, .. } = self;
         let canvas = *canvas;
         // The app accepted the held OK: this pass closes the dialog with it. A measuring run closes nothing.
         let finish = held.is_accepted() && !craft::ui::runtime::measure::active(ui.ctx());
         // A refusal is cleared once the stack changes, so one still held is for the stack shown.
         let refusal = held.refusal().map(|(reason, _)| reason.clone());
         let current = (*selected).min(session.effects.len().saturating_sub(1));
-        let visible = entries_of(&session.effects, index, true);
+        let visible = entries_of(&session.effects, catalog, index, true);
         let sample = PreviewSample::new(LeastWidth::SideMenu.points(Env::of(ui).tokens.tokens()), ui.ctx().pixels_per_point());
         let key = {
             let mut hasher = DefaultHasher::new();
@@ -811,6 +824,7 @@ fn preview_space(w: usize, h: usize, px: f64) -> PixelSpace {
         px,
         center: Point::new(wf / 2.0, hf / 2.0),
         size: craft_geom::Vec2::new(wf, hf),
+        painted: None,
         channels: vectorcraft_effects::pixel::Channels::Rgb,
         line: 1.0,
         extent: 0.5 * wf.hypot(hf),

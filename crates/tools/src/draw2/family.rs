@@ -27,7 +27,7 @@ use crate::guides::{DrawSnap, Leave};
 use crate::join_ends::{self, JoinEnds};
 use crate::select::past_mark;
 use crate::shape::{box_params, perspective_plane_shown, turned_box, turned_ends};
-use crate::{Action, Cursor, Mods, Overlay, PointerEvent, PointerKind, Tool, ToolContext, ToolKey};
+use crate::{Action, ContinuedEnd, Cursor, Mods, Overlay, PointerEvent, PointerKind, Tool, ToolContext, ToolKey};
 
 /// How much ↑ or ↓ changes the arc's slope while it is dragged out.
 const ARC_SLOPE_STEP: f64 = 10.0;
@@ -340,9 +340,8 @@ impl FamilyTool {
     fn preview(&self, cx: &ToolContext, s: Point, p: Point, m: Mods) -> Action {
         let (c, mut v) = self.command_at(s, p, m, cx.constrain_angle);
         if self.can_join(cx) {
-            let ((a, b), axes) = turned_ends(s, p, m, cx.constrain_angle);
-            let on_page = |q: Point| axes.map_or(q, |x| x * q);
-            self.join.name_ends(cx, on_page(a), on_page(b), &mut v);
+            let (a, b) = arc_ends_on_page(s, p, m, cx.constrain_angle);
+            self.join.name_ends(cx, a, b, &mut v);
         }
         Action::Preview(c, v)
     }
@@ -411,6 +410,12 @@ pub fn ease_arc_ends(path: &mut PathData, slope: f64) {
     anchors[1].h_in -= third;
 }
 
+/// The arc's endpoints in document coordinates.
+fn arc_ends_on_page(start: Point, end: Point, mods: Mods, angle: f64) -> (Point, Point) {
+    let ((a, b), axes) = turned_ends(start, end, mods, angle);
+    axes.map_or((a, b), |axes| (axes * a, axes * b))
+}
+
 impl Tool for FamilyTool {
     fn id(&self) -> &'static str {
         self.id
@@ -418,6 +423,14 @@ impl Tool for FamilyTool {
     /// A drag, or a path end held for the next press.
     fn busy(&self) -> bool {
         self.start.is_some() || self.join.held().is_some()
+    }
+    /// The path end the arc holds or joins.
+    fn continued_end(&self, cx: &ToolContext) -> Option<ContinuedEnd> {
+        if !self.can_join(cx) {
+            return None;
+        }
+        let drawn = self.start.filter(|_| self.began).map(|start| arc_ends_on_page(start, self.last, self.mods, cx.constrain_angle));
+        self.join.continued(cx, drawn)
     }
     fn pointer(&mut self, cx: &ToolContext, ev: &PointerEvent) -> Vec<Action> {
         match ev.kind {

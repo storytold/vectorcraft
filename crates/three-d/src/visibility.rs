@@ -29,9 +29,16 @@ pub struct VisibleFace {
     pub highlight: Option<crate::Highlight>,
 }
 
+#[derive(Clone, Debug, PartialEq)]
 struct Polygon {
     points: Vec<Point>,
     bounds: Rect,
+}
+
+impl Polygon {
+    fn new(points: Vec<Point>) -> Self {
+        Self { bounds: bounds(&points), points }
+    }
 }
 
 fn bounds(points: &[Point]) -> Rect {
@@ -86,15 +93,18 @@ fn split(points: &[Point], a: Point, b: Point, epsilon: f64) -> (Vec<Point>, Vec
     (clean(inside, epsilon), clean(outside, epsilon))
 }
 
-fn subtract(points: Vec<Point>, cover: &Polygon, epsilon: f64, work: &mut usize) -> Result<Vec<Vec<Point>>, String> {
-    if !overlaps(bounds(&points), cover.bounds) {
-        return Ok(vec![points]);
+/// The parts of `polygon` that `cover` leaves visible, or `None` where the two do not meet and all
+/// of it stays.
+fn subtract(polygon: &Polygon, cover: &Polygon, epsilon: f64, work: &mut usize) -> Result<Option<Vec<Vec<Point>>>, String> {
+    if !overlaps(polygon.bounds, cover.bounds) {
+        return Ok(None);
     }
+    let points = &polygon.points;
     // Bounding boxes of neighbouring curved pieces overlap even when the pieces
     // only share an edge. Reject separated convex polygons before cutting them,
     // so irrelevant covers cannot subdivide a face into hundreds of fragments.
     let mut separated = false;
-    'edges: for (polygon, other) in [(&cover.points, &points), (&points, &cover.points)] {
+    'edges: for (polygon, other) in [(&cover.points, points), (points, &cover.points)] {
         for (a, b) in polygon.iter().zip(polygon.iter().cycle().skip(1)).take(polygon.len()) {
             *work += other.len();
             if *work > MAX_WORK {
@@ -107,7 +117,7 @@ fn subtract(points: Vec<Point>, cover: &Polygon, epsilon: f64, work: &mut usize)
         }
     }
     if separated {
-        return Ok(vec![points]);
+        return Ok(None);
     }
     if cover
         .points
@@ -116,9 +126,9 @@ fn subtract(points: Vec<Point>, cover: &Polygon, epsilon: f64, work: &mut usize)
         .take(cover.points.len())
         .all(|(a, b)| points.iter().all(|p| (*b - *a).cross(*p - *a) >= -epsilon * b.distance(*a)))
     {
-        return Ok(vec![]);
+        return Ok(Some(vec![]));
     }
-    let mut remaining = points;
+    let mut remaining = points.clone();
     let mut visible = vec![];
     for (a, b) in cover.points.iter().zip(cover.points.iter().cycle().skip(1)).take(cover.points.len()) {
         *work += remaining.len();
@@ -134,7 +144,33 @@ fn subtract(points: Vec<Point>, cover: &Polygon, epsilon: f64, work: &mut usize)
             break;
         }
     }
-    Ok(visible)
+    Ok(Some(visible))
+}
+
+/// Cuts `cover` out of `fragments`, and tells whether that changed any of them. The fragments that
+/// it does not meet are kept as they are. Each fragment takes one step of `work`, and one whose
+/// bounds overlap the cover's takes those of [`subtract`] too.
+fn cut(fragments: &mut Vec<Polygon>, cover: &Polygon, epsilon: f64, work: &mut usize) -> Result<bool, String> {
+    *work += fragments.len();
+    if *work > MAX_WORK {
+        return Err("Revolve visibility exceeds its geometry work limit".into());
+    }
+    let mut changed = false;
+    let mut remaining = Vec::with_capacity(fragments.len());
+    for fragment in fragments.drain(..) {
+        match subtract(&fragment, cover, epsilon, work)? {
+            None => remaining.push(fragment),
+            Some(parts) => {
+                changed |= parts.len() != 1 || parts.first() != Some(&fragment.points);
+                remaining.extend(parts.into_iter().map(Polygon::new));
+            }
+        }
+        if remaining.len() > MAX_FRAGMENTS {
+            return Err("Revolve visibility creates too many fragments".into());
+        }
+    }
+    *fragments = remaining;
+    Ok(changed)
 }
 
 struct Index {
@@ -208,10 +244,8 @@ pub fn visible_faces(faces: &[Face]) -> Result<Vec<VisibleFace>, String> {
     }
     let epsilon = (total.width().max(total.height()) * 1e-10).clamp(1e-8, 1e-3);
     let mut work = 0;
-    let polygons: Vec<Vec<Polygon>> = faces
-        .iter()
-        .map(|f| Ok(parts::pieces(f, epsilon, &mut work)?.into_iter().map(|points| Polygon { bounds: bounds(&points), points }).collect()))
-        .collect::<Result<_, String>>()?;
+    let polygons: Vec<Vec<Polygon>> =
+        faces.iter().map(|f| Ok(parts::pieces(f, epsilon, &mut work)?.into_iter().map(Polygon::new).collect())).collect::<Result<_, String>>()?;
     let covers: Vec<_> = polygons.iter().flatten().collect();
     let mut index = Index { cells: vec![vec![]; GRID * GRID], bounds: total, refs: 0 };
     let mut seen = vec![usize::MAX; covers.len()];
@@ -227,7 +261,7 @@ pub fn visible_faces(faces: &[Face]) -> Result<Vec<VisibleFace>, String> {
         // A face drawn as several contours, such as a cut side of a partial sweep, reaches past its
         // own polygon: look for covers over all of its pieces.
         let source_bounds = pieces.iter().map(|p| p.bounds).reduce(|a, b| a.union(b)).unwrap_or_else(|| bounds(&face.points));
-        let mut fragments: Vec<_> = pieces.iter().map(|p| p.points.clone()).collect();
+        let mut fragments = pieces.clone();
         let mut clipped = false;
         'covers: for tile in index.tiles(source_bounds) {
             for &candidate in index.cells.get(tile).into_iter().flatten() {
@@ -242,15 +276,7 @@ pub fn visible_faces(faces: &[Face]) -> Result<Vec<VisibleFace>, String> {
                     if let Some(cover) = covers.get(candidate)
                         && overlaps(source_bounds, cover.bounds)
                     {
-                        let mut remaining = vec![];
-                        for fragment in &fragments {
-                            remaining.extend(subtract(fragment.clone(), cover, epsilon, &mut work)?);
-                            if remaining.len() > MAX_FRAGMENTS {
-                                return Err("Revolve visibility creates too many fragments".into());
-                            }
-                        }
-                        clipped |= remaining != fragments;
-                        fragments = remaining;
+                        clipped |= cut(&mut fragments, cover, epsilon, &mut work)?;
                         if fragments.is_empty() {
                             break 'covers;
                         }
@@ -261,11 +287,11 @@ pub fn visible_faces(faces: &[Face]) -> Result<Vec<VisibleFace>, String> {
         if fragments.is_empty() {
             continue;
         }
-        output_points += fragments.iter().map(Vec::len).sum::<usize>();
+        output_points += fragments.iter().map(|f| f.points.len()).sum::<usize>();
         if output_points > MAX_OUTPUT_POINTS {
             return Err("Revolve visibility creates too many vector anchors".into());
         }
-        let path = if !clipped { face.path() } else { PathData::new(fragments.into_iter().map(|p| SubPath::polyline(&p, true)).collect()) };
+        let path = if !clipped { face.path() } else { PathData::new(fragments.iter().map(|f| SubPath::polyline(&f.points, true)).collect()) };
         out.push(VisibleFace {
             path,
             brightness: face.brightness,
@@ -398,5 +424,44 @@ mod tests {
         bad.points[0].x = f64::NAN;
         assert!(visible_faces(&[bad]).is_err());
         assert!(visible_faces(&[]).unwrap().is_empty());
+    }
+
+    /// `count` separate round pieces in a row, 10 apart, each 8 across.
+    fn round_pieces(count: usize) -> Vec<Vec<Point>> {
+        let ring = |cx: f64| -> Vec<Point> {
+            (0..64).map(|k| (k as f64 / 64.0 * std::f64::consts::TAU).sin_cos()).map(|(s, c)| Point::new(cx + 4.0 * c, 4.0 + 4.0 * s)).collect()
+        };
+        (0..count).map(|i| ring(10.0 * i as f64)).collect()
+    }
+
+    /// A cover between the pieces takes one step for each of them, not one for each of their points.
+    #[test]
+    fn a_cover_looks_only_at_the_points_of_the_pieces_it_meets() {
+        let whole: Vec<Polygon> = round_pieces(1000).into_iter().map(Polygon::new).collect();
+        let cover = |x0: f64, x1: f64| Polygon::new(face(Rect::new(x0, 3.9, x1, 4.1), 0.5).points);
+        let (mut fragments, mut work) = (whole.clone(), 0);
+        assert_eq!(cut(&mut fragments, &cover(4.9, 5.1), 1e-8, &mut work), Ok(false));
+        assert_eq!(work, 1000);
+        assert!(fragments == whole, "a cover that misses every piece leaves them as they are");
+        // A cover across the first piece cuts that one and keeps the others.
+        assert_eq!(cut(&mut fragments, &cover(-5.0, 5.0), 1e-8, &mut work), Ok(true));
+        assert!(fragments.len() > whole.len() && fragments.ends_with(&whole[1..]));
+        // A cut that leaves more fragments than the most allowed is refused.
+        let mut most: Vec<Polygon> = round_pieces(MAX_FRAGMENTS).into_iter().map(Polygon::new).collect();
+        assert!(cut(&mut most.clone(), &cover(4.9, 5.1), 1e-8, &mut 0).is_ok());
+        assert!(cut(&mut most, &cover(-5.0, 5.0), 1e-8, &mut 0).is_err());
+        // The steps count toward the limit of the whole surface.
+        assert!(cut(&mut fragments, &cover(4.9, 5.1), 1e-8, &mut { MAX_WORK }).is_err());
+    }
+
+    #[test]
+    fn covers_between_the_pieces_of_a_face_leave_it_whole() {
+        let mut source = face(Rect::new(0.0, 0.0, 1.0, 1.0), 0.1);
+        source.visibility_pieces = Some(round_pieces(1000));
+        let mut faces = vec![source];
+        faces.extend((0..400).map(|j| face(Rect::new(10.0 * j as f64 + 4.9, 3.9, 10.0 * j as f64 + 5.1, 4.1), 0.5)));
+        let visible = visible_faces(&faces).unwrap();
+        assert_eq!(visible.len(), faces.len());
+        assert_eq!(visible[0].path, faces[0].path());
     }
 }

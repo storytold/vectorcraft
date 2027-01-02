@@ -255,7 +255,7 @@ const DARK_LENGTH: f64 = 5.0;
 const LIGHT_LENGTH: f64 = 15.0;
 
 /// Dark Strokes: dark areas in short left diagonal strokes that thicken their dark detail, light
-/// areas in long right diagonal ones, and 5% of the object's bounds turned black per step of
+/// areas in long right diagonal ones, and 5% of the object's painted bounds turned black per step of
 /// `black` (0..10) and as light as its hues allow per step of `white` (0..10); `balance` (0..10)
 /// moves the tone between dark and light up. `right` and `left` are the diagonals.
 pub(super) fn dark_strokes(
@@ -304,8 +304,8 @@ const PAPER: u8 = 250;
 /// on their dark side and a second one on their light side, its dark detail as fine gray lines. On
 /// white the second line lies farther out and only follows edges with a light tone
 /// between them and the white, such as antialiased curves. `dark` (0..50) and `light` (0..50) are
-/// the shares of the object's bounds, in percent, that turn black and as light as their hues
-/// allow. The strokes run along the diagonal `right`, and along `left` in the darkest areas.
+/// the shares of the object's painted bounds, in percent, that turn black and as light as their
+/// hues allow. The strokes run along the diagonal `right`, and along `left` in the darkest areas.
 pub(super) fn ink_outlines(
     px: &mut [[u8; 4]],
     w: usize,
@@ -404,8 +404,8 @@ fn sumi_outline(width: f64, pressure: f64) -> f64 {
 /// Sumi-e: the object as if painted with a wet brush on rice paper, in right diagonal strokes with
 /// soft edges and black outlines on the dark side of its edges, its colors running into each
 /// other. `width` (3..15) and `pressure` (0..15) make the outlines wider, `pressure` also darker.
-/// The higher `contrast` (0..40), the larger the shares of the object's bounds that turn black and
-/// as light as their hues allow. `right` is the diagonal the strokes run along.
+/// The higher `contrast` (0..40), the larger the shares of the object's painted bounds that turn
+/// black and as light as their hues allow. `right` is the diagonal the strokes run along.
 pub(super) fn sumi_e(px: &mut [[u8; 4]], w: usize, h: usize, space: &PixelSpace, (width, pressure, contrast): (f64, f64, f64), right: Vec2) {
     let Some(place) = Place::new(space, w, h) else { return };
     let Some(mut grid) = Grid::new(px, w, h, &place) else { return };

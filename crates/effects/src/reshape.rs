@@ -68,12 +68,14 @@ pub fn has_gradient_copies(n: &Node) -> bool {
 
 /// Is `n` a path or compound path with a visible Transform effect that makes copies and fills and
 /// strokes that paint the copies differently as one path than as separate objects
-/// ([`paints_copies_apart`])? Such an object is drawn through its art ([`outline_art`]), each copy
-/// an object of its own below the one before ([`copy_leaf`]), as Expand Appearance makes it
-/// (#5920, #6316).
+/// ([`paints_copies_apart`], [`opened_before_copies`])? Such an object is drawn through its art
+/// ([`outline_art`]), each copy an object of its own below the one before ([`copy_leaf`]), as Expand
+/// Appearance makes it (#5920, #6316).
 pub(crate) fn has_layered_copies(n: &Node) -> bool {
+    let effects = &n.appearance.effects;
     has_transform_copies(n)
-        && leaf_geometry(n).is_some_and(|(path, rule)| paints_copies_apart(&n.appearance, &path, rule, splits_brushes(&n.appearance.effects)))
+        && (opened_before_copies(effects, n)
+            || leaf_geometry(n).is_some_and(|(path, rule)| paints_copies_apart(&n.appearance, &path, rule, splits_brushes(effects))))
 }
 
 /// Does a visible Transform effect in `effects` that makes copies have an explicit `stackOrder`? Then each
@@ -103,18 +105,22 @@ fn paints_copies_apart(a: &Appearance, path: &PathData, rule: FillRule, split_br
         // None draws (nothing to draw either way), or several do.
         return a.items.iter().any(crate::draws);
     };
-    // The path has an end that takes one of the stroke's arrowheads. Brush art is drawn without them.
-    let arrows = |s: &StrokeLayer| {
-        (s.start_arrow.is_some() || s.end_arrow.is_some())
-            && s.brush.is_none()
-            && !vectorcraft_doc::arrow::stroke_pieces(&path.to_bezpath(), s).heads.is_empty()
-    };
     one.opacity() < 1.0
         || one.blend() != Default::default()
         || match one {
             AppearanceItem::Fill(_) => rule != FillRule::NonZero,
-            AppearanceItem::Stroke(s) => (split_brushes && s.brush.is_some()) || arrows(s),
+            AppearanceItem::Stroke(s) => (split_brushes && s.brush.is_some()) || takes_heads(path, s),
         }
+}
+
+/// Is `s` a stroke with arrowheads? Brush art is drawn without them.
+fn has_arrowheads(s: &StrokeLayer) -> bool {
+    (s.start_arrow.is_some() || s.end_arrow.is_some()) && s.brush.is_none()
+}
+
+/// Does `path` have an end that takes one of the arrowheads of its stroke `s`?
+fn takes_heads(path: &PathData, s: &StrokeLayer) -> bool {
+    has_arrowheads(s) && !vectorcraft_doc::arrow::stroke_pieces(&path.to_bezpath(), s).heads.is_empty()
 }
 
 /// Does each copy that a Transform effect makes of `leaf`, a path or compound path with the outline
@@ -137,7 +143,9 @@ pub fn makes_separate_copies(effects: &[Effect], leaf: &Node) -> bool {
         |e: &Effect| geometry_makes_copies(std::slice::from_ref(e)) && crate::distort::TransformOptions::of(&e.params).reach_appearance();
     geometry_makes_copies(effects)
         && (effects.iter().any(changes_paint)
-            || leaf_geometry(leaf).is_some_and(|(path, rule)| !path.is_empty() && needs_separate_copies(leaf, &path, rule, splits_brushes(effects))))
+            || leaf_geometry(leaf).is_some_and(|(path, rule)| {
+                !path.is_empty() && (opened_before_copies(effects, leaf) || needs_separate_copies(leaf, &path, rule, splits_brushes(effects)))
+            }))
 }
 
 /// Is `n` a path or compound path with a visible Transform effect that makes copies? Expand
@@ -190,8 +198,8 @@ pub(crate) fn reaches_appearance(e: &Effect) -> bool {
 
 /// Is `n` a path or compound path that its Transform effects make into art of separate objects
 /// ([`has_gradient_copies`], [`has_layered_copies`], [`has_transform_options`], [`copied_raster_at`],
-/// [`has_copied_row_raster`]), or whose live-effect plug-ins paint what they return
-/// ([`has_painted_effects`])? It is drawn, baked and expanded through that art ([`reshape`]).
+/// [`has_copied_row_raster`], [`has_row_copies_apart`]), or whose live-effect plug-ins paint what they
+/// return ([`has_painted_effects`])? It is drawn, baked and expanded through that art ([`reshape`]).
 pub fn has_transform_art(n: &Node) -> bool {
     has_gradient_copies(n)
         || has_layered_copies(n)
@@ -199,14 +207,64 @@ pub fn has_transform_art(n: &Node) -> bool {
         || has_painted_effects(n)
         || (matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) && copied_raster_at(n).is_some())
         || has_copied_row_raster(n)
-        || has_copied_row_brush(n)
+        || has_row_copies_apart(n)
 }
 
-/// Is `n` a path or compound path with a brushed stroke row whose own Transform effect makes
-/// copies with an explicit `stackOrder` ([`copies_brush_order`])?
-pub(crate) fn has_copied_row_brush(n: &Node) -> bool {
+/// Is `n` a path or compound path with a stroke whose own Transform effect makes copies that are
+/// objects of their own for the way the stroke draws ([`copies_apart`])?
+fn has_row_copies_apart(n: &Node) -> bool {
     matches!(n.kind, NodeKind::Path { guide: false, clipping: false, .. } | NodeKind::Compound { .. })
-        && n.appearance.items.iter().any(|i| crate::draws(i) && i.effects().iter().any(|e| copies_brush_order(i, e)))
+        && n.appearance.items.iter().any(|i| crate::draws(i) && (0..i.effects().len()).any(|at| copies_apart(i, at, n)))
+}
+
+/// Does the effect at `at` of `item`, a fill or stroke of path or compound path `leaf`, make copies that
+/// are objects of their own for the way `item` draws: those of a brushed stroke with an explicit
+/// `stackOrder` ([`copies_brush_order`]), or those of a stroke whose arrowheads each copy takes
+/// ([`copies_arrowheads`])?
+fn copies_apart(item: &AppearanceItem, at: usize, leaf: &Node) -> bool {
+    item.effects().get(at).is_some_and(|e| copies_brush_order(item, e)) || copies_arrowheads(item, at, leaf)
+}
+
+/// A Transform at `at` makes separate copies for a stroke's arrowheads unless a later Offset Path
+/// joins them, and only if the path it copies can have ends. The stroke's effects before it decide that
+/// ([`path_ends_after`]), and where they do not, the path of `leaf` and the leaf's own effects.
+fn copies_arrowheads(item: &AppearanceItem, at: usize, leaf: &Node) -> bool {
+    let AppearanceItem::Stroke(s) = item else { return false };
+    if !has_arrowheads(s) || !s.effects.get(at).is_some_and(|e| geometry_makes_copies(std::slice::from_ref(e))) {
+        return false;
+    }
+    let leaf_ends =
+        || path_ends_after(&leaf.appearance.effects, s) == Some(true) || leaf_geometry(leaf).is_some_and(|(path, _)| takes_heads(&path, s));
+    !crate::offset::offsets(s.effects.iter().skip(at + 1)) && path_ends_after(&s.effects[..at], s).unwrap_or_else(leaf_ends)
+}
+
+/// Does the path that `effects` make for stroke `s` have ends that take an arrowhead? `Some(true)` after an
+/// effect that can open a closed path (Dashes to Geometry with a pattern, Split at Anchors, a live-effect plug-in),
+/// `Some(false)` after one that leaves closed outlines only (Outline Stroke with a width, Offset Path by a
+/// distance, Scribble, Convert to Shape, Close Path), whichever is last. `None` with neither: the ends of the path stay.
+fn path_ends_after(effects: &[Effect], s: &StrokeLayer) -> Option<bool> {
+    use crate::addons::path::{CLOSE, DASHES, SPLIT, dash_pattern};
+    effects.iter().rev().filter(|e| e.visible).find_map(|e| {
+        let id = e.id.as_str();
+        let dashed = || dash_pattern(&merged_params(id, &e.params)).is_some();
+        if id == SPLIT || (id == DASHES && dashed()) || vectorcraft_plugins::effect::plugin_id(id).is_some() {
+            return Some(true);
+        }
+        let outlines = || merged_params(id, &e.params).get("width").and_then(serde_json::Value::as_f64).unwrap_or(s.width) > 0.0;
+        let closes = matches!(id, "stylize.scribble" | CLOSE)
+            || id.starts_with("convertToShape.")
+            || (id == "path.outlineStroke" && outlines())
+            || crate::offset::offsets(std::slice::from_ref(e));
+        closes.then_some(false)
+    })
+}
+
+/// Does an effect in `effects` before one that makes copies open the path of `leaf` for the arrowheads of a
+/// stroke that draws ([`path_ends_after`])?
+fn opened_before_copies(effects: &[Effect], leaf: &Node) -> bool {
+    let Some(at) = effects.iter().rposition(|e| geometry_makes_copies(std::slice::from_ref(e))) else { return false };
+    let opened = |s: &StrokeLayer| has_arrowheads(s) && path_ends_after(&effects[..at], s) == Some(true);
+    leaf.appearance.items.iter().any(|i| crate::draws(i) && matches!(i, AppearanceItem::Stroke(s) if opened(s)))
 }
 
 /// Does `e` make copies on a brushed stroke row with an explicit `stackOrder`?
@@ -276,14 +334,16 @@ fn copied_row_raster_at(fx: &[Effect]) -> Option<usize> {
 /// recolors all the copies ([`with_adjustments`]). The Pathfinder effects of a symbol instance or
 /// live object do not count, as they do nothing on it, nor do those that combine the letters of type
 /// before copying ([`Node::combines_letters`]). `None` otherwise, and for an object with a linked
-/// opacity mask and Crop Marks ([`marks_outside_mask`]), a 3D effect, Vector Halftone, a live-effect
-/// plug-in that paints what it returns, a fill or stroke with geometry effects of its own that holds the
-/// raster effects around all the copies ([`rows_hold_copies`]), or a perspective with Crop Marks before
-/// the copies: marks go around what is drawn on the plane. So it is for a live object with Crop Marks or
-/// with a color adjustment before the copies. Other type and symbol instances in perspective are copied
-/// flat, and the copies are then projected onto their plane ([`project_onto_plane`]). The fills
-/// and strokes of a path or an image have copies of their own ([`has_copied_row_raster`],
-/// [`has_copied_image_rows`]).
+/// opacity mask and Crop Marks ([`marks_outside_mask`]), a 3D effect, Vector Halftone, a fill or stroke
+/// with geometry effects of its own that holds the raster effects around all the copies
+/// ([`rows_hold_copies`]), or a perspective with Crop Marks before the copies: marks go around what is
+/// drawn on the plane. So it is for a path or compound path with an effect that [`holds_copies`], and for a
+/// live object with Crop Marks, with a color adjustment before the copies or with a live-effect plug-in of
+/// its own that paints what it returns. On a path or compound path, each copy carries the effects around
+/// the pieces that such a plug-in before the copies, or on a fill or stroke, paints for it. Other type and
+/// symbol instances in perspective are copied flat, and the copies are then projected onto their plane
+/// ([`project_onto_plane`]). The fills and strokes of a path or an image have copies of their own
+/// ([`has_copied_row_raster`], [`has_copied_image_rows`]).
 pub(crate) fn copied_raster_at(n: &Node) -> Option<usize> {
     let live = vectorcraft_doc::live::is_live(n);
     match n.kind {
@@ -317,11 +377,24 @@ pub(crate) fn copied_raster_at(n: &Node) -> Option<usize> {
         || crate::has_revolve(n)
         || crate::has_vector_bevel(n)
         || crate::addons::halftone::has_halftone(n)
-        || has_painted_effects(n)
+        || (matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) && holds_copies(effects, t))
         || (n.projection().is_some() && before.iter().any(crate::marks::draws_marks))
         || (live && (paints_pieces(effects) || crate::has_crop_marks(n) || before.iter().any(|e| e.visible && crate::is_adjustment(&e.id))))
         || rows_hold_copies(n);
     (carried && !excluded).then_some(t)
+}
+
+/// Does an effect in `effects`, those of a path, compound path, group or layer itself, hold the raster
+/// effects and Crop Marks around all the copies that the Transform effect at `t` makes: an effect that
+/// [`works_on_art`], or a live-effect plug-in that paints what it returns ([`painted_plugin`]) after `t` or
+/// after the last visible Crop Marks effect before `t`? The plug-in after `t` takes the copies together.
+/// Marks on a copy go around all that the copy paints ([`crate::marks::carried_marks`]), so marks listed
+/// before a plug-in, which go around the art without it, go once around the object. When no plug-in
+/// follows `t`, the copies of the object that [`crate::crop_marks_art`] draws inside those marks carry the
+/// raster effects.
+fn holds_copies(effects: &[Effect], t: usize) -> bool {
+    let from = effects.iter().take(t).rposition(crate::marks::draws_marks).unwrap_or(t);
+    effects.iter().any(works_on_art) || effects.iter().skip(from).any(|e| painted_plugin(e).is_some())
 }
 
 /// Has `n` a fill or stroke that paints with geometry effects of its own, which keeps the raster effects
@@ -399,8 +472,10 @@ fn splits_at_copies(n: &Node) -> bool {
 }
 
 /// `n` without its Crop Marks when only its copies without them carry its raster effects, as those of the
-/// object that [`crate::crop_marks_art`] draws inside the marks do: with a linked opacity mask, and for a
-/// live object. `None` for any other object.
+/// object that [`crate::crop_marks_art`] draws inside the marks do: with a linked opacity mask, with a
+/// live-effect plug-in that paints what it returns after the marks ([`holds_copies`]), for a group or layer
+/// with a fill or stroke of its own that paints with geometry effects, and for a live object. `None` for any
+/// other object.
 pub(crate) fn carrying_without_marks(n: &Node) -> Option<Node> {
     if !crate::has_crop_marks(n) || splits_at_copies(n) {
         return None;
@@ -417,12 +492,11 @@ pub(crate) fn carrying_without_marks(n: &Node) -> Option<Node> {
 /// paints ([`crate::raster::carried_by_copies`]), Pathfinder effects before it passed over. A compound
 /// shape's operation and Pathfinder effects combine the members before every other effect, wherever
 /// they are listed. `None` otherwise, and for a linked opacity mask with Crop Marks
-/// ([`marks_outside_mask`]), a 3D effect, Vector Halftone, a live-effect plug-in that paints what it
-/// returns (its own or on a fill or stroke that paints), a perspective, Crop Marks beside a fill or
-/// stroke that paints with geometry effects of its own, or a Shaper group with a fill or stroke of its
-/// own that paints and a geometry effect after the copies: that effect works about the shapes the group
-/// draws, and the fill or stroke paints its original shapes too. The geometry effects of a fill or
-/// stroke of its own run on that fill's or stroke's art in each copy.
+/// ([`marks_outside_mask`]), a 3D effect, Vector Halftone, an effect that [`holds_copies`], a
+/// perspective, Crop Marks beside a fill or stroke that paints with geometry effects of its own, or a
+/// Shaper group with a fill or stroke of its own that paints and a geometry effect after the copies: that
+/// effect works about the shapes the group draws, and the fill or stroke paints its original shapes too.
+/// The geometry effects of a fill or stroke of its own run on that fill's or stroke's art in each copy.
 pub(crate) fn copied_container_raster_at(n: &Node) -> Option<usize> {
     if !matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) {
         return None;
@@ -453,8 +527,7 @@ pub(crate) fn copied_container_raster_at(n: &Node) -> Option<usize> {
         || crate::has_revolve(n)
         || crate::has_vector_bevel(n)
         || crate::addons::halftone::has_halftone(n)
-        || effects.iter().any(|e| works_on_art(e) || painted_plugin(e).is_some())
-        || n.appearance.items.iter().any(|i| crate::draws(i) && i.effects().iter().any(|e| painted_plugin(e).is_some()))
+        || holds_copies(effects, t)
         || n.projection().is_some();
     (carried && !excluded).then_some(t)
 }
@@ -717,7 +790,7 @@ pub(crate) fn painted_plugin(e: &Effect) -> Option<&str> {
 /// object's effects it works on what the object's fills and strokes draw instead of on its path
 /// ([`art_pieces`], [`art_shape`]).
 pub(crate) fn works_on_art(e: &Effect) -> bool {
-    e.visible && crate::takes_on_art(&e.id) && e.params.get("onArt").and_then(serde_json::Value::as_bool) == Some(true)
+    e.visible && crate::takes_on_art(&e.id) && crate::util::flag(&e.params, vectorcraft_doc::appearance::ON_ART, false)
 }
 
 /// Is `n` a path or compound path with a live-effect plug-in that paints what it returns
@@ -787,6 +860,14 @@ pub fn has_instance_row_raster(n: &Node) -> bool {
     let raster = |fx: &[Effect]| fx.iter().any(|e| e.visible && crate::is_raster(&e.id));
     matches!(n.kind, NodeKind::SymbolInstance { .. })
         && (active_fill(n).is_some_and(|f| raster(&f.effects)) || active_stroke(n).is_some_and(|s| raster(&s.effects)))
+}
+
+/// Is `n` a symbol instance whose active fill or stroke has a visible geometry or raster effect, which it
+/// passes on to its art ([`active_fill`], [`active_stroke`], [`add_instance_row_effects`])?
+pub fn passes_row_effects(n: &Node) -> bool {
+    let passes = |fx: &[Effect]| fx.iter().any(is_visible_row_effect);
+    matches!(n.kind, NodeKind::SymbolInstance { .. })
+        && (active_fill(n).is_some_and(|f| passes(&f.effects)) || active_stroke(n).is_some_and(|s| passes(&s.effects)))
 }
 
 /// Is `n` type that has a fill or stroke of its own that draws ([`crate::draws`]) and has a visible
@@ -1285,9 +1366,12 @@ fn evaluate_row_art(n: &Node, transfer: RowTransfer<'_>) -> Option<Node> {
     // The print outliner projects what it outlines, but not the live art it leaves in a symbol
     // instance. Type and instances go to it flat, and the envelope draws all of their art on the plane.
     // The attachment stays, since it hides type's own frame.
-    let outline = |node: &Node, level, clipping| {
-        let flat = unprojected(node);
-        outline(flat.as_ref().unwrap_or(node), transfer.level + level, transfer.slice_levels, clipping)
+    let outline = |node: &Node, level: usize, clipping: bool| {
+        let whole = if clipping { None } else { crate::live::type_with_item_solid(transfer.doc, node) };
+        whole.or_else(|| {
+            let flat = unprojected(node);
+            outline(flat.as_ref().unwrap_or(node), transfer.level + level, transfer.slice_levels, clipping)
+        })
     };
     // The envelope charges what the split returns, so the split charges only the outlines it checks.
     // It leaves out the contents of a glyph clip that reveals nothing. Other clipping type stays
@@ -2679,7 +2763,7 @@ fn painted_in(doc: Option<&Document>, n: &Node, depth: usize, budget: &mut u64, 
 /// path of the contours of its fonts.
 pub(crate) fn glyph_outlines(t: &vectorcraft_doc::TextObject) -> kurbo::BezPath {
     let db = vectorcraft_text::FontDb::global();
-    let layout = vectorcraft_text::layout(db, t);
+    let layout = vectorcraft_text::laid_out(t);
     whole_type_outline(&layout, &vectorcraft_text::decorations(&layout, db, t), &[]).into_fill()
 }
 
@@ -2687,7 +2771,7 @@ pub(crate) fn glyph_outlines(t: &vectorcraft_doc::TextObject) -> kurbo::BezPath 
 /// A shared group stroke uses that outside when it preserves the fill region.
 pub(crate) fn group_glyph_outlines(t: &vectorcraft_doc::TextObject, stroked: bool) -> kurbo::BezPath {
     let db = vectorcraft_text::FontDb::global();
-    let layout = vectorcraft_text::layout(db, t);
+    let layout = vectorcraft_text::laid_out(t);
     let paths = outline_of_all(&layout, &vectorcraft_text::decorations(&layout, db, t), stroked || TypeOnOnePath::is_stroked());
     TypeOnOnePath::shared_paths(paths, stroked).into_stroke()
 }
@@ -2696,7 +2780,7 @@ pub(crate) fn group_glyph_outlines(t: &vectorcraft_doc::TextObject, stroked: boo
 /// follows the outside of its letters too. `hidden`: the type keeps hidden strokes on its characters.
 pub(crate) fn glyph_outlines_by_run(t: &vectorcraft_doc::TextObject, hidden: bool) -> Vec<kurbo::BezPath> {
     let db = vectorcraft_text::FontDb::global();
-    let layout = vectorcraft_text::layout(db, t);
+    let layout = vectorcraft_text::laid_out(t);
     let around = TypeOnOnePath::is_stroked();
     let own_stroke = |style: &vectorcraft_doc::CharStyle| style.has_stroke() || (hidden && style.stroke_width > 0.0);
     let stroked = (|style: &vectorcraft_doc::CharStyle| around || own_stroke(style), false);
@@ -3796,8 +3880,8 @@ pub(crate) fn set_inline_counts(counts: InlineCounts) {
 /// a graphic of a symbol in its own art is. One in the text that does not fit its frame is not drawn.
 pub(crate) fn laid_out_symbols<'t>(doc: &Document, t: &'t TextObject) -> impl Iterator<Item = &'t str> + use<'t> {
     let holds_any = t.runs.iter().any(|run| run.inline.is_some());
-    let layout = holds_any.then(|| vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &doc.inline_resolved(t)));
-    let in_lines: HashSet<usize> = layout.into_iter().flat_map(|layout| layout.glyphs).map(|glyph| glyph.run).collect();
+    let layout = holds_any.then(|| vectorcraft_text::laid_out(&doc.inline_resolved(t)));
+    let in_lines: HashSet<usize> = layout.iter().flat_map(|layout| &layout.glyphs).map(|glyph| glyph.run).collect();
     let runs = t.runs.iter().enumerate().filter(move |(i, _)| in_lines.contains(i));
     runs.filter_map(|(_, run)| run.inline.as_ref()).map(|art| art.symbol.as_str())
 }
@@ -3805,7 +3889,7 @@ pub(crate) fn laid_out_symbols<'t>(doc: &Document, t: &'t TextObject) -> impl It
 /// At the depth limit, only graphics that would have been placed count as dropped.
 fn note_inlines_past_depth(doc: &Document, t: &TextObject) {
     let t = doc.inline_resolved(t);
-    if !vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t).inlines.is_empty() {
+    if !vectorcraft_text::laid_out(&t).inlines.is_empty() {
         INLINES_DROPPED.set(true);
     }
 }
@@ -4151,9 +4235,9 @@ fn outline_text_pieces<E>(
     let db = vectorcraft_text::FontDb::global();
     let rows_as = if let OutlinePaint::RowRaster(rows_as) = paint { Some(rows_as) } else { None };
     let ink_links = rows_as.is_some_and(|rows| rows.ink_links);
-    let mut layout = if ink_links { vectorcraft_text::layout_for_proof(db, t) } else { vectorcraft_text::layout(db, t) };
+    let mut layout = if ink_links { Arc::new(vectorcraft_text::layout_for_proof(db, t)) } else { vectorcraft_text::laid_out(t) };
     if let Some(view) = rows_as.and_then(|rows| rows.snap) {
-        layout.snap_to_pixels(view * t.xf);
+        Arc::make_mut(&mut layout).snap_to_pixels(view * t.xf);
     }
     let letters = LetterOutlines::new(n, t, (db, &layout), drawn, &reserve)?;
     let bounds = layout.bounds;
@@ -4169,6 +4253,9 @@ fn outline_text_pieces<E>(
         children.extend(colours.remove(&i).into_iter().flatten().map(|mut piece| {
             set_outline_id(&mut piece, n.id);
             rows.apply_to_art(doc, &mut piece);
+            if darkens_as_picture(run, &piece) {
+                piece.blend = vectorcraft_doc::color::BlendMode::Darken;
+            }
             Arc::new(piece)
         }));
         let Some(paths) = letters.run(i) else {
@@ -4223,6 +4310,13 @@ fn outline_text_pieces<E>(
     Ok(Some(g))
 }
 
+/// Whether `picture`, a color glyph or an inline graphic of `run`, darkens what is below it: it has paints
+/// of its own, so it does as one picture where the outlines of the characters darken
+/// ([`vectorcraft_doc::CharStyle::outlines_darken`]). One with a blend mode of its own keeps that mode.
+pub fn darkens_as_picture(run: &vectorcraft_doc::TextRun, picture: &Node) -> bool {
+    run.style.outlines_darken && picture.blend == vectorcraft_doc::color::BlendMode::Normal
+}
+
 /// The art that `place_inline` makes of the inline graphics of type laid out as `t` in `layout`, whose
 /// symbols are looked up in `symbols`.
 fn inline_pieces<E>(
@@ -4234,9 +4328,14 @@ fn inline_pieces<E>(
     let doc = symbols.document();
     let mut pieces = vec![];
     for inline in &layout.inlines {
-        let Some(art) = t.runs.get(inline.run).and_then(|run| run.inline.as_ref()) else { continue };
+        let Some(run) = t.runs.get(inline.run) else { continue };
+        let Some(art) = run.inline.as_ref() else { continue };
         let Some(symbol) = symbols.symbol(&art.symbol) else { continue };
-        pieces.extend(place_inline(symbol, doc.inline_placement(&art.symbol, t.xf * inline.xf))?);
+        let Some(mut picture) = place_inline(symbol, doc.inline_placement(&art.symbol, t.xf * inline.xf))? else { continue };
+        if darkens_as_picture(run, &picture) {
+            Arc::make_mut(&mut picture).blend = vectorcraft_doc::color::BlendMode::Darken;
+        }
+        pieces.push(picture);
     }
     Ok(pieces)
 }
@@ -4294,7 +4393,7 @@ fn letters_to_fill<E>(
 
     reserve(1)?;
     let db = vectorcraft_text::FontDb::global();
-    let layout = vectorcraft_text::layout(db, t);
+    let layout = vectorcraft_text::laid_out(t);
     let mut children: Vec<Arc<Node>> = vec![];
     for mut piece in outline_colour_glyphs(&layout, t.xf, reserve)?.into_values().flatten() {
         set_outline_id(&mut piece, n.id);
@@ -4340,7 +4439,7 @@ fn outlined_run<E>(
 
 fn type_row_split(appearance: &Appearance) -> (usize, usize) {
     let (below, above) = appearance.split_contents();
-    let raster = |i: &AppearanceItem| crate::paints(i) && i.effects().iter().any(|e| e.visible && crate::is_raster(&e.id));
+    let raster = |i: &AppearanceItem| crate::draws(i) && i.effects().iter().any(|e| e.visible && crate::is_raster(&e.id));
     (below.iter().rposition(raster).map_or(0, |i| i + 1), above.iter().position(raster).unwrap_or(above.len()))
 }
 
@@ -4354,7 +4453,7 @@ fn type_row_outlines_fit(
     under: &[AppearanceItem],
     over: &[AppearanceItem],
 ) -> bool {
-    let pieces = under.iter().chain(over).filter(|i| crate::paints(i)).count();
+    let pieces = under.iter().chain(over).filter(|i| crate::draws(i)).count();
     let bars = vectorcraft_text::decorations(layout, db, t);
     let elements = layout
         .glyphs
@@ -4376,7 +4475,7 @@ pub fn type_row_split_fits(doc: &Document, n: &Node) -> bool {
     }
     let t = doc.inline_resolved(t);
     let db = vectorcraft_text::FontDb::global();
-    let layout = vectorcraft_text::layout(db, &t);
+    let layout = vectorcraft_text::laid_out(&t);
     type_row_outlines_fit(outline_copies_fit, &t, db, &layout, &below[..from], &above[to..])
 }
 
@@ -4400,7 +4499,7 @@ pub fn split_type_rows(doc: &mut Document, n: &Node) -> Option<Node> {
     let (under, over) = {
         let t = doc.inline_resolved(t);
         let db = vectorcraft_text::FontDb::global();
-        let layout = vectorcraft_text::layout(db, &t);
+        let layout = vectorcraft_text::laid_out(&t);
         if !type_row_outlines_fit(take_outline_copies, &t, db, &layout, &below[..from], &above[to..]) {
             return None;
         }
@@ -4410,7 +4509,7 @@ pub fn split_type_rows(doc: &mut Document, n: &Node) -> Option<Node> {
         let place = (t.xf.transform_rect_bbox(layout.bounds), t.xf);
         let paths = |rows: &[AppearanceItem]| -> Option<Vec<Arc<Node>>> {
             let mut pieces = vec![];
-            for row in rows.iter().filter(|i| crate::paints(i)) {
+            for row in rows.iter().filter(|i| crate::draws(i)) {
                 let row = std::slice::from_ref(row);
                 pieces.extend(outlines.paint_rows(n.id, row, place, false, &reserve).ok()?);
             }
@@ -4419,9 +4518,9 @@ pub fn split_type_rows(doc: &mut Document, n: &Node) -> Option<Node> {
         (paths(&below[..from])?, paths(&above[to..])?)
     };
     let mut text = painted.type_piece();
-    let next_below = below[from..].iter().filter(|i| crate::paints(i));
+    let next_below = below[from..].iter().filter(|i| crate::draws(i));
     let contents_at = next_below.clone().count();
-    text.appearance.items = next_below.chain(above[..to].iter().filter(|i| crate::paints(i))).cloned().collect();
+    text.appearance.items = next_below.chain(above[..to].iter().filter(|i| crate::draws(i))).cloned().collect();
     text.appearance.set_contents_at(contents_at);
     let mut pieces = under;
     pieces.push(Arc::new(text));
@@ -4494,11 +4593,8 @@ pub fn canvas_art(doc: Option<&Document>, n: &Node, symbol_art: Option<&Node>) -
 /// Does the canvas art of `n` keep type whose own effects place an image of it ([`canvas_art`])? The
 /// members of such a blend, repeat, Intertwine group or symbol instance draw as those of a group do.
 pub fn keeps_canvas_type(n: &Node) -> bool {
-    let passes = |fx: &[Effect]| fx.iter().any(is_visible_row_effect);
     let keeps = match &n.kind {
-        NodeKind::SymbolInstance { .. } => {
-            !active_fill(n).is_some_and(|f| passes(&f.effects)) && !active_stroke(n).is_some_and(|s| passes(&s.effects))
-        }
+        NodeKind::SymbolInstance { .. } => !passes_row_effects(n),
         NodeKind::Blend { .. } | NodeKind::Intertwine { .. } => true,
         NodeKind::Repeat(r) => !r.distorted(),
         _ => false,
@@ -5728,7 +5824,7 @@ fn resolved_with(
             _ => clipping_text_region(m),
         },
         // An envelope maps the instances in it as plain art, which the groups in it paint.
-        _ => {
+        _ => crate::live::type_with_item_solid(paint_doc.or(doc), m).or_else(|| {
             let _type_shapes = TypeOnOnePath::enter();
             // Also where `outline` only outlines type. With `reserve`, and in a clipping path, the
             // instances stay in place.
@@ -5750,7 +5846,7 @@ fn resolved_with(
                 crate::marks::mark_bent_instance(m, &mut art);
                 art
             })
-        }
+        }),
     };
     // What the type paints is laid out as its region is.
     let separate = |n: &Node| {
@@ -8990,9 +9086,11 @@ fn copies_follow(
 /// How many Transform effects of `n` split its effects so that their copies carry the raster effects and
 /// Crop Marks listed before them ([`copied_raster_at`]): `n` with the effects before the last of
 /// those splits again at the one before it. The art of [`copied_raster_art`] is that many groups of
-/// copies, one inside another. Counted in one pass: when the last one splits them, so does each
-/// earlier one that makes copies and has a raster effect that paints or Crop Marks before it, or a
-/// fill or stroke with raster effects that follow it.
+/// copies, one inside another. Counted in one pass: when the last one splits those of a symbol instance or
+/// live object, so does each earlier one that makes copies and has a raster effect that paints or Crop
+/// Marks before it, or a fill or stroke with raster effects that follow it. Only the art of those objects
+/// is told apart by the number. On a path or compound path, a live-effect plug-in between two of them can
+/// hold the copies of the earlier one ([`holds_copies`]), which is counted all the same.
 fn copying_splits(n: &Node) -> usize {
     let Some(last) = copied_raster_at(n) else { return 0 };
     let rows = has_followed_rows(n);
@@ -10728,7 +10826,8 @@ fn flat_row_copy_growth(n: &Node, path_members: bool) -> u64 {
         if extra == 0 {
             return sum;
         }
-        let separate = item_transform_options(item) || copied_row_raster_at(effects).is_some();
+        let apart = || (0..effects.len()).any(|at| copies_apart(item, at, n));
+        let separate = item_transform_options(item) || copied_row_raster_at(effects).is_some() || apart();
         if separate {
             // The row's original and copies get a group of their own.
             sum.saturating_add(extra).saturating_add(1)
@@ -11094,9 +11193,10 @@ fn outlined_painted_art(doc: Option<&Document>, art: &Node, reserve: Option<Rese
             // As `evaluated` evaluates it: type outlined and symbol instances left in place.
             let _shapes = PathShapes::for_members_of(art);
             let _total = live_total(art);
+            let outline = |n: &Node| crate::live::type_with_item_solid(doc, n).or_else(|| outline_text(n));
             let mut out = crate::live::with_distort_hooks(doc, Some(&hook_charge), |h| {
                 let hooks = Hooks {
-                    outline: Some(&outline_text),
+                    outline: Some(&outline),
                     outline_clip: Some(&clipping_text_region),
                     separate_clip: Some(&separate_type_paint),
                     symbols: doc,
@@ -12144,7 +12244,7 @@ impl Step<'_> {
             for_each_leaf_outside(art, outside, &mut |leaf| {
                 let marked = marks.contains(&at);
                 at += 1;
-                if !marked && !leaf.is_clipping_path() && leaf.appearance.items.iter().any(item_makes_piece) {
+                if !marked && !leaf.is_clipping_path() && leaf.appearance.items.iter().any(|i| item_makes_piece(i, leaf)) {
                     transform_item_leaf(leaf, max, used, self.doc);
                     let transformed = matches!(leaf.kind, NodeKind::Group { .. });
                     split |= transformed;
@@ -13868,7 +13968,7 @@ fn art_pieces(
         return Some((vec![(path.clone(), rule, items.to_vec())], made));
     };
     // Outline Stroke's own weight, in place of the stroke's.
-    let weight = params.get("width").and_then(serde_json::Value::as_f64).filter(|w| id == "path.outlineStroke" && *w > 0.0);
+    let weight = crate::util::number(params, "width").filter(|w| id == "path.outlineStroke" && *w > 0.0);
     let area = |path: &PathData, s: &StrokeLayer| match weight {
         Some(width) => crate::geometry::live_outline_region(path, rule, &StrokeLayer { width, ..s.clone() }),
         None => crate::geometry::live_outline_region(path, rule, s),
@@ -14172,7 +14272,7 @@ fn transform_items(art: &mut Node, doc: Option<&Document>) {
 /// Path or compound path `n` as [`transform_items`] makes it into a group; `None` when it stays one
 /// object.
 pub(crate) fn item_pieces(doc: Option<&Document>, n: &Node) -> Option<Node> {
-    if !n.appearance.items.iter().any(item_makes_piece) {
+    if !n.appearance.items.iter().any(|i| item_makes_piece(i, n)) {
         return None;
     }
     let mut art = n.clone();
@@ -14187,23 +14287,23 @@ fn makes_piece(e: &Effect) -> bool {
     reaches_appearance(e) || painted_plugin(e).is_some()
 }
 
-/// Where the fill's or stroke's own effects make its piece of a path an object of its own: the
-/// index of the first effect that [`makes_piece`], [`copies_brush_order`], or of the Transform
-/// effect whose copies carry the raster effects before it ([`copied_row_raster_at`]), whichever is
-/// listed first.
-fn piece_at(item: &AppearanceItem) -> Option<usize> {
+/// Where the own effects of `item`, a fill or stroke of path or compound path `leaf`, make its piece
+/// of the path an object of its own: the index of the first effect that [`makes_piece`] or whose
+/// copies are objects of their own ([`copies_apart`]), or of the Transform effect whose copies carry
+/// the raster effects before it ([`copied_row_raster_at`]), whichever is listed first.
+fn piece_at(item: &AppearanceItem, leaf: &Node) -> Option<usize> {
     let fx = item.effects();
     let copied = copied_row_raster_at(fx);
-    match fx.iter().position(|e| makes_piece(e) || copies_brush_order(item, e)) {
+    match fx.iter().enumerate().position(|(at, e)| makes_piece(e) || copies_apart(item, at, leaf)) {
         Some(at) => Some(copied.map_or(at, |t| t.min(at))),
         None => copied,
     }
 }
 
-/// Does `item` draw ([`crate::draws`]) and carry an effect that makes its piece an object of its own
-/// ([`piece_at`])?
-fn item_makes_piece(item: &AppearanceItem) -> bool {
-    crate::draws(item) && piece_at(item).is_some()
+/// Does `item`, a fill or stroke of path or compound path `leaf`, draw ([`crate::draws`]) and carry an
+/// effect that makes its piece an object of its own ([`piece_at`])?
+fn item_makes_piece(item: &AppearanceItem, leaf: &Node) -> bool {
+    crate::draws(item) && piece_at(item, leaf).is_some()
 }
 
 /// `leaf`, a path or compound path with a fill or stroke whose own Transform effect has Transform
@@ -14220,7 +14320,11 @@ fn item_makes_piece(item: &AppearanceItem) -> bool {
 /// is that geometry's bounds and the seed is the leaf's id, as the renderer draws a fill's or
 /// stroke's own effects. A fill or stroke whose first such Transform effect makes copies that carry
 /// the raster effects before it ([`copied_row_raster_at`]) becomes a path of its own the same way,
-/// with neither option. The geometry effects after the Transform effect then
+/// with neither option, and so does a stroke whose first such Transform effect makes copies that are
+/// objects for the way it draws ([`copies_apart`]). Where they are so only for their arrowheads, all its
+/// raster effects paint once around the copies ([`lift_all_raster`]), except those that the copies of a
+/// later Transform effect carry ([`copies_carry`]). The geometry effects after the
+/// Transform effect then
 /// apply to the transformed path and its copies as one piece ([`transform_piece`]), and its other
 /// effects stay on each of them, except that without either option the raster effects after a
 /// Transform effect that makes copies paint once around all of them ([`lift_later_raster`]). The
@@ -14240,7 +14344,7 @@ fn item_makes_piece(item: &AppearanceItem) -> bool {
 /// fill or stroke paints that geometry as it is. The geometry effects after it then apply to all
 /// the pieces as one ([`transform_piece`]).
 fn transform_item_leaf(leaf: &mut Node, max: Budget, used: &mut Budget, doc: Option<&Document>) {
-    if leaf.is_clipping_path() || !leaf.appearance.items.iter().any(item_makes_piece) {
+    if leaf.is_clipping_path() || !leaf.appearance.items.iter().any(|i| item_makes_piece(i, leaf)) {
         return;
     }
     let Some((path, rule)) = leaf_geometry(leaf) else { return };
@@ -14261,7 +14365,7 @@ fn transform_item_leaf(leaf: &mut Node, max: Budget, used: &mut Budget, doc: Opt
     let draws = |i: &AppearanceItem| crate::group::makes_piece(i) || (crate::draws_effects(&original, i) && !i.effects().is_empty());
     let gives_shape = |run: &[AppearanceItem]| !run.is_empty() && (!PathShapes::on() || run.iter().any(draws));
     // Which items become a transformed piece of their own; every other run of items is one plain piece.
-    let transformed: Vec<bool> = original.appearance.items.iter().map(item_makes_piece).collect();
+    let transformed: Vec<bool> = original.appearance.items.iter().map(|i| item_makes_piece(i, &original)).collect();
     // The number of pieces after item `i` in paint order: each costs at least the leaf's geometry.
     if !vectorcraft_doc::live::reserve_placement_work(|| {
         1 + (0..transformed.len()).filter(|&i| transformed[i] || i == 0 || transformed[i - 1]).count()
@@ -14272,7 +14376,7 @@ fn transform_item_leaf(leaf: &mut Node, max: Budget, used: &mut Budget, doc: Opt
     *used = used.minus(cost);
     let later = |i: usize| (i + 1..transformed.len()).filter(|&j| transformed[j] || j == i + 1 || transformed[j - 1]).count();
     for (i, item) in original.appearance.items.iter().enumerate() {
-        let Some(at) = piece_at(item).filter(|_| crate::draws(item)) else {
+        let Some(at) = piece_at(item, &original).filter(|_| crate::draws(item)) else {
             plain.push(item.clone());
             continue;
         };
@@ -14439,9 +14543,17 @@ fn transform_item_leaf(leaf: &mut Node, max: Budget, used: &mut Budget, doc: Opt
         let after = kept_before.len();
         let keep = |k: usize| k >= after || !options.objects;
         let from = crate::raster::held_back(before);
+        let lifts = copies > 0 && !options.reach_appearance();
+        let for_heads = lifts && copied_row_raster_at(item.effects()) != Some(at) && !copies_brush_order(item, &item.effects()[at]);
+        // The copies of a later Transform effect that carry the raster effects between the two keep
+        // them, and those of one with Transform Patterns or Scale Strokes & Effects keep them all.
+        let keeps_all = |e: &Effect| reaches_appearance(e) && geometry_makes_copies(std::slice::from_ref(e));
+        let kept_apart = for_heads && fx[at + 1..].iter().any(keeps_all);
+        let carried = (at + 1..fx.len()).rfind(|&k| for_heads && copies_carry(&fx, &fx[k], (k, 0)));
+        let lifts_all = for_heads && !kept_apart && carried.is_none();
         // Each copy carries the raster effects before the Transform effect, following that copy's
-        // map, unless a Transform effect before or after it holds them back.
-        let copied = copies > 0 && !held_later && from == 0;
+        // map, unless another Transform effect holds them back or they paint around all the copies.
+        let copied = copies > 0 && !lifts_all && !held_later && from == 0;
         // The Transform effect is left out for the piece when it would be for the whole path.
         // Its copies are objects of their own.
         let moved_whole =
@@ -14486,9 +14598,14 @@ fn transform_item_leaf(leaf: &mut Node, max: Budget, used: &mut Budget, doc: Opt
         transform_piece(&mut p, (ctx.seed, i, &kept), (crate::raster::held_back(&fx[..=at]), whole), false, limit, used, doc);
         // Without Transform Patterns and Scale Strokes & Effects, the raster effects after the
         // Transform effect paint once around all the copies, as they paint around the one path of
-        // every copy.
-        if copies > 0 && !options.reach_appearance() {
-            lift_later_raster(&mut p, after);
+        // every copy. So do those before it when the copies are objects only for their arrowheads.
+        if lifts_all {
+            lift_all_raster(&mut p);
+        } else if lifts && !kept_apart {
+            // Hidden geometry effects stay in the list of each copy too ([`transform_piece`]).
+            let stays = |e: &&Effect| !(e.visible && is_geometry(&e.id));
+            let carried = carried.map_or(0, |k| fx[at + 1..k].iter().filter(stays).count());
+            lift_later_raster(&mut p, after + carried);
         }
         pieces.push(Arc::new(p));
     }
@@ -15067,7 +15184,8 @@ fn piece_stage(leaf: &mut Node, e: &Effect, at: &PieceStage, (appearance, index)
         return paint_piece(leaf, &item, (appearance, index), (plugin, &params), at.bounds, room, at.doc, Some(at.stage));
     }
     let copied = copies_carry(item.effects(), e, (at.j, at.outer));
-    if reaches_appearance(e) || copied || copies_brush_order(&item, e) {
+    let heads = copies_arrowheads(&item, at.j, leaf);
+    if reaches_appearance(e) || copied || copies_brush_order(&item, e) || heads {
         let params = merged_params(&e.id, &e.params);
         let (_, copies) = crate::distort::transform_map(at.bounds, &params, at.seed);
         let options = crate::distort::TransformOptions::of(&params);
@@ -15307,6 +15425,25 @@ fn follow_whole_copies(art: &mut Node, m: Affine, copies_above: bool) {
         a *= step;
         follow_art(Arc::make_mut(c), a, None, Some(Affine::IDENTITY), 0);
     });
+}
+
+/// Move all the raster effects of the strokes of the paths under `p`, the copies of one stroke that are
+/// objects only for their arrowheads, onto `p` ([`lift_later_raster`]), with the blend mode of the stroke
+/// when one of them changes its pixels: the image of all the copies has it ([`crate::raster::blend_image`]).
+fn lift_all_raster(p: &mut Node) {
+    lift_later_raster(p, 0);
+    if !crate::raster_effects(&p.appearance.effects).iter().any(crate::changes_pixels) {
+        return;
+    }
+    let mut blend = vectorcraft_doc::color::BlendMode::Normal;
+    for_each_leaf(p, &mut |l| {
+        for item in &mut l.appearance.items {
+            if let AppearanceItem::Stroke(s) = item {
+                blend = std::mem::take(&mut s.blend);
+            }
+        }
+    });
+    crate::raster::blend_image(p, blend);
 }
 
 /// Move the raster effects from index `after` on of the fills and strokes of the paths under `p`,

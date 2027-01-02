@@ -3,25 +3,25 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use vectorcraft_doc::hit::{HeldKeys, drawn_transforms, placed_within};
-use vectorcraft_doc::{AnchorRef, RepeaterExtent, SymbolBoxes, TransformedMasks};
+use vectorcraft_doc::{AnchorRef, IdMap, RepeaterExtent, SymbolBoxes, TransformedMasks};
 
 use super::align::choice;
-use super::pixelgrid::{aligned_symbols, in_aligned_compound, keep_compound_aligned_at};
+use super::pixelgrid::{aligned_symbols, in_aligned_compound, keep_compound_aligned_at, snaps_in};
 use super::spans::Spans;
 use super::transform::{
-    ExtentUse, TRANSFORM_SWITCHES, about, apply_bounds_transform, can_resize_repeater_extent, check_origin, extent_repeaters_in,
-    rebuild_extent_outlines, repeater_extent, resize_type_area, scaling, scaling_options, transform_node, transforms_objects,
+    ExtentUse, KEY_OBJECT_EACH, TRANSFORM_SWITCHES, about, apply_bounds_transform, can_resize_repeater_extent, check_origin, extent_repeaters_in,
+    rebuild_extent_outlines, repeater_extent, resize_type_area, scaling, scaling_options, transform_node, transforms_each_by, transforms_objects,
     transforms_ruler_guides, trial_scaling,
 };
 use super::{
     Affine, Document, EngineError, Node, NodeId, NodeKind, OrientedBox, PathData, Point, Rect, Result, Scaling, Session, Value, Vec2, bad, bool_or,
-    check_numbers, check_switches, effects, f64_or, json, outermost, point_param, selected_roots_to_transform, snaps_after_edit,
+    check_numbers, check_switches, effects, f64_or, json, outermost, point_param, selected_roots_to_transform,
 };
 use crate::cmd::oncanvas::{is_drawn, measured_doc};
 use crate::session::finish_snap_candidate;
 
 pub(super) fn set_bounds(s: &mut Session, p: &Value) -> Result<Value> {
-    let fit = bounds_transform(s, p, selected_roots_to_transform(s)?, 0.0, true)?;
+    let fit = selection_bounds_transform(s, p, 0.0)?;
     // Replaying a size that scales nothing here can scale objects of another size.
     if fit.sizing.is_some() {
         scaling(s, p);
@@ -214,7 +214,7 @@ pub(crate) fn bounds_rewrite(s: &Session, cmd: &str, params: &Value) -> Result<O
         }
     }
     let least = if bool_or(params, "clampPreview", true) { 1e-4 } else { 0.0 };
-    let fit = bounds_transform(s, params, selected_roots_to_transform(s)?, least, true)?;
+    let fit = selection_bounds_transform(s, params, least)?;
     if fit.anchors {
         return Ok(None);
     }
@@ -266,6 +266,16 @@ pub(crate) fn object_bounds_transform_keeping(s: &Session, p: &Value, id: NodeId
         options.insert("repeaterExtent".into(), json!(false));
     }
     bounds_transform(s, &p, vec![id], least, false).map(|fit| fit.xf)
+}
+
+/// How `object.setBounds` with params `p` changes the selection ([`bounds_transform`]). When each object
+/// transforms about its own center ([`transforms_each_by`]), the values are the key object's, and every
+/// selected object takes the transform that gives the key object those bounds.
+fn selection_bounds_transform(s: &Session, p: &Value, least: f64) -> Result<Bounds> {
+    let ids = selected_roots_to_transform(s)?;
+    let Some(key) = transforms_each_by(s, p, &ids)? else { return bounds_transform(s, p, ids, least, true) };
+    let fit = bounds_transform(s, p, vec![key], least, true)?;
+    Ok(Bounds { ids, ..fit })
 }
 
 /// How `object.setBounds` with params `p` changes the objects `ids`. A scale that would leave the
@@ -353,6 +363,7 @@ fn bounds_transform(s: &Session, p: &Value, ids: Vec<NodeId>, least: f64, anchor
     let Some((size, counts)) = rounded_size(p, frame, b, requested, target, grid_offset, page) else { return Ok(first) };
     let size = if page { std::array::from_fn(|i| size[i].copysign(requested[i])) } else { size };
     // A rounded alternative can put an area frame out of range even when the first fit is valid.
+    // It can also take a Global Edit member off the drawing area.
     let Ok(second) = bounds_transform_sized(s, p, first.ids.clone(), least, anchors, Some(size)) else { return Ok(first) };
     let miss = |b: Rect| counts[0] * (b.width() - target[0]).abs() + counts[1] * (b.height() - target[1]).abs();
     if snapped(second.xf, None).is_some_and(|nearer| miss(nearer) < miss(b)) { Ok(second) } else { Ok(first) }
@@ -457,9 +468,7 @@ fn snapped_anchors(
     if xf != Affine::IDENTITY {
         crate::cmd::path::transform_selected(Arc::make_mut(&mut after), &st.selection, &mut selection, &Default::default(), xf, sc, interpolate)
             .ok()?;
-        if !finish_snap_candidate(st, &mut after, &mut selection, required_partners, None).ok()? {
-            return None;
-        }
+        finish_bounds_candidate(st, &mut after, &mut selection, required_partners)?;
     } else if required_partners.is_some() {
         return None;
     }
@@ -467,17 +476,10 @@ fn snapped_anchors(
 }
 
 /// Whether the resized art can snap, and which Global Edit members could snap if reached by the trial.
-fn pixel_aligned_art(st: &crate::DocState, paths: &HashMap<NodeId, Vec<usize>>) -> (bool, HashSet<NodeId>) {
+fn pixel_aligned_art(st: &crate::DocState, paths: &IdMap<Vec<usize>>) -> (bool, HashSet<NodeId>) {
     let d = &st.doc;
-    let symbols = aligned_symbols(d);
-    let editing = d.symbol_edit.as_ref().filter(|edit| d.symbol_pixel_aligned(&edit.symbol)).and_then(|edit| d.index_path(edit.layer));
-    // A path can snap with an enclosing compound path or when it is written back to a symbol.
-    let snaps = |q: &Vec<usize>| {
-        d.node_at(q).is_some_and(|n| snaps_after_edit(n, &symbols))
-            || in_aligned_compound(d, q)
-            || editing.as_ref().is_some_and(|layer| q.starts_with(layer))
-    };
-    if paths.values().any(snaps) {
+    let snaps = snaps_in(d);
+    if paths.values().any(|q| snaps(q)) {
         return (true, HashSet::new());
     }
     // Snapping a propagated partner can move a connector selected for the resize.
@@ -587,7 +589,7 @@ fn snapped_box(
     s: &Session,
     p: &Value,
     ids: &[NodeId],
-    paths: &HashMap<NodeId, Vec<usize>>,
+    paths: &IdMap<Vec<usize>>,
     xf: Affine,
     page: bool,
     required_partners: Option<&HashSet<NodeId>>,
@@ -601,7 +603,7 @@ fn snapped_art(
     s: &Session,
     p: &Value,
     ids: &[NodeId],
-    paths: &HashMap<NodeId, Vec<usize>>,
+    paths: &IdMap<Vec<usize>>,
     xf: Affine,
     required_partners: Option<&HashSet<NodeId>>,
 ) -> Option<(Arc<Document>, Vec<NodeId>)> {
@@ -626,14 +628,30 @@ fn snapped_art(
         // test-lint: allow ignored-type the command checked it with `check_switches` and `TRANSFORM_SWITCHES`
         let areas = bool_or(p, "typeAreas", false);
         transform_and_snap(Arc::make_mut(&mut after), at(), xf, sc, areas, &corners);
-        if !finish_snap_candidate(st, &mut after, &mut selection, required_partners, None).ok()? {
-            return None;
-        }
+        finish_bounds_candidate(st, &mut after, &mut selection, required_partners)?;
     } else if required_partners.is_some() {
         return None;
     }
     let ids = ids.to_vec();
     Some((after, ids))
+}
+
+/// [`finish_snap_candidate`] for a trial of a resize. `None` too when it takes a member of the Global Edit completely off
+/// the drawing area, since that edit would be refused.
+fn finish_bounds_candidate(
+    st: &crate::DocState,
+    after: &mut Arc<Document>,
+    selection: &mut vectorcraft_doc::Selection,
+    required_partners: Option<&HashSet<NodeId>>,
+) -> Option<()> {
+    if !finish_snap_candidate(st, after, selection, required_partners, None).ok()? {
+        return None;
+    }
+    if let Some(edit) = &st.global_edit {
+        let members: Vec<_> = edit.members.iter().map(|&(id, _)| id).collect();
+        crate::cmd::globaledit::check_members_on_drawing_area(&st.doc, after, &members).ok()?;
+    }
+    Some(())
 }
 
 /// Transform candidate bounds art, then re-snap any aligned compound paths enclosing it.
@@ -667,7 +685,7 @@ fn bounds_transform_sized(s: &Session, p: &Value, ids: Vec<NodeId>, least: f64, 
     let refi = reference_index(p)?;
     let st = s.doc()?;
     check_switches(p, &TRANSFORM_SWITCHES, "object.setBounds")?;
-    check_switches(p, &["proportional", "interpolate", "clampPreview"], "object.setBounds")?;
+    check_switches(p, &["proportional", "interpolate", "clampPreview", KEY_OBJECT_EACH], "object.setBounds")?;
     let page = page_basis(p)?;
     check_origin(p, "object.setBounds")?;
     let origin = point_param(p, "origin");

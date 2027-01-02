@@ -2436,16 +2436,32 @@ fn only_the_persons_click_lets_agents_use_the_window() {
     assert!(on(&a), "the person's click");
 }
 
-/// Preferences open on AI Integrations in an app with the system clipboard of `services`, installed in a folder with a
-/// space in its name, or where `setup` found no command.
+/// A folder for the agents of one test, removed when dropped: keep it while the app is used.
 #[cfg(not(target_arch = "wasm32"))]
-fn with_agent_setup(services: Services, problem: Option<crate::agents::SetupProblem>) -> VectorcraftApp {
-    use craft::automation::agents::{AgentSettings, AgentSwitch};
+fn agent_folder() -> vectorcraft_testkit::TempDir {
+    vectorcraft_testkit::TempDir::new("prefs-agent-setup")
+}
+
+/// Preferences open on AI Integrations in an app with the system clipboard of `services`, installed in a folder with a
+/// space in its name, or where `problem` says why there is no command. The default agent folder is `folder`.
+#[cfg(not(target_arch = "wasm32"))]
+fn with_agent_setup(services: Services, problem: Option<crate::agents::SetupProblem>, folder: &std::path::Path) -> VectorcraftApp {
+    with_agent_setup_settings(services, problem, folder, craft::automation::agents::AgentSettings::default())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn with_agent_setup_settings(
+    services: Services,
+    problem: Option<crate::agents::SetupProblem>,
+    folder: &std::path::Path,
+    settings: craft::automation::agents::AgentSettings,
+) -> VectorcraftApp {
+    use craft::automation::agents::AgentSwitch;
     let install = std::path::Path::new("/Apps/Vector Craft/vectorcraft");
     let setup = problem.map_or_else(|| crate::agents::AgentSetup::of(install, |_| None, |_| true), Err);
     let save: crate::agents::SaveFn = Box::new(|_, _| Ok(()));
-    let agents = crate::agents::Agents::new(None, "VectorCraft test".into(), AgentSwitch::fixed(false, false), AgentSettings::default(), save)
-        .with_default_folder(None)
+    let agents = crate::agents::Agents::new(None, "VectorCraft test".into(), AgentSwitch::fixed(false, false), settings, save)
+        .with_default_folder(Some(folder.to_path_buf()))
         .with_connect_agents(true)
         .with_setup(setup);
     let mut a = crate::testing::windowed(VectorcraftApp::new(Session::new(), services)).with_agents(agents);
@@ -2466,7 +2482,8 @@ fn says(a: &mut VectorcraftApp, line: &str) -> bool {
 #[test]
 fn the_agent_setup_buttons_copy_the_command_and_the_json() {
     use egui::accesskit::Role;
-    let mut a = with_agent_setup(crate::tests_sysclip::fake_clipboard_services(), None);
+    let agents = agent_folder();
+    let mut a = with_agent_setup(crate::tests_sysclip::fake_clipboard_services(), None, &agents);
     let (_, copy_command) = the_control(&mut a, "Copy Setup Command", Role::Button);
     let tree = settled_tree(&mut a);
     let shown = tree.nodes.iter().find(|(_, n)| n.label() == Some("Setup Command")).and_then(|(_, n)| n.value()).unwrap_or_default();
@@ -2479,11 +2496,35 @@ fn the_agent_setup_buttons_copy_the_command_and_the_json() {
     let (_, copy_json) = the_control(&mut a, "Copy JSON Configuration", Role::Button);
     click_at(&mut a, copy_json);
     let json: Value = serde_json::from_str(&a.system_clipboard_text().unwrap()).unwrap();
-    assert_eq!(json["mcpServers"]["vectorcraft"]["args"], json!(["mcp"]));
+    let args: Vec<&str> = json["mcpServers"]["vectorcraft"]["args"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+    let ["mcp", "--automation-read-root", read, "--automation-write-root", write] = args[..] else { panic!("{args:?}") };
+    for folder in [read, write] {
+        assert_eq!(std::fs::canonicalize(folder).unwrap(), std::fs::canonicalize(&*agents).unwrap());
+    }
     assert!(says(&mut a, "JSON configuration copied."));
 
     let w = a.prefs.as_ref().unwrap();
     assert_eq!(w.draft.get::<Value>("integrations"), w.opened.get::<Value>("integrations"));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn the_agent_setup_buttons_leave_the_clipboard_when_a_folder_disappears() {
+    use egui::accesskit::Role;
+    for button in ["Copy Setup Command", "Copy JSON Configuration"] {
+        let read = tempfile::tempdir().unwrap();
+        let write = tempfile::tempdir().unwrap();
+        let mut settings = craft::automation::agents::AgentSettings::default();
+        settings.read_root = read.path().to_str().unwrap().to_owned();
+        settings.write_root = write.path().to_str().unwrap().to_owned();
+        let mut a = with_agent_setup_settings(crate::tests_sysclip::fake_clipboard_services(), None, read.path(), settings);
+        assert!(a.copy_text_now("Older words").unwrap());
+        let (_, copy) = the_control(&mut a, button, Role::Button);
+        write.close().unwrap();
+        click_at(&mut a, copy);
+        assert_eq!(a.system_clipboard_text().as_deref(), Some("Older words"), "{button}");
+        assert!(says(&mut a, crate::agents::SetupProblem::NoFolders.text()), "{button}");
+    }
 }
 
 /// A copy the system clipboard refuses says why, and one an agent's click asks for changes nothing.
@@ -2492,13 +2533,14 @@ fn the_agent_setup_buttons_copy_the_command_and_the_json() {
 fn an_agent_setup_copy_that_fails_or_an_agent_asks_for_leaves_the_clipboard() {
     use egui::accesskit::Role;
     let refusing = Services { clipboard: Some(Box::new(crate::tests_sysclip::write_refusing_clipboard("Older words"))), ..Default::default() };
-    let mut a = with_agent_setup(refusing, None);
+    let agents = agent_folder();
+    let mut a = with_agent_setup(refusing, None, &agents);
     let (_, copy) = the_control(&mut a, "Copy Setup Command", Role::Button);
     click_at(&mut a, copy);
     assert!(says(&mut a, "Couldn't copy to the system clipboard: "));
     assert_eq!(a.system_clipboard_text().as_deref(), Some("Older words"));
 
-    let mut a = with_agent_setup(crate::tests_sysclip::fake_clipboard_services(), None);
+    let mut a = with_agent_setup(crate::tests_sysclip::fake_clipboard_services(), None, &agents);
     settled_tree(&mut a);
     let ctx = a.ui_ctx.clone().expect("a window context");
     let control = json!({"control": {"name": "Copy Setup Command", "role": "Button"}});
@@ -2515,7 +2557,8 @@ fn an_agent_setup_copy_that_fails_or_an_agent_asks_for_leaves_the_clipboard() {
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn an_install_without_the_tool_offers_no_setup_command() {
-    let mut a = with_agent_setup(Services::default(), Some(crate::agents::SetupProblem::NoCli));
+    let agents = agent_folder();
+    let mut a = with_agent_setup(Services::default(), Some(crate::agents::SetupProblem::NoCli), &agents);
     let tree = settled_tree(&mut a);
     assert!(names(&tree).iter().all(|name| !name.starts_with("Copy Setup") && !name.starts_with("Copy JSON")));
     assert!(says(&mut a, "vectorcraft-cli was not found beside VectorCraft"));
@@ -2543,7 +2586,8 @@ fn the_answer_to_an_agent_setup_copy_scrolls_into_view() {
     for (services, line) in
         [(crate::tests_sysclip::fake_clipboard_services(), "Setup command copied."), (refusing, "Couldn't copy to the system clipboard: ")]
     {
-        let mut panel = Panel::new(with_agent_setup(services, None), |app, ui| app.ui(ui));
+        let agents = agent_folder();
+        let mut panel = Panel::new(with_agent_setup(services, None, &agents), |app, ui| app.ui(ui));
         panel.exact_window(egui::vec2(560.0, 480.0));
         settle(&mut panel);
         panel.reveal("Copy Setup Command");
@@ -2566,7 +2610,8 @@ fn the_answer_to_an_agent_setup_copy_scrolls_into_view() {
 #[test]
 fn the_agent_setup_is_set_apart_from_the_settings() {
     use craft::ui::contract::Role;
-    let mut panel = crate::tests::panel_harness::Panel::new(with_agent_setup(Services::default(), None), |app, ui| app.ui(ui));
+    let agents = agent_folder();
+    let mut panel = crate::tests::panel_harness::Panel::new(with_agent_setup(Services::default(), None, &agents), |app, ui| app.ui(ui));
     panel.exact_window(egui::vec2(1100.0, 800.0));
     panel.frame();
     panel.frame();

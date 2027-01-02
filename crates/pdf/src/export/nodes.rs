@@ -15,7 +15,7 @@ use vectorcraft_effects::{
 
 use crate::tags::{Around, Tag, Tagging};
 
-use super::clip::ArtClip;
+use super::clip::{ArtClip, fills_its_outline};
 use super::exporter::{
     UNDECODED, address, alpha_mask, blend, color, constant_mask, cover, covers, ctm, in_range, norm, rects_overlap, rects_share_area, rule, to_path,
     writable, xf,
@@ -91,10 +91,31 @@ pub(super) fn character_overprints(overprints: bool, paint: &Paint, plate: bool,
     overprints && !paint.is_none() && (plate || !discards_white(paint))
 }
 
+/// The paint by which the art that a brush draws for stroke `st` overprints: that of the stroke, or one with ink
+/// for a stroke in a white that Discard White Overprint knocks out (`discards_white`) where the art paints
+/// anything else (`has_ink`, as [`vectorcraft_brush::has_ink`] tells). Each paint of the art then overprints or
+/// knocks out by itself ([`Exporter::brush_white_knocks_out`]).
+pub(super) fn art_overprint_paint<'a>(
+    st: &'a StrokeLayer,
+    discards_white: &mut dyn FnMut(&Paint) -> bool,
+    has_ink: impl FnOnce(&mut dyn FnMut(&Paint) -> bool) -> bool,
+) -> Cow<'a, Paint> {
+    if discards_white(&st.paint) && has_ink(discards_white) {
+        Cow::Owned(Paint::solid(vectorcraft_color::Color::BLACK))
+    } else {
+        Cow::Borrowed(&st.paint)
+    }
+}
+
 impl PaintOverprint {
     /// The overprint `on` of a fill or stroke at `opacity`. A clear one paints nothing that could overprint.
     pub(super) fn object(on: bool, opacity: f32) -> Self {
         Self::Object(on && opacity > 0.0)
+    }
+
+    /// The same for the characters of type.
+    pub(super) fn character(on: bool, opacity: f32) -> Self {
+        Self::Character(on && opacity > 0.0)
     }
 
     /// Whether the fill or stroke is set to overprint.
@@ -2009,19 +2030,24 @@ impl Exporter<'_> {
     /// art can paint past the brushed strokes of `n` and of the objects in it
     /// ([`vectorcraft_brush::reach_within`]), and by how far the type in it can paint past it
     /// ([`vectorcraft_effects::type_reach_within`]), as the renderer culls it. Brush art along glyphs
-    /// starts where they end, so the box grows by both together. The box of a piece of a mesh-warped
+    /// starts where they end, so the box grows by both together, and by what live effects in brush art
+    /// add ([`vectorcraft_effects::BrushArtBaker::reach`]). The box of a piece of a mesh-warped
     /// image also holds the outline it can knock out ([`vectorcraft_effects::knockout_outline_box`]).
     fn measure(&self, n: &Node) -> Measured {
+        let effects = || self.brush_effects.reach(&self.symbols, &self.brushes, n);
         if !matches!(n.kind, NodeKind::Layer { clip: false, .. } | NodeKind::Group { clip: false, .. }) {
             #[cfg(test)]
             MEASURES.with(|m| m.set(m.get() + 1));
-            let reach = vectorcraft_brush::reach_within(&self.symbols, n) + vectorcraft_effects::type_reach_within(&self.symbols, n);
+            let reach = vectorcraft_brush::reach_within(&self.symbols, n) + vectorcraft_effects::type_reach_within(&self.symbols, n) + effects();
             let painted = grown(n.visual_bounds_with(&self.symbols), reach);
             let bounds = craft_geom::union_opt(painted, vectorcraft_effects::knockout_outline_box(n));
             return Measured { bounds, members: vec![], layers: vec![] };
         }
         let members: Vec<_> = n.editing_children().iter().map(|c| self.measure(c)).collect();
-        let bounds = grown(n.visual_of_members(members.iter().map(|m| m.bounds)), vectorcraft_brush::reach(&self.symbols, n));
+        // The members' boxes have the room for their own brush art.
+        let own = vectorcraft_brush::reach(&self.symbols, n);
+        let reach = if own > 0.0 { own + effects() } else { own };
+        let bounds = grown(n.visual_of_members(members.iter().map(|m| m.bounds)), reach);
         Measured { bounds, members, layers: vec![] }
     }
 
@@ -2191,8 +2217,10 @@ impl Exporter<'_> {
     /// and clip what is drawn next to it. Returns what is left to paint. In a knockout group whose
     /// elements knock out more of the fill than they cover ([`Self::knocks_out_fill`]), that includes
     /// the fill. An open clip is added to [`Exporter::art_clips`]. The clip is not open when the artwork
-    /// `rest` was drawn here, in the parts of a long clipping path ([`Self::clipped_in_parts`]). `None`,
-    /// with nothing clipped, when the object has no outline or one that can't be written.
+    /// `rest` was drawn here, over the fill, in the parts of a long clipping path
+    /// ([`Self::clipped_in_parts`]). Where a mask can hold those parts ([`Self::masks_parts`]), a clipping
+    /// path with a fill is opened through one instead. `None`, with nothing clipped, when the object has
+    /// no outline or one that can't be written.
     #[inline(never)]
     fn open_clip(&mut self, s: &mut Surface, (clip, own): (&Node, Around), rest: &[Arc<Node>], page: Rect) -> Option<ClipPaints> {
         let paint = clip.clip_paint();
@@ -2219,12 +2247,27 @@ impl Exporter<'_> {
             }
             return None;
         };
-        if fill.is_none() {
+        let mut stroke_tagging = None;
+        if fill.is_none() || !self.masks_parts(s) {
             self.art_clips.push(art_clip.clone());
-            let drawn = self.clipped_in_parts(s, &outline, rest, page);
+            let drawn = self.clipped_in_parts(s, &outline, rest, page, |ex, s| {
+                let Some(fill) = &fill else { return };
+                // The writer draws a long fill in parts of its own. Only one that can paint outside the
+                // clipping path needs the whole path around it.
+                let clipped = !fills_its_outline(fill);
+                if clipped {
+                    ex.push_clip(s, (&outline.0, &p), rule(outline.1), page);
+                }
+                let mut fill = ClipFill { node: fill, own, clip, stroked: stroke.is_some(), shared: &mut shared, stroke_tagging: None };
+                ex.clip_fill(s, &mut fill, page, None);
+                stroke_tagging = fill.stroke_tagging;
+                if clipped {
+                    s.pop();
+                }
+            });
             self.art_clips.pop();
             if drawn {
-                return Some(ClipPaints { open: None, fill: None, painted: None, stroke, shared, stroke_tagging: None });
+                return Some(ClipPaints { open: None, fill: None, painted: None, stroke, shared, stroke_tagging });
             }
         }
         self.push_clip(s, (&outline.0, &p), rule(outline.1), page);
@@ -2233,7 +2276,6 @@ impl Exporter<'_> {
             self.art_clips.push(art_clip);
             return Some(ClipPaints { open, fill, painted: None, stroke, shared, stroke_tagging: None });
         }
-        let mut stroke_tagging = None;
         if let Some(fill) = &fill {
             let mut fill = ClipFill { node: fill, own, clip, stroked: stroke.is_some(), shared: &mut shared, stroke_tagging: None };
             self.clip_fill(s, &mut fill, page, None);
@@ -3199,6 +3241,19 @@ impl Exporter<'_> {
         overprint && !paint.is_none() && !self.discards_white(paint)
     }
 
+    /// [`Self::overprints`] for fill or stroke `item` of `n`, which a brush can draw with art of its own
+    /// ([`art_overprint_paint`]).
+    pub(super) fn item_overprints(&mut self, n: &Node, item: &AppearanceItem) -> bool {
+        let brush = match item {
+            AppearanceItem::Stroke(st) => {
+                let (doc, brush) = (self.doc, self.brushes.stroke(self.doc, st));
+                brush.map(|b| art_overprint_paint(st, &mut |p| self.discards_white(p), |white| b.marks_overprint(doc, n, st, white)))
+            }
+            AppearanceItem::Fill(_) => None,
+        };
+        self.overprints(item.overprint(), brush.as_deref().unwrap_or(item.paint()))
+    }
+
     /// [`Self::overprinting`] for a character fill or stroke, which has no blend mode of its own:
     /// with [`Self::darken_overprints`] an overprinting one is drawn with Darken. Plate
     /// preparation has already applied Discard White Overprint to the source paint.
@@ -3562,10 +3617,12 @@ impl Exporter<'_> {
             ..TileWriter::default()
         }
         .drawn_under(self.tile_placement * at);
-        let brushes = &self.brushes;
+        let (brushes, effects) = (&self.brushes, &self.brush_effects);
         let mut art = |path: Option<&BezPath>, st: &StrokeLayer, left: &mut usize| {
             let (brush, path) = (brushes.stroke(doc, st)?, path?);
-            Some(vectorcraft_brush::stroke_pieces_within(doc, &brush, path, st, left))
+            let pieces = vectorcraft_brush::stroke_pieces_within(doc, &brush, path, st, left);
+            // Pieces that already hold too much are measured as they are.
+            Some(if *left == 0 { pieces } else { effects.measure(doc, pieces) })
         };
         let placed = self.tile_placement * at;
         let mut work = std::mem::take(&mut self.tile_work);
@@ -4442,21 +4499,28 @@ impl Exporter<'_> {
     ) -> bool {
         let doc = self.doc;
         let Some(b) = self.brushes.stroke(doc, st) else { return false };
+        let unseen = self.unseen_art || st.opacity <= 0.0;
+        let effects = |pieces| {
+            if unseen { self.brush_effects.measure(doc, pieces) } else { self.brush_effects.bake(doc, pieces) }
+        };
         let mut budget = vectorcraft_brush::BrushSymbolBudget::new(&mut self.symbol_nodes, self.symbol_limit);
+        budget.effects = Some(&effects);
         // Brush colors converted here convert once, from the paint the stroke was given.
         let given = self.brush_colors.and(st.plate_source.as_deref()).map(|p| StrokeLayer { paint: p.clone(), ..st.clone() });
         let drawn = given.as_ref().unwrap_or(st);
         let (mut art, blend_mode) =
-            vectorcraft_brush::drawing_pieces_with_budget(doc, &b, bp, drawn, self.brush_plate, (self.mounted_origin, source), &mut budget);
+            vectorcraft_effects::drawn_brush_pieces(doc, &b, bp, drawn, self.brush_plate, (self.mounted_origin, source), &mut budget);
         let left_out = budget.left_out;
         if let Some(colors) = self.brush_colors {
             art.iter_mut().for_each(|piece| colors.convert(piece));
         }
-        let brush_overprints = self.overprints(st.overprint, &st.paint);
-        overprint.draw(self, s, &st.paint, blend_mode, |ex, s| {
+        let paint = art_overprint_paint(st, &mut |p| self.discards_white(p), |white| vectorcraft_brush::has_ink(doc, &art, white));
+        let brush_overprints = self.overprints(st.overprint, &paint);
+        overprint.draw(self, s, &paint, blend_mode, |ex, s| {
             let mut pushes = 0;
-            let plate = ex.brush_plate.is_some() && st.overprint && blend_mode == BlendMode::Normal;
-            let overprints = st.opacity < 1.0 && !plate && ex.overprints_on(s, blend_mode);
+            // On a plate and where overprints print simulated, the paints of the art darken one by one.
+            let darkens = (ex.brush_plate.is_some() && st.overprint || st.darkened) && blend_mode == BlendMode::Normal;
+            let overprints = st.opacity < 1.0 && !darkens && ex.overprints_on(s, blend_mode);
             // In a mask each paint of the art overprints the ones below it, as in an opaque stroke. The mask is
             // a rectangle over `page`, which is in the space `transform` places the stroke in.
             let masked = overprints && ex.holds_groups() && covers(s, page) && !ex.pieces_blend(&art);
@@ -4480,11 +4544,11 @@ impl Exporter<'_> {
             let outer_brush = std::mem::replace(&mut ex.brush_overprints, brush_overprints);
             ex.gradients_in_group |= masked;
             if st.opacity < 1.0 && !masked {
-                if plate && covers(s, page) {
-                    // The individual brush paints blend against the plate below the stroke.
+                if darkens && covers(s, page) {
+                    // The individual brush paints blend with what is below the stroke.
                     ex.push_constant_mask(s, page, st.opacity);
                 } else {
-                    if plate {
+                    if darkens {
                         ex.warn(OPACITY_KNOCKS_OUT);
                     }
                     s.push_opacity(norm(st.opacity));
@@ -4492,8 +4556,8 @@ impl Exporter<'_> {
                 }
                 pushes += 1;
             }
-            // On a plate, a Darken that stands for the overprint applies to each paint of the art too.
-            if !plate && blend_mode == st.blend && s.compositing().blends && !art.is_empty() {
+            // A Darken that stands for the overprint applies to each paint of the art too.
+            if !darkens && blend_mode == st.blend && s.compositing().blends && !art.is_empty() {
                 // Art that blends would blend with the art below in a group that keeps the inks there.
                 let keeps_below = ex.in_overprint() && !ex.pieces_blend(&art);
                 pushes += ex.push_whole(s, page, keeps_below);
@@ -5092,8 +5156,8 @@ impl<'a, 'd> BrushSearch<'a, 'd> {
             && let NodeKind::Text(t) = &n.kind
         {
             self.overprinting |= t.runs.iter().map(|r| &r.style).any(|c| {
-                (c.overprint_fill && self.overprinted_character(&c.fill))
-                    || (c.overprint_stroke && c.has_stroke() && self.overprinted_character(&c.stroke))
+                (c.overprint_fill && c.fill_opacity > 0.0 && self.overprinted_character(&c.fill))
+                    || (c.overprint_stroke && c.stroke_opacity > 0.0 && c.has_stroke() && self.overprinted_character(&c.stroke))
             });
         }
         self.mixes = mixes || self.overprinting;
@@ -5205,8 +5269,8 @@ impl<'a, 'd> BrushSearch<'a, 'd> {
                 }
             }
             NodeKind::Text(t) => t.runs.iter().any(|r| {
-                let stroke = r.style.stroke_width > 0.0 && self.paint(&r.style.stroke, 1.0, depth);
-                stroke || self.paint(&r.style.fill, 1.0, depth) || r.inline.as_ref().is_some_and(|ig| self.symbol(&ig.symbol, depth))
+                let stroke = r.style.stroke_width > 0.0 && self.paint(&r.style.stroke, r.style.stroke_opacity, depth);
+                stroke || self.paint(&r.style.fill, r.style.fill_opacity, depth) || r.inline.as_ref().is_some_and(|ig| self.symbol(&ig.symbol, depth))
             }),
             NodeKind::Compound { .. } => false,
             // Live objects are drawn as their evaluated art, as `Exporter::measured_node` draws them.
@@ -5644,6 +5708,39 @@ mod tests {
         assert!(exporter.warnings.iter().any(|warning| warning.contains("brush artwork was left out")));
     }
 
+    #[test]
+    fn a_clear_brush_stroke_counts_no_incomplete_effects() {
+        use vectorcraft_brush::{ArtBrush, ArtScale, Brush, BrushKind, store};
+        use vectorcraft_color::Color;
+
+        let mut doc = Document::new(100.0, 100.0);
+        let mut art = Node::path(NodeId(0), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 4.0)), Appearance::default_art());
+        art.appearance.effects.push(vectorcraft_doc::Effect {
+            id: "plugin.test.effects.absent".into(),
+            params: serde_json::json!({}),
+            visible: true,
+        });
+        let brush = Brush { name: "Stamp".into(), kind: BrushKind::Art(ArtBrush { art, scale: ArtScale::Stretch, ..Default::default() }) };
+        let mut stroke = StrokeLayer::new(Paint::solid(Color::BLACK), 1.0);
+        stroke.brush = Some(brush.name.clone());
+        store(&mut doc, &[brush]);
+        let path = shapes::line((10.0, 50.0).into(), (90.0, 50.0).into()).to_bezpath();
+        let bounds = doc.artboards[0].rect;
+        let settings = crate::PdfSettings::default();
+        let mut exporter = Exporter::new(&doc, &settings);
+        let mut pdf = krilla::Document::new();
+        let mut page = pdf.start_page_with(krilla::page::PageSettings::from_wh(100.0, 100.0).unwrap());
+        let mut surface = Surface::page(page.surface(), 100.0);
+        let before = vectorcraft_effects::incomplete_brush_art();
+        for (opacity, count) in [(0.0, before), (1.0, before + 1)] {
+            stroke.opacity = opacity;
+            assert!(exporter.brush_art(&mut surface, (&path, None), &stroke, bounds, PaintOverprint::Object(false), None));
+            assert_eq!(vectorcraft_effects::incomplete_brush_art(), count, "opacity: {opacity}");
+        }
+        surface.finish();
+        page.finish();
+    }
+
     /// A pattern whose tile is too large for a tiling pattern is written as its tiles while the file
     /// has room for what they hold, and as its art's color, with a warning, once it has not.
     #[test]
@@ -5717,6 +5814,41 @@ mod tests {
             // Between the stripes, only the one color paints.
             vectorcraft_testkit::raster::assert_rgb(&pixels, 40, 47, if flat { [255, 0, 0] } else { [255; 3] }, 4);
         }
+    }
+
+    /// What the effects in brush art make in a pattern's tile counts toward the room for its tiles.
+    #[test]
+    fn the_effects_in_brush_art_count_toward_the_tiles_limit() {
+        use vectorcraft_brush::{Brush, BrushKind, Scatter};
+
+        let page = Rect::new(0.0, 0.0, 100.0, 100.0);
+        let red = Paint::solid(vectorcraft_color::Color::rgb(1.0, 0.0, 0.0));
+        let square = |r: Rect, fill: Paint| Node::path(NodeId(0), shapes::rectangle(r), Appearance::basic(fill, Paint::None, 0.0));
+        let warned = |copies: usize| {
+            let mut art = square(Rect::new(0.0, 0.0, 10.0, 10.0), red.clone());
+            let params = serde_json::json!({"moveH": 0.1, "copies": copies});
+            art.appearance.effects = vec![vectorcraft_doc::Effect { id: "distort.transform".into(), params, visible: true }];
+            let mut doc = Document::new(100.0, 100.0);
+            vectorcraft_brush::store(&mut doc, &[Brush { name: "Copies".into(), kind: BrushKind::Scatter(Scatter { art, ..Default::default() }) }]);
+            let mut line =
+                Node::path(NodeId(0), shapes::line((30.0, 40.0).into(), (45.0, 40.0).into()), Appearance::basic(Paint::None, red.clone(), 1.0));
+            line.appearance.stroke_mut().unwrap().brush = Some("Copies".into());
+            let tile = Rect::new(0.0, 0.0, 2e9, 2e9);
+            doc.patterns.push(vectorcraft_doc::PatternDef { tile, ..vectorcraft_doc::PatternDef::new("Large", vec![Arc::new(line)]) });
+            let filled = square(Rect::new(20.0, 20.0, 60.0, 60.0), Paint::Pattern { pattern: "Large".into(), xf: Affine::IDENTITY });
+            let settings = crate::PdfSettings::default();
+            let mut exporter = Exporter::new(&doc, &settings);
+            // Room for a few squares of one object and four points, not for fifty.
+            exporter.tile_work = vectorcraft_effects::TileWork::with_limit(60);
+            let mut pdf = krilla::Document::new();
+            let mut written = pdf.start_page_with(krilla::page::PageSettings::from_wh(100.0, 100.0).unwrap());
+            let mut surface = Surface::page(written.surface(), 100.0);
+            exporter.node(&mut surface, &filled, page, false);
+            surface.finish();
+            written.finish();
+            exporter.warnings.iter().any(|w| w == TILES_TOO_DETAILED)
+        };
+        assert_eq!([0, 50].map(warned), [false, true]);
     }
 
     /// A document with a stripe that crosses 50 tiles of "Wide" and a square that crosses too many of

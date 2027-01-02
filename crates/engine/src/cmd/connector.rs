@@ -1,23 +1,29 @@
-use std::collections::HashMap;
+use std::cell::Cell;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use craft_geom::{PathData, Point, Vec2};
+use craft_geom::{Affine, PathData, Point, Vec2};
 use serde_json::{Value, json};
 use vectorcraft_color::{Color, Paint};
-use vectorcraft_doc::connector::{Binding, Connector, PLACED_ROUNDING, Route};
+use vectorcraft_doc::connector::{Before, Binding, Connector, PLACED_ROUNDING, Route, Space, Targets, ends, same_path};
 use vectorcraft_doc::dependencies::dependency_order;
+use vectorcraft_doc::depth::MAX_DRAWN_DEPTH;
 use vectorcraft_doc::dimension::DimensionSource;
-use vectorcraft_doc::{Appearance, Arrowhead, Document, Node, NodeId, Selection, SymbolBoxes};
+use vectorcraft_doc::objects_on_path::{guide_of, place_along};
+use vectorcraft_doc::swatches::walk_with_masks_once;
+use vectorcraft_doc::{Appearance, Arrowhead, ChangedMasks, Document, Node, NodeId, Selection, SymbolBoxes, VariantLookup};
 
 use super::gradient::{item_paint_bounds, new_art_paint_on};
 use super::newart::lies_as;
+use super::repeater::{WrappedMasks, refresh_stored_inline_wrap};
+use super::textwrap::WrapRefreshBudget;
 use super::{CommandSpec, Result, Session, bad, cmd, has_doc, switch_or};
 
 const CREATE: &str = "connector.create";
 
 #[cfg(test)]
 thread_local! {
-    static ROUTE_DISCOVERY_PASSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static ROUTE_DISCOVERY_PASSES: Cell<usize> = const { Cell::new(0) };
 }
 
 pub fn specs() -> Vec<CommandSpec> {
@@ -41,14 +47,6 @@ pub fn specs() -> Vec<CommandSpec> {
             get
         ),
     ]
-}
-
-fn ends(path: &PathData) -> Option<[Point; 2]> {
-    let [part] = path.subpaths.as_slice() else { return None };
-    if part.closed || part.anchors.len() < 2 {
-        return None;
-    }
-    Some([part.anchors.first()?.p, part.anchors.last()?.p])
 }
 
 fn endpoint(doc: &Document, scope: Option<NodeId>, p: &Value, key: &str) -> Result<(Option<Binding>, Point, Vec2)> {
@@ -236,10 +234,7 @@ impl RouteChange {
         let Some(node) = doc.node_mut(id) else { return };
         node.extras_mut().connector = self.connector;
         let Some(new) = self.path else { return };
-        let paint = node.appearance.stroke_paint();
-        let fitted = matches!(&paint, Paint::Gradient(g) if g.swatch.is_some() && g.geom.is_some())
-            && lies_as(&paint, &new_art_paint_on(&paint, item_paint_bounds(node, None, false)));
-        let Some(path) = node.path_data_mut() else { return };
+        let Some(path) = node.path_data() else { return };
         // Generated bends have no identity across a rebuild. Only the endpoints follow it.
         if (selection.anchors.contains_key(&id) || selection.key_anchor.is_some_and(|(key, _)| key == id))
             && let (Some(old_last), Some(new_last)) = (last_anchor(path), last_anchor(&new))
@@ -249,12 +244,280 @@ impl RouteChange {
             mapping[old_last] = Some(new_last);
             selection.renumber_anchors(id, &[mapping], &new);
         }
-        *path = new;
-        if fitted {
-            let bounds = item_paint_bounds(node, None, false);
-            node.appearance.set_paint_at(None, false, new_art_paint_on(&paint, bounds));
+        set_route(node, new);
+    }
+}
+
+/// Gives the connector `node` the path `new`. A gradient swatch that is fitted to the stroke is fitted
+/// to it again.
+fn set_route(node: &mut Node, new: PathData) {
+    let paint = node.appearance.stroke_paint();
+    let fitted = matches!(&paint, Paint::Gradient(g) if g.swatch.is_some() && g.geom.is_some())
+        && lies_as(&paint, &new_art_paint_on(&paint, item_paint_bounds(node, None, false)));
+    let Some(path) = node.path_data_mut() else { return };
+    *path = new;
+    if fitted {
+        let bounds = item_paint_bounds(node, None, false);
+        node.appearance.set_paint_at(None, false, new_art_paint_on(&paint, bounds));
+    }
+}
+
+/// Route the connectors in stored art again whose symbol instance has its port elsewhere since `before`,
+/// after an edit that changed a symbol: in the opacity masks and in the art of symbols, graph designs,
+/// pattern tiles (with the tile that pattern editing's Cancel puts back) and the stored brushes. The Shaper
+/// Groups there that have such a connector among their originals are made again, area type in that art flows
+/// around the new routes, and the variants of symbols follow. Returns whether a route
+/// changed. Fails when wrapping the type exceeds the limit of `wrap`.
+pub(crate) fn refresh_stored(before: &Document, doc: &mut Arc<Document>, wrap: &mut WrapRefreshBudget) -> Result<bool> {
+    if super::same_symbols(before, doc) {
+        return Ok(false);
+    }
+    let mut passes_left = None;
+    // A new route changes the box of the compound path it is in, and one in the art of a symbol the boxes of
+    // the instances in the art of other symbols.
+    while let Some(next) = with_stored_routes(doc, wrap)? {
+        let left = passes_left.get_or_insert_with(|| MAX_DRAWN_DEPTH + stored_connectors(doc));
+        let previous = std::mem::replace(doc, Arc::new(next));
+        refresh_stored_inline_wrap(&previous, Arc::make_mut(doc), wrap)?;
+        super::refresh_symbol_variants(&previous, doc, wrap)?;
+        *left -= 1;
+        if *left == 0 {
+            break;
         }
     }
+    Ok(passes_left.is_some())
+}
+
+/// How connectors in stored art are routed again.
+#[derive(Clone, Copy)]
+struct Pass<'s, 'd> {
+    space: Space<'s, 'd>,
+    /// The next id for a face or stroke that a Shaper Group in the art gets.
+    next_id: &'s Cell<u64>,
+}
+
+impl Pass<'_, '_> {
+    fn fresh_id(self) -> NodeId {
+        let id = self.next_id.get();
+        self.next_id.set(id.saturating_add(1));
+        NodeId(id)
+    }
+}
+
+/// The number of connectors in the art `doc` holds, each opacity mask counted once. A pass of
+/// [`refresh_stored`] settles at least one connector of a chain in which each is attached to the art that the
+/// one before it is in.
+fn stored_connectors(doc: &Document) -> usize {
+    let brushes = vectorcraft_brush::library(doc);
+    let mut masks = HashSet::new();
+    doc.art_roots().map(|n| &**n).chain(brushes.iter().flat_map(vectorcraft_brush::Brush::art)).map(|art| connectors_in(art, &mut masks)).sum()
+}
+
+/// The number of connectors in `art` and in its opacity masks that are not in `masks` yet.
+fn connectors_in(art: &Node, masks: &mut HashSet<*const Node>) -> usize {
+    let mut count = 0;
+    walk_with_masks_once(art, masks, &mut |n| count += usize::from(n.extras().connector.is_some()));
+    count
+}
+
+/// `art`, the art of symbol `name` with a variant's replacements in it, with its connectors on the ports that
+/// the replacements have ([`Targets::moved_route`]). `symbols` is for `doc`.
+pub(crate) fn on_ports(doc: &Document, name: &str, mut art: Arc<Node>, symbols: &VariantLookup) -> Arc<Node> {
+    let mut attached = false;
+    walk_with_masks_once(&art, &mut HashSet::new(), &mut |node| {
+        attached |= node.extras().connector.is_some_and(|c| c.start.is_some() || c.end.is_some());
+    });
+    if !attached {
+        return art;
+    }
+    let boxes = symbols.symbol_boxes(doc);
+    // The caller gives the art ids of its own.
+    let next_id = Cell::new(doc.peek_next_id());
+    let pass = Pass { space: Space { boxes: &boxes, actual: actual_size(doc, name) }, next_id: &next_id };
+    let mut passes_left = None;
+    while let Some(routed) = rerouted_tree(&art, pass, &mut ChangedMasks::default()) {
+        let left = passes_left.get_or_insert_with(|| MAX_DRAWN_DEPTH + connectors_in(&art, &mut HashSet::new()));
+        art = routed;
+        *left -= 1;
+        if *left == 0 {
+            break;
+        }
+    }
+    art
+}
+
+/// `doc` with the connectors in its stored art on their ports as measured now, or `None` when they are
+/// there. The symbol being edited takes its art from the editing layer, so it and its variants are left as
+/// they are.
+fn with_stored_routes(doc: &Document, wrap: &mut WrapRefreshBudget) -> Result<Option<Document>> {
+    let mut next = doc.clone();
+    let boxes = doc.symbol_boxes();
+    let next_id = Cell::new(doc.peek_next_id());
+    let mut masks = ChangedMasks::default();
+    let bases = doc.variant_bases();
+    let edited = doc.symbol_edit.as_ref().map(|edit| &edit.symbol);
+    let mut changed = false;
+    for symbol in &mut next.symbols {
+        // A variant has the size of its base symbol, and gets its art and these routes from it again
+        // ([`on_ports`]).
+        let base = bases.get(&symbol.name).unwrap_or(&symbol.name);
+        if edited == Some(base) {
+            continue;
+        }
+        // Symbols of other sizes route the connectors of a mask in other ways, so they share no masks.
+        let pass = Pass { space: Space { boxes: &boxes, actual: actual_size(doc, base) }, next_id: &next_id };
+        if let Some(routed) = rerouted_tree(&symbol.art, pass, &mut ChangedMasks::default()) {
+            // test-lint: allow lost-symbol-size type that shows the symbol follows its new size in the same edit
+            symbol.art = routed;
+            changed = true;
+        }
+    }
+    let pass = Pass { space: Space { boxes: &boxes, actual: Affine::IDENTITY }, next_id: &next_id };
+    for design in &mut next.graph_designs {
+        if let Some(routed) = rerouted_tree(&design.art, pass, &mut masks) {
+            design.art = routed;
+            changed = true;
+        }
+    }
+    for tile in next.patterns.iter_mut().chain(next.pattern_edit.iter_mut().filter_map(|edit| edit.original.as_mut())) {
+        if let Some(routed) = rerouted(&tile.art, pass, &mut masks) {
+            tile.art = routed;
+            changed = true;
+        }
+    }
+    // [`refresh`] routes the connectors on the layers.
+    if let Some(layers) = with_routes(&next.layers, &HashMap::new(), pass, Some(&mut masks)) {
+        next.layers = layers;
+        changed = true;
+    }
+    changed |= reroute_in_brushes(&mut next, pass, &mut masks, wrap)?;
+    next.raise_next_id(next_id.get());
+    Ok(changed.then_some(next))
+}
+
+/// The scale from the stored art of symbol `name`, which fills a square, to the symbol's natural size.
+fn actual_size(doc: &Document, name: &str) -> Affine {
+    let (w, h) = super::brushsym::natural_size(doc, name);
+    let side = 2.0 * vectorcraft_doc::SYMBOL_HALF;
+    let scale = Affine::scale_non_uniform(w / side, h / side);
+    if scale.is_finite() && scale.inverse().is_finite() { scale } else { Affine::IDENTITY }
+}
+
+/// [`with_stored_routes`] for the art of the brushes that `next` stores. An entry that does not parse, or
+/// that has no connector to route, stays as it was read, and a changed one keeps the fields that its brush
+/// doesn't have ([`vectorcraft_brush::update_entry`]).
+fn reroute_in_brushes(next: &mut Document, pass: Pass, masks: &mut ChangedMasks, wrap: &mut WrapRefreshBudget) -> Result<bool> {
+    if !next.unknown.get(vectorcraft_brush::DOC_KEY).is_some_and(names_connector) {
+        return Ok(false);
+    }
+    let Some(stored) = next.unknown.get_mut(vectorcraft_brush::DOC_KEY).and_then(Value::as_array_mut) else { return Ok(false) };
+    let mut wrapped = WrappedMasks::default();
+    let mut changed = false;
+    for entry in stored.iter_mut().filter(|entry| names_connector(entry)) {
+        let Ok(was) = vectorcraft_brush::Brush::from_json(entry.clone()) else { continue };
+        let mut brush = was.clone();
+        let mut routed_any = false;
+        for art in brush.art_mut() {
+            let old = Arc::new(art.clone());
+            if let Some(routed) = rerouted_tree(&old, pass, masks) {
+                *art = Arc::unwrap_or_clone(wrapped.resolved(&old, &routed, wrap)?);
+                routed_any = true;
+            }
+        }
+        if routed_any {
+            vectorcraft_brush::update_entry(entry, &was, &brush);
+            changed = true;
+        }
+    }
+    Ok(changed)
+}
+
+/// Whether an object in the stored art `value` is written with a connector.
+fn names_connector(value: &Value) -> bool {
+    match value {
+        Value::Array(items) => items.iter().any(names_connector),
+        Value::Object(fields) => fields.contains_key("connector") || fields.values().any(names_connector),
+        _ => false,
+    }
+}
+
+/// [`rerouted`] for art with the one root `art`.
+fn rerouted_tree(art: &Arc<Node>, pass: Pass, masks: &mut ChangedMasks) -> Option<Arc<Node>> {
+    rerouted(std::slice::from_ref(art), pass, masks)?.pop()
+}
+
+/// The stored art `roots`, whose connectors are attached to objects in it, with the routes that
+/// [`Targets::moved_routes`] finds there and in its opacity masks. `None` when it finds none. `masks` is for all
+/// the art of one pass at one size, whose objects go on sharing their opacity masks.
+fn rerouted(roots: &[Arc<Node>], pass: Pass, masks: &mut ChangedMasks) -> Option<Vec<Arc<Node>>> {
+    let space = pass.space;
+    let mut found = Targets::new(&nodes_of(roots), space).moved_routes(None);
+    let mut next = with_routes(roots, &found.routes, pass, Some(masks))?;
+    let mut was = roots.to_vec();
+    // An object that was placed along a new route can turn about its port, which changes the routes there. When
+    // one of those is a guide too, the objects on it are placed again.
+    for _ in 0..found.wires {
+        if !found.guides {
+            break;
+        }
+        let turned = Targets::new(&nodes_of(&next), space).moved_routes(Some(&Before::new(&nodes_of(&was), space, &found)));
+        let Some(routed) = with_routes(&next, &turned.routes, pass, None) else { break };
+        was = std::mem::replace(&mut next, routed);
+        found = turned;
+    }
+    Some(next)
+}
+
+fn nodes_of(roots: &[Arc<Node>]) -> Vec<&Node> {
+    roots.iter().map(|root| &**root).collect()
+}
+
+/// `nodes` with the paths `routes` for the connectors of those ids, and with the connectors in their opacity
+/// masks routed again ([`rerouted`]), or left as they are without `masks`. The objects of an Objects on Path
+/// group whose path is one of those connectors follow it, and the result of a Shaper Group with one of them
+/// among its originals is made again. `None` when nothing changes.
+fn with_routes(nodes: &[Arc<Node>], routes: &HashMap<NodeId, PathData>, pass: Pass, mut masks: Option<&mut ChangedMasks>) -> Option<Vec<Arc<Node>>> {
+    let space = pass.space;
+    let mut changed: Option<Vec<Arc<Node>>> = None;
+    for (i, node) in nodes.iter().enumerate() {
+        let mut copy: Option<Node> = None;
+        if let Some(route) = routes.get(&node.id)
+            && node.extras().connector.is_some()
+        {
+            let copy = copy.get_or_insert_with(|| (**node).clone());
+            if let Some(connector) = copy.extras_mut().connector.as_mut() {
+                connector.keep_copied_route = false;
+            }
+            set_route(copy, route.clone());
+        }
+        if let Some(mask) = node.extras().mask.as_deref()
+            && let Some(masks) = masks.as_deref_mut()
+            && let Some(art) = masks.changed(&mask.art, |art, masks| rerouted_tree(art, pass, masks))
+            && let Some(mask) = copy.get_or_insert_with(|| (**node).clone()).extras_mut().mask.as_mut()
+        {
+            mask.art = art;
+        }
+        if let Some(children) = node.children()
+            && let Some(children) = with_routes(children, routes, pass, masks.as_deref_mut())
+            && let Some(own) = copy.get_or_insert_with(|| (**node).clone()).children_mut()
+        {
+            *own = children;
+        }
+        if let Some(copy) = copy.as_mut()
+            && guide_of(copy).is_some_and(|guide| routes.contains_key(&guide))
+        {
+            place_along(node, copy, space.boxes, space.actual);
+        }
+        if let Some(copy) = copy.as_mut()
+            && !routes.is_empty()
+        {
+            super::shaper::follow_originals(node, copy, &mut || pass.fresh_id());
+        }
+        if let Some(copy) = copy {
+            changed.get_or_insert_with(|| nodes.to_vec())[i] = Arc::new(copy);
+        }
+    }
+    changed
 }
 
 struct PlacementOrder {
@@ -411,14 +674,6 @@ impl PlacementOrder {
         }
         before_route
     }
-}
-
-/// Whether the connector paths `a` and `b` have the same points and handles, but for [`PLACED_ROUNDING`].
-fn same_path(a: &PathData, b: &PathData) -> bool {
-    let near = |p: Point, q: Point| p.distance(q) < PLACED_ROUNDING;
-    let ([a], [b]) = (a.subpaths.as_slice(), b.subpaths.as_slice()) else { return false };
-    a.anchors.len() == b.anchors.len()
-        && a.anchors.iter().zip(&b.anchors).all(|(a, b)| near(a.p, b.p) && near(a.h_in, b.h_in) && near(a.h_out, b.h_out))
 }
 
 fn last_anchor(path: &PathData) -> Option<usize> {
@@ -737,5 +992,90 @@ mod tests {
             assert_eq!(connector["end"], json!(binding));
             assert_eq!(connector["points"], json!(original.map(|point| [point.x, point.y])));
         }
+    }
+
+    /// The symbol being edited takes its art from the editing layer, where its connectors are routed, so
+    /// the routes in its stored art are left alone. Without the editing layer they follow.
+    #[test]
+    fn the_symbol_being_edited_keeps_the_routes_in_its_stored_art() {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 500, "height": 400})).unwrap();
+        s.execute("shape.rectangle", &json!({"x": 80, "y": 20, "width": 40, "height": 40})).unwrap();
+        let dot = s.execute("symbol.new", &json!({"name": "Dot"})).unwrap()["id"].clone();
+        let wire = s.execute("connector.create", &json!({"start": [20, 40], "end": {"object": dot, "port": "right"}})).unwrap()["id"].clone();
+        s.execute("symbol.new", &json!({"name": "Badge", "ids": [dot, wire]})).unwrap();
+        let before = s.doc().unwrap().doc.clone();
+        let mut plain = before.clone();
+        let narrow = Arc::make_mut(&mut plain).symbols.iter_mut().find(|symbol| symbol.name == "Dot").unwrap();
+        Arc::make_mut(&mut narrow.art).transform(Affine::scale_non_uniform(0.5, 1.0), false);
+        let mut edited = plain.clone();
+        let layer = edited.layers[0].id;
+        Arc::make_mut(&mut edited).symbol_edit = Some(vectorcraft_doc::SymbolEdit {
+            symbol: "Badge".into(),
+            layer,
+            instance: None,
+            xf: Affine::IDENTITY,
+            group: true,
+            changed: false,
+            back_isolation: None,
+            back_layer: None,
+        });
+        // Whether the stored routes changed, and whether Badge still has the art it had.
+        let refreshed = |mut doc: Arc<Document>| {
+            let changed = refresh_stored(&before, &mut doc, &mut WrapRefreshBudget::new()).unwrap();
+            let badge = |d: &Document| d.symbols.iter().find(|symbol| symbol.name == "Badge").unwrap().art.clone();
+            (changed, Arc::ptr_eq(&badge(&doc), &badge(&before)))
+        };
+        assert_eq!(refreshed(edited), (false, true));
+        assert_eq!(refreshed(plain), (true, false));
+    }
+
+    /// The replacement in a variant can show another variant, whose art is worked out after that of the first.
+    /// The connector in the first goes to the port of the new art.
+    #[test]
+    fn a_connector_in_a_variant_follows_a_variant_worked_out_after_it() {
+        use craft_geom::{Rect, shapes};
+        use vectorcraft_doc::{NodeKind, Symbol, SymbolSwap, SymbolVariant};
+        let square = |id: u64, half: f64| {
+            let path = shapes::rectangle(Rect::new(-half, -half, half, half));
+            Arc::new(Node::path(NodeId(id), path, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0)))
+        };
+        let instance = |symbol: &str| Arc::new(Node::new(NodeId(1), NodeKind::SymbolInstance { symbol: symbol.into(), xf: Affine::IDENTITY }));
+        // A nested symbol with a connector from its right port.
+        let wired = |nested: &str| {
+            let route = Route::Straight.path(Point::new(50.0, 0.0), Point::new(90.0, 0.0), Vec2::ZERO, Vec2::ZERO);
+            let mut wire = Node::path(NodeId(2), route, Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0));
+            let start = Some(Binding { object: NodeId(1), port: Port::Right });
+            wire.extras_mut().connector = Some(Connector { route: Route::Straight, start, end: None, keep_copied_route: false });
+            Arc::new(Node::group(NodeId(3), vec![instance(nested), Arc::new(wire)]))
+        };
+        // A nested symbol over a square that is twice `half` wide.
+        let framed = |nested: &str, half: f64| Arc::new(Node::group(NodeId(3), vec![square(2, half), instance(nested)]));
+        let symbol = |name: &str, art: Arc<Node>, dynamic: bool| Symbol { name: name.into(), art, dynamic };
+        let mut before = Document::new(20.0, 20.0);
+        before.symbols.extend([
+            symbol("Dot", square(1, 50.0), false),
+            symbol("Spot", square(1, 10.0), false),
+            symbol("Star", square(1, 10.0), false),
+            symbol("Holder", instance("Second changed"), false),
+            symbol("First", wired("Dot"), true),
+            symbol("First changed", wired("Holder"), true),
+            symbol("Second", framed("Spot", 50.0), true),
+            symbol("Second changed", framed("Star", 50.0), true),
+        ]);
+        for (name, of, path, replacement) in [("First changed", "First", 0, "Holder"), ("Second changed", "Second", 1, "Star")] {
+            let swaps = vec![SymbolSwap { path: vec![path], symbol: replacement.into(), scale: [1.0; 2] }];
+            before.set_symbol_variant(name, Some(&SymbolVariant { of: of.into(), swaps }));
+        }
+        let mut doc = Arc::new(before.clone());
+        Arc::make_mut(&mut doc).symbols.iter_mut().find(|symbol| symbol.name == "Second").unwrap().art = framed("Spot", 25.0);
+        let mut wrap = WrapRefreshBudget::new();
+        crate::cmd::refresh_symbol_variants(&before, &mut doc, &mut wrap).unwrap();
+        refresh_stored(&before, &mut doc, &mut wrap).unwrap();
+        let start = |name: &str| {
+            let art = &doc.symbols.iter().find(|symbol| symbol.name == name).unwrap().art;
+            ends(art.children().unwrap()[1].path_data().unwrap()).unwrap()[0].x.round()
+        };
+        assert_eq!([start("First"), start("First changed")], [50.0, 25.0]);
     }
 }

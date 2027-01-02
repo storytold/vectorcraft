@@ -1265,7 +1265,7 @@ impl TypeTool {
     }
 
     /// Take `p` back through the projection and the transform of `t`.
-    fn unplaced(t: &TextObject, projection: Option<Homography>, p: Point) -> Option<Point> {
+    pub(crate) fn unplaced(t: &TextObject, projection: Option<Homography>, p: Point) -> Option<Point> {
         let p = match projection {
             Some(h) => h.inverse()?.apply(p)?,
             None => p,
@@ -1273,8 +1273,8 @@ impl TypeTool {
         Some(t.xf.inverse() * p)
     }
 
-    /// Display a layout point in document space, including the point type's perspective.
-    fn page_point(t: &TextObject, projection: Option<Homography>, p: Point) -> Option<Point> {
+    /// Display a layout point in document space, including the type's perspective.
+    pub(crate) fn page_point(t: &TextObject, projection: Option<Homography>, p: Point) -> Option<Point> {
         let p = t.xf * p;
         match projection {
             Some(h) => h.apply(p),

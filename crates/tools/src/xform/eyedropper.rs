@@ -1542,7 +1542,11 @@ impl Tool for EyedropperTool {
             Click::Paper(color) => vec![Action::Exec("paint.sampleColor".into(), json!({ "color": color_json(&color) }))],
             Click::SamplePoint(color, _, index, back) => {
                 self.point = None;
-                let params = json!({ "index": index, "stroke": !cx.fill_active, "color": color_json(&color), "keepModel": true });
+                let mut params = json!({ "stroke": !cx.fill_active, "color": color_json(&color), "keepModel": true });
+                // Without an index the color goes to the point added to each gradient, whose index can differ in each.
+                if !cx.freeform_point_added {
+                    params["index"] = json!(index);
+                }
                 vec![Action::Exec("paint.freeform.setPoint".into(), params), Action::SwitchTool(back)]
             }
             Click::SamplePaint(color, _, back) => {

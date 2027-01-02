@@ -238,12 +238,26 @@ impl PointSnap {
     /// [`Self::scaling`] for the selection's bounding box: with Smart Guides and Use Preview
     /// Bounds on, the selection's geometric bounds are the edges that line up.
     pub fn scaling_selection(cx: &ToolContext) -> Self {
+        Self::scaling_objects(cx, &crate::select::measurement_ids(cx))
+    }
+
+    /// [`Self::scaling_selection`] for the box of [`crate::select::transform_selection_box`]: with Transform Each,
+    /// the key object's edges line up. The other selected objects change too, so they are no targets.
+    pub(crate) fn scaling_transform_box(cx: &ToolContext) -> Self {
+        match crate::select::transform_key(cx) {
+            Some(key) => Self::scaling_objects(cx, &[key]),
+            None => Self::scaling_selection(cx),
+        }
+    }
+
+    /// The snapping for a box around `ids` of the selected objects.
+    fn scaling_objects(cx: &ToolContext, ids: &[NodeId]) -> Self {
         let mut snap = Self::scaling(cx, || Targets::for_scale(cx));
         snap.size_reference = true;
         if (snap.targets.is_some() || snap.pixels.is_some()) && cx.smart_guides && cx.preview_bounds {
-            let (shown, ids) = (crate::drawn::shown_selection(cx.doc, cx.selection), crate::select::measurement_ids(cx));
-            snap.edges = vectorcraft_effects::preview::box_bounds_with(&shown, &ids, cx.edges_measure(), cx.square_box);
-            snap.scaling = snap.edges.filter(|_| !cx.scale_symbol_art_strokes).and_then(|g| scaling_box(cx, &shown, &ids, g.angle));
+            let shown = crate::drawn::shown_selection(cx.doc, cx.selection);
+            snap.edges = vectorcraft_effects::preview::box_bounds_with(&shown, ids, cx.edges_measure(), cx.square_box);
+            snap.scaling = snap.edges.filter(|_| !cx.scale_symbol_art_strokes).and_then(|g| scaling_box(cx, &shown, ids, g.angle));
         }
         snap
     }

@@ -89,6 +89,49 @@ fn a_graphic_goes_into_a_library_and_comes_out_in_another_document() {
     assert!(s.execute("library.use", &json!({"library": lib, "kind": "graphic", "item": item})).is_err());
 }
 
+/// The thumbnail kept with a graphic, a pattern or a text item shows pure CMYK black in the color of its ink under both
+/// choices of Appearance of Black › On Screen. The picture saved in a document's file shows the black of the choice.
+#[test]
+fn library_thumbnails_show_pure_black_in_the_color_of_its_ink() {
+    // Other tests draw previews with `blackOnScreen`.
+    if !super::in_own_process("tests::library::library_thumbnails_show_pure_black_in_the_color_of_its_ink") {
+        return;
+    }
+    let ink = vectorcraft_color::Color::cmyk(0.0, 0.0, 0.0, 1.0).to_rgba8(1.0);
+    assert!(ink[0].min(ink[1]).min(ink[2]) > 10, "the ink shows as a dark gray: {ink:?}");
+    // The largest difference between `color` and the darkest opaque pixel of the picture `png`.
+    let difference = |png: &[u8], color: [u8; 4]| {
+        let pixels = craft_image_codecs::decode(png).unwrap().to_rgba8();
+        let opaque = pixels.as_chunks::<4>().0.iter().filter(|p| p[3] == 255);
+        let darkest = *opaque.min_by_key(|p| p[..3].iter().map(|v| u16::from(*v)).sum::<u16>()).unwrap();
+        darkest.into_iter().zip(color).map(|(shown, v)| shown.abs_diff(v)).max().unwrap()
+    };
+    let bytes = |base64: &Value| vectorcraft_format::base64_decode(base64.as_str().unwrap()).unwrap();
+    let black = json!({"c": 0, "m": 0, "y": 0, "k": 1});
+    for (choice, in_file) in [("rich", [0, 0, 0, 255]), ("accurate", ink)] {
+        let mut s = Session::new();
+        run(&mut s, "prefs.set", json!({"key": "blackOnScreen", "value": choice}));
+        run(&mut s, "file.new", json!({"width": 200, "height": 200, "colorMode": "cmyk"}));
+        run(&mut s, "paint.setStroke", json!({"none": true}));
+        run(&mut s, "paint.setFill", json!({"color": black}));
+        let tile = run(&mut s, "shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20}))["id"].clone();
+        run(&mut s, "object.pattern.make", json!({"ids": [tile], "name": "Ink", "edit": false}));
+        let text = run(&mut s, "text.create", json!({"x": 50, "y": 100, "text": "Ink", "size": 40}))["id"].clone();
+        run(&mut s, "paint.setFill", json!({"color": black, "ids": [text]}));
+        run(&mut s, "library.add", json!({"kind": "graphic", "ids": [tile]}));
+        run(&mut s, "library.add", json!({"kind": "fillPattern", "swatch": "Ink"}));
+        run(&mut s, "library.add", json!({"kind": "text", "ids": [text]}));
+        let items = run(&mut s, "library.get", json!({}));
+        for list in ["graphics", "patterns", "texts"] {
+            let off = difference(&bytes(&items[list][0]["thumbnail"]), ink);
+            assert!(off <= 1, "{list}, {choice}: {off}");
+        }
+        let file = bytes(&run(&mut s, "document.save", json!({"preview": true}))["dataBase64"]);
+        let off = difference(&vectorcraft_format::preview(&file).unwrap(), in_file);
+        assert!(off <= 1, "the picture of the file, {choice}: {off}");
+    }
+}
+
 #[test]
 fn far_art_and_its_artboard_survive_a_library_round_trip() {
     let mut s = session();
@@ -3381,7 +3424,7 @@ fn a_library_file_and_its_links_are_one_library() {
     }
     let mut left: Vec<String> = std::fs::read_dir(&folder).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
     left.sort();
-    assert_eq!(left, ["Alias 2.vclibrary", "Client.vclibrary", "Gone 2.vclibrary", "Gone.vclibrary"]);
+    assert_eq!(left, ["Alias 2.vclibrary", "Client.vclibrary", "Gone 2.vclibrary", "Gone.vclibrary", "libraries.lock"]);
     assert!(elsewhere.join("Shared.vclibrary").is_file());
 }
 
@@ -3440,6 +3483,7 @@ fn items_do_not_go_to_a_library_that_shares_the_file() {
     let from = import(&mut s, "From", json!({"charStyles": styles(&[("A", 1.0), ("B", 2.0)])}));
     let to = import(&mut s, "To", json!({"charStyles": styles(&[("C", 3.0)])}));
     let file = |id: &str| dir.join(format!("{id}.vclibrary"));
+    let shared = std::fs::read(file(&to)).unwrap();
     std::fs::remove_file(file(&to)).unwrap();
     std::os::unix::fs::symlink(file(&from), file(&to)).unwrap();
     let before = std::fs::read(file(&from)).unwrap();
@@ -3457,7 +3501,7 @@ fn items_do_not_go_to_a_library_that_shares_the_file() {
     let own = vectorcraft_testkit::TempDir::new("library-own-file");
     std::fs::remove_file(file(&to)).unwrap();
     std::os::unix::fs::symlink(own.join("Shared.vclibrary"), file(&to)).unwrap();
-    std::fs::write(own.join("Shared.vclibrary"), &before).unwrap();
+    std::fs::write(own.join("Shared.vclibrary"), &shared).unwrap();
     run(&mut s, "library.moveItems", json!({"library": from, "items": item("A"), "to": to}));
     assert_eq!(names_in(&mut s, &to, "charStyles"), ["C", "A"]);
 }

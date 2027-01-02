@@ -162,7 +162,7 @@ impl RadialHandles {
         let splitter_at = ring.filter(|_| radius > 0.0).map(|r| center + turned(first, r.step * (f64::from(instances) - 0.5)) * radius);
         let frame = match frame {
             Some(f) => aabb(f.corners())?,
-            None => n.geometric_bounds_with(&doc.symbol_boxes())?,
+            None => n.geometric_bounds_with(doc.node_boxes().of(n))?,
         };
         let h = Self {
             id: *id,

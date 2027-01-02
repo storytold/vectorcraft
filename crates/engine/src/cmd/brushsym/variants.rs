@@ -165,6 +165,41 @@ fn variant_for(d: &mut Document, base: &str, swaps: &[SymbolSwap], wrap: &mut Wr
     Ok(name)
 }
 
+/// Follow symbols `names`, whose art became `by` times as large, across and down, in the replacements of
+/// variants. One of them that is a replacement is drawn that much larger. What replaces an instance of one
+/// keeps its size, although the replaced instance is scaled by `by`.
+pub(super) fn resize_replacements(d: &mut Document, names: &[String], by: [f64; 2]) {
+    let lookup = VariantLookup::default();
+    let mut resized = vec![];
+    for (variant, mut v) in d.symbol_variants() {
+        let Some(base) = lookup.symbol(d, &v.of) else { continue };
+        let mut changed = false;
+        for swap in &mut v.swaps {
+            let Some(NodeKind::SymbolInstance { symbol: own, .. }) = symbol_overrides::part(&base.art, &swap.path).map(|n| &n.kind) else {
+                continue;
+            };
+            let [x, y] = match (names.contains(own), names.contains(&swap.symbol)) {
+                (true, false) => [1.0 / by[0], 1.0 / by[1]],
+                (false, true) => by,
+                _ => continue,
+            };
+            let scale = [swap.scale[0] * x, swap.scale[1] * y];
+            // The scale that a new replacement gets has none of the rounding of this one, and [`variant_for`]
+            // finds a variant by an equal scale.
+            let new = d.symbol_swap(vec![], own, &swap.symbol).scale;
+            let near = scale.iter().zip(&new).all(|(a, b)| (a - b).abs() <= 1e-9 * b.abs());
+            swap.scale = if near { new } else { scale };
+            changed = true;
+        }
+        if changed {
+            resized.push((variant, v));
+        }
+    }
+    for (variant, v) in resized {
+        d.set_symbol_variant(&variant, Some(&v));
+    }
+}
+
 /// The document keys that hold a setting of each symbol, by name.
 const SETTINGS: [&str; 6] = [
     vectorcraft_doc::SYMBOL_VARIANTS,
@@ -175,6 +210,13 @@ const SETTINGS: [&str; 6] = [
     vectorcraft_doc::SYMBOL_PIXEL_ALIGNED,
 ];
 
+/// Whether `doc` has the symbols of `before`, with the very art and the settings they have there.
+pub(crate) fn same_symbols(before: &Document, doc: &Document) -> bool {
+    before.symbols.len() == doc.symbols.len()
+        && before.symbols.iter().zip(&doc.symbols).all(|(a, b)| Arc::ptr_eq(&a.art, &b.art) && a.name == b.name && a.dynamic == b.dynamic)
+        && SETTINGS.iter().all(|k| before.unknown.get(*k) == doc.unknown.get(*k))
+}
+
 /// Work the variants out again after an edit of `before` that changed a symbol or a setting of one
 /// ([`derive_variants`]). A document without variants is left at once. The variants of a symbol whose art
 /// the edit has yet to write back from its editing layer keep theirs until then
@@ -183,10 +225,7 @@ pub(crate) fn refresh_symbol_variants(before: &Document, doc: &mut Arc<Document>
     if !doc.unknown.contains_key(vectorcraft_doc::SYMBOL_VARIANTS) {
         return Ok(());
     }
-    let same = before.symbols.len() == doc.symbols.len()
-        && before.symbols.iter().zip(&doc.symbols).all(|(a, b)| Arc::ptr_eq(&a.art, &b.art) && a.name == b.name && a.dynamic == b.dynamic)
-        && SETTINGS.iter().all(|k| before.unknown.get(*k) == doc.unknown.get(*k));
-    if same {
+    if same_symbols(before, doc) {
         return Ok(());
     }
     let waits = crate::cmd::symboledit::waits_for_sync(before, doc);
@@ -372,7 +411,7 @@ fn derive_each(d: &mut Document, mut lay_out: impl FnMut(&str, &Arc<Node>, &Arc<
         let Some(own) = d.symbols.get(place).map(|s| s.art.clone()) else { continue };
         // Comparing the art below copies its masks too.
         check_shared_masks([&*art])?;
-        let swapped = variants.art_with_swaps(d, &art, &v.swaps);
+        let swapped = crate::cmd::connector::on_ports(d, &v.of, variants.art_with_swaps(d, &art, &v.swaps), &variants);
         let art = lay_out(&name, &art, &own, swapped)?;
         // The art keeps its objects' ids while it draws the same.
         let same = same_but_ids(std::slice::from_ref(&own), std::slice::from_ref(&art));
@@ -401,14 +440,12 @@ pub(super) fn rename_variants(d: &mut Document, renamed: &str) {
             continue;
         }
         let new = d.unique_symbol_name(&name);
-        SymbolOptions::of(d, &old).give(d, &new);
+        d.rename_symbol_settings(&old, &new);
         if let Some(sym) = d.symbols.iter_mut().find(|s| s.name == old) {
             sym.name.clone_from(&new);
         }
         // Another symbol of the old name goes with it.
         d.symbols.retain(|s| s.name != old);
-        forget_settings(d, &old);
-        d.set_symbol_variant(&new, Some(&v));
         names.push((old, new));
     }
     if !names.is_empty() {

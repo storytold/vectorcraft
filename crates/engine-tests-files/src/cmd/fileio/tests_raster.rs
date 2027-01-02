@@ -41,6 +41,24 @@ fn png_chunk<'a>(file: &'a [u8], ty: &[u8; 4]) -> Option<&'a [u8]> {
     None
 }
 
+/// The warnings of an export, the bounds and the drawing need the geometry of an object's live effects. They
+/// share one cleaned outline of its scribble, and of its stroke outlined by the effect.
+#[test]
+fn an_export_cleans_up_the_outline_of_a_live_effect_once() {
+    use vectorcraft_doc::stroke_geometry::regions_made;
+    for (effect, stroke) in [("stylize.scribble", json!({"none": true})), ("path.outlineStroke", json!({"color": "#204060"}))] {
+        let mut s = session(120.0, 90.0, 1);
+        s.execute("paint.setStroke", &stroke).unwrap();
+        s.execute("shape.ellipse", &json!({"x": 15.3, "y": 9.7, "width": 90, "height": 70})).unwrap();
+        let before = regions_made();
+        s.execute("effect.apply", &json!({"effect": effect, "item": null})).unwrap();
+        for format in ["png", "jpg"] {
+            s.execute("document.export", &json!({"format": format})).unwrap();
+            assert_eq!(regions_made() - before, 1, "{effect} as {format}");
+        }
+    }
+}
+
 #[test]
 fn png_options_resolution_background_interlace_and_anti_aliasing() {
     let mut s = session(40.0, 30.0, 1);
@@ -1316,6 +1334,10 @@ fn export_pdf_warns_when_an_incomplete_mask_discards_rasterize_bands() {
 /// the same either way.
 #[test]
 fn black_output_rich_draws_pure_cmyk_black_as_rgb_black_in_png() {
+    // Other tests draw previews with `blackOnScreen`.
+    if !crate::tests::in_own_process("cmd::fileio::tests_raster::black_output_rich_draws_pure_cmyk_black_as_rgb_black_in_png") {
+        return;
+    }
     let mut s = Session::new();
     s.execute("file.new", &json!({"width": 20, "height": 20, "colorMode": "cmyk"})).unwrap();
     s.execute("paint.setStroke", &json!({"none": true})).unwrap();
@@ -1619,6 +1641,28 @@ fn a_ppi_or_scale_over_the_limit_reports_the_written_size() {
     }
     // At the limit, or when `width` wins over them, nothing is said about `ppi` or `scale`.
     for p in [json!({"format": "png", "scale": 64}), json!({"format": "png", "ppi": 4608}), json!({"format": "png", "width": 16, "ppi": 10000})] {
+        let r = s.execute("document.export", &p).unwrap();
+        assert!(!r["warnings"].as_array().unwrap().iter().any(|w| w.as_str().is_some_and(|w| w.contains("pixels per point"))), "{p}: {r}");
+    }
+}
+
+#[test]
+fn a_ppi_or_scale_under_the_limit_reports_the_written_size() {
+    let mut s = session(200.0, 100.0, 1);
+    for (key, requested) in [("ppi", 0.36), ("scale", 0.005)] {
+        let mut p = json!({"format": "png"});
+        p[key] = json!(requested);
+        let r = s.execute("document.export", &p).unwrap();
+        assert_eq!(rgba(&b64(&r)).dimensions(), (2, 1), "{p}");
+        let note = format!("{key} {requested} needs less than 0.01 pixels per point: artboard 1 was written 2 × 1 px");
+        assert!(r["warnings"].as_array().unwrap().iter().any(|w| w.as_str() == Some(note.as_str())), "{p}: {r}");
+    }
+    // Only the option that sets the size can trigger the warning.
+    for p in [
+        json!({"format": "png", "scale": 0.01}),
+        json!({"format": "png", "ppi": 72, "scale": 0.005}),
+        json!({"format": "png", "width": 2, "ppi": 0.36}),
+    ] {
         let r = s.execute("document.export", &p).unwrap();
         assert!(!r["warnings"].as_array().unwrap().iter().any(|w| w.as_str().is_some_and(|w| w.contains("pixels per point"))), "{p}: {r}");
     }

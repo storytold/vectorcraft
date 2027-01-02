@@ -437,6 +437,23 @@ fn insert_aki_is_saved_only_when_set() {
     assert_eq!((d.char_styles[0].attrs["akiLeft"].as_f64(), d.char_styles[0].attrs["akiRight"].as_f64()), (Some(MAX_AKI), Some(0.0)));
 }
 
+/// Characters from a file without paint opacities, as earlier versions saved them, are opaque. An opacity is
+/// saved only below 100%, and one out of range is brought into it.
+#[test]
+fn paint_opacity_is_saved_only_when_set() {
+    let old = serde_json::to_value(CharStyle::default()).unwrap();
+    assert!(old.get("fill_opacity").is_none() && old.get("stroke_opacity").is_none(), "{old}");
+    let read = serde_json::from_value::<CharStyle>(old).unwrap();
+    assert_eq!((read.fill_opacity, read.stroke_opacity), (1.0, 1.0));
+    let set = CharStyle { fill_opacity: 0.25, stroke_opacity: 0.0, ..CharStyle::default() };
+    let saved = serde_json::to_value(&set).unwrap();
+    assert_eq!((saved["fill_opacity"].as_f64(), saved["stroke_opacity"].as_f64()), (Some(0.25), Some(0.0)));
+    assert_eq!(serde_json::from_value::<CharStyle>(saved).unwrap(), set);
+    let mut damaged = CharStyle { fill_opacity: 7.0, stroke_opacity: f32::NAN, ..CharStyle::default() };
+    damaged.keep_dimensions_in_range();
+    assert_eq!((damaged.fill_opacity, damaged.stroke_opacity), (1.0, 1.0));
+}
+
 /// Adjust Horizontal and Vertical Diacritic Position are 0 by default and saved only when not 0,
 /// each on its own; styles written before them read as 0, and a value out of range from a file is
 /// kept within one em either way.

@@ -23,7 +23,7 @@ case "$mode" in
     ls -l "$archive"
     ;;
   restore)
-    tar -P --use-compress-program 'zstd -T0' -xf "$archive"
+    tar -P --use-compress-program zstd -xf "$archive"
     rm -- "$archive"
     ;;
   *)

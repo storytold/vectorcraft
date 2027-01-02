@@ -24,8 +24,8 @@ use super::missing_param::imports_at;
 use super::shared_process::{enclosing_brace, type_head};
 use super::types::{after_attributes, declared, fields, name_len};
 use super::{
-    File, Hit, Lines, Rule, allows, angle_end, changed_files, enclosing_open, git, is_allowed, is_ident, is_scanned, line_diff, mask, matching,
-    moved_code, norm, parallel, read_all, skip_ws, split_args, statement_end, texts_at, words,
+    File, Hit, Lines, Rule, allows, angle_end, changed_files, enclosing_open, git, git_search, is_allowed, is_ident, is_scanned, line_diff, mask,
+    matching, moved_code, norm, parallel, read_all, skip_ws, split_args, statement_end, texts_at, words,
 };
 
 /// The most names that one `git grep` looks for.
@@ -82,7 +82,7 @@ fn added(root: &Path, base: &str) -> Result<Vec<Hit>, String> {
     let changed: Vec<String> = changed_files(root, base)?.into_iter().filter(|path| root.join(path).is_file()).collect();
     let before = texts_at(root, base, &changed)?;
     let types = grown(&before, &read_all(root, &changed)?);
-    let sources = read_all(root, &naming(root, &types.iter().collect::<Vec<_>>()))?;
+    let sources = read_all(root, &naming(root, &types.iter().collect::<Vec<_>>())?)?;
     let note = |grown: &Grown| format!("`{}` needs {} ({})", grown.name, listed(&grown.new), grown.path);
     lacking(root, &types, &sources, &note, &|_, _, _| true)
 }
@@ -162,17 +162,16 @@ fn last_name(name: &str) -> &str {
 }
 
 /// The scanned files of the work tree that name one of `types`.
-fn naming(root: &Path, types: &[&Grown]) -> Vec<String> {
+fn naming(root: &Path, types: &[&Grown]) -> Result<Vec<String>, String> {
     let names: Vec<&str> = types.iter().map(|grown| last_name(&grown.name)).collect::<BTreeSet<_>>().into_iter().collect();
     let mut found = BTreeSet::new();
     for names in names.chunks(NAMES) {
         let patterns = names.iter().flat_map(|name| ["-e", *name]);
         let args: Vec<&str> = ["grep", "--untracked", "-z", "-l", "-w", "-F"].into_iter().chain(patterns).chain(["--", "*.rs"]).collect();
-        // Git also fails when no file matches.
-        let list = git(root, &args).unwrap_or_default();
+        let list = git_search(root, &args)?;
         found.extend(list.split('\0').filter(|path| is_scanned(path)).map(str::to_owned));
     }
-    found.into_iter().collect()
+    Ok(found.into_iter().collect())
 }
 
 /// The hits of `sources` for `types`, each with the text of `note`, that `counts` accepts by the path and the
@@ -212,7 +211,7 @@ fn lacking(
     let found: Vec<Lacking> = found.into_iter().flatten().collect();
     // Another type of the name can have just these fields.
     let of: BTreeSet<usize> = found.iter().map(|lacking| lacking.of).collect();
-    let named = naming(root, &of.into_iter().map(|of| &types[of]).collect::<Vec<_>>());
+    let named = naming(root, &of.into_iter().map(|of| &types[of]).collect::<Vec<_>>())?;
     let others: Vec<(String, HashMap<String, Option<Fields>>)> = parallel::map(&read_all(root, &named)?, |(path, src)| (path.clone(), types_of(src)));
     let fits = |lacking: &Lacking| {
         let Grown { name, path, .. } = &types[lacking.of];

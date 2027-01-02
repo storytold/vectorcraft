@@ -118,6 +118,7 @@ fn an_sbix_glyph_draws_the_picture_of_the_glyph_it_names() {
             assert_eq!((image.width, image.from_other_glyph), (16, named), "{ch}: the largest strike");
             assert_eq!((xf * Point::ZERO).x > (xf * Point::new(16.0, 0.0)).x, mirrored, "{ch}: {xf:?}");
             let gid = source.charmap().map(ch).unwrap();
+            assert!(db.face(FAMILY, "Regular").unwrap().is_colour_glyph(gid.to_u32()), "{ch}: what the tables say");
             let x = g.origin.x + f64::from(metrics.left_side_bearing(gid).unwrap()) * 0.1 + 3.0 * px;
             // 0.128 em lower than the table says, as for every `sbix` glyph.
             let bottom = g.origin.y - f64::from(metrics.bounds(gid).unwrap().y_min) * 0.1 - 2.0 * px + 12.8;
@@ -178,6 +179,9 @@ fn a_bitmap_past_the_caps_or_without_a_header_is_no_image() {
             assert_eq!(db.add_font(colour_bitmap_font_with(sbix, png).unwrap()), 1);
             let l = layout(&db, &TextObject::point(Point::ZERO, &COLOUR_CHAR.to_string(), style(sbix)));
             assert_eq!(l.glyphs[0].image.is_some(), what == "good", "{what} (sbix {sbix})");
+            let face = db.face(colour_bitmap_family(sbix), "Regular").unwrap();
+            assert_eq!(face.is_colour_glyph(face.glyph_for(COLOUR_CHAR)), what == "good", "{what} (sbix {sbix}): what the tables say");
+            assert!(!face.is_colour_glyph(face.glyph_for('F')), "a glyph without a bitmap (sbix {sbix})");
         }
     }
 }

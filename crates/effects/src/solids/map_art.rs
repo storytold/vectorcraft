@@ -180,7 +180,7 @@ pub fn surface_maps(p: &Value) -> Vec<SurfaceMap> {
 /// without a map, and with maps that [`MAP_RUNS`] marks as placed on them. Maps without the mark lie
 /// around the whole side, as drawings made before the parts were numbered hold them.
 pub fn maps_runs(p: &Value) -> bool {
-    p.get(MAP_RUNS).and_then(Value::as_bool).unwrap_or(false) || surface_maps(p).is_empty()
+    crate::util::flag(p, MAP_RUNS, false) || surface_maps(p).is_empty()
 }
 
 /// Are the maps in parameters `p` of 3D effect `id` valid? Only Extrude & Bevel (Classic) and
@@ -309,7 +309,7 @@ impl<'a> MapArt<'a> {
     /// that takes no maps and for one that has none.
     pub(crate) fn of(doc: Option<&'a Document>, id: &str, p: &Value) -> Option<Self> {
         let maps = surface_maps(p);
-        let flag = |key: &str| p.get(key).and_then(Value::as_bool).unwrap_or(false);
+        let flag = |key: &str| crate::util::flag(p, key, false);
         (takes_map_art(id) && !maps.is_empty()).then_some(Self {
             symbols: RefCell::new(SymbolArt::new(Some(doc?))),
             maps,

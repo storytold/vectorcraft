@@ -279,6 +279,7 @@ impl Session {
     pub(crate) fn end_action_batch(&mut self, mut art: ActionArt, paced: bool) {
         self.action_art = paced.then(|| {
             art.history_restores = self.docs.iter().map(|st| (document_of(st), st.history_restores)).collect();
+            art.played = true;
             art
         });
     }
@@ -659,6 +660,8 @@ pub struct ActionArt {
     history_restores: HashMap<DocumentKey, u64>,
     /// The marks of the steps that ran in the batch that plays now.
     in_batch: HashSet<String>,
+    /// A batch of the action has played.
+    played: bool,
 }
 
 /// The marks and references of the step about to run ([`ActionArt::prepare`]).
@@ -685,6 +688,11 @@ impl StepArt {
 }
 
 impl ActionArt {
+    /// Whether a batch of the action has played, so that the next one continues it.
+    pub(crate) fn has_played(&self) -> bool {
+        self.played
+    }
+
     /// Clones the params of a step of the next batch and resolves its art references as that batch would.
     /// Returns `None` if preparation fails.
     pub fn step_params(&self, s: &Session, command: &str, params: &Value) -> Option<Value> {

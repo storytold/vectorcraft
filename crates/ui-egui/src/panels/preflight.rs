@@ -159,7 +159,7 @@ fn locate(app: &mut VectorcraftApp, finding: &Value) {
         app.status(error);
         return;
     }
-    let warning = tl!("Some affected artwork could not be selected. Unlock it or its artboard, or leave isolation mode, then try again.");
+    let warning = "Some affected artwork could not be selected. Unlock it or its artboard, or leave isolation mode, then try again.";
     if found < ids.len() {
         app.status(warning);
     } else if app.ui.status == warning {

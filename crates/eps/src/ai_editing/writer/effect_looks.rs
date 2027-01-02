@@ -408,8 +408,9 @@ impl Writer<'_> {
         if self.effect_stage.as_ref().is_none_or(|stage| !std::ptr::eq(stage.of, doc)) {
             let mut stage = doc.clone();
             (stage.page_isolate, stage.page_knockout) = (false, false);
-            self.effect_stage =
-                Some(Box::new(EffectStage { of: std::ptr::from_ref(doc), doc: stage, renderer: vectorcraft_render::Renderer::new() }));
+            // The looks of a file have many sizes, most of them small.
+            let renderer = vectorcraft_render::Renderer::for_pictures();
+            self.effect_stage = Some(Box::new(EffectStage { of: std::ptr::from_ref(doc), doc: stage, renderer }));
         }
         let stage = self.effect_stage.as_mut()?;
         let mut layer = Node::layer(NodeId(u64::MAX), "look", LayerColor::Preset(0));
@@ -527,6 +528,25 @@ mod tests {
         };
         assert_eq!(look_at(0), (true, true, false));
         assert_eq!(look_at(super::super::MAX_NEST), (false, false, true));
+    }
+
+    /// Looks of many sizes share one renderer, which would start its threads again for each size.
+    #[test]
+    fn small_looks_are_drawn_on_the_calling_thread() {
+        let mut doc = Document::new(4000.0, 4000.0);
+        doc.raster_effects_ppi = 72.0;
+        let mut w = Writer::new(&doc, Affine::IDENTITY, (0.0, 0.0));
+        w.effect_pixels = true;
+        for (side, threads) in [(20.0, 0), (1100.0, 2), (30.0, 0)] {
+            let square = shapes::rectangle(Rect::new(100.0, 100.0, 100.0 + side, 100.0 + side));
+            let mut n = Node::path(NodeId(7), square, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+            n.appearance.effects = vec![vectorcraft_effects::new_effect("stylize.dropShadow", &json!({})).unwrap()];
+            assert_eq!(w.effect_look(&n, &n, false).map(|look| look.len()), Some(2), "{side}");
+            let renderer = &mut w.effect_stage.as_mut().unwrap().renderer;
+            assert_eq!(renderer.stats.threads, threads, "{side}");
+            // The looks after the first find workers on every computer.
+            renderer.threads = 2;
+        }
     }
 
     #[test]

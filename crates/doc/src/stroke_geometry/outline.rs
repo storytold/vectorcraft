@@ -19,6 +19,7 @@ use craft_pathops::{BoolOp, DEFAULT_PRECISION, PathOpsError, stroke_region, try_
 use kurbo::{Affine, BezPath, Line, ParamCurve, ParamCurveNearest, PathEl, PathSeg, Rect, Shape, Vec2};
 
 use super::expand::expand_lobes;
+use super::kept_region::kept_region;
 use super::width::{corner_outline, flatten, starts_along};
 use super::{
     StrokePieces, aligned_width, is_closed, line_outline, line_outline_pieces, line_outline_untrimmed, lobe_outline, note_lobe_fallback,
@@ -559,8 +560,9 @@ impl Corner {
 
 /// The outlines that show what a stroke with a width profile paints at a corner. The inner side of
 /// the corner joins the widths of the two ends that meet there in one of two ways: they meet on the
-/// line that halves the corner, or both run on through the corner, which paints more. Which one
-/// depends on how long the flattened pieces beside the corner are, and so on the tolerance.
+/// line that halves the corner, or both run on through the corner, which paints more. They always run on
+/// where the width steps. Elsewhere it depends on how long the flattened pieces beside the corner are,
+/// and so on the tolerance.
 struct CornerOutline {
     /// The corner, how far the stroke reaches from it at full width, the stroke layer and the trimming key.
     key: (Corner, f64, StrokeLayer, u64),
@@ -1049,7 +1051,7 @@ fn clean(outline: &BezPath) -> Result<PathData, TooComplex> {
     if outline.elements().is_empty() {
         return Ok(PathData::default());
     }
-    let region = craft_pathops::stroke_region(std::slice::from_ref(outline));
+    let region = kept_region(outline);
     if region.is_empty() {
         craft_pathops::try_normalize(&PathData::from_bezpath(outline), FillRule::NonZero).map_err(|_| TooComplex)?;
     }

@@ -30,7 +30,7 @@ pub const OPTIONS: &[FormatOption] = &[
         name: "version",
         ty: "integer",
         default: "5",
-        description: "the format version to write: 6 (the newest, which only a document with an infinite canvas needs), or 5, 4, 3, 2 or 1 for older VectorCraft versions (1 and 2 are never compressed; newer features they don't know are lost there; a document with an infinite canvas can't be written below 6). Default: 6 for a document with an infinite canvas, else 5",
+        description: "the format version to write: 6 (the newest, which only a document with an infinite canvas, a Pucker & Bloat amount past 100% either way or the Mojikumi set GyomatsuYakumonoZenkakuOrHankaku, TsumeGumi or BetaGumi needs), 5 (which VectorCraft 0.25.3 to 0.27 open), or 4, 3, 2 or 1 for older VectorCraft versions (1 and 2 are never compressed; newer features they don't know are lost there; a document with an infinite canvas can't be written below 6). Default: 6 for a document that needs it, else 5",
     },
     FormatOption {
         name: "preview",
@@ -164,7 +164,7 @@ pub(super) struct Extras {
 /// Reads a native file: its JSON, then each image and profile after it into a buffer of its own.
 pub(super) fn read(file: Source<'_>, reading: &Reading<'_>) -> Result<Read> {
     let (mut doc, info, mut warnings) = super::load::decode_native(file)?;
-    super::wait_for_native_type_fonts(&doc);
+    super::wait_for_native_type_fonts(&doc)?;
     warnings.extend(vectorcraft_text::FontDb::global().bind_document_file_fonts(&mut doc));
     let native = Native {
         pdf_compatible: info.pdf_compatible,
@@ -217,10 +217,29 @@ const PUCKER_BLOAT_LIMITED: &str =
 const HALFTONE_LIMITED: &str =
     "the file's version can't hold Color Halftone radii under 4 pt or over 127 pt: they are saved at 4 pt or 127 pt, and their dots change size";
 
-/// A warning for each kind of effect setting that the version of a file can't hold.
+/// The warning of a file with something beyond the canvas, which opening it removes or resets.
+pub const BEYOND_CANVAS: &str = "the document has objects, artboards, guides, a ruler origin or the center of the drawing area beyond the canvas: they are removed or reset when the file is opened again";
+/// The warning of a file whose version can't hold a Mojikumi set of the document.
+const MOJIKUMI_LIMITED: &str = "the file's version can't hold the Mojikumi sets GyomatsuYakumonoZenkakuOrHankaku, TsumeGumi and BetaGumi: their type is saved with the closest set that version has, and its spacing changes";
+
+/// A warning for each kind of effect or paragraph setting that the version of a file can't hold, and
+/// one for what lies beyond the canvas.
 fn limited_warnings(limited: vectorcraft_format::Limited) -> Vec<&'static str> {
-    let vectorcraft_format::Limited { pucker_bloat, halftone_radius } = limited;
-    [(pucker_bloat, PUCKER_BLOAT_LIMITED), (halftone_radius, HALFTONE_LIMITED)].into_iter().filter(|(on, _)| *on).map(|(_, text)| text).collect()
+    let vectorcraft_format::Limited { beyond_canvas, pucker_bloat, halftone_radius, mojikumi } = limited;
+    let kinds =
+        [(beyond_canvas, BEYOND_CANVAS), (pucker_bloat, PUCKER_BLOAT_LIMITED), (halftone_radius, HALFTONE_LIMITED), (mojikumi, MOJIKUMI_LIMITED)];
+    kinds.into_iter().filter(|(on, _)| *on).map(|(_, text)| text).collect()
+}
+
+/// `Ok` holds the native bytes and warns when reopening removes or resets content.
+/// `Err` means no native data could be serialized.
+pub(in crate::cmd) type SavedAttachment = std::result::Result<(Vec<u8>, Option<&'static str>), vectorcraft_format::FormatError>;
+
+/// Serialize editing data and report what reopening it removes or resets.
+pub(in crate::cmd) fn save_attachment(doc: &Document, options: &SaveOptions) -> SavedAttachment {
+    let mut bytes = Vec::new();
+    let limited = vectorcraft_format::save_to(doc, options, &mut bytes)?;
+    Ok((bytes, limited.beyond_canvas.then_some(BEYOND_CANVAS)))
 }
 
 /// The `.vectorcraft` file of `doc` with the options in `p`, with a note for the placed documents
@@ -249,6 +268,7 @@ fn document_for<'a>(doc: &'a Document, f: &Format) -> Cow<'a, Document> {
 /// writer) → its warnings.
 pub(super) fn encode_to(cmd: &str, f: &Format, doc: &Document, p: &Value, base: LinkBase<'_>, w: impl std::io::Write) -> Result<Vec<String>> {
     let _output = vectorcraft_doc::placed_document::OutputReads::begin();
+    let _layouts = vectorcraft_text::OutputLayouts::begin();
     let doc = &*document_for(doc, f);
     let (mut so, extras) = save_options(cmd, f, doc, p)?;
     // Include Linked Files keeps placed documents' files; older versions get their art. Without it a
@@ -373,11 +393,9 @@ pub(super) fn ai_options(cmd: &str, f: &Format, doc: &Document, p: &Value) -> Re
     Ok(so)
 }
 
-/// The original native document carried by an AI file, with validated save options → its bytes and
-/// a warning for the linked files that Include Linked Files can't include. The files it includes are
-/// looked for from `base`.
+/// The native document an AI file carries and its warnings. Links are looked for from `base`.
 pub(super) fn ai_native(cmd: &str, doc: &Document, so: &SaveOptions, base: LinkBase<'_>) -> Result<(Vec<u8>, Vec<String>)> {
-    let (native, warnings) = if so.include_linked {
+    let (native, mut warnings) = if so.include_linked {
         let (full, mut warnings) = crate::cmd::place::document::included_documents(doc, base);
         let native = match full {
             Cow::Borrowed(d) => Cow::Borrowed(d),
@@ -392,7 +410,8 @@ pub(super) fn ai_native(cmd: &str, doc: &Document, so: &SaveOptions, base: LinkB
     };
     // Without an Export for Screens folder outside the read roots.
     let native = super::access::for_native_file(&native, so.include_linked);
-    let bytes = vectorcraft_format::save_with(&native, so).map_err(|e| bad(cmd, e.to_string()))?;
+    let (bytes, warning) = save_attachment(&native, so).map_err(|e| bad(cmd, e.to_string()))?;
+    warnings.extend(warning.map(str::to_owned));
     Ok((bytes, warnings))
 }
 
@@ -405,10 +424,15 @@ pub(crate) fn preview_png(doc: &Document) -> Result<Option<Vec<u8>>> {
         .map_err(EngineError::Other)
 }
 
-/// [`preview_png`] fitted into [`vectorcraft_format::PREVIEW_MAX`] pixels, for thumbnails kept
-/// inside other files (library graphics).
+/// [`preview_png`] fitted into [`vectorcraft_format::PREVIEW_MAX`] pixels, for the thumbnails kept with
+/// library items (graphics, patterns and text). It shows pure CMYK black in the color of its ink, also
+/// when the canvas and the picture saved in a file show it as RGB black.
 pub(crate) fn small_preview_png(doc: &Document) -> Result<Option<Vec<u8>>> {
-    vectorcraft_render::encode::first_artboard_png(doc, vectorcraft_format::PREVIEW_MAX).map_err(EngineError::Other)
+    let opts = vectorcraft_render::RenderOptions { rich_black: false, ..vectorcraft_render::RenderOptions::for_region_preview(false) };
+    vectorcraft_render::encode::first_artboard_with(doc, vectorcraft_format::PREVIEW_MAX, opts)
+        .map(|img| img.to_png())
+        .transpose()
+        .map_err(EngineError::Other)
 }
 
 /// `p` with `compress` from the Use Compression preference when it doesn't say (saves only;

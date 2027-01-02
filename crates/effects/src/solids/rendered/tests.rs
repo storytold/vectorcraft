@@ -2136,7 +2136,7 @@ fn edge_values_render_or_are_refused() {
     lighting.lights[0].intensity = f64::NAN;
     lighting.lights[0].rotation = f64::INFINITY;
     let bad = render(&meshes, &lighting, MEDIUM, 72.0, false, &Limits::default());
-    assert!(matches!(bad.as_ref().map_err(String::as_str), Ok(_) | Err(TOO_LARGE)), "{bad:?}");
+    assert_eq!(bad, Err(TOO_LARGE.to_string()));
     let behind = solid_square(super::super::EXTRUDE, Color::rgb(0.2, 0.5, 0.8), json!({"perspectiveAngle": 160}));
     let (mut meshes, lighting) = scene_of(&behind);
     let eye = meshes[0].projection.and_then(|p| p.eye).unwrap();

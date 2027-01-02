@@ -8,7 +8,7 @@ use craft::ui::runtime::env::{Env, UnitKind, Units};
 use craft_geom::Vec2;
 use serde_json::Value;
 use vectorcraft_doc::Unit;
-use vectorcraft_engine::Prefs;
+use vectorcraft_engine::Session;
 
 use crate::VectorcraftApp;
 use crate::canvas::rulers::unit_kind;
@@ -93,11 +93,11 @@ impl Change {
     /// Returns the change that playing `command` with its recorded `params` makes, if they describe an amount that the
     /// command takes. The other params, such as `copy`, are not checked. A null is an omitted value, as when a recorded
     /// step is played.
-    fn of(command: &str, params: &Value, prefs: &Prefs) -> Option<Change> {
-        vectorcraft_engine::cmd::reading_saved_step(true, || Change::of_step(command, params, prefs))
+    fn of(command: &str, params: &Value, session: &Session) -> Option<Change> {
+        vectorcraft_engine::cmd::reading_saved_step(true, || Change::of_step(command, params, session))
     }
 
-    fn of_step(command: &str, params: &Value, prefs: &Prefs) -> Option<Change> {
+    fn of_step(command: &str, params: &Value, session: &Session) -> Option<Change> {
         let given = |key: &str| params.get(key).filter(|value| !value.is_null());
         let number = |key: &str, default: f64| given(key).map_or(Some(default), Value::as_f64);
         // Whether a scale or a reflection acts along the bounding box; `None` for a basis the commands refuse.
@@ -110,7 +110,7 @@ impl Change {
             "object.transform" => Change::of_matrix(params),
             // An entry does not say what it moved. This is the distance of art, which differs from that of ruler guides
             // while Constrain Angle is set.
-            "object.nudge" => vectorcraft_engine::cmd::nudge_distance(prefs, params).ok().map(|(art, _)| Change::Move(art)),
+            "object.nudge" => vectorcraft_engine::cmd::nudge_distance(session, params).ok().map(|(art, _)| Change::Move(art)),
             "object.rotate" if given("absolute").is_none_or(|absolute| absolute == false) => number("angle", 0.0).map(Change::Rotate),
             "object.scale" => {
                 let sx = params.get("sx")?.as_f64()?;
@@ -159,25 +159,25 @@ fn rounded(n: f64, decimals: usize) -> f64 {
     (n * scale).round() / scale + 0.0
 }
 
-/// What the amounts are written with: the document's General unit, the number format and unit words of the interface,
-/// and the preferences that set the arrow keys' step.
+/// What the amounts are written with: the General unit, the number format and unit words of the interface, and the
+/// session, whose settings give the arrow keys' step.
 pub(super) struct Amounts<'a> {
     units: Units,
     unit: Unit,
-    prefs: &'a Prefs,
+    session: &'a Session,
 }
 
 impl<'a> Amounts<'a> {
     /// The amounts of `app`'s active document, `None` before the app has a window.
     pub(super) fn new(app: &'a VectorcraftApp) -> Option<Self> {
         let units = Env::of_root(app.ui_ctx.as_ref()?).units();
-        Some(Amounts { units, unit: app.session.general_unit(), prefs: &app.session.prefs })
+        Some(Amounts { units, unit: app.session.general_unit(), session: &app.session })
     }
 
     /// Returns how much `command` changes with `params`.
     /// Returns `None` for a command without an amount or a move that rounds to zero on both axes in the unit shown.
     pub(super) fn text(&self, command: &str, params: &Value) -> Option<String> {
-        match Change::of(command, params, self.prefs)? {
+        match Change::of(command, params, self.session)? {
             Change::Move(by) => {
                 let axes: Vec<String> = [(tl!("X"), by.x), (tl!("Y"), by.y)].into_iter().filter_map(|(axis, by)| self.distance(axis, by)).collect();
                 (!axes.is_empty()).then(|| axes.join(", "))
@@ -218,21 +218,20 @@ impl<'a> Amounts<'a> {
 }
 
 /// What the amounts of the active document's list depend on besides the list, for the keys that decide when menus are
-/// made again: the unit, the number format, and the preferences that set the arrow keys' step. 0 while the list has no
+/// made again: the unit, the number format, and the settings that give the arrow keys' step. 0 while the list has no
 /// entry or the app has no window.
 pub(crate) fn key(app: &VectorcraftApp) -> u64 {
     let listed = app.session.active().is_some_and(|st| st.action_studio.entry_count() > 0);
     let Some(amounts) = Amounts::new(app).filter(|_| listed) else { return 0 };
     let mut h = std::collections::hash_map::DefaultHasher::new();
     amounts.units.text(unit_kind(amounts.unit), -0.5, 1..=1).hash(&mut h);
-    (amounts.unit.key(), amounts.prefs.keyboard_increment.to_bits(), amounts.prefs.constrain_angle.to_bits()).hash(&mut h);
+    (amounts.unit.key(), amounts.session.keyboard_increment().to_bits(), amounts.session.prefs.constrain_angle.to_bits()).hash(&mut h);
     h.finish()
 }
 
 #[cfg(test)]
 mod tests {
     use serde_json::json;
-    use vectorcraft_engine::Session;
 
     use super::*;
 
@@ -279,6 +278,8 @@ mod tests {
         app.session.prefs.constrain_angle = 0.0;
         let nulls = json!({ "dx": 1, "dy": null, "big": null, "fine": null, "gridDelta": null });
         assert_eq!(text(&app, "object.nudge", &nulls).as_deref(), Some("X +3 pt"), "a null is an omitted value");
+        app.session.keyboard_increment_override = Some(5.0);
+        assert_eq!(text(&app, "object.nudge", &nulls).as_deref(), Some("X +5 pt"), "the workspace's increment");
     }
 
     #[test]

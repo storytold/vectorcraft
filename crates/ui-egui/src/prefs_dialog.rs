@@ -23,6 +23,7 @@ use vectorcraft_engine::cmd::prefscmds::{PREF_CATEGORIES, PREF_GROUPS, PREF_SPEC
 use crate::VectorcraftApp;
 use crate::file_asks::{self, Owner};
 use crate::i18n::LangExt as _;
+use crate::workspaces::options;
 
 #[cfg(not(target_arch = "wasm32"))]
 mod agent_setup;
@@ -30,6 +31,8 @@ use vectorcraft_ui_dialogs::prefs_dialog::controls;
 use vectorcraft_ui_dialogs::prefs_dialog::descriptions;
 mod model;
 pub(crate) mod moved;
+#[cfg(not(target_arch = "wasm32"))]
+mod outside_folders;
 use vectorcraft_ui_dialogs::prefs_dialog::placement;
 mod runtime;
 use vectorcraft_ui_dialogs::prefs_dialog::script_access;
@@ -128,7 +131,7 @@ pub(crate) fn switch_name(app: &VectorcraftApp, lang: crate::i18n::Lang, key: &s
 }
 
 /// The settings of the AI Integrations page as it shows them now ([`launcher_decides`]), for [`setting_names`]: the
-/// framework's Agents page draws all but the first of the window's own two.
+/// framework's Agents page draws all but Let AI agents use this window and [`outside_folders`].
 #[cfg(not(target_arch = "wasm32"))]
 fn agent_names(app: &VectorcraftApp, lang: crate::i18n::Lang) -> Vec<(&'static str, String, String)> {
     let Some(launcher) = launcher_decides(app) else { return Vec::new() };
@@ -148,7 +151,8 @@ fn agent_names(app: &VectorcraftApp, lang: crate::i18n::Lang) -> Vec<(&'static s
     };
     let named = |template: &str| crate::i18n::fmt(template, &[("app", crate::os_window::name())]);
     let names = |&(id, english): &(&str, &str)| (crate::agents::PAGE_TITLE, named(english), named(crate::i18n::tr_id(lang, id, english)));
-    words.iter().map(names).collect()
+    let outside = ("", tl_later!("Let agents use files outside their folders"));
+    words.iter().chain([&outside]).map(names).collect()
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -242,6 +246,9 @@ pub struct PrefsWindow {
     /// What the last press of a copy button on AI Integrations did, shown under the buttons.
     #[cfg(not(target_arch = "wasm32"))]
     agent_setup_copied: Option<agent_setup::Copied>,
+    /// AI Integrations › Let agents use files outside their folders: its question, and why the last press did nothing.
+    #[cfg(not(target_arch = "wasm32"))]
+    outside_folders: outside_folders::Asked,
     /// Automation drove the window: a pass that carried injected input showed it. OK then saves no agent setting
     /// changed in it until the window closes ([`model::Live`]'s `apply`).
     automated: bool,
@@ -519,8 +526,8 @@ pub fn open(app: &mut VectorcraftApp, category: Option<&str>) {
     for (k, v) in &fields {
         draft.set(k, v);
     }
-    draft.set("__smartGuides", &app.ui.view.smart_guides);
-    draft.set("__snapToGrid", &app.ui.view.snap_to_grid);
+    draft.set("__smartGuides", &options::shared_switch(&app.ui, "smartGuides"));
+    draft.set("__snapToGrid", &options::shared_switch(&app.ui, "snapToGrid"));
     draft.set("__taskBar", &app.ui.task_bar);
     if let Some(agents) = agent_settings(app) {
         draft.set(model::AGENTS_KEY, &agents);
@@ -549,6 +556,8 @@ pub fn open(app: &mut VectorcraftApp, category: Option<&str>) {
         script_access,
         #[cfg(not(target_arch = "wasm32"))]
         agent_setup_copied: None,
+        #[cfg(not(target_arch = "wasm32"))]
+        outside_folders: Default::default(),
         automated: false,
         given_folders: Default::default(),
         folders_before_pass: None,
@@ -671,7 +680,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
         return;
     }
     if let Some(request) = out.pick_color {
-        w.nested.open(ColorPickerDialog::from_request(request).swatch_view(crate::dialogs::color_picker::swatch_view(app)));
+        w.nested.open(crate::dialogs::color_picker::with_screen_swatches(app, ColorPickerDialog::from_request(request)));
     }
     if out.closed.is_none() {
         app.prefs = Some(w);
@@ -962,7 +971,7 @@ fn export_preferences(app: &mut VectorcraftApp) {
 /// Import Preferences…: the preferences in a file picked in an open dialog are applied (`prefs.import`), and the
 /// window shows them ([`imported`]). On an error nothing changes and the status bar says why.
 fn import_preferences(app: &mut VectorcraftApp) {
-    let request = PickRequest::open("preferences").filter("Preferences", &["json"]);
+    let request = PickRequest::open("preferences").filter(file_asks::filter_name(crate::i18n::current(), "Preferences"), &["json"]);
     file_asks::ask(app, request, Owner::Free, |app, picked| {
         let params = match picked {
             Picked::Paths(paths) => {
@@ -1059,8 +1068,8 @@ fn apply_prefs_resets_to(app: &mut VectorcraftApp, mut w: Option<&mut PrefsWindo
             continue;
         }
         match key {
-            "__smartGuides" => app.ui.view.smart_guides = value,
-            "__snapToGrid" => app.ui.view.snap_to_grid = value,
+            "__smartGuides" => options::set_shared_switch(&mut app.ui, "smartGuides", value),
+            "__snapToGrid" => options::set_shared_switch(&mut app.ui, "snapToGrid", value),
             _ => app.ui.task_bar = value,
         }
         // The window shows the reset row, so OK keeps it.

@@ -137,6 +137,8 @@ fn package_reads_a_placed_eps_files_type_for_copy_fonts() {
     );
     write(&dir.file("art/shape.eps"), outer.as_bytes());
     write(&doc_path, &ai::ai(ai::editing_data(200.0, 100.0, &ai::layer("Art", &place.replace(eps, &outer))).as_bytes(), page));
+    // The document that has poster.vectorcraft closes before another one is saved there.
+    run(&mut s, "file.close", json!({}));
     open(&mut s, &doc_path);
     save(&mut s, &dir.file("poster.vectorcraft"));
     let r = run(&mut s, "file.package", json!({"folder": dir.file("out2"), "copyLinks": false, "copyFonts": true}));
@@ -165,6 +167,7 @@ fn package_reads_a_placed_eps_files_type_for_copy_fonts() {
     }
     write(&dir.file("art/shape.eps"), outer.as_bytes());
     write(&doc_path, &ai::ai(ai::editing_data(200.0, 100.0, &ai::layer("Art", &place.replace(eps, &outer))).as_bytes(), page));
+    run(&mut s, "file.close", json!({}));
     open(&mut s, &doc_path);
     save(&mut s, &dir.file("poster.vectorcraft"));
     let r = run(&mut s, "file.package", json!({"folder": dir.file("out3"), "copyLinks": false, "copyFonts": true}));

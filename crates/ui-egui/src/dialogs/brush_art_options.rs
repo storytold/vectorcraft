@@ -1060,7 +1060,7 @@ pub(super) fn key_color_pick(app: &mut VectorcraftApp, dialog: &mut HostedParamD
     }
     let active = app.session.active().map(|doc| doc.uid);
     let Some(doc) = app.color_dialogs.bound_to(id).filter(|&owner| Some(owner) == active) else {
-        app.status(tl!("Return to the original drawing to edit its brush"));
+        app.status("Return to the original drawing to edit its brush");
         dialog.clear_field("keyColorPick");
         return;
     };

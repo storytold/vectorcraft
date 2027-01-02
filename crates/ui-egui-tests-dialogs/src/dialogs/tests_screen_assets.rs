@@ -1,6 +1,8 @@
 //! Export for Screens' Assets tab and File → Export Selection…, driven through the dialog host
 //! headlessly: collecting the selection, the checked assets, desktop folders and web downloads.
 
+use craft::behavior::Mixed;
+use craft::ui::contract::Role;
 use serde_json::{Value, json};
 use vectorcraft_engine::{Prefs, Session};
 
@@ -230,7 +232,6 @@ fn only_3d_assets_turn_the_picture_settings_off() {
 /// With More Options on, Folders, Preset and Start at are off while 3D assets alone are checked.
 #[test]
 fn only_3d_assets_turn_the_extended_picture_settings_off() {
-    use craft::ui::contract::Role;
     let (mut app, _, [solid, flat]) = solid_and_flat(false, "usda");
     app.run("prefs.set", json!({"key": "exportForScreensExtended", "value": true})).unwrap();
     let mut panel = assets_tab_panel(app);
@@ -253,7 +254,7 @@ fn the_web_downloads_meshes_and_pictures() {
     assert_eq!((kind(&app), app.ui.status.as_str()), (None, "Downloaded 2 files"));
 }
 
-/// Without assets the tab says where to collect them.
+/// Without assets the tab says where to collect them, and All Assets is unchecked and disabled.
 #[test]
 fn the_assets_tab_says_when_it_has_nothing_to_list() {
     let (app, ..) = app(false);
@@ -262,7 +263,56 @@ fn the_assets_tab_says_when_it_has_nothing_to_list() {
         set(&mut panel.app(), "view", json!(view));
         panel.frame();
         assert!(panel.texts().iter().any(|(text, _)| text.contains("No assets to export")), "{view}: {:?}", panel.texts());
+        assert_eq!(all_assets(&panel), Some(Mixed::Same(false)), "{view}");
+        assert!(!panel.enabled_role("All Assets", Role::CHECK_BOX), "{view}: there is nothing to check");
     }
+}
+
+/// The state of the All Assets check box.
+fn all_assets(panel: &Panel) -> Option<Mixed<bool>> {
+    panel.toggled_role("All Assets", Role::CHECK_BOX)
+}
+
+/// All Assets shows whether every asset, some or none are checked, a 3D asset like any other. A click checks them all
+/// when some or none are, and unchecks them when all are.
+#[test]
+fn all_assets_checks_every_asset_or_none() {
+    let (app, _, [solid, flat]) = solid_and_flat(false, "obj");
+    let mut panel = assets_tab_panel(app);
+    let every = json!([solid, flat]);
+    assert_eq!(all_assets(&panel), Some(Mixed::Same(true)));
+    for (checked, state) in [(json!([solid]), Mixed::Mixed), (json!([flat]), Mixed::Mixed), (json!([]), Mixed::Same(false))] {
+        set(&mut panel.app(), "assets", checked.clone());
+        panel.frame();
+        assert_eq!(all_assets(&panel), Some(state), "{checked}");
+        panel.click_role("All Assets", Role::CHECK_BOX);
+        panel.frame();
+        assert_eq!(field(&panel.app(), "assets"), every, "a click from {checked} checks every asset");
+        assert_eq!(all_assets(&panel), Some(Mixed::Same(true)));
+    }
+    panel.click_role("All Assets", Role::CHECK_BOX);
+    panel.frame();
+    assert_eq!((field(&panel.app(), "assets"), all_assets(&panel)), (json!([]), Some(Mixed::Same(false))));
+    assert!(!panel.enabled("Export Asset"), "nothing is checked");
+}
+
+/// An asset removed while the dialog is open no longer counts for All Assets.
+#[test]
+fn all_assets_follows_an_asset_removed_while_the_dialog_is_open() {
+    let (app, _, [solid, flat]) = solid_and_flat(false, "obj");
+    let mut panel = assets_tab_panel(app);
+    set(&mut panel.app(), "assets", json!([flat]));
+    panel.frame();
+    assert_eq!(all_assets(&panel), Some(Mixed::Mixed));
+    let mut remove = |asset: u64| {
+        panel.app().session.execute("assets.remove", &json!({"assets": [asset]})).unwrap();
+        // The dialog takes the changed document at the end of a frame.
+        panel.frame();
+        panel.frame();
+        (all_assets(&panel), panel.enabled_role("All Assets", Role::CHECK_BOX))
+    };
+    assert_eq!(remove(solid), (Some(Mixed::Same(true)), true), "the asset left is checked");
+    assert_eq!(remove(flat), (Some(Mixed::Same(false)), false), "no asset is left");
 }
 
 /// A saved opt-in controls collection across different groups, while an explicit command

@@ -2,12 +2,13 @@
 //! The UI state is the one saved section; the engine preferences ride in `UiState::engine_prefs`.
 
 use craft::settings::{MergeRule, SectionError, Settings};
-use serde::de::DeserializeOwned;
-use serde::{Deserialize, Serialize};
+use serde::de::value::MapAccessDeserializer;
+use serde::de::{DeserializeOwned, DeserializeSeed, IntoDeserializer, MapAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value};
 use vectorcraft_engine::cmd::prefscmds::CONFINED_FOLDERS;
 
-use crate::panels::actions::scribble;
+use crate::panels::actions::{effect_values, prefs};
 use crate::{UiState, VectorcraftApp};
 
 /// What VectorCraft saves between runs.
@@ -16,6 +17,10 @@ pub struct AppSettings {
     /// The UI state with the engine preferences (`engine_prefs`). Boxed: it takes tens of kilobytes, and the settings
     /// store passes the settings by value through many calls.
     pub ui: Box<UiState>,
+    /// Whether the file these were read from has a part of an action or of an action set that could not be read, so
+    /// that `ui.actions` lacks it. It is not saved. [`from_app`] never sets it, so settings read with it differ from
+    /// those of the app and the next sample saves the file.
+    pub unread_actions: bool,
 }
 
 impl Settings for AppSettings {
@@ -36,21 +41,25 @@ impl Settings for AppSettings {
 
 /// Reads an old `ui.json` (VectorCraft's or DrawCraft's): older layouts converted, what this version
 /// cannot read of the docking data dropped and reported as a reset `docking` value, and any other value
-/// it cannot read reset and reported by its key.
+/// it cannot read reset and reported by its key. Actions it cannot read are left out ([`AppSettings::unread_actions`]).
 pub fn parse_legacy(bytes: &[u8]) -> Result<(AppSettings, Vec<SectionError>), String> {
     let mut raw: Value = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
     name_current_action_set(&mut raw);
+    let unread_actions = raw.get(ACTION_SETS).is_some_and(|saved| prefs::read(saved).1);
     let bytes = serde_json::to_vec(&raw).map_err(|e| e.to_string())?;
     let mut read = UiState::read_preferences(&bytes).ok_or_else(|| "the preferences are not readable".to_string())?;
-    scribble::convert_read_list(&mut read.ui.actions);
+    effect_values::convert_read_list(&mut read.ui.actions);
     // The report is logged, so it has the names of the settings and none of the saved values.
     let reset = |section| SectionError { section, message: "a saved value could not be read and was reset".into() };
     let mut errors: Vec<SectionError> = read.unread.into_iter().map(reset).collect();
     if !read.intact {
         errors.push(SectionError { section: "docking".into(), message: "part of the saved layout could not be read and was reset".into() });
     }
-    Ok((AppSettings { ui: Box::new(read.ui) }, errors))
+    Ok((AppSettings { ui: Box::new(read.ui), unread_actions }, errors))
 }
+
+/// The saved key of [`UiState::actions`].
+const ACTION_SETS: &str = "action_sets";
 
 /// Reads `saved` as `T`, one value at a time when it does not fit whole. A value that does not fit is
 /// read as its default and returned by its dotted key path, and every other value is kept: what the
@@ -175,13 +184,18 @@ pub fn from_app(app: &VectorcraftApp) -> AppSettings {
     ui.engine_prefs = if prefs.is_null() { Value::Object(Default::default()) } else { prefs };
     // A setting that a held key inverts is saved with its own value.
     crate::shortcuts::switches::own_values(app, &mut ui);
-    AppSettings { ui }
+    // Hidden guides that show only while the Guide Grid dialog is open are saved as hidden.
+    if app.object_dialogs.guide_grid.as_ref().is_some_and(|open| open.shows_hidden_guides()) {
+        ui.view.guides = false;
+    }
+    crate::workspaces::options::prepare_save(&mut ui);
+    AppSettings { ui, unread_actions: false }
 }
 
 /// The UI state as the preferences file holds it. TOML has no null, so the action steps are
 /// rewritten without one ([`crate::panels::actions::prefs::without_nulls`]) and every other null is
-/// removed ([`keeps`]). The Scribble angles in the steps are converted as in an action set file
-/// ([`scribble`]). The records of who chose a folder ([`CONFINED_FOLDERS`])
+/// removed ([`keeps`]). The Scribble angles and Pucker & Bloat amounts in the steps are
+/// converted as in an action set file ([`effect_values`]). The records of who chose a folder ([`CONFINED_FOLDERS`])
 /// are kept beside the UI state: a version that doesn't know them leaves them in the file when it saves, and would
 /// remove them from the engine preferences.
 impl Serialize for AppSettings {
@@ -193,9 +207,9 @@ impl Serialize for AppSettings {
             records: serde_json::Map<String, Value>,
         }
         let mut ui = serde_json::to_value(&self.ui).map_err(serde::ser::Error::custom)?;
-        if let Some(sets) = ui.get_mut("action_sets") {
-            scribble::convert_saved_sets(sets);
-            crate::panels::actions::prefs::without_nulls(sets);
+        if let Some(sets) = ui.get_mut(ACTION_SETS) {
+            effect_values::convert_saved_sets(sets);
+            prefs::without_nulls(sets);
         }
         keeps(&mut ui);
         let mut records = serde_json::Map::new();
@@ -209,26 +223,84 @@ impl Serialize for AppSettings {
 }
 
 /// Reads what [`AppSettings`] saves: the records of who chose a folder ([`CONFINED_FOLDERS`]) go back
-/// into the engine preferences.
+/// into the engine preferences. The action sets are read apart from the UI state, for [`AppSettings::unread_actions`].
 impl<'de> Deserialize<'de> for AppSettings {
-    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         #[derive(Default, Deserialize)]
         #[serde(default)]
         struct Saved {
-            ui: Box<UiState>,
+            ui: SavedUi,
             #[serde(rename = "fontsFolderConfined")]
             fonts: Option<Value>,
             #[serde(rename = "pluginsFolderConfined")]
             plugins: Option<Value>,
         }
-        let Saved { mut ui, fonts, plugins } = Saved::deserialize(d)?;
-        scribble::convert_read_list(&mut ui.actions);
+        let Saved { ui: SavedUi { mut ui, sets }, fonts, plugins } = Saved::deserialize(d)?;
+        let mut unread_actions = false;
+        if let Some(sets) = sets {
+            (ui.actions, unread_actions) = prefs::read(&sets);
+        }
+        effect_values::convert_read_list(&mut ui.actions);
         if let Some(prefs) = ui.engine_prefs.as_object_mut() {
             for (key, record) in CONFINED_FOLDERS.into_iter().zip([fonts, plugins]) {
                 prefs.extend(record.map(|record| (key.to_string(), record)));
             }
         }
-        Ok(Self { ui })
+        Ok(Self { ui, unread_actions })
+    }
+}
+
+/// The saved UI state without its [`ACTION_SETS`], and the value saved under that key.
+#[derive(Default)]
+struct SavedUi {
+    ui: Box<UiState>,
+    sets: Option<Value>,
+}
+
+impl<'de> Deserialize<'de> for SavedUi {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        d.deserialize_map(SavedUiVisitor)
+    }
+}
+
+/// Reads a [`SavedUi`] from the map of the UI state.
+struct SavedUiVisitor;
+
+impl<'de> Visitor<'de> for SavedUiVisitor {
+    type Value = SavedUi;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the UI state")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<SavedUi, A::Error> {
+        let mut sets = None;
+        let ui = Box::<UiState>::deserialize(MapAccessDeserializer::new(WithoutSets { map, sets: &mut sets }))?;
+        Ok(SavedUi { ui, sets })
+    }
+}
+
+/// The entries of `map` without [`ACTION_SETS`], whose value goes into `sets`.
+struct WithoutSets<'a, A> {
+    map: A,
+    sets: &'a mut Option<Value>,
+}
+
+impl<'de, A: MapAccess<'de>> MapAccess<'de> for WithoutSets<'_, A> {
+    type Error = A::Error;
+
+    fn next_key_seed<K: DeserializeSeed<'de>>(&mut self, seed: K) -> Result<Option<K::Value>, A::Error> {
+        while let Some(key) = self.map.next_key::<String>()? {
+            if key != ACTION_SETS {
+                return seed.deserialize(key.into_deserializer()).map(Some);
+            }
+            *self.sets = Some(self.map.next_value()?);
+        }
+        Ok(None)
+    }
+
+    fn next_value_seed<V: DeserializeSeed<'de>>(&mut self, seed: V) -> Result<V::Value, A::Error> {
+        self.map.next_value_seed(seed)
     }
 }
 
@@ -288,6 +360,94 @@ mod tests {
         assert!(settings.ui.toolbar_advanced);
         assert_eq!(errors.iter().map(|e| e.section.as_str()).collect::<Vec<_>>(), ["toolbar_compact", "docking"]);
         assert!(!format!("{errors:?}").contains("secret"));
+    }
+
+    /// Saved action sets with every kind of value read back whole, from the current file and from an old one. A part
+    /// that cannot be read is noted, wherever it is, and the readable actions around it are kept.
+    #[test]
+    fn a_part_of_an_action_that_cannot_be_read_is_noted() {
+        let read = |sets: &Value| {
+            let ui = json!({ "action_sets": sets });
+            let (old, _) = parse_legacy(ui.to_string().as_bytes()).unwrap();
+            let new: AppSettings = serde_json::from_value(json!({ "ui": ui })).unwrap();
+            assert_eq!(old.ui.actions, new.ui.actions, "{sets}");
+            assert_eq!(old.unread_actions, new.unread_actions, "{sets}");
+            new
+        };
+        let with = |key: &str, value: Value| {
+            let mut action = json!({
+                "name": "Whole", "automaticAlignTo": true, "excluded_steps": [0], "dialog_steps": [1], "color": "red",
+                "key": {"key": 2, "shift": true},
+                "steps": [["edit.undo"], ["object.move", {"dx": 1}], ["edit.redo", {}, "{\"a\":null}"]],
+            });
+            action[key] = value;
+            json!([{ "name": "Mine", "actions": [action, { "name": "Last", "steps": [] }] }, { "name": "Empty" }])
+        };
+        let whole = read(&with("name", json!("Whole")));
+        assert!(!whole.unread_actions);
+        assert_eq!(whole.ui.actions.sets(), ["Mine", "Empty"]);
+        let action = whole.ui.actions.action(0).unwrap();
+        assert_eq!(action.steps[2].params, json!({"a": null}));
+        let key = crate::panels::actions::model::function_key(action).unwrap();
+        assert_eq!((key.key, key.shift, key.cmd), (2, true, false));
+
+        let all_steps: &[&str] = &["edit.undo", "object.move", "edit.redo"];
+        let damaged: &[(Value, Option<&[&str]>)] = &[
+            (with("name", json!(7)), None),
+            (with("name", json!(" ")), None),
+            (with("automaticAlignTo", json!("yes")), Some(all_steps)),
+            (with("excluded_steps", json!([0, -1])), Some(all_steps)),
+            (with("excluded_steps", json!([3])), Some(all_steps)),
+            (with("dialog_steps", json!("all")), Some(all_steps)),
+            (with("dialog_steps", json!([3])), Some(all_steps)),
+            (with("color", json!("infrared")), Some(all_steps)),
+            (with("key", json!({"key": 99})), Some(all_steps)),
+            (with("steps", json!("edit.undo")), Some(&[])),
+            (with("steps", json!([["edit.undo"], [7]])), Some(&["edit.undo"])),
+            (with("steps", json!([["edit.redo", {}, "{"]])), Some(&[])),
+            (with("steps", json!([["edit.undo"], ["edit.redo", {}, 7]])), Some(&["edit.undo"])),
+        ];
+        for (sets, expected) in damaged {
+            let settings = read(sets);
+            assert!(settings.unread_actions, "{sets}");
+            assert!(settings.ui.actions.actions().iter().any(|action| action.name == "Last"), "{sets}");
+            let actions = settings.ui.actions.actions();
+            assert_eq!(actions.len(), 1 + usize::from(expected.is_some()), "{sets}");
+            let commands = actions
+                .iter()
+                .find(|action| action.name == "Whole")
+                .map(|action| action.steps.iter().map(|step| step.command.as_str()).collect::<Vec<_>>());
+            assert_eq!(commands.as_deref(), *expected, "{sets}");
+        }
+        let last = json!({"name": "Mine", "actions": [{"name": "Last"}]});
+        for sets in [json!([{"actions": []}, last]), json!([{"name": " "}, last]), json!([{"name": "Other", "actions": 7}, last])] {
+            let settings = read(&sets);
+            assert!(settings.unread_actions, "{sets}");
+            assert_eq!(settings.ui.actions.actions().len(), 1, "{sets}");
+        }
+        assert!(read(&json!(7)).unread_actions);
+        assert!(!read(&Value::Null).unread_actions);
+        // A set stays when none of its actions can be read.
+        assert_eq!(read(&json!([{"name": "Mine", "actions": [7]}])).ui.actions.sets(), ["Mine"]);
+        // An excluded step and one with its dialog are still those steps when one before them is left out.
+        let mut sets = with("steps", json!([[7], ["edit.undo"], ["edit.redo"]]));
+        sets[0]["actions"][0]["excluded_steps"] = json!([0, 2]);
+        let settings = read(&sets);
+        let action = settings.ui.actions.action(0).unwrap();
+        assert_eq!(action.steps.iter().map(|step| step.command.as_str()).collect::<Vec<_>>(), ["edit.undo", "edit.redo"]);
+        assert_eq!((&action.disabled, &action.dialogs), (&[1].into(), &[0].into()));
+    }
+
+    /// The settings beside the action sets are read as their own types: a number that JSON cannot hold is not taken for
+    /// a value the file does not have.
+    #[test]
+    fn a_setting_of_another_type_is_reported_beside_the_action_sets() {
+        let dir = TempDir::new("settings-not-a-number");
+        std::fs::write(dir.join("config.toml"), "schema_version = 1\n[ui]\ndocument_bar = nan\naction_sets = []\n").unwrap();
+        let (store, report) = SettingsStore::<AppSettings>::open_at(&*dir);
+        assert_eq!(report.section_errors.iter().map(|e| e.section.as_str()).collect::<Vec<_>>(), ["ui.document_bar"]);
+        assert!(!store.get().unread_actions);
+        assert!(store.get().ui.actions.sets().is_empty());
     }
 
     /// An object that lacks a value it needs keeps the others and gets that default. A map loses its

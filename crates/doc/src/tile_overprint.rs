@@ -73,11 +73,19 @@ fn knocks_out(n: &Node) -> bool {
             NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => children.iter().any(|c| knocks_out(c)),
             NodeKind::Text(t) => {
                 t.type_path_paint.as_deref().is_some_and(|frame| any(&frame.items))
-                    || t.runs.iter().map(|r| &r.style).any(|s| (!s.fill.is_none() && !s.overprint_fill) || (s.has_stroke() && !s.overprint_stroke))
+                    || t.runs.iter().map(|r| &r.style).any(|s| {
+                        let (fills, strokes) = run_paints(s);
+                        (fills && !s.overprint_fill) || (strokes && !s.overprint_stroke)
+                    })
             }
             NodeKind::Image(_) => !n.colorize_overprints(),
             _ => true,
         }
+}
+
+/// Whether the fill and the stroke of characters in `style` paint: neither does at 0% opacity.
+fn run_paints(style: &crate::CharStyle) -> (bool, bool) {
+    (!style.fill.is_none() && style.fill_opacity > 0.0, style.has_stroke() && style.stroke_opacity > 0.0)
 }
 
 /// Can tile art `n` blend with the art under the object: with a blend mode of its own, or one that
@@ -190,26 +198,33 @@ fn overprint_art(n: &mut Node, under: &mut Vec<ComparedPaint>) {
             if let Some(frame) = t.type_path_paint.as_deref_mut() {
                 overprint_items(&mut frame.items, b, under, false);
             }
-            // The different paints of the runs. The run before often has the same.
-            let mut own: Vec<(Paint, bool)> = vec![];
+            // The different paints of the runs, and whether each is opaque and a stroke's. The run before
+            // often has the same.
+            let mut own: Vec<(Paint, bool, bool)> = vec![];
             let mut seen = HashSet::new();
             let (mut last_fill, mut last_stroke) = (None, None);
             for style in t.runs.iter_mut().map(|r| &mut r.style) {
-                let (fills, strokes) = (!style.fill.is_none(), style.has_stroke());
+                let (fills, strokes) = run_paints(style);
                 // Letters can reach over those of an earlier run, and the runs have one box together.
-                let overprints = |paint: &Paint| overprints_over(paint, b, under) && own.iter().all(|(earlier, _)| hides(paint, earlier));
+                let overprints =
+                    |paint: &Paint| overprints_over(paint, b, under) && own.iter().all(|(earlier, opaque, _)| *opaque && hides(paint, earlier));
+                let (opaque_fill, opaque_stroke) = (style.fill_opacity >= 1.0, style.stroke_opacity >= 1.0);
                 style.overprint_fill |= fills && overprints(&style.fill);
-                style.overprint_stroke |= strokes && overprints(&style.stroke) && (!fills || hides(&style.stroke, &style.fill));
-                for (drawn, paint, stroke, last) in [(fills, &style.fill, false, &mut last_fill), (strokes, &style.stroke, true, &mut last_stroke)] {
-                    if drawn && last.as_ref() != Some(paint) {
-                        if seen.insert((stroke, format!("{paint:?}"))) {
-                            own.push((paint.clone(), stroke));
+                style.overprint_stroke |= strokes && overprints(&style.stroke) && (!fills || (opaque_fill && hides(&style.stroke, &style.fill)));
+                for (drawn, paint, opaque, stroke, last) in
+                    [(fills, &style.fill, opaque_fill, false, &mut last_fill), (strokes, &style.stroke, opaque_stroke, true, &mut last_stroke)]
+                {
+                    if drawn && !last.as_ref().is_some_and(|(p, o)| p == paint && *o == opaque) {
+                        if seen.insert((stroke, opaque, format!("{paint:?}"))) {
+                            own.push((paint.clone(), opaque, stroke));
                         }
-                        *last = Some(paint.clone());
+                        *last = Some((paint.clone(), opaque));
                     }
                 }
             }
-            under.extend(own.into_iter().map(|(paint, stroke)| ComparedPaint { bounds: b, color: flat_color(&paint), stroke }));
+            let compared =
+                |(paint, opaque, stroke): (Paint, bool, bool)| ComparedPaint { bounds: b, color: flat_color(&paint).filter(|_| opaque), stroke };
+            under.extend(own.into_iter().map(compared));
         }
         NodeKind::Image(_) => {
             // The color fades with the pixels: it hides nothing, and no color over it is known to hide it.
@@ -369,6 +384,25 @@ mod tests {
         assert_eq!(printed(vec![isolated_group], true, normal), (vec![false], true));
         assert_eq!(printed(apart(), false, normal), (vec![false, false], false));
         assert_eq!(printed(apart(), true, BlendMode::Multiply), (vec![false, false], false));
+    }
+
+    /// A character stroke overprints over an opaque fill it hides, but not over a see-through one, and
+    /// characters at 0% opacity don't make the tile knock out.
+    #[test]
+    fn character_opacity_counts_in_the_overprints_of_a_tile() {
+        let print = |fill_opacity, stroke_opacity| {
+            let ink = Paint::solid(Color::cmyk(1.0, 0.0, 0.0, 0.0));
+            let style = CharStyle { fill: ink.clone(), stroke: ink, stroke_width: 1.0, fill_opacity, stroke_opacity, ..CharStyle::default() };
+            let text = Node::new(NodeId(0), NodeKind::Text(Box::new(TextObject::point(craft_geom::Point::new(5.0, 20.0), "A", style))));
+            let def = PatternDef { tile: Rect::new(0.0, 0.0, 400.0, 400.0), ..PatternDef::new("Tile", vec![Arc::new(text)]) };
+            let f = FillLayer { overprint: true, ..FillLayer::new(crate::pattern::pattern_paint("Tile")) };
+            let (tile, knocks_out) = printed_tile(&f, &def, def.tile_art());
+            let NodeKind::Text(t) = &tile[0].kind else { panic!("not type") };
+            (t.runs[0].style.overprint_fill, t.runs[0].style.overprint_stroke, knocks_out)
+        };
+        assert_eq!(print(1.0, 1.0), (true, true, false));
+        assert_eq!(print(0.5, 1.0), (true, false, true));
+        assert_eq!(print(0.0, 0.0), (false, false, false));
     }
 
     /// The stroke of a clipping path, drawn over the art it clips, knocks out over another color there, and

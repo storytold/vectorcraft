@@ -456,7 +456,7 @@ pub(crate) fn pump(app: &mut VectorcraftApp, _ctx: &egui::Context) {
     let Some(ask) = app.link_asks.take() else { return };
     let Some(answer) = result.ok() else { return show_notes_again(app, &ask) };
     if app.session.active().is_none_or(|st| st.uid != ask.document) {
-        app.status(tl!("This dialog was opened in a different document."));
+        app.status("This dialog was opened in a different document.");
         if app.session.documents().iter().any(|st| st.uid == ask.document) {
             open_ask(app, ask);
         }
@@ -464,7 +464,7 @@ pub(crate) fn pump(app: &mut VectorcraftApp, _ctx: &egui::Context) {
     }
     // The ids asked about named objects of the content File > Revert threw away.
     if app.session.active().is_some_and(|st| st.reverts != ask.reverts) {
-        app.status(tl!("The document was reverted. Reopen this dialog to continue."));
+        app.status("The document was reverted. Reopen this dialog to continue.");
         return;
     }
     match answer {

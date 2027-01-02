@@ -163,6 +163,8 @@ pub(crate) struct Unsure {
     /// Some are left out because their font has no glyph for them or for missing characters
     /// ([`super::text::NO_NOTDEF`]).
     pub no_glyph: bool,
+    /// Some have a glyph name that says no character ([`super::text::UNREAD_NAMES`]).
+    pub unread_name: bool,
 }
 
 impl Unsure {
@@ -174,11 +176,12 @@ impl Unsure {
         self.unread |= other.unread;
         self.no_font |= other.no_font;
         self.no_glyph |= other.no_glyph;
+        self.unread_name |= other.unread_name;
     }
 
     /// Those whose outlines a path of these characters doesn't have.
     pub fn without_outlines(self) -> Self {
-        Self { near: false, unmapped: false, ..self }
+        Self { near: false, unmapped: false, unread_name: false, ..self }
     }
 
     /// The characters of `each` counted together.
@@ -822,13 +825,13 @@ impl Interp<'_> {
             fonts.borrow_mut().insert(k, Obj::Dict(d.clone()));
         }
         if self.dicts.len() > 3 && self.dicts.last().is_some_and(|t| t.same(&d)) {
-            self.dicts.pop();
+            self.pop_dict_stack();
             let cid_init = self.instances(&Obj::name("ProcSet"))?.borrow().get(&Key::name("CIDInit")).cloned();
             if let (Some(Obj::Dict(p)), Some(top)) = (cid_init, self.dicts.last())
                 && top.same(&p)
                 && self.dicts.len() > 3
             {
-                self.dicts.pop();
+                self.pop_dict_stack();
             }
         }
         Ok(())

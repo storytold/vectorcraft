@@ -368,6 +368,90 @@ fn a_template_made_from_the_file_being_read_is_not_the_closed_document() {
     });
 }
 
+/// A program that controls the window reopens a closed document of which only the file is left while the notice about an
+/// update is open: the file is read again, and the document opens behind the notice. An edit in progress refuses the
+/// request.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_program_has_a_closed_document_read_again_behind_the_update_notice() {
+    let folder = TempDir::new("reopen-behind-the-notice");
+    let mut app = app();
+    saved(&mut app, &folder, "a.vectorcraft");
+    new_doc(&mut app, "B");
+    close(&mut app, 0);
+    app.session.history_budget = 0;
+    rect(&mut app);
+    assert!(app.session.closed_documents().first().is_some_and(|closed| !closed.is_kept()), "only its file is left");
+    crate::updates_ui::show_prompt_for_test(&app);
+    let reopen = |app: &mut VectorcraftApp| {
+        let params = json!({"command": LAST, "params": {}});
+        app.with_request_origin(|app| crate::testing::control_reply(app, "engine.execute", params)).unwrap()
+    };
+    crate::opening::tests::with_threads(|| {
+        app.session.begin_interaction("Move").unwrap();
+        let refused = reopen(&mut app);
+        assert!(refused["error"].as_str().is_some_and(|e| e.contains("Answer the open question first")), "{refused}");
+        app.session.cancel_interaction().unwrap();
+        let reply = reopen(&mut app);
+        assert_eq!(reply["result"]["background"], true, "{reply}");
+        crate::opening::tests::open_ready(&mut app);
+        assert_eq!(titles(&app), ["a.vectorcraft", "B"]);
+    });
+}
+
+/// Reopening a closed document in an existing tab clears the waiting request for that file.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn reopening_an_open_file_clears_only_its_waiting_activation() {
+    let folder = TempDir::new("reopen-queued-activation");
+    let mut app = app();
+    let path = saved(&mut app, &folder, "a.vectorcraft");
+    close(&mut app, 0);
+    io::open_path(&mut app, &path).unwrap();
+    let other = saved(&mut app, &folder, "b.vectorcraft");
+    crate::updates_ui::show_prompt_for_test(&app);
+    for waiting in [&path, &other] {
+        assert_eq!(io::open_reporting(&mut app, waiting).unwrap(), Value::Null);
+    }
+    assert_eq!(app.opening.activate.len(), 2);
+
+    let params = json!({"command": LAST, "params": {}});
+    let reply = app.with_request_origin(|app| crate::testing::control_reply(app, "engine.execute", params)).unwrap();
+    assert_eq!(reply["result"]["activated"], true, "{reply}");
+    assert_eq!(app.session.active_index(), Some(0));
+    let queued: Vec<&str> = app.opening.activate.iter().map(|(path, _)| path.as_str()).collect();
+    assert_eq!(queued, [other.as_str()]);
+}
+
+/// When the read that a program asked for fails while the notice about an update is open, the closed document stays listed.
+/// The same file opened afterwards, with the notice still open, is another document.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_failed_reopen_behind_the_update_notice_leaves_the_closed_document_listed() {
+    let folder = TempDir::new("reopen-fails-behind-the-notice");
+    let mut app = app();
+    let path = saved(&mut app, &folder, "a.vectorcraft");
+    new_doc(&mut app, "B");
+    close(&mut app, 0);
+    app.session.history_budget = 0;
+    rect(&mut app);
+    crate::updates_ui::show_prompt_for_test(&app);
+    crate::opening::tests::with_threads(|| {
+        let params = json!({"command": LAST, "params": {}});
+        let reply = app.with_request_origin(|app| crate::testing::control_reply(app, "engine.execute", params)).unwrap();
+        assert_eq!(reply["result"]["background"], true, "{reply}");
+        crate::opening::tests::fail_reads(&mut app, "read failed");
+        crate::opening::poll(&mut app);
+    });
+    assert!(app.ui.status.contains("read failed"), "{}", app.ui.status);
+    let ctx = app.ui_ctx.clone().unwrap();
+    crate::dialogs::host::pump(&mut app, &ctx);
+
+    io::open_path(&mut app, &path).unwrap();
+    assert_eq!(titles(&app), ["B", "a.vectorcraft"]);
+    assert_eq!(listed(&app), ["a.vectorcraft"]);
+}
+
 /// A confined client that answers the question about a changed file it may not read brings back
 /// neither version.
 #[test]

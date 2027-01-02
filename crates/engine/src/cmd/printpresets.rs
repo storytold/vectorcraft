@@ -196,9 +196,9 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let count = presets.len();
     let text = serde_json::to_string_pretty(&PresetFile { format: PRESET_FORMAT.into(), presets }).map_err(|e| bad(C, e.to_string()))?;
-    match str_param(p, "path") {
+    match super::text_or_null(p, "path", C)? {
         Some(path) => {
-            super::fileio::write_file(path, text.as_bytes())?;
+            super::fileio::write_data_file(s, path, text.as_bytes(), C)?;
             Ok(json!({"path": path, "count": count}))
         }
         None => Ok(json!({"data": text, "count": count})),

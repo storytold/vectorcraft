@@ -1,5 +1,5 @@
 use super::drawn::{DrawnPlace, DrawnSearch};
-use super::filter_box::{raster_paint_box, with_live_brush_art, without_template_layers};
+use super::filter_box::{instance_brush_box, raster_paint_box, type_brush_box, with_live_brush_art, without_template_layers};
 use super::glow::inner_glow_filter;
 use super::nodes::{
     MASK, MAX_SYMBOL_NEST, UNDECODED, doc_path, holds_warp_pieces, keeps_page_axes, node_appearances, paints_nothing, preserves_stroke_width,
@@ -723,13 +723,28 @@ impl<'a> Writer<'a> {
         if let Some(observe) = self.observe_image {
             observe(self.doc, &im.key, super::ImageSource::Pixels(blob));
         }
+        if self.opts.images == ImageMode::Link && im.link.is_some() && blob.is_proxy() {
+            self.warn("SVG holds the saved preview of a linked image whose file is missing, unreadable or changed (relink or update it)");
+        }
     }
 
     /// The link the file names for image `im`: its own with [`ImageMode::Link`], or when its pixels
-    /// are missing. `None` when the file holds its pixels.
+    /// are missing. `None` when the file holds its pixels, as it does with [`ImageMode::Link`] for an
+    /// image whose link makes its colors from the file's ([`vectorcraft_doc::LinkedPixels`]).
+    /// A verified file with the same colors can still be linked. SVG Source names every linked file.
     pub(super) fn external_image_link<'i>(&self, im: &'i vectorcraft_doc::ImageObject) -> Option<&'i vectorcraft_doc::LinkInfo> {
         let link = im.link.as_ref()?;
-        let external = self.opts.images == ImageMode::Link || self.doc.image_blob(im).is_none_or(|blob| blob.bytes.is_empty());
+        let blob = self.doc.image_blob(im);
+        let as_file = || {
+            self.opts.editor_markers
+                || link.pixels == vectorcraft_doc::LinkedPixels::File
+                || (self.verified_image_link.is_some_and(|verified| verified(link))
+                    && link.hash.as_deref().is_some_and(|hash| {
+                        im.key.split(' ').next() == Some(hash)
+                            && blob.is_none_or(|blob| blob.bytes.is_empty() || blob.is_proxy() || blob.content_key() == hash)
+                    }))
+        };
+        let external = blob.is_none_or(|blob| blob.bytes.is_empty()) || (self.opts.images == ImageMode::Link && as_file());
         external.then_some(link)
     }
 
@@ -856,10 +871,12 @@ impl<'a> Writer<'a> {
             ..TileWriter::default()
         }
         .drawn_under(self.outer_xf * m);
-        let (doc, brushes) = (self.doc, &self.brushes);
+        let (doc, brushes, effects) = (self.doc, &self.brushes, &self.brush_effects);
         let mut art = |path: Option<&BezPath>, st: &StrokeLayer, left: &mut usize| {
             let (brush, path) = (brushes.stroke(doc, st)?, path?);
-            Some(vectorcraft_brush::stroke_pieces_within(doc, &brush, path, st, left))
+            let pieces = vectorcraft_brush::stroke_pieces_within(doc, &brush, path, st, left);
+            // Pieces that already hold too much are measured as they are.
+            Some(if *left == 0 { pieces } else { effects.measure(doc, pieces) })
         };
         let placed = (std::ptr::from_ref(def).addr(), m.as_coeffs().map(f64::to_bits));
         self.period_room.borrow_mut().take(placed, ahead, |work| work.reserve(doc, def, count, writer, &mut art))
@@ -1259,7 +1276,7 @@ impl<'a> Writer<'a> {
         let bp = bp.get_or_insert_with(|| doc_path(paths));
         let doc = self.doc;
         match self.brushes.stroke(doc, st) {
-            Some(b) => StrokePlan::Brush { art: vectorcraft_brush::stroke_pieces(doc, &b, bp, st) },
+            Some(b) => StrokePlan::Brush { art: self.brush_effects.bake(doc, vectorcraft_brush::stroke_pieces(doc, &b, bp, st)) },
             None => self.outline_plan(st, original, bp, rule),
         }
     }
@@ -2020,20 +2037,28 @@ impl<'a> Writer<'a> {
     }
 
     /// The box of the brush art in `n`, measured as it is drawn and spread by the raster effects of the
-    /// groups it is in. A symbol instance and a brushed object with raster effects of its own get the
-    /// room the canvas leaves for brush art instead. Of a group or layer with a clipping path only what
-    /// the clipping path paints past the clip counts ([`Node::clip_paint`]). Hidden art counts only
-    /// where the options keep it ([`crate::ExportOptions::hidden_layers`]).
+    /// groups it is in. Type has brush art along its letters, along its type path and in its inline
+    /// graphics ([`type_brush_box`]). A symbol instance ([`instance_brush_box`]) and a brushed shape with
+    /// raster effects of its own get the room the canvas leaves for brush art instead. Of a group or layer
+    /// with a clipping path only what the clipping path paints past the clip counts ([`Node::clip_paint`]).
+    /// Hidden art counts only where the options keep it ([`crate::ExportOptions::hidden_layers`]).
     fn brush_box(&self, symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
         if !(n.visible || self.opts.hidden_layers) {
             return None;
         }
+        match &n.kind {
+            NodeKind::Text(_) => return type_brush_box(symbols, n),
+            NodeKind::SymbolInstance { symbol, .. } => return instance_brush_box(symbols, n, symbol),
+            _ => {}
+        }
         let brushed = vectorcraft_brush::has_brush(n);
         let own_effects = has_raster(&n.appearance.effects) || n.appearance.items.iter().any(|i| has_raster(i.effects()));
-        if matches!(n.kind, NodeKind::SymbolInstance { .. }) || (brushed && own_effects) {
+        if brushed && own_effects {
             return vectorcraft_render::painted_bounds_with(symbols, n);
         }
-        let own = if brushed { vectorcraft_brush::expand(self.doc, n).and_then(|art| art.visual_bounds_with(symbols)) } else { None };
+        // Writing the art counts its cuts at the stroke limit.
+        let art = if brushed { vectorcraft_brush::without_counting_cuts(|| vectorcraft_brush::expand(self.doc, n)) } else { None };
+        let own = art.and_then(|art| art.visual_bounds_with(symbols));
         let with = |b: Option<Rect>, c: &Node| craft_geom::union_opt(b, self.brush_box(symbols, c));
         let held = if let Some(clip) = n.clipping_path() {
             let paint = clip.clip_paint();

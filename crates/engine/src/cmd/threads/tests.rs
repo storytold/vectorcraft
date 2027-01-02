@@ -865,6 +865,43 @@ fn a_continued_frame_in_an_envelope_is_centered_with_the_indent_its_copy_has() {
     assert!((center - craft_geom::Point::new(300.0, 200.0)).hypot() < 1e-6, "{center:?}");
 }
 
+/// A thread copied whole, but without the object it wraps around, flows again as it is pasted: the first frame takes
+/// back the words that the wrap object sent on to the second, and an envelope around the second frame is measured by
+/// the letters left in it. Paste centers the frames as they are then, in one undo step.
+#[test]
+fn a_thread_copied_without_its_wrap_object_is_centered_as_it_flows_alone() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 600, "height": 300})).unwrap();
+    let area = json!({"width": 200, "height": 22});
+    let a = new_id(s.execute("text.create", &json!({"x": 10, "y": 10, "text": "Alphabet ".repeat(5), "size": 12, "area": area})).unwrap());
+    let b = new_id(s.execute("shape.rectangle", &json!({"x": 300, "y": 10, "width": 150, "height": 40})).unwrap());
+    s.execute("select.set", &json!({"ids": [a, b]})).unwrap();
+    s.execute("text.thread.create", &json!({})).unwrap();
+    let words = |s: &Session| [a, b].map(|id| text(s, id).split_whitespace().count());
+    let [alone, _] = words(&s);
+    let wrap = new_id(s.execute("shape.rectangle", &json!({"x": 100, "y": 0, "width": 150, "height": 50})).unwrap());
+    s.execute("object.textWrap.make", &json!({"ids": [wrap], "offset": 0})).unwrap();
+    assert!(words(&s)[0] < alone, "setup: the wrap object sends words on to the second frame");
+    s.execute("select.set", &json!({"ids": [b]})).unwrap();
+    let made = new_id(s.execute("object.envelope.makeWithWarp", &json!({"style": "arc", "bend": 0})).unwrap());
+    s.execute("select.set", &json!({"ids": [a, made]})).unwrap();
+    s.execute("edit.copy", &json!({})).unwrap();
+    let paste = |s: &mut Session, params: Value| -> craft_geom::Rect {
+        let ids = s.execute("edit.paste", &params).unwrap()["ids"].clone();
+        let ids: Vec<NodeId> = ids.as_array().unwrap().iter().map(|id| NodeId(id.as_u64().unwrap())).collect();
+        assert_eq!(ids.len(), 2);
+        s.doc().unwrap().doc.bounds_of(&ids, true).unwrap()
+    };
+    let source = s.doc().unwrap().doc.bounds_of(&[NodeId(a), NodeId(made)], true).unwrap();
+    let copied = paste(&mut s, json!({"dx": 0, "dy": 0}));
+    assert_eq!(threads(&s).len(), 2, "setup: the copies are a thread");
+    assert!((copied.center() - source.center()).hypot() > 1.0, "CONTROL: the copies have another box: {copied:?} from {source:?}");
+    let steps = s.doc().unwrap().history.undo.len();
+    let centered = paste(&mut s, json!({"center": [300, 200]}));
+    assert!((centered.center() - craft_geom::Point::new(300.0, 200.0)).hypot() < 1e-6, "{centered:?}");
+    assert_eq!(s.doc().unwrap().history.undo.len(), steps + 1);
+}
+
 /// When Create Outlines takes frames out of a thread, a frame that now starts its thread or is
 /// in no thread starts its paragraph with the first-line indent; a frame after one that ends
 /// inside the paragraph still continues it. The frames that stay hold each character they held
@@ -2346,6 +2383,154 @@ fn paragraph_indents_check_every_entry_and_skip_a_change_that_changes_nothing() 
     assert_eq!(text_of(&s.doc().unwrap().doc, NodeId(c)).unwrap().para_at(1).left_indent, 30.0);
 }
 
+/// `leftIndentPosition` and `firstLinePosition` give the paragraphs of a threaded story indents of their own in one edit,
+/// which flows the story again once, and the same positions again change nothing.
+#[test]
+fn marker_positions_flow_a_threaded_story_once_and_skip_a_change_that_changes_nothing() {
+    let (mut s, frames) = split_story();
+    let lefts = |s: &Session| -> Vec<(f64, f64)> {
+        let indents = |id: &u64| {
+            let t = text_of(&s.doc().unwrap().doc, NodeId(*id)).unwrap();
+            (0..t.paragraph_count()).map(|i| (t.para_at(i).left_indent, t.para_at(i).first_line_indent)).collect::<Vec<_>>()
+        };
+        frames.iter().flat_map(indents).collect()
+    };
+    let steps = |s: &Session| (s.doc().unwrap().history.undo.len(), COPIED.with(std::cell::Cell::get));
+    let before = lefts(&s);
+    assert!(before.iter().any(|p| p.0 == 0.0) && before.iter().any(|p| p.0 == 10.0), "{before:?}");
+    let (undo, copied) = steps(&s);
+    let first_line = json!({"ids": frames, "firstLinePosition": 60});
+    s.execute("text.setFormat", &first_line).unwrap();
+    assert_eq!(steps(&s), (undo + 1, copied + 1));
+    let after = lefts(&s);
+    assert!(after.contains(&(0.0, 60.0)) && after.contains(&(10.0, 50.0)), "{after:?}");
+    assert_eq!(after.iter().find(|p| p.0 + p.1 != 60.0), None);
+    s.execute("text.setFormat", &first_line).unwrap();
+    assert_eq!(steps(&s), (undo + 1, copied + 1), "nothing to change");
+    // Other type that does change leaves the story as it is.
+    let other = s.execute("text.create", &json!({"x": 10, "y": 900, "text": "one"})).unwrap()["id"].as_u64().unwrap();
+    let (undo, copied) = steps(&s);
+    let [a, b, c] = frames;
+    s.execute("text.setFormat", &json!({"ids": [a, b, c, other], "firstLinePosition": 60})).unwrap();
+    assert_eq!(steps(&s), (undo + 1, copied), "the story does not flow again");
+    assert_eq!(type_object(&s, other).para_at(0).first_line_indent, 60.0);
+}
+
+/// The type object `id`, point type included, which [`text_of`] leaves out because it cannot be a frame.
+fn type_object(s: &Session, id: u64) -> &TextObject {
+    let Some(NodeKind::Text(t)) = s.doc().unwrap().doc.node(NodeId(id)).map(|n| &n.kind) else { panic!("object {id} is not type") };
+    t
+}
+
+/// The marker positions take the place of a paragraph's list level in the same call, stop its indents at 1296 pt, and
+/// are refused beside another value for the same marker, before anything changes.
+#[test]
+fn marker_positions_use_the_list_level_and_refuse_conflicting_params() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 900, "height": 1000})).unwrap();
+    let id = s.execute("text.create", &json!({"x": 10, "y": 10, "text": "one"})).unwrap()["id"].as_u64().unwrap();
+    let indents = |s: &Session| {
+        let para = type_object(s, id).para_at(0);
+        (para.left_indent, para.first_line_indent)
+    };
+    let listed = json!({"ids": [id], "list": "bullet", "listLevel": 3, "leftIndentPosition": 50, "firstLinePosition": 40});
+    s.execute("text.setFormat", &listed).unwrap();
+    assert_eq!(indents(&s), (14.0, -10.0), "the third level is 36 pt further in");
+    // The first line stays at 40 pt while the level changes too, also when the paragraph's own left indent does not.
+    for (level, left, wanted) in [(1, 14, (14.0, 26.0)), (3, 50, (14.0, -10.0))] {
+        s.execute("text.setFormat", &json!({"ids": [id], "listLevel": level, "leftIndentPosition": left})).unwrap();
+        assert_eq!(indents(&s), wanted, "level {level}");
+    }
+    let undo = s.doc().unwrap().history.undo.len();
+    for bad in [
+        json!({"leftIndentPosition": 20, "leftIndent": 5}),
+        json!({"leftIndentPosition": 20, "firstLineIndent": 5}),
+        json!({"firstLinePosition": 20, "firstLineIndent": 5}),
+        json!({"leftIndentPosition": 20, "firstLinePosition": 5, "moveFirstLine": true}),
+        json!({"leftIndent": 20, "moveFirstLine": true}),
+        json!({"moveFirstLine": false}),
+        json!({"leftIndentPosition": 20, "moveFirstLine": 1}),
+        json!({"leftIndentPosition": "20"}),
+        json!({"leftIndentPosition": null}),
+        json!({"firstLinePosition": -1}),
+        json!({"firstLinePosition": 100_001}),
+    ] {
+        let mut p = bad.clone();
+        p["ids"] = json!([id]);
+        assert!(s.execute("text.setFormat", &p).is_err(), "{bad}");
+        assert_eq!((indents(&s), s.doc().unwrap().history.undo.len()), ((14.0, -10.0), undo), "{bad}");
+    }
+    s.execute("text.setFormat", &json!({"ids": [id], "leftIndentPosition": 5000, "moveFirstLine": true})).unwrap();
+    assert_eq!(indents(&s), (1296.0, -10.0));
+    // The first line cannot stay 2000 pt left of the left indent.
+    s.execute("text.setFormat", &json!({"ids": [id], "list": "none", "leftIndent": 0, "firstLineIndent": -1000})).unwrap();
+    s.execute("text.setFormat", &json!({"ids": [id], "leftIndentPosition": 1000})).unwrap();
+    assert_eq!(indents(&s), (1000.0, -1296.0));
+    // The first line stays at the edge when the paragraph leaves its list, which takes the hanging indent away.
+    s.execute("text.setFormat", &json!({"ids": [id], "list": "bullet", "leftIndent": 18, "firstLineIndent": -18})).unwrap();
+    s.execute("text.setFormat", &json!({"ids": [id], "list": "none", "leftIndentPosition": 50})).unwrap();
+    assert_eq!(indents(&s), (50.0, -50.0));
+    // Moving both markers by zero keeps the first line at the edge when the list is removed.
+    s.execute("text.setFormat", &json!({"ids": [id], "list": "bullet", "leftIndent": 18, "firstLineIndent": -18})).unwrap();
+    s.execute("text.setFormat", &json!({"ids": [id], "list": "none", "leftIndentPosition": 18, "moveFirstLine": true})).unwrap();
+    assert_eq!(indents(&s), (18.0, -18.0));
+}
+
+/// A number or an anti-aliasing method that the text has already leaves a threaded story as it is.
+#[test]
+fn a_format_the_story_has_already_does_not_flow_it_again() {
+    let (mut s, [a, b, c]) = split_story();
+    let numbered = json!({"ids": [a, b, c], "list": "number", "startNumber": 4, "antiAlias": "crisp"});
+    s.execute("text.setFormat", &numbered).unwrap();
+    let other = s.execute("text.create", &json!({"x": 10, "y": 900, "text": "one"})).unwrap()["id"].as_u64().unwrap();
+    let copied = COPIED.with(std::cell::Cell::get);
+    let mut again = numbered;
+    again["ids"] = json!([a, b, c, other]);
+    s.execute("text.setFormat", &again).unwrap();
+    assert_eq!(COPIED.with(std::cell::Cell::get), copied, "the story does not flow again");
+    let t = type_object(&s, other);
+    assert!(t.para_at(0).list.is_some_and(|l| l.number.is_some()));
+    assert_eq!(t.anti_alias, vectorcraft_doc::text::TypeAntiAlias::Crisp);
+}
+
+/// A number set or taken away in the same call as other attributes holds for a paragraph that goes on in later
+/// frames, also when a frame between them is not among the objects of the call.
+#[test]
+fn a_number_given_with_other_attributes_holds_for_a_paragraph_split_between_frames() {
+    // The number of the paragraph each frame starts in, and of the one it ends in.
+    let starts = |s: &Session, frames: &[u64]| -> Vec<[Option<u32>; 2]> {
+        let ends = |id: &u64| {
+            let t = type_object(s, *id);
+            [0, t.paragraph_count() - 1].map(|i| t.para_at(i).list.unwrap().start)
+        };
+        frames.iter().map(ends).collect()
+    };
+    let (mut s, [a, b, c]) = split_story();
+    s.execute("text.setFormat", &json!({"ids": [a, b, c], "list": "number", "startNumber": 4})).unwrap();
+    assert_eq!(type_object(&s, a).paragraph_count(), 1, "the first paragraph goes on in the second frame");
+    assert_eq!(starts(&s, &[a, b, c]), [[Some(4), Some(4)], [Some(4), None], [None, None]]);
+    s.execute("text.setFormat", &json!({"ids": [a, b, c], "restartNumbering": false, "spaceBefore": 5})).unwrap();
+    assert_eq!(starts(&s, &[a, b, c]), [[None, None]; 3]);
+    // A range that holds the first frame's part of the paragraph but not the second frame's sets the whole paragraph.
+    let at = text(&s, b).find('\n').unwrap() + 1;
+    assert!(at < text(&s, a).len(), "the range is inside the first frame's text");
+    let hanging = |s: &Session| [a, b].map(|id| type_object(s, id).para_at(0).roman_hanging);
+    assert_eq!(hanging(&s), [false, false]);
+    s.execute("text.setFormat", &json!({"ids": [a, b], "start": at, "end": at, "startNumber": 8, "romanHangingPunctuation": true})).unwrap();
+    assert_eq!(starts(&s, &[a, b]), [[Some(8), Some(8)], [Some(8), None]]);
+    assert_eq!(hanging(&s), [true, true]);
+    // One paragraph in three frames, the middle one of which the call leaves out.
+    let story = "aaa bbb ccc ddd ".repeat(20);
+    let d = s.execute("text.create", &json!({"x": 10, "y": 100, "text": story, "size": 12, "area": {"width": 150, "height": 40}})).unwrap()["id"]
+        .as_u64()
+        .unwrap();
+    let e = s.execute("text.thread.add", &json!({"from": d, "rect": [10, 200, 150, 40]})).unwrap()["id"].as_u64().unwrap();
+    let f = s.execute("text.thread.add", &json!({"from": e, "rect": [10, 300, 150, 400]})).unwrap()["id"].as_u64().unwrap();
+    assert_eq!([d, e, f].map(|id| type_object(&s, id).first_para_continues), [false, true, true]);
+    s.execute("text.setFormat", &json!({"ids": [d, f], "list": "number", "startNumber": 6})).unwrap();
+    assert_eq!(starts(&s, &[d, e, f]), [[Some(6), Some(6)]; 3]);
+}
+
 /// Kurikaeshi Moji Shori: a frame whose first paragraph continues carries the last character of
 /// that paragraph in the frames before that a repeat mark can stand for, looking past frames that
 /// hold only repeat marks and stopping at the paragraph's start; a frame that starts a paragraph
@@ -2552,6 +2737,108 @@ fn a_frame_that_leaves_its_thread_takes_its_greek_spelling_along() {
     leave_threads(&mut d, &was);
     assert!(d.text_threads.is_empty());
     assert_eq!(greek_breaks(&d, a), ((false, false), Some(4)));
+}
+
+/// When the second of four frames is missing or becomes point type or a group, the last two stay
+/// threaded and the remaining frames keep their text and glyph positions. A copy with all frames
+/// keeps the whole thread. A copy with no frames has no threads.
+#[test]
+fn a_copy_without_a_frame_of_a_thread_threads_the_neighbors_that_are_left() {
+    let (mut s, [a, b, c]) = three_frames(&TEXT.repeat(4), 60.0);
+    s.execute("text.setFormat", &json!({"ids": [a, b, c], "firstLineIndent": 20})).unwrap();
+    s.execute("text.thread.add", &json!({"from": c, "rect": [200, 100, 150, 120]})).unwrap();
+    let doc = s.doc().unwrap().doc.clone();
+    let d = doc.text_threads[0][3].0;
+    let look = |doc: &Document, id: u64| {
+        let t = text_of(doc, NodeId(id)).unwrap();
+        let lay = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
+        let glyphs: Vec<_> = lay.glyphs.iter().map(|g| (g.gid, [g.origin.x, g.origin.y].map(|v| (v * 1e3).round()))).collect();
+        (t.plain_text(), glyphs)
+    };
+    assert!(!text(&s, d).is_empty() && [b, c, d].iter().all(|id| text_of(&doc, NodeId(*id)).unwrap().first_para_continues));
+
+    let mut point = text_of(&doc, NodeId(b)).unwrap().clone();
+    point.kind = TextKind::Point;
+    let replacements =
+        [("missing", None), ("point type", Some(NodeKind::Text(Box::new(point)))), ("group", Some(Node::group(NodeId(b), vec![]).kind))];
+    for (case, replacement) in replacements {
+        let mut copy = (*doc).clone();
+        if let Some(kind) = replacement {
+            copy.node_mut(NodeId(b)).unwrap().kind = kind;
+        } else {
+            copy.remove(NodeId(b)).unwrap();
+        }
+        keep_held_frames(&mut copy);
+        assert_eq!(copy.text_threads, [[NodeId(c), NodeId(d)]], "{case}");
+        restart_all_unthreaded_counts(&mut copy);
+        mark_continued(&mut copy);
+        for id in [a, c, d] {
+            assert_eq!(look(&copy, id), look(&doc, id), "{case}, frame {id}");
+        }
+    }
+
+    let mut empty = (*doc).clone();
+    for id in [a, b, c, d] {
+        empty.remove(NodeId(id)).unwrap();
+    }
+    keep_held_frames(&mut empty);
+    assert!(empty.text_threads.is_empty());
+
+    let mut whole = (*doc).clone();
+    keep_held_frames(&mut whole);
+    assert_eq!(whole.text_threads, doc.text_threads);
+    assert!(std::sync::Arc::ptr_eq(&whole.layers[0], &doc.layers[0]));
+}
+
+/// When two neighbors need different indents for a shared paragraph, every frame of the run they are in stands alone,
+/// also the last one, which agrees with the frame before it. Each keeps its glyph positions.
+#[test]
+fn a_copy_keeps_opposite_direction_list_continuations_in_separate_frames() {
+    use vectorcraft_doc::text::{Bullet, ParaList};
+
+    let listed = ParaStyle {
+        left_indent: 18.0,
+        first_line_indent: -18.0,
+        right_indent: 6.0,
+        list: Some(ParaList::bulleted(Bullet::Dot)),
+        ..Default::default()
+    };
+    let mut doc = Document::new(960.0, 60.0);
+    let layer = doc.default_layer().unwrap();
+    let ids = [(0.0, "Start "), (240.0, "שלום עולם "), (480.0, "Hello world "), (720.0, "and more")].map(|(x, text)| {
+        let mut t = TextObject::point(kurbo::Point::ZERO, text, vectorcraft_doc::CharStyle::default());
+        t.kind = TextKind::Area { frame: craft_geom::shapes::rectangle(craft_geom::Rect::new(x, 0.0, x + 240.0, 60.0)) };
+        t.set_all_paras(listed.clone());
+        t.first_para_continues = x > 0.0;
+        let id = doc.alloc_id();
+        doc.insert(Some(layer), usize::MAX, Node::new(id, NodeKind::Text(Box::new(t)))).unwrap();
+        id
+    });
+    doc.text_threads = vec![ids.to_vec()];
+    let [first, second, third, fourth] = ids;
+    let glyphs = |doc: &Document, id| {
+        let t = text_of(doc, id).unwrap();
+        let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
+        layout.glyphs.iter().map(|g| (g.gid, [g.origin.x, g.origin.y].map(|v| (v * 1e3).round()))).collect::<Vec<_>>()
+    };
+
+    let mut copy = doc.clone();
+    copy.remove(first).unwrap();
+    keep_held_frames(&mut copy);
+    reflow(&Document::new(1.0, 1.0), &mut copy);
+    restart_all_unthreaded_counts(&mut copy);
+    mark_continued(&mut copy);
+    assert!(copy.text_threads.is_empty(), "{:?}", copy.text_threads);
+    for id in [second, third, fourth] {
+        let expected = glyphs(&doc, id);
+        assert!(!expected.is_empty());
+        assert_eq!(glyphs(&copy, id), expected, "frame {}", id.0);
+    }
+    // The last two frames agree: without the one that differs, they stay threaded.
+    let mut copy = doc.clone();
+    copy.remove(second).unwrap();
+    keep_held_frames(&mut copy);
+    assert_eq!(copy.text_threads, [[third, fourth]]);
 }
 
 /// Kurikaeshi Moji Shori: the leads of a thread whose frames hold only repeat marks come from one

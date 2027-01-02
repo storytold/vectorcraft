@@ -616,6 +616,37 @@ mod tests {
         assert!(pixels_of(&parts, 1) >= (SIDE * SIDE) as usize);
     }
 
+    /// The parts of a TIFF keep the color space of the image shown after a reduced copy.
+    #[test]
+    fn the_parts_keep_the_exif_color_space_of_the_image_shown() {
+        use crate::named_space::{NamedSpace, named_rgb_space};
+
+        const EXIF: u16 = 34_665;
+        for (reduced, shown) in [(1u16, 0xffff), (0xffff, 1)] {
+            let pages = [1, 0].map(|kind| Page { more: vec![(EXIF, vec![0; 4])], ..Page::gray(SIDE, kind) });
+            let mut bytes = tiff(&pages, false, false);
+            let mut tables = Tables::of(Source::Borrowed(&bytes)).unwrap();
+            let first = tables.directory(tables.first).ok().unwrap();
+            let second = tables.directory(first.next).ok().unwrap();
+            for (page, space) in [(first, reduced), (second, shown)] {
+                let at = page.entry(EXIF).ok().flatten().unwrap().count_at as usize;
+                let offset = bytes.len() as u32;
+                bytes[at - 2..at].copy_from_slice(&4u16.to_le_bytes());
+                bytes[at..at + 4].copy_from_slice(&1u32.to_le_bytes());
+                bytes[at + 4..at + 8].copy_from_slice(&offset.to_le_bytes());
+                bytes.extend(1u16.to_le_bytes());
+                bytes.extend(40_961u16.to_le_bytes());
+                bytes.extend(3u16.to_le_bytes());
+                bytes.extend(1u32.to_le_bytes());
+                bytes.extend(u32::from(space).to_le_bytes());
+                bytes.extend(0u32.to_le_bytes());
+            }
+            let expected = (shown == 1).then_some(NamedSpace::Srgb);
+            assert_eq!(named_rgb_space(&bytes), expected);
+            assert_eq!(named_rgb_space(&parts_of(&bytes).unwrap()), expected);
+        }
+    }
+
     #[test]
     fn a_reduced_cmyk_copy_before_a_gray_image_is_left_out() {
         let cmyk = Page { photometric: 5, ..Page::gray(SIDE, 1) };

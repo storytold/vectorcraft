@@ -774,6 +774,8 @@ fn built_in_tree(english_names: bool, listed: &Listed) -> Vec<(&'static str, Vec
                         c("Make Guides", "view.guides.make"),
                         c("Release Guides", "view.guides.release"),
                         c("Clear Guides", "view.guides.clear"),
+                        Sep,
+                        c("Guide Grid…", "guide.grid"),
                     ],
                 ),
                 sub("Smart Guides", super::smart_guides::menu_items()),

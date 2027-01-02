@@ -1283,7 +1283,8 @@ fn rotate_options(app: &mut VectorcraftApp, ui: &mut Ui) {
         let on = option.is_on(&app.session.prefs);
         let tip = option.tip(app.ui.view.smart_guides);
         let button = ToggleButton::new(label, Bind::given(on)).variant(Variant::GHOST).icon(icon);
-        let button = button.tooltip(format!("{}\n{tip}", tl!(option.label))).description(tip);
+        let name = crate::menus::name_with_keys(app, tl!(option.label), option.id);
+        let button = button.tooltip(format!("{name}\n{tip}")).description(tip);
         if button.show(ui).events.committed().is_some() {
             crate::menus::invoke(app, option.id, json!({}));
         }
@@ -1379,16 +1380,19 @@ pub(crate) fn trim_options(app: &mut VectorcraftApp, ui: &mut Ui) {
 /// The Width tool's Control bar: Start Arrow, the `widthToolStartArrow` preference. The switch has no other place, so
 /// its row has no rank: it stays when the bar is narrow, and the ranked groups leave.
 fn width_options(app: &mut VectorcraftApp, ui: &mut Ui) {
+    const KEY: &str = "widthToolStartArrow";
     let on = app.session.prefs.width_tool_start_arrow;
+    let help = tl!(
+        "With the Width tool, shows an arrow beside a selected or hovered closed path whose stroke has a width profile; drag it to move where the profile starts."
+    );
+    let tip = crate::menus::help_with_keys(app, tl!("Start Arrow"), help, &crate::shortcuts::switches::toggle_command(KEY));
     Row::new().show(ui, |ui, _| {
         Divider::vertical().show(ui);
         let switch = ToggleButton::new(tl!("Start Arrow"), Bind::given(on))
             .icon(IconId::new("dc-width-start-arrow"))
             .variant(Variant::GHOST)
-            .tooltip(tl!(
-                "With the Width tool, shows an arrow beside a selected or hovered closed path whose stroke has a width profile; drag it to move where the profile starts."
-            ));
-        crate::chrome::preference_switch(app, ui, "widthToolStartArrow", on, switch);
+            .tooltip(tip.clone());
+        crate::chrome::preference_switch(app, ui, KEY, on, switch);
     });
 }
 
@@ -1402,7 +1406,8 @@ fn pen_options(app: &mut VectorcraftApp, ui: &mut Ui) {
         let button = IconButton::new(IconId::new(icon)).label(name).tooltip(name).popup(PopupKind::Menu).popup_mark(PopupMark::Beside).show(ui);
         Menu::new(name).opened_by(&button, Trigger::Click).show(ui, |ui, _| {
             for switch in crate::menus::tool_switches::of_tool("pen") {
-                if MenuItem::new(tl!(switch.label)).check(switch.is_on(&app.session.prefs)).tooltip(tl!(switch.tip)).show(ui).ran {
+                let item = MenuItem::new(tl!(switch.label)).check(switch.is_on(&app.session.prefs)).tooltip(tl!(switch.tip));
+                if crate::chrome::with_shortcut(item, switch.id, &json!({}), ui).show(ui).ran {
                     ran = Some(switch.id);
                 }
             }
@@ -1418,10 +1423,11 @@ fn pen_options(app: &mut VectorcraftApp, ui: &mut Ui) {
 fn tool_switch(app: &mut VectorcraftApp, ui: &mut Ui, id: &'static str, icon: &'static str) {
     let Some(switch) = crate::menus::tool_switches::switch(id) else { return };
     let on = switch.is_on(&app.session.prefs);
+    let tip = crate::menus::help_with_keys(app, tl!(switch.label), tl!(switch.tip), &crate::keymap::command_of(id));
     let mut picked = None;
     Row::new().fit_rank(crate::chrome::rank::GROUP).show(ui, |ui, _| {
         Divider::vertical().show(ui);
-        let button = ToggleButton::new(tl!(switch.label), Bind::given(on)).icon(IconId::new(icon)).variant(Variant::GHOST).tooltip(tl!(switch.tip));
+        let button = ToggleButton::new(tl!(switch.label), Bind::given(on)).icon(IconId::new(icon)).variant(Variant::GHOST).tooltip(tip.clone());
         picked = button.show(ui).events.committed().copied();
     });
     if picked.is_some_and(|value| value != on) {

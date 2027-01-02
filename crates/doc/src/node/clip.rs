@@ -634,12 +634,13 @@ impl Node {
     /// its visual bounds ([`crate::StrokeLayer::measure_for_marks`]), and its fills stay hidden when a
     /// fill or stroke has an effect of its own that changes its shape, or when a contour fill reaches past
     /// the object. A stroked object in perspective uses its visual box, and so does
-    /// type, including the reach of its type path's paint. With `as_art`, it is ordinary art without the mark of a
-    /// clipping path. With `boxed`, for the marks of a group around this object to go around, it is there
-    /// without visible Crop Marks too, and of an image or another object that clips by its frame or its
-    /// art, the visual box. `None` for a guide or symbol instance, which clip nothing, for another object
-    /// without visible Crop Marks, and for type without a box or where the shapes of the art are taken
-    /// ([`crate::marks::MarkedFramesLeftOut`]).
+    /// type, including the reach of its type path's paint. That of type that keeps the type its marks go
+    /// around ([`crate::NodeExtras::marks_around`]) is the box of the latter. With `as_art`, it is ordinary
+    /// art without the mark of a clipping path. With `boxed`, for the marks of a group around this object
+    /// to go around, it is there without visible Crop Marks too, and of an image or another object that
+    /// clips by its frame or its art, the visual box. `None` for a guide or symbol instance, which clip
+    /// nothing, for another object without visible Crop Marks, and for type without a box or where the
+    /// shapes of the art are taken ([`crate::marks::MarkedFramesLeftOut`]).
     fn clip_marks(&self, as_art: bool, boxed: bool) -> Option<Node> {
         let shape = matches!(self.kind, NodeKind::Path { .. } | NodeKind::Compound { .. });
         let is_type = matches!(self.kind, NodeKind::Text(_));
@@ -658,10 +659,15 @@ impl Node {
             if is_type && crate::marks::MarkedFramesLeftOut::on() {
                 return None;
             }
-            if matches!(&self.kind, NodeKind::Text(t) if t.runs.iter().any(|r| r.inline.is_some())) {
-                n.extras_mut().marks_around = Some(std::sync::Arc::new(self.clone()));
+            // Type without its paint keeps the type that the marks go around.
+            let painted = self.extras().marks_around.clone().filter(|_| is_type);
+            let measured = painted.as_deref().unwrap_or(self);
+            if matches!(&measured.kind, NodeKind::Text(t) if t.runs.iter().any(|r| r.inline.is_some())) {
+                n.extras_mut().marks_around = Some(std::sync::Arc::new(measured.clone()));
+            } else if n.extras().marks_around.is_some() {
+                n.extras_mut().marks_around = None;
             }
-            let frame = shapes::rectangle(self.visual_bounds()?);
+            let frame = shapes::rectangle(measured.visual_bounds()?);
             n.kind = Node::path(self.id, frame, Appearance::default()).kind;
             n.appearance.items.clear();
             n.appearance.contents_index = None;

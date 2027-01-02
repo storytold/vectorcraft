@@ -192,17 +192,21 @@ fn measurable(path: &PathData) -> bool {
     path.anchors().all(|(_, _, a)| near(a.p) && near(a.h_in) && near(a.h_out))
 }
 
+/// The dashes and gaps in turn of [`DASHES`] with parameters `p`; `None` when they have no length, which
+/// leaves a path as it is.
+pub(crate) fn dash_pattern(p: &Value) -> Option<Vec<f64>> {
+    let length = |key| num(p, key, 0.0).clamp(0.0, MAX_DASH);
+    let pairs = DASH_PAIRS.iter().map(|(dash, gap)| (length(dash), length(gap)));
+    let pattern: Vec<f64> = pairs.filter(|(d, g)| *d > 0.0 || *g > 0.0).flat_map(|(d, g)| [d, g]).collect();
+    pattern.iter().any(|v| *v > stroke::MIN_DASH_ENTRY).then_some(pattern)
+}
+
 /// [`DASHES`]: the dashes of `path` as open subpaths, those of no length as subpaths that stay on
 /// their point; `path` as it is when the pattern has no length, and `None` when it is too fine to
 /// draw along `path` ([`stroke::dash`]).
 fn dashes(path: &PathData, p: &Value) -> Option<PathData> {
-    let length = |key| num(p, key, 0.0).clamp(0.0, MAX_DASH);
-    let pairs = DASH_PAIRS.iter().map(|(dash, gap)| (length(dash), length(gap)));
-    let pattern = pairs.filter(|(d, g)| *d > 0.0 || *g > 0.0).flat_map(|(d, g)| [d, g]).collect();
+    let Some(pattern) = dash_pattern(p) else { return Some(path.clone()) };
     let dash = Dash { pattern, offset: num(p, "offset", 0.0).clamp(-MAX_DASH, MAX_DASH), align_corners: flag(p, "alignCorners", false) };
-    if !dash.pattern.iter().any(|v| *v > stroke::MIN_DASH_ENTRY) {
-        return Some(path.clone());
-    }
     let dashed = stroke::dash(&path.to_bezpath(), &dash)?;
     let mut out = PathData::from_bezpath(&dashed.path);
     out.subpaths.extend(dashed.dots.iter().map(|d| SubPath::polyline(&[d.at, d.at], false)));

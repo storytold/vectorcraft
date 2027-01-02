@@ -7,6 +7,8 @@ use vectorcraft_doc::{Appearance, ColorMode, NodeId, NodeKind};
 thread_local! {
     /// Report a fallback on the next tile rasterization, independently of the path union budget.
     pub(super) static REPORT_LOBE_FALLBACK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Count a brush stroke cut at the limit on the next tile rasterization, without making art that large.
+    pub(super) static REPORT_BRUSH_CUT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// A 20×20 tile with a red 10×10 square in its top-left corner.
@@ -2170,6 +2172,22 @@ fn pattern_tiles_replay_contour_fallbacks_when_cached() {
         assert_eq!(renderer.stats.contour_fallbacks, fallbacks);
         assert!(first.pixels == second.pixels);
     }
+}
+
+/// Each draw of a kept tile counts the brush stroke that was cut at the limit in it.
+#[test]
+fn pattern_tiles_replay_brush_cuts_when_cached() {
+    use vectorcraft_brush::strokes_cut;
+
+    let doc = doc_with_pattern(TileType::Grid);
+    let mut renderer = Renderer::new();
+    let mut draw = || {
+        let before = (strokes_cut(), DRAWN.get());
+        frame(&mut renderer, &doc, 1.0);
+        (strokes_cut() - before.0, DRAWN.get() - before.1)
+    };
+    REPORT_BRUSH_CUT.set(true);
+    assert_eq!([draw(), draw()], [(1, 1), (1, 0)], "the second frame draws the tile kept from the first");
 }
 
 /// Each draw of a kept tile counts the contour gradient that was drawn in it at a lower resolution.

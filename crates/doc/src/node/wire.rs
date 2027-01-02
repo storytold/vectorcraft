@@ -91,6 +91,7 @@ impl Serialize for Node {
             is_default(&e.embedded_profile),
             is_default(&e.raised_copy),
             is_default(&e.instance_art),
+            is_default(&e.copies_together),
             e.placed_around.is_none() || !matches!(self.kind, NodeKind::PlacedDocument(_)),
             generated.is_none(),
         ];
@@ -172,6 +173,7 @@ impl Serialize for Node {
         field!("embedded_profile", &e.embedded_profile);
         field!("raised_copy", &e.raised_copy);
         field!("instance_art", &e.instance_art);
+        field!("copies_together", &e.copies_together);
         field!("placed_around", &e.placed_around);
         field!("generated", &generated.map(|g| crate::generated::Wire::of(g, self)));
         st.end()
@@ -429,6 +431,8 @@ pub(super) struct NodeWire {
     /// Kept for groups only.
     #[serde(default)]
     instance_art: bool,
+    #[serde(default)]
+    copies_together: bool,
     /// Kept for placed documents only.
     #[serde(default)]
     placed_around: Option<Box<[craft_geom::Affine; 3]>>,
@@ -684,7 +688,7 @@ impl From<NodeWire> for Node {
             image_marks: None,
             measured_by_last: false,
             carries_marks: false,
-            copies_together: false,
+            copies_together: w.copies_together,
             marks_around: None,
             measured_as: None,
             told_pieces: false,
@@ -732,7 +736,7 @@ impl From<NodeWire> for Node {
             placed_around: w.placed_around,
             laid_out_in: None,
             slicing_box: None,
-            layout_box: None,
+            laid_out_as: None,
             gradient_box: None,
             gradient_art: None,
             pixelated: w.pixelated,

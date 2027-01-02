@@ -10,49 +10,123 @@ publishes it.
 User-facing names say **VectorCraft**. Files, binaries and ids stay lowercase
 (`vectorcraft-<version>-<platform>-<arch>.<ext>`, `ai.storyteller.vectorcraft`).
 
+## The version of `main`
+
+`main` has the version of the next release with `-dev`: `0.4.0-dev` after 0.3.0 or 0.3.2 is published.
+`cargo xtask version` prints it. It lives in exactly one place, `[workspace.package] version` in the
+root `Cargo.toml`; every crate inherits it and the packaging scripts read it from there.
+
+Only a build that somebody makes on their own computer uses the version of `main`. The Release workflow
+works out a release's version from the published releases (*Version of the release* job), and the nightly
+builds take theirs from the newest published release.
+
+When a release that is not a pre-release is published, the Release workflow's *Raise the version of
+main* job opens a pull request that sets the next version. The nightly run on `main` does the same when
+`main` is still behind. A patch release of an older version leaves `main` as it is.
+
+- There is one such pull request, from the branch `version/next`. The job updates it when a newer
+  version is due, when `Cargo.lock` changed on `main`, or when it conflicts with `main`, and replaces
+  what is on that branch.
+- A pull request that a workflow opens does not start CI. Close it and open it again to start CI.
+- When GitHub does not let the job open the pull request, the job's summary has a warning with the
+  command to run by hand, and the run does not fail. Workflows can open pull requests only where
+  *Settings › Actions › General › Allow GitHub Actions to create and approve pull requests* is on.
+
+To set the version by hand, write the tags of the published releases to a file and run `set next`:
+
+```sh
+mkdir -p target
+gh release list --repo storytold/vectorcraft --limit 1000 --exclude-drafts --exclude-pre-releases \
+  --json tagName --jq '.[].tagName' > target/releases
+cargo xtask version next target/releases       # prints the next version
+cargo xtask version set next target/releases   # sets it, unless main has it or a higher one
+```
+
+The nightly run also warns in the summary of the *What's New entries* job while the version of `main`
+is not higher than the newest release (`cargo xtask version check target/releases`).
+
 ## Cutting a release
 
-1. **Update What's New** on `main`, for a new major or minor version. In
-   `crates/ui-egui/src/whats_new/features.rs`, set `RELEASE` to the release (`0.4` for 0.4.0 and its
-   release candidates), remove the last release's entries and their pictures in `assets/whats-new/`,
-   and add the main new features. The comment at the top of the file says what an entry needs. A
-   patch release keeps the list. Then run the check:
+Nobody chooses the number of an ordinary release. It is the minor version after the newest published
+release that is not a pre-release: 0.4.0 after 0.3.0 or 0.3.2. The examples are for that release.
+
+1. **Update What's New** on `main`. In
+   `crates/ui-egui/src/whats_new/features.rs`, set `RELEASE` to the release the entries are for
+   (`0.4` for 0.4.0 and its release candidates; the check below names it), remove the last release's entries and their pictures in `assets/whats-new/`,
+   and add the main new features. The comment at the top of the file says what an entry needs. Then run the check:
 
    ```sh
-   cargo xtask whats-new --version 0.4.0
+   cargo xtask whats-new
    ```
 
    It fails when the list is for another release or has no entries, and when an entry is left from an
    earlier release or has no picture. The Release workflow runs it before it builds anything, with the
-   version it builds, and stops there when it fails; the nightly dry run on `main` only warns. The job's
+   version it builds, and stops there when it fails. The command here goes by the version of `main`, so
+   merge the pull request that raises it after a release first. The nightly dry run on `main` only warns. The job's
    summary lists the merged pull requests with the `enhancement` label since the last published release
-   that no entry names in its `// Pull requests:` comment.
-2. **Bump the version** on `main`. It lives in exactly one place, `[workspace.package] version`
-   in the root `Cargo.toml`; every crate inherits it and the packaging scripts read it from there:
+   that no entry names in its `// Pull requests:` comment. Until the
+   list is updated, the one on `main` can be for a release before the `-dev` version;
+   `cargo xtask whats-new --dry-run` checks it that way.
+2. **Merge `main` into `release`** and push. The merge commit's message says what changed for users. The
+   version in `Cargo.toml` stays the one of `main`, with its `-dev`. The workflow starts by itself.
+
+   After a release candidate or a patch release, the `release` branch has a version without `-dev`. The
+   merge then conflicts in the version, or keeps the one of the `release` branch without a conflict. Put
+   the `version` line of `main` in `Cargo.toml` before you commit the merge, and bring the lock file up to
+   date:
 
    ```sh
-   cargo xtask version                 # prints the current version, e.g. 0.3.1
-   cargo xtask version set 0.4.0       # or 0.4.0-rc.1; updates Cargo.toml and Cargo.lock
+   git checkout main -- Cargo.lock
+   cargo update --workspace
    ```
 
-   `version set` prints a reminder when What's New is for another release. Commit the change
-   (`Cargo.toml` + `Cargo.lock`) through the normal review flow, as a
-   `Release: VectorCraft v0.4.0` commit whose message says what changed for users.
-3. **Merge `main` into `release`** (or fast-forward it) and push. The workflow starts by itself.
-4. **Wait for the draft.** When every job is done (macOS notarization is the slow part), the
-   Releases page has a draft `VectorCraft v0.4.0`, targeting the pushed commit, with every
-   artifact and `SHA256SUMS.txt`. The notes are generated from the merged pull requests.
-5. **Check it.** Download an installer or two, check their signatures, and read the job summaries.
+3. **Wait for the draft.** When every job is done (macOS notarization is the slow part), the
+   Releases page has a draft `VectorCraft v0.4.0`, with every
+   artifact and `SHA256SUMS.txt`. The notes are generated from the merged pull requests. The first job's
+   summary has the version.
+4. **Check it.** Download an installer or two, check their signatures, and read the job summaries.
    [Secrets](#secrets) lists what a missing signing secret does on each platform.
-6. **Publish** the draft in the GitHub UI. Publishing creates the `v0.4.0` tag. A version with a
-   pre-release suffix (`-rc.1`) is marked as a pre-release.
+5. **Publish** the draft in the GitHub UI. Publishing creates the `v0.4.0` tag. After that a pull
+   request raises `main` to the next version.
 
 Pushing to `release` again before you publish rebuilds the same draft and replaces its assets.
-Once the draft is published, the workflow refuses to touch that version again: bump it first.
 
-**Test runs:** *Actions › Release › Run workflow* runs the whole pipeline by hand. The optional
-`version` input (such as `0.4.0-rc.1`) overrides `Cargo.toml` for that run only; each build job
-applies it with `cargo xtask version set` before building. Pick the `release` branch: on any other
+**The tag's source.** The tag `v0.4.0` is on a commit that the workflow makes on top of the pushed
+one. That commit sets the version to 0.4.0 in `Cargo.toml` and `Cargo.lock` and changes nothing else, so
+a package built from the tag has the release's version. The commit is not on the `release` branch.
+Until the draft is published, a branch whose name starts with `version/v0.4.0-` keeps it; the workflow
+deletes that branch after the release is published. The programs show the pushed commit
+as their build commit.
+
+### A patch release or a release candidate
+
+A person chooses the number of a patch release or a release candidate, and of a new major version. The
+workflow uses a version without `-dev` on the `release` branch as it is, and the tag is on the pushed
+commit.
+
+1. Bring the fixes to the `release` branch. For a release candidate or a major version, merge `main`
+   as above.
+2. Set the version there, commit `Cargo.toml` and `Cargo.lock` as `Release: VectorCraft v0.3.1`, and push:
+
+   ```sh
+   cargo xtask version set 0.3.1     # or 0.4.0-rc.1
+   ```
+
+   The command prints a reminder when What's New is for another release. A patch release keeps the list.
+3. Wait for the draft, check it and publish it, as above. A version with a pre-release suffix (`-rc.1`)
+   is marked as a pre-release.
+
+Do not merge the version of the `release` branch back into `main`.
+
+When the version is already published, the workflow stops before it builds anything and says what to do.
+
+### A version by hand
+
+*Actions › Release › Run workflow* runs the whole pipeline by hand. The optional
+`version` input (such as `0.4.0-rc.1`) is the version of that run, whatever `Cargo.toml` has. It cannot be a
+`-dev` version. Without the input, the version is worked out as for a push. Each build job
+applies the version with `cargo xtask version set` before building.
+Pick the `release` branch: on any other
 branch the build fails before it starts. With the `flatpak-oci-tag` input, the run builds nothing and
 only publishes that release's Flatpaks. The scheduled run of the Release workflow on `main` is a dry
 run: it builds everything except macOS, signs nothing and creates no draft release.
@@ -124,8 +198,9 @@ and the exit code and shows the end of the app's output. Signing secrets are not
   starts again as another process.
 - macOS: the check starts the signed `VectorCraft.app`. An Intel build on an Apple silicon Mac needs Rosetta.
 - Linux: the check starts the program of the deb, rpm and tar.gz, and then the AppImage in its
-  extract-and-run mode, on an Xvfb display with Mesa's software OpenGL. The check is skipped with a warning if Xvfb or any of
-  `libX11-xcb.so.1`, `libXcursor.so.1`, `libXi.so.6`, and `libxkbcommon-x11.so.0` is missing.
+  extract-and-run mode, on an Xvfb display with Mesa's software OpenGL. If Xvfb or any of
+  `libX11-xcb.so.1`, `libXcursor.so.1`, `libXi.so.6`, and `libxkbcommon-x11.so.0` is missing, the
+  packaging fails on GitHub Actions. Elsewhere the check is skipped with a warning.
   Xvfb also runs with a filtered environment that excludes signing secrets.
 
 A nightly build has no control channel, so the check does not run for it. The daily dry run of
@@ -240,9 +315,11 @@ packages only; the 32-bit ones are built by hand with `-Arch x86`.
   that may copy later, for example after another program closes a file or disk space is freed,
   are listed in `VectorCraftData\.settings-copy\pending.json`. Each later start on that user
   profile tries them again, and a file that the portable copy has saved itself is never replaced.
-  Each file is first copied to `.settings-copy.part` in its new folder and then renamed. On a volume
-  without a rename that keeps an existing file (Windows always has one), the file isn't copied or
-  tried again, and it stays in the old profile. Only one start copies at a time: it locks
+  Each file is first copied to `.settings-copy.part` in its new folder and then renamed. Where there
+  is no rename that keeps an existing file (FreeBSD, some network folders; Windows always has one),
+  the file gets its name as a hard link. If the system reports that hard links are unsupported,
+  the file stays in the old profile and the app gives up on copying it. If the link is refused for
+  another reason, the app tries again at each later start. Only one start copies at a time: it locks
   `VectorCraftData\.settings-copy.lock`, and a start that finds it locked copies nothing. That file
   stays there and says that the first copy is over, so it isn't done again when `VectorCraftData`
   has no settings left.
@@ -270,11 +347,15 @@ packages only; the 32-bit ones are built by hand with `-Arch x86`.
   maintenance, uninstall or reduced and silent runs):
   a scope page ("Only for me" or "Everyone on this computer"), Welcome, install folder (remembered for
   upgrades in `HKLM` or `HKCU\Software\VectorCraft\InstallDir` according to scope),
-  Shortcuts (a ticked "Create a desktop shortcut" box), Ready, a progress page, and a Finish page
+  Shortcuts (a "Create a desktop shortcut" box, ticked for a first install), Ready, a progress page, and a Finish page
   that says where to find the app, with a ticked "Launch VectorCraft" box. The pages name the full
   version (`vectorcraft.en-us.wxl`). `package.ps1` draws the wizard's banner and side bitmaps from
-  the app icon, so no WiX stock art ships. `msiexec /qn` still installs silently, with the desktop
-  shortcut unless `INSTALLDESKTOPSHORTCUT=""` is passed. Building needs the WiX UI and Util
+  the app icon, so no WiX stock art ships. `msiexec /qn` still installs silently. A first
+  install creates the desktop shortcut unless `INSTALLDESKTOPSHORTCUT=0` is passed;
+  `INSTALLDESKTOPSHORTCUT=""` counts as not passed. An update without the property, such as the ArtCraft
+  Launcher's `msiexec /passive`, keeps the desktop shortcut only if `VectorCraft.lnk` is still on the
+  desktop of the install's scope (#13157). `INSTALLDESKTOPSHORTCUT=1` creates it in any case, and any
+  value but `0` and `1` stops the installer. Building needs the WiX UI and Util
   extensions: `wix extension add -g WixToolset.UI.wixext/5.0.2 WixToolset.Util.wixext/5.0.2`.
 - Releases build the ARM64 packages on `windows-11-arm`. `.github/workflows/windows-arm64.yml`
   tests an MSI of its own, cross-compiled on an x64 runner: it installs that MSI on a Windows 11
@@ -392,8 +473,24 @@ files for common hosts.
 
 The last job waits for every build, downloads their artifacts, writes `SHA256SUMS.txt` and creates
 the draft `VectorCraft v<version>` with notes generated from the merged pull requests. If the draft
-already exists, it replaces its assets and keeps it a draft. If that version is already published,
-the job fails and asks for a version bump (`cargo xtask version set`).
+already exists, it replaces its assets and keeps it a draft. If that version was published while the
+workflow ran, the job fails.
+
+After it, the job *Download sizes* (`.github/scripts/release_sizes.py`) compares each download of 1 MB or
+more with the same one of two releases: the one before it, which can be a release candidate and a draft,
+and the last published one that is not a pre-release. "Before" and "last" follow the version numbers, and
+nightly builds are left out. The job's summary has the sizes and the growth. The job fails when a download
+is more than 10 % (`LIMIT_PERCENT` in `release.yml`) larger than in the release before it. When the last
+published release is another one, the job warns when a download is that much larger than in it. The draft
+stays, and can be published when the growth is expected.
+
+Between releases, `download-sizes.yml` watches the size of `main`. Each night `release.yml` builds the installers
+of `main`, without those for macOS, and makes no release. `.github/scripts/nightly_sizes.py` then compares them,
+platform by platform, with the ones built for the last published release that is not a pre-release. The run fails on
+the night on which the growth of a platform passes another 5 % (`LIMIT_PERCENT` in `download-sizes.yml`), and its
+summary has the sizes. When GitHub no longer lists the files of that release's build, which it keeps for 90 days, the
+run warns and counts the growth from the night before. `gh workflow run download-sizes.yml` repeats it for the newest
+night.
 
 ## Secrets
 

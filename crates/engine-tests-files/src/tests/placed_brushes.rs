@@ -4,12 +4,13 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use craft_geom::{PathData, Rect, shapes};
+use craft_geom::{PathData, Point, Rect, shapes};
 use serde_json::json;
 use vectorcraft_brush::{ArtBrush, Brush, BrushKind, Calligraphic};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::pattern::{PatternDef, pattern_paint};
-use vectorcraft_doc::{Appearance, Document, Node, NodeId};
+use vectorcraft_doc::shaper::{EdgeEdit, SOURCES, ShaperSpec};
+use vectorcraft_doc::{Appearance, Document, Effect, Node, NodeId};
 use vectorcraft_engine::Session;
 
 use crate::tests_links::{Folder, place, session, write};
@@ -143,6 +144,56 @@ fn expand_appearance_draws_a_plain_stroke_for_a_brush_the_placed_file_lacks() {
     move_live(&mut s, placed);
     expand(&mut s, &[placed, own]);
     assert_eq!(heights(&s), [(40.0, 24.0), (140.0, 1.0), (165.0, 6.0)]);
+}
+
+/// Expand Appearance of a placed file with a Drop Shadow that the copies of a Transform effect carry: the
+/// pattern and the brush that a Shaper group of the file keeps for an edge that no visible piece shows
+/// join the document, and the group in each copy names them.
+#[test]
+fn expand_appearance_brings_in_what_a_shaper_group_keeps_with_each_copy() {
+    let dir = Folder::new("placed-brushes-expand-kept");
+    let src = dir.file("shaper.vectorcraft");
+    let square = |id: NodeId, x: f64| {
+        let look = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+        Node::path(id, shapes::rectangle(Rect::new(x, 10.0, x + 20.0, 30.0)), look)
+    };
+    let mut file = Document::new(100.0, 60.0);
+    vectorcraft_brush::store(&mut file, &[nib("Nib", 8.0)]);
+    let tile = square(file.alloc_id(), 0.0);
+    file.patterns.push(PatternDef::new("Tile", vec![Arc::new(tile)]));
+    let mut look = Appearance::basic(pattern_paint("Tile"), Paint::solid(Color::BLACK), 1.0);
+    look.stroke_mut().unwrap().brush = Some("Nib".into());
+    let edge = EdgeEdit { source: 0, sides: [vec![0], vec![]], anchor: Point::ZERO, erase: false, paint: Some(look) };
+    let mut sources = Node::group(file.alloc_id(), vec![Arc::new(square(file.alloc_id(), 10.0))]);
+    sources.name = Some(SOURCES.into());
+    let mut shaper = Node::group(file.alloc_id(), vec![Arc::new(sources), Arc::new(square(file.alloc_id(), 10.0))]);
+    shaper.extras_mut().shaper = Some(Box::new(ShaperSpec { edges: vec![edge], ..Default::default() }));
+    let beside = square(file.alloc_id(), 60.0);
+    for n in [shaper, beside] {
+        file.insert(file.default_layer(), usize::MAX, n).unwrap();
+    }
+    write(&src, &vectorcraft_format::save_file(&file));
+
+    let mut s = session();
+    let placed = place(&mut s, &src);
+    let doc = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    for (id, params) in [("stylize.dropShadow", json!({"blur": 2})), ("distort.transform", json!({"moveH": 150, "copies": 1}))] {
+        doc.node_mut(placed).unwrap().appearance.effects.push(Effect { id: id.into(), params, visible: true });
+    }
+    expand(&mut s, &[placed]);
+
+    let doc = &s.doc().unwrap().doc;
+    let library = vectorcraft_brush::library(doc);
+    let mut kept: Vec<Appearance> = vec![];
+    doc.walk(|n| kept.extend(n.extras().shaper.iter().flat_map(|spec| spec.looks()).cloned()));
+    // Whether the document has the pattern that each look names, and the size of the brush it names.
+    let found = kept.iter().map(|look| {
+        let Paint::Pattern { pattern, .. } = &look.fill().unwrap().paint else { panic!("a pattern") };
+        let brush = look.stroke().unwrap().brush.as_deref().and_then(|name| library.iter().find(|b| b.name == name));
+        let size = brush.and_then(|b| if let BrushKind::Calligraphic(c) = &b.kind { Some(c.size) } else { None });
+        (doc.pattern(pattern).is_some(), size)
+    });
+    assert_eq!(found.collect::<Vec<_>>(), [(true, Some(8.0)); 2], "the original and its copy");
 }
 
 /// Saved for a version without placed files, such a stroke keeps its brush name, which is that of the

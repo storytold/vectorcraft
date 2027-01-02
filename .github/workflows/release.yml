@@ -13,13 +13,14 @@ on:
   # ghcr.io/storytold/vectorcraft, and stable-<arch> does not move, while the release is a draft.
   # published fires for every publication of a draft, prereleases included; released also fires
   # when a prerelease is promoted. For a stable draft both fire: the concurrency group below runs
-  # the second after the first, and it re-pushes the same digests.
+  # the second after the first, and it re-pushes the same digests. Publishing a release that is not a
+  # pre-release also raises the version of main (next-version).
   release:
     types: [published, released]
   workflow_dispatch:
     inputs:
       version:
-        description: "Version override for a test run, e.g. 0.2.0-rc.1 (empty: Cargo.toml)"
+        description: "Version to build, e.g. 0.2.0-rc.1 (empty: worked out from the published releases)"
         type: string
         default: ""
       flatpak-oci-tag:
@@ -43,11 +44,91 @@ jobs:
       pull-requests: read
     uses: storytold/craft-common-actions/.github/workflows/refresh-contributors.yml@main
 
+  # The version that every other job uses: the `version` input, a version without -dev in Cargo.toml as
+  # it is, and otherwise the minor version after the newest published release. Where Cargo.toml has
+  # another version, the release's tag is for a commit with this one, which is made here.
+  version:
+    name: Version of the release
+    if: github.event_name != 'release' && inputs.flatpak-oci-tag == ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      commit: ${{ steps.source.outputs.commit }}
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: rust
+        uses: storytold/craft-common-actions/actions/rust-channel@main
+      - uses: step-security/dtolnay-rust-toolchain@b359fd585504ce357228f3cd44e1f2b184083459 # v1.0.1
+        with:
+          toolchain: ${{ steps.rust.outputs.toolchain }}
+          targets: ${{ steps.rust.outputs.targets }}
+          components: ${{ steps.rust.outputs.components }}
+      - name: Build the command
+        run: cargo build --locked -p xtask
+      - name: List the releases
+        continue-on-error: ${{ github.event_name == 'schedule' }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+            --jq '.[] | [.tag_name, .draft, .prerelease] | @tsv' > "$RUNNER_TEMP/releases.tmp"
+          mv "$RUNNER_TEMP/releases.tmp" "$RUNNER_TEMP/releases"
+      - id: version
+        name: Work out the version
+        shell: bash
+        env:
+          BY_HAND: ${{ inputs.version }}
+          DRY_RUN: ${{ github.event_name == 'schedule' }}
+        run: |
+          set -euo pipefail
+          if ! version=$(cargo run --quiet --locked -p xtask -- version release "$RUNNER_TEMP/releases" ${BY_HAND:+"$BY_HAND"} 2> "$RUNNER_TEMP/error"); then
+            message=$(< "$RUNNER_TEMP/error")
+            echo "$message"
+            # An annotation takes its line breaks as %0A.
+            message=${message//'%'/%25}
+            message=${message//$'\n'/%0A}
+            if [ "$DRY_RUN" = true ]; then
+              # Without a version, the nightly dry run builds the one in Cargo.toml.
+              echo "::warning title=Version of the release::$message"
+              exit 0
+            fi
+            echo "::error title=Version of the release::$message"
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          source=$(cargo run --quiet --locked -p xtask -- version)
+          printf '### Version of the release\n\n%s (Cargo.toml has %s)\n' "$version" "$source" | tee -a "$GITHUB_STEP_SUMMARY"
+      # Only a run that makes a draft needs the commit.
+      - name: Set the version
+        if: github.event_name != 'schedule' && github.ref == 'refs/heads/release'
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: cargo run --locked -p xtask -- version set "$VERSION"
+      - id: source
+        name: Commit the version for the tag
+        if: github.event_name != 'schedule' && github.ref == 'refs/heads/release'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+        run: python3 .github/scripts/release_source.py
+
   # What's New lists the features of the version being built, checked before anything is built or
   # signed. On the nightly dry run a list that is not ready is a warning.
   whats-new:
     name: What's New entries
     if: github.event_name != 'release' && inputs.flatpak-oci-tag == ''
+    needs: version
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
@@ -107,13 +188,16 @@ jobs:
       - name: Check the entries
         shell: bash
         env:
-          VERSION: ${{ inputs.version }}
+          VERSION: ${{ needs.version.outputs.version }}
           DRY_RUN: ${{ github.event_name == 'schedule' }}
         run: |
           set -euo pipefail
-          # The build accepts a version with a leading v too.
-          VERSION=${VERSION#v}
-          if message=$(cargo run --quiet --locked -p xtask -- whats-new ${VERSION:+--version "$VERSION"} 2>&1); then
+          args=(--version "$VERSION")
+          if [ "$DRY_RUN" = true ]; then
+            # Between releases, the list on main can be for an earlier one.
+            args=(--dry-run)
+          fi
+          if message=$(cargo run --quiet --locked -p xtask -- whats-new "${args[@]}" 2>&1); then
             echo "$message"
             exit 0
           fi
@@ -127,10 +211,108 @@ jobs:
             echo "::error title=What's New::$message"
             exit 1
           fi
+      # A warning in the nightly dry run while the version on main is not above the newest release.
+      - name: Compare the version of main with the newest release
+        if: always() && github.event_name == 'schedule'
+        continue-on-error: true
+        timeout-minutes: 5
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+            --jq '.[] | select((.draft or .prerelease) | not) | .tag_name' > "$RUNNER_TEMP/releases"
+          if message=$(cargo run --quiet --locked -p xtask -- version check "$RUNNER_TEMP/releases" 2>&1); then
+            echo "$message"
+          else
+            echo "$message"
+            printf '### Version of main\n\n%s\n' "$message" >> "$GITHUB_STEP_SUMMARY"
+            message=${message//'%'/%25}
+            echo "::warning title=Version of main::${message//$'\n'/%0A}"
+          fi
+
+  # After a release is published, a pull request raises main to the next version. The nightly run
+  # does it when that did not work. For a pre-release, main keeps its version.
+  next-version:
+    name: Raise the version of main
+    if: >-
+      github.repository == 'storytold/vectorcraft'
+      && (github.event_name == 'schedule' || (github.event_name == 'release' && !github.event.release.prerelease))
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    # published and released both fire for one release. The second run finds the pull request of the first.
+    concurrency:
+      group: next-version
+      cancel-in-progress: false
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+      # The command and the script come from main, also when the event is for a release's tag.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          persist-credentials: false
+      - id: rust
+        uses: storytold/craft-common-actions/actions/rust-channel@main
+      - uses: step-security/dtolnay-rust-toolchain@b359fd585504ce357228f3cd44e1f2b184083459 # v1.0.1
+        with:
+          toolchain: ${{ steps.rust.outputs.toolchain }}
+          targets: ${{ steps.rust.outputs.targets }}
+          components: ${{ steps.rust.outputs.components }}
+      - name: List the published releases
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+            --jq '.[] | select((.draft or .prerelease) | not) | .tag_name' > "$RUNNER_TEMP/releases"
+      - name: Set the next version
+        run: cargo run --locked -p xtask -- version set next "$RUNNER_TEMP/releases"
+      - name: Open the pull request
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+        run: python3 .github/scripts/raise_version.py
+
+  # The branches that kept the commit of a release (release_source.py) go once the release's tag has it.
+  release-branches:
+    name: Delete the branches of the release
+    if: github.repository == 'storytold/vectorcraft' && github.event_name == 'release'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+      - name: Delete them
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          set -euo pipefail
+          refs=$(gh api --paginate "repos/$GITHUB_REPOSITORY/git/matching-refs/heads/version/$TAG-" --jq '.[].ref')
+          while read -r ref; do
+            # v0.4.0- is also the start of the branches of v0.4.0-rc.1.
+            if [[ "$ref" =~ ^refs/heads/version/"$TAG"-[0-9a-f]{9}$ ]]; then
+              gh api -X DELETE "repos/$GITHUB_REPOSITORY/git/$ref"
+              echo "Deleted $ref"
+            fi
+          done <<< "$refs"
 
   release:
     if: github.event_name != 'release' && inputs.flatpak-oci-tag == ''
-    needs: [credits, whats-new]
+    needs: [credits, version, whats-new]
     permissions:
       contents: write
       packages: write
@@ -147,7 +329,8 @@ jobs:
       macos-split-build: true
       craft-fonts-ref: 16bbfc3d451fad51971ca3f2a28c1e69e279b67c
       web-craft-fonts: true
-      version: ${{ inputs.version }}
+      version: ${{ needs.version.outputs.version }}
+      tag-commit: ${{ needs.version.outputs.commit }}
       contributors-artifact: ${{ needs.credits.outputs.artifact-name }}
       # Block Harden-Runner egress to the shared list (craft-common-actions#611)
       egress-policy: block
@@ -168,6 +351,33 @@ jobs:
       AZURE_SIGNING_ACCOUNT: ${{ secrets.AZURE_SIGNING_ACCOUNT }}
       AZURE_SIGNING_ENDPOINT: ${{ secrets.AZURE_SIGNING_ENDPOINT }}
       AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+
+  # Compares the draft's downloads with those of the release before it. The draft stays when this fails.
+  download-sizes:
+    name: Download sizes
+    if: github.event_name != 'schedule'
+    needs: release
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      # A token without write access does not see draft releases.
+      contents: write
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Compare the sizes
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          VERSION: ${{ needs.release.outputs.version }}
+          LIMIT_PERCENT: "10"
+        run: python3 .github/scripts/release_sizes.py
+
   flatpak-oci:
     if: github.event_name == 'release' || inputs.flatpak-oci-tag != ''
     permissions:

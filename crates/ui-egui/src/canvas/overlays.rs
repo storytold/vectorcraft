@@ -19,6 +19,7 @@ use craft::ui::style::{ComponentStyle, DataColor, Metrics, RuleLook, RuleWidth, 
 use craft_geom::BezPath;
 use egui::{Color32, CornerRadius, Pos2, Rect as ScreenRect, Response, Vec2};
 use vectorcraft_tools::Overlay;
+use vectorcraft_tools::addons::tangent_circle::{OUTSIDE_ISOLATION, PATH_LOCKED};
 
 use super::artboards::names_an_artboard;
 use super::text_highlight::{Region, SelectedText, tint};
@@ -46,6 +47,7 @@ pub(super) fn show(app: &VectorcraftApp, ui: &mut egui::Ui, space: &CanvasSpace,
     let extra = visible_grid_marks(extra, app.session.prefs.alignment_guides);
     let (overlays, extra) = (overlays.as_ref(), extra.as_ref());
     announce_grid_snap(ui, overlays, in_gesture);
+    announce_rotate_box_only(app, ui);
     let lists = [extra, overlays];
     let mut marks = std::borrow::Cow::Borrowed(overlays);
     if app.session.prefs.invert_text_selection
@@ -122,6 +124,24 @@ fn announce_grid_snap(ui: &egui::Ui, overlays: &[Overlay], in_gesture: bool) {
             (false, false) => return,
         };
         announce(ui.ctx(), text, Politeness::Polite);
+    }
+}
+
+/// Announces what a Rotate drag turns, the art or only its bounding box, when B changes it.
+fn announce_rotate_box_only(app: &VectorcraftApp, ui: &egui::Ui) {
+    let state = app.session.tool_rotating_box_only();
+    let id = ui.scope_id().with("rotate-box-only-feedback");
+    let previous = ui.ctx().data_mut(|data| {
+        let previous = data.get_temp::<Option<bool>>(id).flatten();
+        if state != previous {
+            data.insert_temp(id, state);
+        }
+        previous
+    });
+    match (previous, state) {
+        (Some(false) | None, Some(true)) => announce(ui.ctx(), tl!("Turning only the bounding box"), Politeness::Polite),
+        (Some(true), Some(false)) => announce(ui.ctx(), tl!("Turning the artwork"), Politeness::Polite),
+        _ => {}
     }
 }
 
@@ -414,7 +434,11 @@ fn paint<'a>(
             // The pasteboard names an artboard, so its label is not drawn twice.
             Overlay::Label { text, .. } if names_an_artboard(text) => {}
             Overlay::Label { p, text, color } => {
-                let run = TextRun::new(crate::panels::label_or_name(text, true).to_string()).role(TypeRole::Caption).data_color(data(*color));
+                let text = match text.as_str() {
+                    OUTSIDE_ISOLATION | PATH_LOCKED => crate::i18n::msg(text),
+                    _ => crate::panels::label_or_name(text, true).to_string(),
+                };
+                let run = TextRun::new(text).role(TypeRole::Caption).data_color(data(*color));
                 let layout = draw.layout(&run, f32::INFINITY);
                 draw.galley(view.to_screen(*p) + Vec2::new(8.0, -14.0), &layout);
             }

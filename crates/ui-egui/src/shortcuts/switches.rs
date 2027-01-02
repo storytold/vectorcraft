@@ -22,6 +22,11 @@ use crate::{VectorcraftApp, menus};
 /// The command of a row of the Preferences tab, with the preference as `key`.
 pub(crate) const TOGGLE: &str = "ui.preferences.toggle";
 
+/// What the key of preference `key`'s row of the Preferences tab runs.
+pub(crate) fn toggle_command(key: &str) -> CommandRef {
+    CommandRef::with_params(TOGGLE, json!({ "key": key }))
+}
+
 /// The command of a row of the While Held tab, with the setting as `command` or `preference`.
 pub(crate) const WHILE_HELD: &str = "ui.whileHeld";
 
@@ -113,12 +118,12 @@ pub(crate) fn rows() -> &'static [Row] {
     ROWS.get_or_init(|| {
         let path = |parts: [&str; 3]| parts.into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join(" › ");
         let toggles = crate::prefs_dialog::switches().map(|(spec, page, section)| Row {
-            command: CommandRef::with_params(TOGGLE, json!({ "key": spec.key })),
+            command: toggle_command(spec.key),
             label: spec.label,
             group: path([PREFERENCES_LABEL, page, section]),
         });
         let title_bars = TITLE_BAR_SHORTCUTS.iter().filter(|_| crate::prefs_dialog::TITLE_BAR_CHOICE).map(|&(key, _, label)| Row {
-            command: CommandRef::with_params(TOGGLE, json!({ "key": key })),
+            command: toggle_command(key),
             label,
             group: path([PREFERENCES_LABEL, "User Interface", "Window"]),
         });
@@ -428,8 +433,15 @@ fn end_for(app: &mut VectorcraftApp, id: &str, params: &Value) {
         menus::snapping_presets::COMMAND if params.get("preset").and_then(Value::as_str).is_some() => {
             end_views(app, &["view.smartGuides", "view.snapToPoint", "view.snapToGrid", "view.snapToPixel", "view.snapToGlyph"]);
         }
-        // A workspace keeps whether the rulers show.
-        "window.workspace" | "window.workspace.reset" | "window.workspace.new" => end_views(app, &["view.rulers"]),
+        // A workspace keeps whether the rulers show, and can set the other settings.
+        "window.workspace" | "window.workspace.reset" | "window.workspace.new" | "window.workspace.options" => {
+            end_views(app, &crate::workspaces::options::KEPT_VIEWS);
+        }
+        "window.workspace.setOptions" => {
+            let given = |id: &str| id.strip_prefix("view.").is_some_and(|key| params.get(key).is_some());
+            let views: Vec<_> = crate::workspaces::options::KEPT_VIEWS.into_iter().filter(|id| given(id)).collect();
+            end_views(app, &views);
+        }
         "command.batch" | "action.batch" => {
             for step in params.get("commands").and_then(Value::as_array).into_iter().flatten() {
                 if let Some(id) = step.get("command").and_then(Value::as_str) {

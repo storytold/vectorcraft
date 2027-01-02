@@ -4,10 +4,10 @@
 //! declaration (E0255). A merge can write such a pair without a conflict, and `rustfmt` accepts it.
 //!
 //! The rule reads the items of a file, of each `mod name { … }` in it, and of each `impl` and `trait` there. The
-//! items of an `extern "C" { … }` block are names of the module around it. The rule does not read the bodies of
-//! functions or the arguments of macros, and a `*` import brings no name. Types and modules have names of their
-//! own beside functions and constants, so `struct Size {}` and `fn Size` do not clash. `struct Size;` and
-//! `struct Size(u8);` have the name in both.
+//! items of an `extern "C" { … }` block and the statics of a `thread_local! { … }` are names of the module around
+//! it. The rule does not read the bodies of functions or the arguments of other macros, and a `*` import brings no
+//! name. Types and modules have names of their own beside functions and constants, so `struct Size {}` and
+//! `fn Size` do not clash. `struct Size;` and `struct Size(u8);` have the name in both.
 //!
 //! Two imports of the same path always clash. The import `use a::size::{self};` brings a module or a type, so it
 //! clashes with a declaration of one and with another `{self}` import of that name. The text of any other import
@@ -76,8 +76,8 @@ pub(super) fn hits(file: &File) -> Vec<Hit> {
 }
 
 /// The names that the items in `from..to` give to their module, in their order. `outer` are the `cfg` attributes
-/// of the `extern` block that `from..to` is the body of. Adds the bodies of its modules, `impl`s and traits to
-/// `pending`.
+/// of the `extern` block or the `thread_local!` that `from..to` is the body of. Adds the bodies of its modules,
+/// `impl`s and traits to `pending`.
 fn names(file: &File, (from, to): (usize, usize), mut outer: Cfgs, pending: &mut Vec<(usize, usize)>) -> Vec<Name> {
     let m = file.m.as_slice();
     let mut found = vec![];
@@ -95,7 +95,7 @@ fn names(file: &File, (from, to): (usize, usize), mut outer: Cfgs, pending: &mut
             }
             at = skip_ws(m, end + 1);
         }
-        let Some(item) = declared(m, at).filter(|item| item.end < to) else {
+        let Some(item) = declared(m, at).filter(|item| item.end < to).or_else(|| last_static(m, at, to)) else {
             let end = matching(m, at).map_or_else(|| name_at(m, at).1.max(at + 1), |close| close + 1);
             at = skip_ws(m, end);
             continue;
@@ -113,6 +113,11 @@ fn names(file: &File, (from, to): (usize, usize), mut outer: Cfgs, pending: &mut
             }
         } else if let ("extern", Some((open, close))) = (item.kind, item.body) {
             found.extend(names(file, (open + 1, close), cfgs, pending));
+        } else if item.kind == "macro" && item.name.rsplit("::").next().is_some_and(|name| name.trim() == "thread_local") {
+            let open = at + m[at..].iter().take_while(|c| !matches!(c, b'(' | b'[' | b'{')).count();
+            if let Some(close) = matching(m, open) {
+                found.extend(names(file, (open + 1, close), cfgs, pending));
+            }
         } else if let Some(spaces) = spaces_of(&item) {
             // Its lines up to the body say what the name stands for.
             let head = (at, item.body.map_or(item.end, |(open, _)| open));
@@ -121,6 +126,17 @@ fn names(file: &File, (from, to): (usize, usize), mut outer: Cfgs, pending: &mut
         at = next;
     }
     found
+}
+
+/// The last static of a `thread_local!`, which can stand without a `;`: its declaration is all of `m[at..to]`.
+fn last_static(m: &[u8], at: usize, to: usize) -> Option<Declared> {
+    let (start, end) = name_at(m, at);
+    if !matches!(&m[start..end], b"pub" | b"static") {
+        return None;
+    }
+    let text = [&m[at..to], b";"].concat();
+    let item = declared(&text, 0).filter(|item| item.kind == "static" && item.end == to - at)?;
+    Some(Declared { end: to - 1, ..item })
 }
 
 /// What the name of `item` stands for, `None` when it has no name in its module.
@@ -236,6 +252,32 @@ mod tests {
         let gated = |cfg: &str| format!("extern \"C\" {{\n    #![cfg({cfg})]\n    fn first();\n    fn sized();\n}}\n");
         assert_eq!(found(&(gated("unix") + &gated("windows"))), []);
         assert_eq!(found(&(gated("unix") + "#[cfg(unix)]\nfn sized() {}\n")), one(7, "sized", "declared twice", 4));
+    }
+
+    #[test]
+    fn a_static_of_a_thread_local_is_one_of_the_module_around_it() {
+        let block = "thread_local! {\n    static DEEPEST: Cell<u8> = const { Cell::new(0) };\n}\n";
+        assert_eq!(found(&format!("{block}{block}")), one(5, "DEEPEST", "declared twice", 2));
+        assert_eq!(found(&format!("mod draw {{\n{block}{block}}}\n")), one(6, "DEEPEST", "declared twice", 3));
+        assert_eq!(found(&format!("{block}static DEEPEST: u8 = 0;\n")), one(4, "DEEPEST", "declared twice", 2));
+        // The last static without a `;`, the brackets of a call, a path and a visibility.
+        let short = "std::thread_local!(pub(crate) static DEEPEST: Cell<u8> = Cell::new(0));\n";
+        assert_eq!(found(&format!("{block}{short}")), one(4, "DEEPEST", "declared twice", 2));
+        assert_eq!(found(&format!("{short}{block}")), one(3, "DEEPEST", "declared twice", 1));
+        let two = "thread_local! {\n    static FIRST: u8 = 0;\n    static FIRST: u8 = 0\n}\nfn f() {}\nconst LAST: u8 = 0;\n";
+        assert_eq!(found(two), one(3, "FIRST", "declared twice", 2));
+        let at_the_end = "thread_local! {\n    static FIRST: u8 = 0;\n    static FIRST: [u8; 2] = [0; 2]\n}\n";
+        assert_eq!(found(at_the_end), one(3, "FIRST", "declared twice", 2));
+        // A `cfg` of the block or of the static in it.
+        let gated = |cfg: &str| format!("#[cfg({cfg})]\n{block}");
+        assert_eq!(found(&(gated("unix") + &gated("windows"))), []);
+        assert_eq!(found(&(gated("unix") + &gated("unix"))), one(7, "DEEPEST", "declared twice", 3));
+        assert_eq!(found(&(gated("test") + block)), one(6, "DEEPEST", "declared twice", 3));
+        let inside = |cfg: &str| block.replace("    static", &format!("    #[cfg({cfg})]\n    static"));
+        assert_eq!(found(&(inside("unix") + &inside("windows"))), []);
+        // Each function and each module has names of its own.
+        assert_eq!(found(&format!("{block}fn f() {{\n{block}}}\nmod draw {{\n{block}}}\n")), []);
+        assert_eq!(found(&(block.replace("thread_local", "make") + block)), []);
     }
 
     #[test]

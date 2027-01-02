@@ -6,7 +6,7 @@ use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use vectorcraft_doc::{Document, Node, NodeId, NodeKind};
+use vectorcraft_doc::{Document, Node, NodeId, NodeKind, changed_nodes_where};
 
 use super::compound::release_clip;
 use crate::cmd::intertwine::fit_freed_wraps;
@@ -84,7 +84,8 @@ struct Changes {
 /// - One whose clipping path the edit deleted, or moved out (into another layer or group, or into
 ///   a group or another object made of it and art inside the clip), is released as Release Clipping Mask releases it
 ///   ([`release_clip`]), so no other member becomes its clipping path. The clipping path the edit
-///   moved loses the mark, unless it is the clipping path of the clip it went into.
+///   moved loses the mark, unless it is the clipping path of the clip it went into (Group makes one of the
+///   clipping path and all the art it clips).
 /// - When a conversion explicitly records the identity of the art it made of the clipping path
 ///   (such as type's outlines), that art is the clipping path. When it made members of the
 ///   clipping path's parts (a compound path released), the explicitly recorded bottom one is. When it
@@ -137,16 +138,8 @@ pub(crate) fn refresh(before: &Document, doc: &mut Document) -> crate::Result<()
 
 /// [`decide`] for the objects with members among `after` (the list `before` was before the edit)
 /// and inside them that are not the same nodes as before, outer ones first.
-fn walk<'a>(old: &'a Document, doc: &Document, before: &'a [Arc<Node>], after: &[Arc<Node>], replacements: &Replacements, out: &mut Changes) {
-    let mut by_id: Option<HashMap<NodeId, &'a Arc<Node>>> = None;
-    for (i, a) in after.iter().enumerate() {
-        let b = match before.get(i) {
-            Some(b) if b.id == a.id => Some(b),
-            _ => by_id.get_or_insert_with(|| before.iter().map(|b| (b.id, b)).collect()).get(&a.id).copied(),
-        };
-        if b.is_some_and(|b| Arc::ptr_eq(b, a)) {
-            continue;
-        }
+fn walk(old: &Document, doc: &Document, before: &[Arc<Node>], after: &[Arc<Node>], replacements: &Replacements, out: &mut Changes) {
+    for (_, a, b) in changed_nodes_where(before, after, |n| n.children().is_some()) {
         let Some(children) = a.children() else { continue };
         // One the edit moved is found wherever it was (one the edit made, with an id given out
         // after `old`, is not looked for).
@@ -297,13 +290,9 @@ impl<'a> ReleaseLookup<'a> {
 /// Collects the objects of [`released`] among and inside the container's `before` members. `after` holds
 /// the container's current members. Objects that the edit did not change are not visited.
 fn unclipped(before: &[Arc<Node>], after: &[Arc<Node>], lookup: &ReleaseLookup<'_>, out: &mut Vec<NodeId>) {
-    let mut by_id: Option<HashMap<NodeId, &Arc<Node>>> = None;
-    for (i, was) in before.iter().enumerate() {
+    // The members before the edit that are not the same now, each with what it is now.
+    for (_, was, beside) in changed_nodes_where(after, before, |n| n.children().is_some()) {
         let Some(children) = was.children() else { continue };
-        let beside = match after.get(i) {
-            Some(n) if n.id == was.id => Some(n),
-            _ => by_id.get_or_insert_with(|| after.iter().map(|n| (n.id, n)).collect()).get(&was.id).copied(),
-        };
         let now = beside.map(|n| &**n).or_else(|| lookup.node(was.id));
         if now.is_some_and(|n| std::ptr::eq(n, &**was)) {
             continue;

@@ -51,6 +51,14 @@ pub(super) fn open_menu_dialog(app: &mut VectorcraftApp, id: &str) -> Option<Res
     if crate::dialogs::object_dialogs::open_from_menu(app, id) {
         return Some(Ok(Value::Null));
     }
+    if id == crate::dialogs::guide_grid::CMD {
+        crate::shortcuts::switches::end_views(app, &["view.guides", "view.trimView"]);
+        if app.ui.view.trim_view {
+            return Some(Err(super::TRIM_VIEW_HIDES.into()));
+        }
+        crate::io::remember_active_artboard(app);
+        return Some(crate::dialogs::guide_grid::open(app));
+    }
     if let Some(opened) = crate::addons::dialogs::open_from_menu(app, id) {
         return Some(opened);
     }
@@ -546,6 +554,8 @@ fn open_repeat_dialog(app: &mut VectorcraftApp, id: &str, p: &Value) -> bool {
             }
         };
         let after = crate::dialogs::command::standalone_undo_step(app);
+        // Read before the dialog opens: a new step can be typing that a make without a step of its own ended.
+        let unchanged = app.session.active().is_some_and(|st| st.last_edit_unchanged());
         let make_journal = journal_start..app.session.journal.len();
         if let Some(repeat) = made
             && let Some(uid) = app.session.active().map(|st| st.uid)
@@ -553,7 +563,7 @@ fn open_repeat_dialog(app: &mut VectorcraftApp, id: &str, p: &Value) -> bool {
         {
             fields["__doc"] = json!(uid);
             match app.run("ui.paramDialog", json!({"command": "object.repeat.options", "label": "Repeat Options", "params": fields})) {
-                Ok(_) => crate::dialogs::command::cancel_undoes(app, before, after, make_journal, id),
+                Ok(_) => crate::dialogs::command::cancel_undoes(app, before, after, unchanged, make_journal, id),
                 Err(e) => app.status(e),
             }
         }

@@ -16,7 +16,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use crate::symbol_overrides::{part, part_mut, short_path};
-use crate::{ChangedMasks, Document, Node, NodeId, NodeKind, StoredRoot, Symbol};
+use crate::{ChangedMasks, Document, Node, NodeId, NodeKind, StoredRoot, Symbol, SymbolBoxes};
 
 /// Document unknown key: `{ variantName: {of, swaps: [{path, symbol, scale}]} }`.
 pub const SYMBOL_VARIANTS: &str = "symbolVariants";
@@ -33,8 +33,7 @@ pub struct SymbolSwap {
     /// The symbol drawn in its place.
     pub symbol: String,
     /// What the replacement's transform scales the nested instance's by, across and down: their
-    /// symbols' natural sizes as a ratio when it was made. Redefining either symbol at another size
-    /// leaves it as it is.
+    /// symbols' natural sizes as a ratio. Redefining either symbol at another size changes it with that size.
     pub scale: [f64; 2],
 }
 
@@ -151,7 +150,7 @@ fn read_variant(value: &serde_json::Value) -> Option<SymbolVariant> {
 #[derive(Debug, Default)]
 pub struct VariantLookup {
     /// The place in [`Document::symbols`] of the first symbol of each name.
-    places: OnceCell<HashMap<String, usize>>,
+    places: OnceCell<Arc<HashMap<String, usize>>>,
     /// The stored variants looked up so far, by the variant's name; `None` for one that does not read.
     stored: RefCell<HashMap<String, Option<Arc<SymbolVariant>>>>,
 }
@@ -168,9 +167,19 @@ impl VariantLookup {
         v
     }
 
+    fn places(&self, doc: &Document) -> &Arc<HashMap<String, usize>> {
+        self.places.get_or_init(|| Arc::new(doc.symbol_names()))
+    }
+
     /// The place in [`Document::symbols`] of the first symbol named `name`.
     pub fn place(&self, doc: &Document, name: &str) -> Option<usize> {
-        self.places.get_or_init(|| doc.symbol_names()).get(name).copied()
+        self.places(doc).get(name).copied()
+    }
+
+    /// [`Document::symbol_boxes`] that find the symbols of `doc` as this lookup does, without reading their
+    /// names again.
+    pub fn symbol_boxes<'d>(&self, doc: &'d Document) -> SymbolBoxes<'d> {
+        doc.symbol_boxes().with_names(self.places(doc))
     }
 
     /// The first symbol of `doc` named `name`.
@@ -212,7 +221,7 @@ impl VariantLookup {
     /// Note the symbol just added at the end of [`Document::symbols`].
     pub fn added(&mut self, doc: &Document) {
         if let (Some(places), Some(last)) = (self.places.get_mut(), doc.symbols.last()) {
-            places.entry(last.name.clone()).or_insert(doc.symbols.len() - 1);
+            Arc::make_mut(places).entry(last.name.clone()).or_insert(doc.symbols.len() - 1);
         }
     }
 

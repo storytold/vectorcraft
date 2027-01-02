@@ -424,6 +424,11 @@ impl Panel {
         !self.fixture.tree().is_disabled_key(self.menu_item(name).node)
     }
 
+    /// The shortcut of the named item in the open menu.
+    pub fn menu_item_shortcut(&self, name: &str) -> Option<String> {
+        self.fixture.tree().shortcut_of(self.menu_item(name).node).map(str::to_owned)
+    }
+
     /// Clicks the control of `role` named `name`, where nodes of other roles share the name (a section's region,
     /// heading and disclosure button).
     pub fn click_role(&mut self, name: &str, role: craft::ui::contract::Role) {

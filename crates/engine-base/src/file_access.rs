@@ -41,6 +41,8 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
 use vectorcraft_doc::placed_document::ReadAccess;
+#[cfg(not(target_arch = "wasm32"))]
+use vectorcraft_doc::source;
 
 /// Read access or write access.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -54,9 +56,39 @@ pub enum Access {
 pub struct AutomationRoots {
     read: RootSet,
     write: RootSet,
+    /// Every file of the computer, whatever the folders above ([`AutomationRoots::any_file`]).
+    any_file: bool,
+    /// Nothing is granted unless each of these says yes.
+    while_on: Vec<StaysOn>,
 }
 
-#[derive(Debug, Default)]
+/// Whether a person's setting is on now ([`AutomationRoots::any_file`]): asked again for each path.
+#[derive(Clone)]
+struct StaysOn(Arc<dyn Fn() -> bool + Send + Sync>);
+
+// The function only answers yes or no, and a panic in it grants nothing, so roots may cross a caught panic.
+impl std::panic::UnwindSafe for StaysOn {}
+impl std::panic::RefUnwindSafe for StaysOn {}
+
+impl std::fmt::Debug for StaysOn {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "StaysOn({})", (self.0)())
+    }
+}
+
+/// The control method that an agent session started without folders sends each of its requests in, as
+/// `{method, params}`: the window runs the request with any file while “Let agents use files outside their folders” is
+/// on there, and refuses it with [`ANY_FILE_OFF`] while it is off.
+pub const ANY_FILE_METHOD: &str = "agent.anyFile";
+
+/// Why a request of a session started without folders is refused while the setting is off.
+pub const ANY_FILE_OFF: &str = "this session was started without folders, and “Let agents use files outside their folders” is off in VectorCraft's Preferences › AI Integrations: start `mcp` with --automation-read-root and --automation-write-root, or a person turns the setting on there; nothing was run";
+
+/// Why a path is refused after the setting that let automation use any file was turned off.
+pub const ANY_FILE_TURNED_OFF: &str =
+    "automation filesystem access is not granted: “Let agents use files outside their folders” was turned off in Preferences › AI Integrations";
+
+#[derive(Clone, Debug, Default)]
 struct RootSet {
     folders: Vec<Root>,
     /// Shares this scope may look up, from the given and resolved root names.
@@ -167,13 +199,39 @@ impl AutomationRoots {
             }
             Ok(roots)
         };
-        Ok(Some(Arc::new(Self { read: open(read, Access::Read)?, write: open(write, Access::Write)? })))
+        Ok(Some(Self::of_sets(open(read, Access::Read)?, open(write, Access::Write)?)))
+    }
+
+    fn of_sets(read: RootSet, write: RootSet) -> Arc<Self> {
+        Arc::new(Self { read, write, any_file: false, while_on: Vec::new() })
+    }
+
+    /// Roots that grant every file of the computer while `on` says yes, and none once it says no. `on` is asked for each
+    /// path, so work that is still running loses its access too. They count as roots in force ([`current`]): what asks
+    /// whether automation is confined still finds that it is.
+    pub fn any_file(on: impl Fn() -> bool + Send + Sync + 'static) -> Arc<Self> {
+        Arc::new(Self { read: RootSet::default(), write: RootSet::default(), any_file: true, while_on: vec![StaysOn(Arc::new(on))] })
+    }
+
+    /// Whether these are [`Self::any_file`] roots, even when the setting is off.
+    pub fn is_any_file(&self) -> bool {
+        self.any_file
+    }
+
+    /// Whether these roots grant every file now ([`AutomationRoots::any_file`]).
+    pub fn grants_any_file(&self) -> bool {
+        self.any_file && self.is_on()
+    }
+
+    /// Whether each setting these roots depend on is on now.
+    fn is_on(&self) -> bool {
+        self.while_on.iter().all(|on| (on.0)())
     }
 
     /// Roots that grant no access of either kind: inside [`confine`] with them, every path a
     /// command reads or writes is refused.
     pub fn none() -> Arc<Self> {
-        Arc::new(Self { read: RootSet::default(), write: RootSet::default() })
+        Self::of_sets(RootSet::default(), RootSet::default())
     }
 
     /// Roots that grant reading inside `real`, a folder's path with its links followed already. It
@@ -185,7 +243,7 @@ impl AutomationRoots {
         }
         let mut read = RootSet::default();
         read.add(Root { resolved: real.to_path_buf(), shown: crate::paths::plain(real.to_path_buf()) }, real);
-        Arc::new(Self { read, write: RootSet::default() })
+        Self::of_sets(read, RootSet::default())
     }
 
     /// May the file or folder at `path` be read (or written)? It must lie inside one of the roots
@@ -197,6 +255,14 @@ impl AutomationRoots {
     /// [`AutomationRoots::check`] → `path` with its links followed, as it was compared with the
     /// roots. Looked up again, `path` may lead to a place that was not checked.
     pub fn check_resolved(&self, path: &str, access: Access) -> Result<PathBuf, String> {
+        self.check_on()?;
+        if self.any_file {
+            // Asking the system about a device opens it.
+            if cfg!(windows) && elsewhere(path) == Some(Elsewhere::Device) {
+                return Err(format!("automation path rejected: reserved device names are not allowed: {path}"));
+            }
+            return resolve(path);
+        }
         let set = self.of(access);
         let roots = &set.folders;
         if roots.is_empty() {
@@ -218,8 +284,13 @@ impl AutomationRoots {
     /// compared with the roots as it is, and not looked up again.
     #[cfg(any(unix, windows))]
     pub fn check_real(&self, real: &Path, access: Access) -> Result<(), String> {
+        self.check_on()?;
         let roots = &self.of(access).folders;
-        if roots.iter().any(|r| inside(real, &r.resolved)) { Ok(()) } else { Err(refused(roots, &real.display().to_string(), access)) }
+        if self.any_file || roots.iter().any(|r| inside(real, &r.resolved)) {
+            Ok(())
+        } else {
+            Err(refused(roots, &real.display().to_string(), access))
+        }
     }
 
     /// Where `path`, saved by an earlier caller, is with its links followed, when these roots allow
@@ -230,6 +301,9 @@ impl AutomationRoots {
     pub fn locate_saved(&self, path: &Path, access: Access) -> Option<PathBuf> {
         /// The links followed at most, as many as Linux follows.
         const MAX_LINKS: usize = 40;
+        if self.any_file || !self.is_on() {
+            return path.to_str().and_then(|path| self.check_resolved(path, access).ok()).filter(|place| place.exists());
+        }
         let mut path = std::path::absolute(path).ok()?;
         for _ in 0..=MAX_LINKS {
             match self.of(access).folders.iter().find_map(|r| r.walk(&path, &r.resolved).or_else(|| r.walk(&path, &r.shown)))? {
@@ -240,7 +314,12 @@ impl AutomationRoots {
         None
     }
 
-    /// The folders of the kind `access`, as people read them.
+    /// `Err` once a setting these roots depend on is off.
+    fn check_on(&self) -> Result<(), String> {
+        if self.is_on() { Ok(()) } else { Err(ANY_FILE_TURNED_OFF.into()) }
+    }
+
+    /// The folders of the kind `access`, as people read them; none for roots that grant every file.
     pub fn folders(&self, access: Access) -> impl Iterator<Item = &Path> {
         self.of(access).folders.iter().map(|r| r.shown.as_path())
     }
@@ -271,24 +350,43 @@ impl AutomationRoots {
             let shares = if folders.is_empty() { HashSet::new() } else { a.shares.intersection(&b.shares).cloned().collect() };
             RootSet { folders, shares }
         };
-        Arc::new(Self { read: both(&self.read, &other.read), write: both(&self.write, &other.write) })
+        let (read, write) = match (self.any_file, other.any_file) {
+            (true, _) => (other.read.clone(), other.write.clone()),
+            (false, true) => (self.read.clone(), self.write.clone()),
+            (false, false) => (both(&self.read, &other.read), both(&self.write, &other.write)),
+        };
+        let mut while_on = self.while_on.clone();
+        while_on.extend(other.while_on.iter().filter(|on| !self.while_on.iter().any(|own| Arc::ptr_eq(&own.0, &on.0))).cloned());
+        Arc::new(Self { read, write, any_file: self.any_file && other.any_file, while_on })
     }
 
     /// Whether these roots grant everything `other` grants: each root of `other` lies inside one of
     /// these roots of the same kind and, on Windows, these roots allow lookup on each network share
     /// that `other` does.
     pub fn contains(&self, other: &Self) -> bool {
-        self.read.contains(&other.read) && self.write.contains(&other.write)
+        self.contains_kind(other, Access::Read) && self.contains_kind(other, Access::Write)
+    }
+
+    /// [`AutomationRoots::contains`] for one kind of access. Roots without a folder of that kind, and those whose setting
+    /// is off, grant nothing, which any roots contain.
+    fn contains_kind(&self, other: &Self, access: Access) -> bool {
+        if !other.is_on() || (!other.any_file && other.of(access).folders.is_empty()) {
+            return true;
+        }
+        self.is_on() && (self.any_file || (!other.any_file && self.of(access).contains(other.of(access))))
     }
 
     /// Whether these roots and `other` let the same files be read: each read root of either lies
     /// inside a read root of the other and, on Windows, both allow lookup on the same network shares.
     pub fn same_reads(&self, other: &Self) -> bool {
-        self.read.contains(&other.read) && other.read.contains(&self.read)
+        self.contains_kind(other, Access::Read) && other.contains_kind(self, Access::Read)
     }
 
     /// The roots for people: `read A, B; write C` (`none` for a kind without any).
     pub fn describe(&self) -> String {
+        if self.grants_any_file() {
+            return "read any file; write any file".to_string();
+        }
         let list = |roots: &[Root]| {
             if roots.is_empty() { "none".to_string() } else { roots.iter().map(|r| r.shown.display().to_string()).collect::<Vec<_>>().join(", ") }
         };
@@ -893,7 +991,7 @@ fn forget_noted(path: &Path, follow: bool, every_name: bool) {
         let follow = follow || !std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink());
         let given = crate::paths::plain(path.to_path_buf());
         let real = if follow { contents_key(path) } else { given.clone() };
-        let file = if follow && every_name { file_identity(path) } else { None };
+        let file = if follow && every_name { source::file_id(path) } else { None };
         contents.retain(|noted, write| {
             let named = noted.starts_with(&given) || noted.starts_with(&real);
             !named && (file.is_none() || write.file != file)
@@ -901,36 +999,13 @@ fn forget_noted(path: &Path, follow: bool, every_name: bool) {
     });
 }
 
-/// What tells the file at `path` from every other file, with links followed: its device and inode.
-#[cfg(unix)]
-fn file_identity(path: &Path) -> Option<(u64, u64)> {
-    use std::os::unix::fs::MetadataExt as _;
-    std::fs::metadata(path).ok().map(|meta| (meta.dev(), meta.ino()))
-}
-
-/// What tells the file at `path` from every other file, with links followed: its volume serial number
-/// and file index. The file is opened with no read or write access, so one that may not be read has
-/// an identity too. A folder has none, and neither has a file whose index the volume gives as 0 or as
-/// the invalid index (all ones).
-#[cfg(windows)]
-fn file_identity(path: &Path) -> Option<(u64, u64)> {
-    use std::os::windows::fs::OpenOptionsExt as _;
-    let info = winapi_util::file::information(std::fs::OpenOptions::new().access_mode(0).open(path).ok()?).ok()?;
-    (!matches!(info.file_index(), 0 | u64::MAX)).then(|| (info.volume_serial_number(), info.file_index()))
-}
-
-#[cfg(not(any(unix, windows, target_arch = "wasm32")))]
-fn file_identity(_: &Path) -> Option<(u64, u64)> {
-    None
-}
-
 /// The last noted write to a path.
 #[cfg(not(target_arch = "wasm32"))]
 struct NotedWrite {
     /// The SHA-256 digest of the bytes written.
     digest: [u8; 32],
-    /// The file written ([`file_identity`]).
-    file: Option<(u64, u64)>,
+    /// The file written ([`source::file_id`]).
+    file: Option<source::FileId>,
 }
 
 /// The last noted write to each path ([`contents_key`]).
@@ -982,14 +1057,14 @@ pub fn note_contents(path: &str, bytes: &[u8]) {
     WRITTEN_CONTENTS.with(|w| {
         if let Some(contents) = w.borrow_mut().as_mut() {
             let path = Path::new(path);
-            let write = NotedWrite { digest: sha2::Sha256::digest(bytes).into(), file: file_identity(path) };
+            let write = NotedWrite { digest: sha2::Sha256::digest(bytes).into(), file: source::file_id(path) };
             contents.insert(contents_key(path), write);
         }
     });
 }
 
 /// Whether the last noted write to `path` is of `bytes`, with no later change to that file by the
-/// engine or a script, and the file there has the identity of the one written ([`file_identity`]). A
+/// engine or a script, and the file there has the identity of the one written ([`source::file_id`]). A
 /// file that another program put in its place is noticed only when that differs. This says nothing
 /// about the file's current contents.
 #[cfg(not(target_arch = "wasm32"))]
@@ -1001,7 +1076,7 @@ pub fn wrote_contents(path: &str, bytes: &[u8]) -> bool {
         let path = Path::new(path);
         let Some(write) = contents.as_ref().and_then(|contents| contents.get(&contents_key(path))) else { return false };
         let digest: [u8; 32] = sha2::Sha256::digest(bytes).into();
-        write.digest == digest && write.file == file_identity(path)
+        write.digest == digest && write.file == source::file_id(path)
     })
 }
 
@@ -1045,7 +1120,22 @@ pub fn check_write_unrecorded(path: &str) -> Result<(), String> {
 /// which names are taken. The write itself is still checked by the guard.
 pub fn check_write_unguarded(path: &str) -> Result<(), String> {
     current().map_or(Ok(()), |r| r.check(path, Access::Write))?;
-    check_gate(path, Access::Write)
+    check_gate(path, Access::Write)?;
+    check_name(path)
+}
+
+/// On Windows, an error when the system would write `path` somewhere else than its name says
+/// ([`changed_by_windows`]). Every write is checked: [`check_write`] calls this, and a writer that does
+/// not call that one calls this itself.
+pub fn check_name(path: &str) -> Result<(), String> {
+    if !cfg!(windows) {
+        return Ok(());
+    }
+    let absolute = std::path::absolute(path).ok();
+    match changed_by_windows(path, absolute.as_deref().and_then(Path::to_str)) {
+        Some(why) => Err(format!("{path}: {why}")),
+        None => Ok(()),
+    }
 }
 
 /// [`check_write_unrecorded`] for `real`, the path of a file in a folder whose links have been
@@ -1290,6 +1380,41 @@ fn windows_name_refusal(path: &str) -> Option<&'static str> {
         Component::Normal(n) if n.to_string_lossy().contains(':') => Some("alternate data streams are not allowed"),
         _ => None,
     })
+}
+
+/// Why Windows would not write a file at `path` under that name
+/// (<https://learn.microsoft.com/en-us/windows/win32/fileio/naming-a-file>): a `:` starts the name of
+/// a stream of the file before it, a dot or a space at the end is dropped, and a device name leads to
+/// the device. A folder's name loses a single dot at its end; spaces and several dots stay
+/// (<https://learn.microsoft.com/en-us/dotnet/standard/io/file-path-formats#trim-characters>).
+/// `absolute` is the full path the system gives for `path`: which names lead to a device
+/// depends on the version of Windows, and such a path begins with `\\.\`. A path that begins with
+/// `\\?\` names a file exactly, so only its `:` counts. With `/` in that prefix the names change as in
+/// other paths. (Judged by name alone, so it can be tested on any platform; [`check_name`] applies it
+/// on Windows only.)
+fn changed_by_windows(path: &str, absolute: Option<&str>) -> Option<&'static str> {
+    let exact = path.starts_with(r"\\?\");
+    let path = path.replace('/', "\\");
+    if !exact && [Some(path.as_str()), absolute].into_iter().flatten().any(|p| p.starts_with(r"\\.\")) {
+        return Some("Windows reserves this name for a device");
+    }
+    let prefixed = path.strip_prefix(r"\\?\");
+    let named = prefixed.unwrap_or(&path);
+    let named = if matches!(named.as_bytes(), [drive, b':', ..] if drive.is_ascii_alphabetic()) { named.get(2..).unwrap_or_default() } else { named };
+    if named.contains(':') {
+        return Some("a file name cannot contain a colon (:) on Windows");
+    }
+    if exact {
+        return None;
+    }
+    // `\\server\share`: these two names are taken as they are.
+    let before_names = if prefixed.is_none() && named.starts_with(r"\\") { 4 } else { 0 };
+    let names: Vec<&str> = named.split('\\').skip(before_names).collect();
+    let (last, folders) = names.split_last()?;
+    if folders.iter().any(|name| name.ends_with('.') && !name.ends_with("..") && *name != ".") {
+        return Some("a folder name cannot end with a dot on Windows");
+    }
+    (last.ends_with(['.', ' ']) && !matches!(*last, "." | "..")).then_some("a file name cannot end with a dot or a space on Windows")
 }
 
 /// The folders a running script's own files are read from: the files its `#include` lines name and
@@ -1722,6 +1847,49 @@ mod tests {
         let _ = std::fs::remove_dir_all(base);
     }
 
+    /// Roots for any file grant every path while their setting is on and none once it is off, also to a scope captured
+    /// before. They count as roots in force, and folders they are narrowed by keep their limit and depend on the setting.
+    #[test]
+    fn roots_for_any_file_grant_it_only_while_the_setting_is_on() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let (base, folders) = folders("any-file");
+        let on = Arc::new(AtomicBool::new(true));
+        let setting = Arc::clone(&on);
+        let any = AutomationRoots::any_file(move || setting.load(Ordering::SeqCst));
+        let secret = s(base.join("outside/secret.svg"));
+        let new = s(base.join("outside/new.svg"));
+        let both = any.intersect(&folders);
+        assert!(any.is_any_file());
+        assert!(!folders.is_any_file());
+        assert!(!both.is_any_file());
+        #[cfg(windows)]
+        assert!(any.check("CON", Access::Read).is_err_and(|e| e.contains("reserved device names")));
+        let captured = confine(Some(&any), || {
+            assert_eq!((check_read(&secret), check_write(&new)), (Ok(()), Ok(())));
+            assert!(current().is_some_and(|roots| roots.grants_any_file()));
+            ScopeHandle::capture()
+        });
+        assert_eq!((any.contains(&folders), folders.contains(&any)), (true, false));
+        assert!(!both.grants_any_file());
+        assert_eq!(both.check(&s(base.join("in/a.svg")), Access::Read), Ok(()));
+        assert!(both.check(&secret, Access::Read).is_err());
+        on.store(false, Ordering::SeqCst);
+        let refused = || Err(ANY_FILE_TURNED_OFF.to_string());
+        assert_eq!(captured.run(|| (check_read(&secret), check_write(&new))), (refused(), refused()));
+        assert_eq!(both.check(&s(base.join("in/a.svg")), Access::Read), refused());
+        assert!(any.is_any_file());
+        assert_eq!((any.grants_any_file(), any.contains(&folders), folders.contains(&any)), (false, false, true));
+        // Neither grants anything, so each contains the other. One kind of folder is not contained in none.
+        let none = AutomationRoots::none();
+        assert_eq!((any.contains(&none), none.contains(&any), any.same_reads(&none), none.same_reads(&any)), (true, true, true, true));
+        assert_eq!((none.contains(&folders), none.same_reads(&folders), any.same_reads(&folders)), (false, false, false));
+        on.store(true, Ordering::SeqCst);
+        assert_eq!((any.contains(&none), none.contains(&any), any.same_reads(&none)), (true, false, false));
+        on.store(false, Ordering::SeqCst);
+        assert_eq!(any.locate_saved(Path::new(&secret), Access::Read), None);
+        let _ = std::fs::remove_dir_all(base);
+    }
+
     /// The roots both grant: the deeper of two nested roots, nothing for roots apart, and a kind
     /// only one grants is not granted.
     #[test]
@@ -2047,7 +2215,7 @@ mod tests {
             let mut read = RootSet::default();
             read.add(root.clone(), Path::new(alias));
             read.add(root, Path::new(common));
-            AutomationRoots { read, write: RootSet::default() }
+            AutomationRoots::of_sets(read, RootSet::default())
         };
         let a = scope(r"\\first\share\art", r"\\common\share\one");
         let b = scope(r"\\second\share\art", r"\\COMMON\SHARE\two");
@@ -2150,6 +2318,64 @@ mod tests {
         }
         assert_eq!(windows_name_refusal("out/NUL"), Some("reserved device names are not allowed"));
         assert_eq!(windows_name_refusal("out/x.svg"), None);
+    }
+
+    #[test]
+    fn a_name_that_windows_would_change_is_refused() {
+        let refused = |path: &str, absolute: Option<&str>| changed_by_windows(path, absolute).is_some();
+        for path in [
+            r"C:\art\bad:name.svg",
+            "bad:name.svg",
+            r"C:\art\x.svg::$DATA",
+            r"\\?\C:\art\bad:name.svg",
+            r"C:\art\a.svg.",
+            r"C:\art\a.svg ",
+            "a.svg. .",
+            "art/...",
+            r"C:\art.\a.svg",
+            r"C:\art .\new\a.svg",
+            "C:art./a.svg",
+            r"\\server\share\art.\a.svg",
+            "//?/C:/art./a.svg",
+            "//?/C:/art/a.svg.",
+            "//?/C:/art/bad:name.svg",
+        ] {
+            assert!(refused(path, None), "{path}");
+        }
+        for path in [
+            r"C:\art\a.svg",
+            "C:a.svg",
+            r"C:\art.old\.hidden",
+            r"C:\",
+            r"C:\art\",
+            "..",
+            r"\\server\share\a.svg",
+            r"\\?\C:\art\a.svg",
+            r"\\?\UNC\server\share\a.svg",
+            r"\\?\C:\art\a.svg.",
+            r"\\?\C:\art.\a.svg",
+            "//?/C:/art/a.svg",
+            r"C:\art..\a.svg",
+            r"C:\art \a.svg",
+            r"C:\art\.\new\..\a.svg",
+            r"\\server.\share.\a.svg",
+        ] {
+            assert!(!refused(path, None), "{path}");
+        }
+        // The system decides which names lead to a device.
+        assert!(refused(r"C:\art\nul", Some(r"\\.\nul")));
+        assert!(refused("//./COM1", None));
+        assert!(!refused(r"C:\art\nul.vectorcraft", Some(r"C:\art\nul.vectorcraft")));
+    }
+
+    /// The check that every write passes refuses those names on Windows, without roots in force, and
+    /// takes them elsewhere.
+    #[test]
+    fn a_write_to_a_name_that_windows_would_change_is_refused_there() {
+        let folder = std::env::temp_dir();
+        let checked = |name: &str| check_write(&folder.join(name).to_string_lossy()).is_ok();
+        assert_eq!(["bad:name.svg", "a.svg.", "a.svg ", "nul", "art./a.svg"].map(checked), [!cfg!(windows); 5]);
+        assert!(checked("a.svg"));
     }
 
     /// A checked write to a real path passes a script gate only inside the gate's write folder, and

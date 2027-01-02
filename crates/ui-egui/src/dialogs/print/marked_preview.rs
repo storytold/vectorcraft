@@ -272,8 +272,9 @@ pub(super) fn prepare_frame(ctx: &Context, open: &mut Open, moves: &EditEvents<P
 }
 
 pub(super) struct Picture {
-    /// The document, its revision and the stroke trimming key for the prepared print job.
-    document: (u64, u64, u64),
+    /// The document, its revision, the stroke trimming key and the fonts ([`vectorcraft_text::layout_inputs`]) for
+    /// the prepared print job. The page information is type on a document without type too.
+    document: (u64, u64, u64, u64),
     layout: Value,
     ppd: Option<PpdStamp>,
     sheet: usize,
@@ -297,7 +298,7 @@ pub(super) fn picture<'a>(
     art: impl FnOnce(&Document) -> ColorImage,
 ) -> Option<&'a MarkedTexture> {
     let st = app.session.active()?;
-    let document = (st.uid, st.revision, super::trim_key());
+    let document = (st.uid, st.revision, super::trim_key(), vectorcraft_text::layout_inputs());
     let now = clock();
     let same_job = open.marked.as_ref().is_some_and(|cached| cached.document == document && cached.layout == *layout && cached.ppd == open.ppd_stamp);
     let reusable = same_job
@@ -450,6 +451,7 @@ mod tests {
 
     #[test]
     fn placement_changes_reuse_pixels_and_sheet_changes_reuse_the_marks_job() {
+        let _steady = vectorcraft_text::test_fonts::steady_fonts(vectorcraft_text::FontDb::global());
         let (mut app, mut open) = app();
         app.session.execute("artboard.new", &json!({"x": 200, "y": 0, "width": 100, "height": 100})).unwrap();
         let mut settings = json!({"media": "custom", "width": 200, "height": 200, "autoRotate": false, "marks": {"trim": true}});
@@ -518,6 +520,7 @@ mod tests {
 
     #[test]
     fn print_preview_paints_and_drags_art_with_every_marked_copy() {
+        let _steady = vectorcraft_text::test_fonts::steady_fonts(vectorcraft_text::FontDb::global());
         let (mut app, open) = app();
         app.print_dialog.open = Some(open);
         let shape = app.run("shape.rectangle", json!({"x": 35, "y": 35, "width": 30, "height": 30})).unwrap();
@@ -607,6 +610,7 @@ mod tests {
 
     #[test]
     fn marked_preview_inverts_paper_art_and_marks_for_negative_output() {
+        let _steady = vectorcraft_text::test_fonts::steady_fonts(vectorcraft_text::FontDb::global());
         let (mut app, open) = app();
         app.print_dialog.open = Some(open);
         let rectangle = app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 30, "height": 30})).unwrap();
@@ -838,6 +842,7 @@ mod tests {
 
     #[test]
     fn marked_preview_drag_starts_on_artwork_and_can_reveal_marks_past_the_artwork_edge() {
+        let _steady = vectorcraft_text::test_fonts::steady_fonts(vectorcraft_text::FontDb::global());
         let (mut app, open) = app();
         app.print_dialog.open = Some(open);
         let dir = vectorcraft_testkit::TempDir::new("marks-drag-ppd");
@@ -901,6 +906,7 @@ mod tests {
 
     #[test]
     fn marked_preview_cached_failure_rearms_the_remaining_delay() {
+        let _steady = vectorcraft_text::test_fonts::steady_fonts(vectorcraft_text::FontDb::global());
         let (mut app, mut open) = app();
         let ctx = app.ui_ctx.as_ref().unwrap();
         let delays = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -959,6 +965,7 @@ mod tests {
     fn marked_preview_announces_only_when_fallback_begins() {
         use egui::accesskit::{Live, Role};
 
+        let _steady = vectorcraft_text::test_fonts::steady_fonts(vectorcraft_text::FontDb::global());
         let (mut app, mut open) = app();
         let ctx = app.ui_ctx.clone().unwrap();
         let settings = json!({"marks": {"trim": true}});
@@ -1046,6 +1053,7 @@ mod tests {
 
     #[test]
     fn marked_preview_retries_failures_but_caches_empty_and_successful_results() {
+        let _steady = vectorcraft_text::test_fonts::steady_fonts(vectorcraft_text::FontDb::global());
         let (mut app, mut open) = app();
         let pv = app.session.execute("print.preview", &json!({"settings": {"marks": {"trim": true}}})).unwrap();
         let image = rect_of_art();
@@ -1083,6 +1091,31 @@ mod tests {
             picture(&app, &mut open, &pv["layout"], (0, Vec2::ZERO), (image, None, None), deadline, art).is_none(),
             "closed documents cannot reuse textures"
         );
+    }
+
+    /// The page information is type: a font that arrives while the dialog is open has the marks drawn again, also for a
+    /// document without type, whose revision stays.
+    #[test]
+    fn a_font_that_arrives_draws_the_marks_again() {
+        use vectorcraft_text::{FontDb, test_fonts};
+
+        let (mut app, mut open) = app();
+        let pv = app.session.execute("print.preview", &json!({"settings": {"marks": {"pageInfo": true}}})).unwrap();
+        let revision = app.session.active().unwrap().revision;
+        let now = PpdInstant::now();
+        let mut marks = || {
+            picture(&app, &mut open, &pv["layout"], (0, Vec2::ZERO), (rect_of_art(), None, None), || now, art).expect("the sheet has marks");
+            open.marked.as_ref().unwrap().job.clone().unwrap()
+        };
+        let steady = test_fonts::steady_fonts(FontDb::global());
+        let first = marks();
+        assert!(Arc::ptr_eq(&first, &marks()), "the same fonts draw the marks once");
+        drop(steady);
+
+        let names = ("Marks Preview Copy", "Regular", "Version 1.000", "MarksPreviewCopy-Regular");
+        assert_eq!(FontDb::global().add_font(test_fonts::named_copy(true, names).unwrap()), 1);
+        assert!(!Arc::ptr_eq(&first, &marks()));
+        assert_eq!(app.session.active().unwrap().revision, revision);
     }
 
     #[test]

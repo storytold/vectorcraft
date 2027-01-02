@@ -980,6 +980,471 @@ fn reid_copies_the_set_density_of_the_documents_own_node() {
     assert_eq!(density(&d, copy.id), None);
 }
 
+/// A copy of a set stored in a symbol's art takes the density recorded for it, also when its objects have
+/// moved. While an object on a layer has the id of the set, the density recorded under that id is the
+/// layer object's, and the copy takes none.
+#[test]
+fn reid_copies_the_density_of_a_set_in_a_symbols_art() {
+    let (mut d, a, _) = doc_with_rects();
+    let mut inner = d.node(a).cloned().unwrap();
+    inner.id = d.alloc_id();
+    let set = d.alloc_id();
+    let mut art = Node::group(set, vec![Arc::new(inner)]);
+    let densities = serde_json::json!({ set.0.to_string(): 2.0, a.0.to_string(): 9.0 });
+    d.unknown.insert(Document::SYMBOL_SET_DENSITY_KEY.into(), densities);
+    let density = |d: &Document, id: NodeId| d.unknown[Document::SYMBOL_SET_DENSITY_KEY].get(id.0.to_string()).cloned();
+    d.symbols.push(Symbol { name: "Row".into(), art: Arc::new(art.clone()), dynamic: false });
+    art.transform(craft_geom::Affine::translate((5.0, 5.0)), false);
+    let copy = d.reid(&art);
+    assert_eq!(density(&d, copy.id), Some(serde_json::json!(2.0)));
+    // Another group with that id.
+    let copy = d.reid(&Node::group(set, vec![]));
+    assert_eq!(density(&d, copy.id), None);
+    // The id is that of an object on a layer too.
+    art.id = a;
+    d.symbols.push(Symbol { name: "Pasted".into(), art: Arc::new(art.clone()), dynamic: false });
+    let copy = d.reid(&art);
+    assert_eq!(density(&d, copy.id), None);
+}
+
+/// Each copy of the sets nested in a symbol's art, and in an opacity mask that two of its objects share,
+/// takes the density of its own source.
+#[test]
+fn reid_copies_the_densities_of_all_the_sets_in_a_symbols_art() {
+    let (mut d, a, _) = doc_with_rects();
+    let object = d.node(a).cloned().unwrap();
+    let mut set = |children: Vec<Arc<Node>>| {
+        let mut inner = object.clone();
+        inner.id = d.alloc_id();
+        let id = d.alloc_id();
+        (id, Node::group(id, children.into_iter().chain([Arc::new(inner)]).collect()))
+    };
+    let (deep, inside) = set(vec![]);
+    let (masking, mask_art) = set(vec![]);
+    let (outer, mut first) = set(vec![Arc::new(inside)]);
+    let (beside, mut second) = set(vec![]);
+    let mask = OpacityMask::new(mask_art, true);
+    first.extras_mut().mask = Some(Box::new(mask.clone()));
+    second.extras_mut().mask = Some(Box::new(mask));
+    let art = Node::group(d.alloc_id(), vec![Arc::new(first), Arc::new(second)]);
+    let sources = [(outer, 2.0), (deep, 3.0), (masking, 4.0), (beside, 5.0)];
+    let record: serde_json::Map<_, _> = sources.iter().map(|(id, density)| (id.0.to_string(), serde_json::json!(density))).collect();
+    d.unknown.insert(Document::SYMBOL_SET_DENSITY_KEY.into(), record.into());
+    d.symbols.push(Symbol { name: "Rows".into(), art: Arc::new(art.clone()), dynamic: false });
+
+    let copy = d.reid(&art);
+    let density = |n: &Node| d.unknown[Document::SYMBOL_SET_DENSITY_KEY].get(n.id.0.to_string()).cloned();
+    let [first, second] = copy.children().unwrap().as_slice() else { panic!("two sets") };
+    let masks = [first, second].map(|n| n.extras().mask.as_ref().unwrap().art.clone());
+    let copies = [first, &first.children().unwrap()[0], &masks[0], &masks[1], second].map(|n| density(n));
+    assert_eq!(copies, [2.0, 3.0, 4.0, 4.0, 5.0].map(|density| Some(serde_json::json!(density))));
+}
+
+/// A copy of a set whose instances were turned, scaled and moved together takes the density of the set on a
+/// layer, and art with the same ids whose instances are closer together takes none. Art that is drawn again
+/// takes none either, and the record stays as it is.
+#[test]
+fn reid_copies_a_density_only_to_a_set_spaced_as_the_one_it_is_recorded_for() {
+    let (mut d, _, _) = doc_with_rects();
+    let layer = d.layers[0].id;
+    let ids = [d.alloc_id(), d.alloc_id(), d.alloc_id()];
+    let set = d.alloc_id();
+    let row = |apart: f64| {
+        let instance = |i: usize| {
+            let xf = Affine::translate((40.0 + apart * i as f64, 30.0)) * Affine::scale(0.5);
+            Arc::new(Node::new(ids[i], NodeKind::SymbolInstance { symbol: "Dot".into(), xf }))
+        };
+        Node::group(set, vec![instance(0), instance(1), instance(2)])
+    };
+    d.insert(Some(layer), usize::MAX, row(25.0)).unwrap();
+    let record = serde_json::json!({ set.0.to_string(): 2.0 });
+    d.unknown.insert(Document::SYMBOL_SET_DENSITY_KEY.into(), record.clone());
+    let density = |d: &Document, id: NodeId| d.unknown[Document::SYMBOL_SET_DENSITY_KEY].get(id.0.to_string()).cloned();
+
+    let drawn = d.reid_redrawn(row(25.0));
+    assert_ne!(drawn.id, set);
+    assert_eq!(d.unknown[Document::SYMBOL_SET_DENSITY_KEY], record);
+
+    let mut moved = row(25.0);
+    moved.transform(Affine::translate((300.0, -80.0)) * craft_geom::rotate_deg(30.0) * Affine::scale(3.0), false);
+    let copy = d.reid(&moved);
+    assert_eq!(density(&d, copy.id), Some(serde_json::json!(2.0)));
+
+    let copy = d.reid(&row(10.0));
+    assert_eq!(density(&d, copy.id), None);
+}
+
+/// Art that a document stores with the ids of its source gets new ids for its symbol sets alone, with the
+/// densities given under the old ones. The document's own set with that id keeps its density.
+#[test]
+fn stored_art_gets_symbol_sets_of_its_own() {
+    let (mut d, a, b) = doc_with_rects();
+    let set = |id: NodeId, child: u64| {
+        let mut set =
+            Node::group(id, vec![Arc::new(Node::new(NodeId(child), NodeKind::SymbolInstance { symbol: "Dot".into(), xf: Affine::IDENTITY }))]);
+        set.name = Some(SYMBOL_SET.into());
+        set
+    };
+    d.unknown.insert(Document::SYMBOL_SET_DENSITY_KEY.into(), serde_json::json!({ a.0.to_string(): 9.0, b.0.to_string(): 8.0 }));
+    let art = Node::group(NodeId(500), vec![Arc::new(set(a, 501)), Arc::new(set(b, 502))]);
+    let given = [(a, serde_json::json!(2.0))].into_iter().collect();
+    let own = d.with_own_symbol_sets(&art, &given).unwrap();
+    let [first, second] = own.children().unwrap().as_slice() else { panic!("two sets") };
+    assert_eq!((own.id, first.children().unwrap()[0].id, second.children().unwrap()[0].id), (NodeId(500), NodeId(501), NodeId(502)));
+    // Neither id is one that the art or the document has.
+    assert!(first.id.0 > 502 && second.id.0 > 502 && first.id != second.id, "{:?} {:?}", first.id, second.id);
+    let record = serde_json::json!({ a.0.to_string(): 9.0, b.0.to_string(): 8.0, first.id.0.to_string(): 2.0 });
+    assert_eq!(d.unknown[Document::SYMBOL_SET_DENSITY_KEY], record);
+    // Without a symbol set the art stays as it is.
+    assert!(d.with_own_symbol_sets(&Node::group(a, vec![]), &given).is_none());
+}
+
+/// Art for a brush with the ids of a symbol set on a layer has the density of that set only when it holds
+/// instances of the same symbols.
+#[test]
+fn a_set_for_a_brush_has_the_density_of_a_set_of_the_same_symbols() {
+    let set_of = |symbol: &str| {
+        let instance = Node::new(NodeId(501), NodeKind::SymbolInstance { symbol: symbol.into(), xf: Affine::IDENTITY });
+        let mut set = Node::group(NodeId(500), vec![Arc::new(instance)]);
+        set.name = Some(SYMBOL_SET.into());
+        set
+    };
+    let mut d = Document::new(100.0, 100.0);
+    let layer = d.layers[0].id;
+    d.insert(Some(layer), 0, set_of("Dot")).unwrap();
+    d.unknown.insert(Document::SYMBOL_SET_DENSITY_KEY.into(), serde_json::json!({"500": 2.0}));
+    let own = [(NodeId(500), serde_json::json!(2.0))].into_iter().collect();
+    assert_eq!(d.set_densities_for_brush(&set_of("Dot")), own);
+    assert!(d.set_densities_for_brush(&set_of("Star")).is_empty());
+}
+
+/// A renamed symbol takes its size and its options along as they are stored, also one that can't be read. What is stored
+/// under its new name goes, and the settings of other symbols stay.
+#[test]
+fn a_renamed_symbol_takes_its_stored_settings_along() {
+    use serde_json::json;
+
+    let mut d = Document::new(100.0, 100.0);
+    d.unknown.insert(SYMBOL_REGISTRATION.into(), json!({ "A": "later", "B": 0, "C": 8 }));
+    d.unknown.insert(SYMBOL_EXPORT_TYPE.into(), json!({ "B": "graphic" }));
+    let variant = json!({ "of": "Card", "swaps": [], "later": true });
+    d.unknown.insert(SYMBOL_VARIANTS.into(), json!({ "A": variant }));
+    d.rename_symbol_settings("A", "B");
+    assert_eq!(d.unknown.get(SYMBOL_REGISTRATION), Some(&json!({ "B": "later", "C": 8 })));
+    assert_eq!(d.unknown.get(SYMBOL_EXPORT_TYPE), None, "no symbol has one now");
+    assert_eq!(d.unknown.get(SYMBOL_VARIANTS), Some(&json!({ "B": variant })));
+    let before = d.clone();
+    d.rename_symbol_settings("C", "C");
+    assert_eq!(d, before);
+}
+
+/// A symbol set in a key of a blend with random Transform effects keeps its id in stored art. It gets the density
+/// given for it, but not over another density under that id or for another object of the document with it, also
+/// not for a set of another symbol whose instances have the same ids and places.
+#[test]
+fn a_symbol_set_that_keeps_its_id_gets_its_density_while_the_id_is_free() {
+    let set_of = |symbol: &str, child: u64| {
+        let instance = Node::new(NodeId(child), NodeKind::SymbolInstance { symbol: symbol.into(), xf: Affine::IDENTITY });
+        let mut set = Node::group(NodeId(500), vec![Arc::new(instance)]);
+        set.name = Some(SYMBOL_SET.into());
+        Arc::new(set)
+    };
+    let set = |child: u64| set_of("Dot", child);
+    let square = |id: u64| Node::path(NodeId(id), craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Default::default());
+    let mut random = square(502);
+    let params = serde_json::json!({"random": true, "moveH": 100});
+    random.appearance.effects.push(crate::Effect { id: "distort.transform".into(), params, visible: true });
+    let keys = vec![Arc::new(Node::group(NodeId(503), vec![set(501), Arc::new(random)])), Arc::new(square(504))];
+    let blend = Node::new(NodeId(505), NodeKind::Blend { children: keys, spec: Box::default() });
+    let given = [(NodeId(500), serde_json::json!(2.0))].into_iter().collect();
+    let density_in = |mut d: Document| {
+        let own = d.with_own_symbol_sets(&blend, &given).unwrap();
+        assert_eq!(own.children().unwrap()[0].children().unwrap()[0].id, NodeId(500), "the random values come from the ids");
+        d.unknown.get(Document::SYMBOL_SET_DENSITY_KEY).and_then(|record| record.get("500")).cloned()
+    };
+    let free = Document::new(100.0, 100.0);
+    let mut recorded = free.clone();
+    recorded.unknown.insert(Document::SYMBOL_SET_DENSITY_KEY.into(), serde_json::json!({"500": 9.0}));
+    let stored = |art: Arc<Node>| {
+        let mut d = free.clone();
+        d.symbols.push(Symbol { name: "Stored".into(), art, dynamic: false });
+        d
+    };
+    let mut in_brush = free.clone();
+    in_brush.unknown.insert("brushes".into(), serde_json::json!([{"name": "Spray", "art": *set(601)}]));
+    let mut tag_in_brush = free.clone();
+    tag_in_brush.unknown.insert("brushes".into(), serde_json::json!([{"name": "Spray", "art": {"tags": [{"id": 500, "name": "Tag"}]}}]));
+    let found = [free.clone(), recorded, stored(set(501)), stored(set(601)), stored(set_of("Star", 501)), in_brush, tag_in_brush].map(density_in);
+    let wanted = [Some(2.0), Some(9.0), Some(2.0), None, None, None, Some(2.0)];
+    assert_eq!(found, wanted.map(|density| density.map(|density| serde_json::json!(density))));
+}
+
+/// A set that a graph draws can come from either of two designs with the same instances: it has their density
+/// when it is one, and none when the designs have different ones.
+#[test]
+fn a_graph_set_has_no_density_when_its_designs_differ() {
+    let set = |id: u64| {
+        let instance = Node::new(NodeId(id + 1), NodeKind::SymbolInstance { symbol: "Dot".into(), xf: Affine::IDENTITY });
+        let mut set = Node::group(NodeId(id), vec![Arc::new(instance)]);
+        set.name = Some(SYMBOL_SET.into());
+        Arc::new(set)
+    };
+    let mut d = Document::new(100.0, 100.0);
+    d.graph_designs.extend([("Dots", 500), ("Spots", 510)].map(|(name, id)| GraphDesign { name: name.into(), art: set(id) }));
+    let mut graph = Node::group(NodeId(520), vec![set(530)]);
+    let series_markers = vec![Some("Dots".into()), Some("Spots".into())];
+    graph.extras_mut().graph = Some(Box::new(GraphSpec { series_markers, ..Default::default() }));
+    for (spots, want) in [(2.0, Some(2.0)), (3.0, None)] {
+        d.unknown.insert(Document::SYMBOL_SET_DENSITY_KEY.into(), serde_json::json!({"500": 2.0, "510": spots}));
+        assert_eq!(d.graph_set_densities(&graph).get(&NodeId(530)).and_then(serde_json::Value::as_f64), want);
+    }
+}
+
+/// Ungroup finds the density for each of many sets of one symbol in a graph with a single comparison when the
+/// sets of the design all have it, and with two when they have different ones.
+#[test]
+fn the_sets_of_a_large_graph_design_are_not_all_compared() {
+    use super::document_guides::SPACINGS_COMPARED;
+    let sets = |first: u64| {
+        let set = |id: u64| {
+            let instance = Node::new(NodeId(id + 1), NodeKind::SymbolInstance { symbol: "Dot".into(), xf: Affine::translate((id as f64, 0.0)) });
+            let mut set = Node::group(NodeId(id), vec![Arc::new(instance)]);
+            set.name = Some(SYMBOL_SET.into());
+            Arc::new(set)
+        };
+        (0..50).map(|i| set(first + 2 * i)).collect::<Vec<_>>()
+    };
+    let mut d = Document::new(100.0, 100.0);
+    d.graph_designs.push(GraphDesign { name: "Dots".into(), art: Arc::new(Node::group(NodeId(400), sets(500))) });
+    let mut graph = Node::group(NodeId(401), sets(1000));
+    graph.extras_mut().graph = Some(Box::new(GraphSpec { series_markers: vec![Some("Dots".into())], ..Default::default() }));
+    for (last, found, compared) in [(2.0, 50, 50), (3.0, 0, 100)] {
+        let density = |i: u64| if i == 49 { last } else { 2.0 };
+        let record: serde_json::Map<_, _> = (0..50).map(|i| ((500 + 2 * i).to_string(), serde_json::json!(density(i)))).collect();
+        d.unknown.insert(Document::SYMBOL_SET_DENSITY_KEY.into(), record.into());
+        SPACINGS_COMPARED.with(|n| n.set(0));
+        assert_eq!(d.graph_set_densities(&graph).len(), found, "{last}");
+        assert_eq!(SPACINGS_COMPARED.with(std::cell::Cell::get), compared, "{last}");
+    }
+}
+
+/// The densities of two copies of one art are compared by the places of their sets, also in opacity masks,
+/// whether or not the objects of a copy share a mask. A set without a density is like another without one.
+#[test]
+fn set_densities_are_compared_by_the_places_of_the_sets() {
+    let set = |id: u64| {
+        let mut set = Node::group(NodeId(id), vec![]);
+        set.name = Some(SYMBOL_SET.into());
+        set
+    };
+    let masked = |id: u64, mask: &OpacityMask| {
+        let mut n = Node::group(NodeId(id), vec![]);
+        n.extras_mut().mask = Some(Box::new(mask.clone()));
+        Arc::new(n)
+    };
+    let shared = OpacityMask::new(set(501), true);
+    let ours = Node::group(NodeId(500), vec![masked(502, &shared), masked(503, &shared), Arc::new(set(504))]);
+    let apart = [601, 605].map(|id| OpacityMask::new(set(id), true));
+    let theirs = Node::group(NodeId(600), vec![masked(602, &apart[0]), masked(603, &apart[1]), Arc::new(set(604))]);
+    let mut d = Document::new(100.0, 100.0);
+    d.unknown.insert(Document::SYMBOL_SET_DENSITY_KEY.into(), serde_json::json!({"501": 2.0}));
+    for (densities, same) in [
+        (vec![(601, 2.0), (605, 2.0)], true),
+        (vec![(601, 2.0), (605, 9.0)], false),
+        (vec![(601, 2.0)], false),
+        (vec![(601, 2.0), (605, 2.0), (604, 5.0)], false),
+        (vec![], false),
+    ] {
+        let given = densities.iter().map(|&(id, density)| (NodeId(id), serde_json::json!(density))).collect();
+        assert_eq!(d.has_set_densities([(&ours, &theirs)], &given), same, "{densities:?}");
+    }
+    let whole = [601, 605].map(|id| (NodeId(id), serde_json::json!(2))).into_iter().collect();
+    assert!(d.has_set_densities([(&ours, &theirs)], &whole), "2 is 2.0");
+}
+
+/// The set in art gets no id that the art keeps, also when the ids after the highest one in the lower half of
+/// the range are in the upper half. It keeps its id when the art has the last one the document could give.
+#[test]
+fn the_new_id_of_a_stored_set_is_not_one_that_the_art_keeps() {
+    let (mut d, _, _) = doc_with_rects();
+    let half = 1 << 61;
+    let mut set = Node::group(NodeId(half - 1), vec![]);
+    set.name = Some(SYMBOL_SET.into());
+    let set = Arc::new(set);
+    let own = d.with_own_symbol_sets(&Node::group(NodeId(half), vec![set.clone()]), &Default::default()).unwrap();
+    assert_eq!((own.id, own.children().unwrap()[0].id), (NodeId(half), NodeId(half + 1)));
+
+    let last = (1 << 62) - 1;
+    d.raise_next_id(last);
+    assert!(d.with_own_symbol_sets(&Node::group(NodeId(last), vec![set]), &Default::default()).is_none());
+    assert_eq!(d.ids_left(), 1);
+}
+
+/// The set in art with an id at the end of the range gets an id of its own, and the document keeps ids to give out.
+#[test]
+fn stored_art_with_an_id_at_the_end_of_the_range_leaves_the_document_ids() {
+    let (mut d, a, _) = doc_with_rects();
+    let last = NodeId((1 << 62) - 1);
+    let mut set = Node::group(a, vec![]);
+    set.name = Some(SYMBOL_SET.into());
+    let left = d.ids_left();
+    let own = d.with_own_symbol_sets(&Node::group(last, vec![Arc::new(set)]), &[(a, serde_json::json!(2.0))].into_iter().collect()).unwrap();
+    let set = own.children().unwrap()[0].id;
+    assert_eq!(own.id, last);
+    assert!(set != a && set != last, "{set:?}");
+    assert_eq!(d.ids_left(), left - 1);
+    assert_eq!(d.unknown[Document::SYMBOL_SET_DENSITY_KEY], serde_json::json!({ set.0.to_string(): 2.0 }));
+}
+
+/// A second copy of a set that is not in the document yet takes the density recorded for the first. A set with an
+/// id from before takes none, since the record under that id is of another set.
+#[test]
+fn a_copy_of_a_set_a_command_made_keeps_its_density() {
+    let (mut d, _, _) = doc_with_rects();
+    let earlier = d.alloc_id();
+    let first = d.peek_next_id();
+    let made = d.alloc_id();
+    let set = |id: NodeId| {
+        let mut set = Node::group(id, vec![]);
+        set.name = Some(SYMBOL_SET.into());
+        Arc::new(set)
+    };
+    d.unknown.insert(Document::SYMBOL_SET_DENSITY_KEY.into(), serde_json::json!({ earlier.0.to_string(): 9.0, made.0.to_string(): 2.0 }));
+    let art = Node::group(NodeId(0), vec![set(earlier), set(made)]);
+    let copy = d.reid_made(first, art, Document::reid_drawn);
+    let density = |id: NodeId| d.unknown[Document::SYMBOL_SET_DENSITY_KEY].get(id.0.to_string()).and_then(serde_json::Value::as_f64);
+    let copies: Vec<NodeId> = copy.children().unwrap().iter().map(|c| c.id).collect();
+    assert!(!copies.contains(&earlier) && !copies.contains(&made), "{copies:?}");
+    assert_eq!(copies.iter().map(|id| density(*id)).collect::<Vec<_>>(), [None, Some(2.0)]);
+}
+
+/// Each copy that a live object draws of its set takes the density of the set, moved, turned or scaled. A set
+/// with that id whose instances are at other distances takes none.
+#[test]
+fn each_drawn_copy_of_a_set_keeps_its_density() {
+    let (mut d, _, _) = doc_with_rects();
+    let ids = [d.alloc_id(), d.alloc_id(), d.alloc_id()];
+    let set = |gap: f64, placed: Affine| {
+        let dot =
+            |id: NodeId, x: f64| Arc::new(Node::new(id, NodeKind::SymbolInstance { symbol: "Dot".into(), xf: placed * Affine::translate((x, 0.0)) }));
+        let mut set = Node::group(ids[0], vec![dot(ids[1], 0.0), dot(ids[2], gap)]);
+        set.name = Some(SYMBOL_SET.into());
+        Arc::new(set)
+    };
+    d.unknown.insert(Document::SYMBOL_SET_DENSITY_KEY.into(), serde_json::json!({ ids[0].0.to_string(): 2.0 }));
+    let source = Node::group(d.alloc_id(), vec![set(10.0, Affine::IDENTITY)]);
+    let turned = Affine::translate((40.0, 7.0)) * Affine::rotate(1.0) * Affine::scale(3.0);
+    let drawn = Node::group(d.alloc_id(), vec![set(10.0, Affine::IDENTITY), set(10.0, turned), set(25.0, Affine::IDENTITY)]);
+    let copy = d.reid_placed_copies(&source, drawn, Document::reid_drawn);
+    let density = |id: NodeId| d.unknown[Document::SYMBOL_SET_DENSITY_KEY].get(id.0.to_string()).and_then(serde_json::Value::as_f64);
+    let copies: Vec<NodeId> = copy.children().unwrap().iter().map(|c| c.id).collect();
+    assert!(!copies.contains(&ids[0]), "{copies:?}");
+    assert_eq!(copies.iter().map(|id| density(*id)).collect::<Vec<_>>(), [Some(2.0), Some(2.0), None]);
+}
+
+/// The copy of a set takes its density also when the transform of an instance has no inverse.
+#[test]
+fn reid_copies_the_density_of_a_set_with_a_flat_instance() {
+    let (mut d, _, _) = doc_with_rects();
+    let layer = d.layers[0].id;
+    let flat = Affine::new([0.0, 0.0, 0.0, 1.0, 20.0, 30.0]);
+    // Of two flat instances, and of a flat one with another that has an inverse.
+    for (second, moved) in [(flat, false), (Affine::translate((60.0, 30.0)), true)] {
+        let instances = [flat, second].map(|xf| Arc::new(Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Dot".into(), xf })));
+        let mut set = Node::group(d.alloc_id(), instances.to_vec());
+        d.insert(Some(layer), usize::MAX, set.clone()).unwrap();
+        d.unknown.insert(Document::SYMBOL_SET_DENSITY_KEY.into(), serde_json::json!({ set.id.0.to_string(): 2.0 }));
+        if moved {
+            set.transform(craft_geom::rotate_deg(30.0) * Affine::scale(3.0), false);
+        }
+        let copy = d.reid(&set);
+        let density = d.unknown[Document::SYMBOL_SET_DENSITY_KEY].get(copy.id.0.to_string());
+        assert_eq!(density, Some(&serde_json::json!(2.0)), "moved: {moved}");
+    }
+}
+
+/// Far from the origin too, a copy takes a density only when its instances are as far apart as those of the
+/// set it is recorded for.
+#[test]
+fn reid_compares_the_spacing_of_sets_far_from_the_origin() {
+    let (mut d, _, _) = doc_with_rects();
+    let layer = d.layers[0].id;
+    let ids = [d.alloc_id(), d.alloc_id(), d.alloc_id()];
+    let set = d.alloc_id();
+    let row = |apart: f64| {
+        let instance = |i: usize| {
+            let xf = Affine::translate((1e8 + apart * i as f64, 1e8)) * Affine::scale(0.5);
+            Arc::new(Node::new(ids[i], NodeKind::SymbolInstance { symbol: "Dot".into(), xf }))
+        };
+        Node::group(set, vec![instance(0), instance(1), instance(2)])
+    };
+    d.insert(Some(layer), usize::MAX, row(10.0)).unwrap();
+    d.unknown.insert(Document::SYMBOL_SET_DENSITY_KEY.into(), serde_json::json!({ set.0.to_string(): 2.0 }));
+    let density = |d: &Document, id: NodeId| d.unknown[Document::SYMBOL_SET_DENSITY_KEY].get(id.0.to_string()).cloned();
+
+    let copy = d.reid(&row(25.0));
+    assert_eq!(density(&d, copy.id), None);
+
+    let mut moved = row(10.0);
+    moved.transform(Affine::translate((300.0, -80.0)) * craft_geom::rotate_deg(30.0) * Affine::scale(3.0), false);
+    let copy = d.reid(&moved);
+    assert_eq!(density(&d, copy.id), Some(serde_json::json!(2.0)));
+}
+
+/// The art that takes the id of a symbol instance takes its density along, and leaves the record of another
+/// object with that id on a layer.
+#[test]
+fn take_instance_id_moves_the_density_to_the_id_of_the_instance() {
+    let (mut d, a, _) = doc_with_rects();
+    let instance = d.alloc_id();
+    for (id, was, now) in [(instance, None, 2.0), (a, Some(7.0), 7.0)] {
+        let made = d.alloc_id();
+        let mut record = serde_json::Map::new();
+        record.insert(made.0.to_string(), serde_json::json!(2.0));
+        if let Some(was) = was {
+            record.insert(id.0.to_string(), serde_json::json!(was));
+        }
+        d.unknown.insert(Document::SYMBOL_SET_DENSITY_KEY.into(), record.into());
+        let mut art = Node::group(made, vec![]);
+        d.take_instance_id(&mut art, id);
+        assert_eq!(art.id, id);
+        assert_eq!(d.unknown[Document::SYMBOL_SET_DENSITY_KEY], serde_json::json!({ id.0.to_string(): now }));
+    }
+}
+
+/// The copy of a set in an object's opacity mask takes the density recorded for the set.
+#[test]
+fn carry_set_densities_follows_an_opacity_mask() {
+    let (mut d, a, _) = doc_with_rects();
+    let set = d.alloc_id();
+    let mut masked = d.node(a).cloned().unwrap();
+    masked.extras_mut().mask = Some(Box::new(OpacityMask::new(Node::group(set, vec![]), true)));
+    let copy = d.reid(&masked);
+    d.carry_set_densities(&masked, &copy, &[(set, serde_json::json!(7.0))].into_iter().collect());
+    let art = copy.extras().mask.as_ref().unwrap().art.id;
+    assert_ne!(art, set);
+    assert_eq!(d.unknown[Document::SYMBOL_SET_DENSITY_KEY].get(art.0.to_string()), Some(&serde_json::json!(7.0)));
+}
+
+/// The copy of a symbol set in an object's opacity mask takes the density of the set and keeps the paragraph
+/// that goes on from another frame.
+#[test]
+fn a_copied_opacity_mask_keeps_densities_and_continued_paragraphs() {
+    let (mut d, a, _) = doc_with_rects();
+    let mut frame = TextObject::point(craft_geom::Point::ZERO, "Rest", CharStyle::default());
+    frame.first_para_continues = true;
+    let frame = Node::new(d.alloc_id(), NodeKind::Text(Box::new(frame)));
+    let set = d.alloc_id();
+    d.node_mut(a).unwrap().extras_mut().mask = Some(Box::new(OpacityMask::new(Node::group(set, vec![Arc::new(frame)]), true)));
+    d.unknown.insert(Document::SYMBOL_SET_DENSITY_KEY.into(), serde_json::json!({ set.0.to_string(): 7.0 }));
+    let masked = d.node(a).cloned().unwrap();
+    let copy = d.reid(&masked);
+    let art = &copy.extras().mask.as_ref().unwrap().art;
+    assert_ne!(art.id, set);
+    assert_eq!(d.unknown[Document::SYMBOL_SET_DENSITY_KEY].get(art.id.0.to_string()), Some(&serde_json::json!(7.0)));
+    assert!(matches!(&art.children().unwrap()[0].kind, NodeKind::Text(t) if t.first_para_continues));
+}
+
 /// A pasted copy and its descendants take the densities recorded at Copy, and none where Copy
 /// recorded none, whatever [`Document::reid`] found for an identical node in the document.
 #[test]
@@ -2458,6 +2923,53 @@ fn mask_edit_naming_art_leaves_it() {
     d.drop_edit_modes();
     assert!(d.node(a).is_some() && d.node(b).is_some());
     assert_eq!(d.mask_edit, None);
+}
+
+/// A copy whose nodes were written again with the values they had is unchanged. Changes to art, document state,
+/// allocated IDs, link identities and replacement art for placed files count.
+#[test]
+fn a_document_is_unchanged_while_every_value_is_the_same() {
+    let (before, a, _) = doc_with_rects();
+    let mut d = before.clone();
+    d.node_mut(a).unwrap().locked = false;
+    assert!(!Arc::ptr_eq(&d.layers[0], &before.layers[0]) && d.unchanged_since(&before));
+
+    let mut moved = d.clone();
+    moved.node_mut(a).unwrap().locked = true;
+    assert!(!moved.unchanged_since(&before));
+    let mut retitled = d.clone();
+    retitled.title = "Other".into();
+    assert!(!retitled.unchanged_since(&before));
+    let mut unresolved = d.clone();
+    unresolved.unresolved_fonts.insert(("Gone".into(), "Regular".into()));
+    assert!(!unresolved.unchanged_since(&before));
+    let mut numbered = d.clone();
+    numbered.alloc_id();
+    assert!(!numbered.unchanged_since(&before));
+    d.link_given.set(a, links::LinkGiven::new());
+    assert!(!d.unchanged_since(&before));
+
+    let mut host = before;
+    let placement = PlacedDocument {
+        link: LinkInfo::new("placed-unchanged-test.vectorcraft"),
+        key: "placed-unchanged-test".into(),
+        bounding: false,
+        page_box: PageBox::Crop,
+        width: 40.0,
+        height: 40.0,
+        xf: Affine::IDENTITY,
+        placement: Default::default(),
+    };
+    let blob = ImageBlob::new("application/json", b"placed-unchanged-test".to_vec());
+    let art = Node::group(NodeId(0), vec![Arc::new(host.node(a).unwrap().clone())]);
+    placed_document::prime(&placement, blob.bytes.clone(), (Document::new(40.0, 40.0), art, Rect::new(0.0, 0.0, 40.0, 40.0)));
+    host.images.insert(placement.key.clone(), blob);
+    let id = host.alloc_id();
+    host.insert(Some(host.layers[0].id), 0, Node::new(id, NodeKind::PlacedDocument(Box::new(placement.clone())))).unwrap();
+    let before = host.with_placed_art().into_owned();
+    let mut replaced = before.clone();
+    replaced.set_placed_art(&placement.key, Arc::new(Node::group(NodeId(0), vec![])));
+    assert!(!replaced.unchanged_since(&before));
 }
 
 /// The debug text of a document leaves out the counts of font and plug-in changes it was last

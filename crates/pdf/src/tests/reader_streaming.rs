@@ -451,6 +451,102 @@ fn decoded_dictionary_delimiter_split_at_content_window_is_checked() {
     );
 }
 
+/// An external image used by imported art warns once, including on a hidden layer the import recovers.
+#[test]
+fn an_image_whose_data_is_in_another_file_is_left_out_with_a_warning() {
+    let image = "/Type /XObject /Subtype /Image /Width 1 /Height 1 /BitsPerComponent 8 /ColorSpace /DeviceGray /F (art.raw)";
+    let external = stream(image, b"");
+    let form = stream("/Type /XObject /Subtype /Form /BBox [0 0 100 100]", b"/Ext Do");
+    let hidden = stream(&format!("{image} /OC 6 0 R"), b"");
+    let group = b"<< /Type /OCG /Name (Off) >>".to_vec();
+    let layers = "/OCProperties << /OCGs [6 0 R] /D << /Order [6 0 R] /OFF [6 0 R] >> >>";
+    // A form with its own resources, in which `/Empty` is the image and not the page's empty form.
+    let own = stream("/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Resources << /XObject << /Empty 5 0 R >> >>", b"/Empty Do");
+    let empty = stream("/Type /XObject /Subtype /Form /BBox [0 0 100 100]", b"");
+    let xobjects = "/XObject << /Ext 5 0 R /Form 7 0 R /Hidden 8 0 R /Own 9 0 R /Empty 10 0 R /ExtForm 11 0 R >> /Properties << /Off 6 0 R >>";
+    let external_form = stream("/Type /XObject /Subtype /Form /BBox [0 0 100 100] /F (art.raw)", b"");
+    let extra = [external, group, form, hidden, own, empty, external_form];
+    let square = "10 10 20 20 re f";
+    for (content, with_layers, without_layers) in [
+        ("q 50 0 0 50 0 0 cm /Ext Do /Ext Do Q", 1, 1),
+        ("/Form Do", 1, 1),
+        ("/Own Do", 1, 1),
+        ("/Empty Do", 0, 0),
+        ("/Hidden Do", 1, 0),
+        ("/OC /Off BDC /Ext Do EMC", 1, 0),
+        ("/ExtForm Do", 1, 1),
+        // In clips that leave no area a form is skipped and an image is read.
+        ("q 10 10 10 10 re W n 100 100 10 10 re W n /ExtForm Do Q", 0, 0),
+        ("q 10 10 10 10 re W n 100 100 10 10 re W n /Ext Do Q", 1, 1),
+        ("/Missing Do", 0, 0),
+        ("", 0, 0),
+    ] {
+        let contents = [stream("", format!("{square} {content}").as_bytes())];
+        let bytes = pdf(&contents, xobjects, layers, &extra);
+        for (options, told) in
+            [(ImportOptions::default(), with_layers), (ImportOptions { layers: false, ..ImportOptions::default() }, without_layers)]
+        {
+            let report = import_with_report(&bytes, &options).unwrap();
+            assert_eq!(
+                report.warnings.iter().filter(|w| *w == crate::import_image::EXTERNAL_DATA).count(),
+                told,
+                "{content}, layers={}: {:?}",
+                options.layers,
+                report.warnings
+            );
+            assert_eq!(fills(&report), [false], "{content}");
+        }
+    }
+}
+
+/// External masks and tiling cells warn when used to draw. A cell finds images in its own resources only,
+/// so one without any draws no image of the page and gives no warning.
+#[test]
+fn external_masks_and_patterns_used_to_draw_warn() {
+    let image = "/Type /XObject /Subtype /Image /Width 1 /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 8";
+    let group = "/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency /CS /DeviceGray >> /F (mask.raw)";
+    let tile = "/Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 5 5] /XStep 5 /YStep 5 /Resources << >> /F (tile.raw)";
+    let resources = "/ExtGState << /GS << /SMask << /S /Alpha /G 5 0 R >> >> >> /XObject << /Soft 6 0 R /Hard 8 0 R /Raw 7 0 R >> /Pattern << /Tile 10 0 R /Bare 11 0 R >>";
+    let bare = "/Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 5 5] /XStep 5 /YStep 5";
+    let extra = [
+        stream(group, b""),
+        stream(&format!("{image} /SMask 7 0 R"), &[127]),
+        stream(&format!("{image} /F (soft.raw)"), b""),
+        stream(&format!("{image} /Mask 9 0 R"), &[127]),
+        stream("/Type /XObject /Subtype /Image /Width 1 /Height 1 /ImageMask true /BitsPerComponent 1 /F (hard.raw)", b""),
+        stream(tile, b""),
+        stream(bare, b"0 0 2 2 re f /Raw Do"),
+    ];
+    for (draw, warned) in [
+        ("/GS gs 30 30 20 20 re f", true),
+        ("20 0 0 20 30 30 cm /Soft Do", true),
+        ("20 0 0 20 30 30 cm /Hard Do", true),
+        ("/Pattern cs /Tile scn 30 30 20 20 re f", true),
+        ("20 0 0 20 30 30 cm /Raw Do", true),
+        ("/Pattern cs /Bare scn 30 30 20 20 re f 50 50 20 20 re f", false),
+        // The fill color paints an image mask, and no other image.
+        ("/Pattern cs /Tile scn 20 0 0 20 30 30 cm BI /W 1 /H 1 /IM true /BPC 1 /F /AHx ID 00> EI", true),
+        ("/Pattern cs /Tile scn 20 0 0 20 30 30 cm BI /W 1 /H 1 /CS /G /BPC 8 /F /AHx ID 80> EI", false),
+        ("/GS gs", false),
+        ("/Pattern cs /Tile scn", false),
+    ] {
+        let contents = [stream("", format!("10 10 10 10 re f q {draw} Q").as_bytes())];
+        let report = open(&pdf(&contents, resources, "", &extra));
+        assert_eq!(report.warnings.iter().filter(|w| *w == crate::import_image::EXTERNAL_DATA).count(), usize::from(warned), "{draw}");
+    }
+}
+
+#[test]
+fn a_readable_soft_mask_takes_priority_over_an_external_hard_mask() {
+    let image = "/Type /XObject /Subtype /Image /Width 1 /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 8";
+    let hard = "/Type /XObject /Subtype /Image /Width 1 /Height 1 /ImageMask true /BitsPerComponent 1 /F (hard.raw)";
+    let extra = [stream(&format!("{image} /SMask 6 0 R /Mask 7 0 R"), &[127]), stream(image, &[127]), stream(hard, b"")];
+    let contents = [stream("", b"20 0 0 20 30 30 cm /Image Do")];
+    let report = open(&pdf(&contents, "/XObject << /Image 5 0 R >>", "", &extra));
+    assert!(!report.document.images.is_empty());
+    assert!(!report.warnings.iter().any(|w| w == crate::import_image::EXTERNAL_DATA), "{:?}", report.warnings);
+}
+
 #[test]
 fn empty_flate_stream_in_a_content_array_opens() {
     let flate = |content: &[u8]| {

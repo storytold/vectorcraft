@@ -14,6 +14,7 @@ use serde_json::{Value, json};
 use vectorcraft_color::cms;
 use vectorcraft_doc::Document;
 use vectorcraft_eps::{EpsFile, EpsOptions, Level, Overprint, Preview, Raster, ReadError};
+use vectorcraft_flatten::gradient_inks::{MIXES_SHIFTED, SPOTS_TO_PROCESS};
 use vectorcraft_render::{RenderOptions, Rendered};
 
 use super::super::flatten::{
@@ -403,12 +404,12 @@ fn thumbnail_of(preview: &Rendered, rect: Rect) -> Result<Raster> {
 /// What the file carries to reopen: `doc` (with only artboard `board` when the file is one of
 /// several artboards), with linked images whole when `include_linked`, and without an Export for
 /// Screens folder outside the read roots ([`super::access::for_native_file`]).
-fn native(doc: &Document, board: Option<usize>, include_linked: bool) -> std::result::Result<Vec<u8>, vectorcraft_format::FormatError> {
+fn native(doc: &Document, board: Option<usize>, include_linked: bool) -> super::native::SavedAttachment {
     let doc = &*super::access::for_native_file(doc, include_linked);
     let options = vectorcraft_format::SaveOptions { version: vectorcraft_format::version_for(doc), ..Default::default() };
     let several = board.filter(|_| doc.artboards.len() > 1);
     if several.is_none() && !include_linked {
-        return vectorcraft_format::save_with(doc, &options);
+        return super::native::save_attachment(doc, &options);
     }
     let mut d = doc.clone();
     if let Some(a) = several.and_then(|b| doc.artboards.get(b)) {
@@ -420,7 +421,7 @@ fn native(doc: &Document, board: Option<usize>, include_linked: bool) -> std::re
             blob.proxy = None;
         }
     }
-    vectorcraft_format::save_with(&d, &options)
+    super::native::save_attachment(&d, &options)
 }
 
 /// Encode `doc` as EPS: one file of the visible art, or with Use Artboards one per chosen
@@ -458,24 +459,29 @@ fn check_artwork_scope(doc: &Document, p: &Value, saving: bool) -> Result<()> {
     Ok(())
 }
 
+/// Encode the EPS artwork and collect drawing warnings for Save and Export.
 fn encode_document(doc: &Document, p: &Value, base: LinkBase<'_>, saving: bool) -> Result<Encoded> {
+    encode_with_drawing_warnings(|| encode_document_inner(doc, p, base, saving))
+}
+
+/// Return the encoded EPS with its outline and raster drawing warnings.
+fn encode_with_drawing_warnings(encode: impl FnOnce() -> Result<Encoded>) -> Result<Encoded> {
     use vectorcraft_render::effects::stroke::{STROKE_OUTLINE_LOBES, with_lobe_fallback};
 
-    use crate::cmd::rasterfx::{rasterize_band_warning, uncut_strokes_warning};
+    use crate::cmd::rasterfx::{cut_brush_warning, rasterize_band_warning, uncut_strokes_warning};
 
     let band_fallbacks = vectorcraft_render::rasterize_band_fallbacks();
     let uncut_before = vectorcraft_render::addons::halftone::uncut_strokes();
-    let (out, fallback) = with_lobe_fallback(|| encode_document_inner(doc, p, base, saving));
+    let cut_before = vectorcraft_brush::strokes_cut();
+    let (out, fallback) = with_lobe_fallback(encode);
     let mut out = out?;
     if fallback {
         out.warnings.retain(|warning| warning != STROKE_OUTLINE_LOBES);
         out.warnings.push(STROKE_OUTLINE_LOBES.into());
     }
-    for w in rasterize_band_warning(band_fallbacks).into_iter().chain(uncut_strokes_warning(uncut_before)) {
-        if !out.warnings.iter().any(|note| note == w) {
-            out.warnings.push(w.into());
-        }
-    }
+    out.add_warnings(
+        rasterize_band_warning(band_fallbacks).into_iter().chain(uncut_strokes_warning(uncut_before)).chain(cut_brush_warning(cut_before)),
+    );
     Ok(out)
 }
 
@@ -484,7 +490,7 @@ fn encode_document(doc: &Document, p: &Value, base: LinkBase<'_>, saving: bool) 
 /// geometry effects to the path that Rasterize makes its image of.
 fn moved_images(doc: &Document, shown: &[Rect]) -> Result<(Option<MovedImages>, Vec<String>)> {
     let hidden = super::export::HiddenArtwork::Omitted;
-    let make = || MovedImages::of(doc);
+    let make = || super::export::counting_cuts_over(doc, shown, hidden, || MovedImages::of(doc), MovedImages::of);
     let check = |art: &Document| MovedImages::of(art).map(|m| m.doc);
     let (mut moved, notes) = super::export::with_band_warning_over(doc, doc, shown, hidden, make, |_| None, check);
     vectorcraft_doc::cancel::check()?;
@@ -564,12 +570,14 @@ fn encode_document_inner(doc: &Document, p: &Value, base: LinkBase<'_>, saving: 
         || drawn_art_shows_transparency(&written, &set.flatten, &regions);
     // The flattener prepares the raster effects of all the art; the warnings cover the art over the
     // pages.
+    let hidden = super::export::HiddenArtwork::Omitted;
+    let flatten = || flatten_source_noting_in(placed, expanded.as_ref(), &set.flatten, &regions);
     let (flat, prepared) = super::export::with_band_warning_over(
         source,
         source,
         &shown,
-        super::export::HiddenArtwork::Omitted,
-        || flatten_source_noting_in(placed, expanded.as_ref(), &set.flatten, &regions),
+        hidden,
+        || super::export::counting_cuts_over(source, &shown, hidden, flatten, |art| flatten_expanded_noting_in(art, &set.flatten, &regions)),
         |_| transparent.then_some((set.flatten.line_art_ppi.min(set.flatten.gradient_ppi), true)),
         |art| flatten_expanded_noting_in(art, &set.flatten, &regions).ok().and_then(|(flat, _)| flat),
     );
@@ -589,6 +597,10 @@ fn encode_document_inner(doc: &Document, p: &Value, base: LinkBase<'_>, saving: 
     if flat_notes.spots {
         enc.warnings.push(SPOTS_IN_PROCESS.into());
     }
+    enc.warnings.extend(flat_notes.stroke_inks_lost.then(|| SPOTS_TO_PROCESS.to_owned()));
+    if flat_notes.shifted {
+        enc.warnings.push(MIXES_SHIFTED.into());
+    }
     // An image the flattener draws into a raster on the pages is not one the EPS writer checks.
     if flat_notes.undecoded {
         enc.warnings.push(crate::cmd::rasterfx::UNDECODED.into());
@@ -601,6 +613,7 @@ fn encode_document_inner(doc: &Document, p: &Value, base: LinkBase<'_>, saving: 
     let preview_limit = if saving { SAVE_PREVIEW } else { MAX_PREVIEW };
     let created = vectorcraft_doc::metadata::output_time();
     let mut renderer = vectorcraft_render::Renderer::new();
+    let mut thumbnails = vectorcraft_render::Renderer::for_pictures();
     let mut carries_editing = false;
     let mut carries_native = false;
     for (board, region, origin) in pages {
@@ -637,7 +650,7 @@ fn encode_document_inner(doc: &Document, p: &Value, base: LinkBase<'_>, saving: 
         let thumbnail = match (set.thumbnails, &shown) {
             (false, _) => None,
             (true, Some(img)) => Some(thumbnail_of(img, rect)?),
-            (true, None) => Some(straight(&render(&mut renderer, doc, rect, THUMBNAIL, false)?)),
+            (true, None) => Some(straight(&render(&mut thumbnails, doc, rect, THUMBNAIL, false)?)),
         };
         let preview = shown.as_ref().map(straight);
         drop(shown);
@@ -660,14 +673,19 @@ fn encode_document_inner(doc: &Document, p: &Value, base: LinkBase<'_>, saving: 
     // The dots are made for the whole document. The editing copy holds all of it; the pages only
     // the art over them. The images that Transform effects move hold their dots already.
     if !carries_editing {
-        let hidden = super::export::HiddenArtwork::Omitted;
         let halftones = moved.as_ref().map_or(source, |_| doc);
         enc.warnings.extend(super::export::uncut_strokes_warning_over(halftones, &regions, hidden, uncut_before).map(str::to_owned));
     }
     let warnings = if carries_editing {
         previews
     } else {
-        crate::cmd::fonts::drawn_preview_warnings(&previews, doc, &[], Some(&regions), super::export::HiddenArtwork::Omitted)
+        crate::cmd::fonts::drawn_preview_warnings(
+            &previews,
+            doc,
+            &[],
+            Some(&regions),
+            (super::HeldArt::default(), crate::cmd::fonts::EffectImages::RasterEffects),
+        )
     };
     enc.warnings.retain(|warning| !warnings.contains(warning));
     enc.warnings.splice(..0, warnings);
@@ -696,6 +714,27 @@ pub(super) fn with_flattener<'a>(s: &Session, cmd: &str, p: Cow<'a, Value>) -> R
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// EPS Save and Export each report one warning for a brush cut.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn eps_saves_and_exports_report_brush_cuts_once() {
+        use super::super::save::{SaveMode, save_job, save_plan};
+        use crate::cmd::place::document::{count_brush_cut_on_link_read, with_linked_preview};
+        use vectorcraft_brush::STROKE_CUT;
+
+        with_linked_preview(|session| {
+            let params = json!({"format": "eps", "useArtboards": true, "previewFormat": "none", "thumbnails": false});
+            let plan = save_plan(session, SaveMode::SaveAs, &params).unwrap();
+            let job = save_job(session, plan).unwrap();
+            let saved = count_brush_cut_on_link_read(|| job.encode()).unwrap();
+            assert_eq!(saved.warnings.iter().filter(|w| *w == STROKE_CUT).count(), 1, "save");
+
+            let doc = &session.active().unwrap().doc;
+            let exported = count_brush_cut_on_link_read(|| super::super::encode::encode_all(doc, "eps", &params)).unwrap();
+            assert_eq!(exported.warnings.iter().filter(|w| *w == STROKE_CUT).count(), 1, "export");
+        });
+    }
 
     /// An RGB fill of a CMYK document is separated in that document's own CMYK space, whichever
     /// document is in front while the file is written.

@@ -35,7 +35,8 @@
 //!
 //! A document opened with only its placed documents' previews ([`ImageBlob::is_proxy`]) shows them
 //! up to their resolution in the color settings they were made or first drawn in, when drawing from
-//! bitmaps. Past that resolution, and in other color settings, the file is read again
+//! bitmaps. Past that resolution, in other color settings, and in a frame that shows pure CMYK black
+//! in another way than the preview ([`preview_black`]), the file is read again
 //! in the background ([`vectorcraft_doc::placed_document::full_bytes`]). The preview stands in
 //! until then and remains if the file can't be found. A canvas frame that defers its reads
 //! ([`reads_later`], not in the browser) and draws the file exactly, as in a pattern tile or in
@@ -249,12 +250,61 @@ pub fn preview_shows(key: &str, bytes: &Arc<Vec<u8>>, cms: &vectorcraft_color::c
     kept.previews.contains_key(&id).then(|| kept.of(id).contains(&now))
 }
 
-/// [`preview_shows`] in the active color settings. A preview of which nothing was ever known, as one of a
-/// document just opened, counts as made with those it is first drawn in.
-fn preview_shows_now(key: &str, bytes: &Arc<Vec<u8>>) -> bool {
+/// The comments that record which black a saved preview shows for pure CMYK black
+/// ([`with_black`]): the color of the ink, or RGB black.
+const PREVIEW_BLACKS: [&str; 2] = ["VectorCraft accurate black", "VectorCraft rich black"];
+
+/// `preview` (a PNG or JPEG file) with a comment after its header that records whether it shows pure CMYK
+/// black as RGB black (`rich`) or in the color of the ink ([`render_inside`]). [`preview_black`] reads it,
+/// also from a document saved with the preview. The newest comment comes first, so it takes precedence.
+pub fn with_black(preview: Vec<u8>, rich: bool) -> Vec<u8> {
+    let comment = PREVIEW_BLACKS[usize::from(rich)];
+    if preview.starts_with(&[0xff, 0xd8]) {
+        crate::encode::web::jpeg_comment(preview, comment)
+    } else {
+        crate::encode::png::with_text(preview, &[("Comment", comment.into())])
+    }
+}
+
+/// Whether the saved preview `bytes` records pure CMYK black as RGB black ([`with_black`]). The
+/// comment must be the PNG `Comment` text chunk immediately after IHDR, or the JPEG comment
+/// immediately after SOI or its initial APP0 segment. Returns `None` if that comment is missing,
+/// cut off, or has other text.
+pub fn preview_black(bytes: &[u8]) -> Option<bool> {
+    let comment = if let Some(jpeg) = bytes.strip_prefix(b"\xff\xd8") {
+        let jpeg = if jpeg.starts_with(b"\xff\xe0") { jpeg_segment(jpeg)?.1 } else { jpeg };
+        if !jpeg.starts_with(b"\xff\xfe") {
+            return None;
+        }
+        jpeg_segment(jpeg)?.0
+    } else {
+        let ihdr = bytes.strip_prefix(b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR")?;
+        let chunk = ihdr.get(17..)?; // 13 bytes of IHDR data and 4 of CRC.
+        let len = usize::try_from(u32::from_be_bytes(chunk.get(..4)?.try_into().ok()?)).ok()?;
+        let text = chunk.get(4..)?.strip_prefix(b"tEXt")?;
+        let (data, rest) = text.split_at_checked(len)?;
+        rest.get(..4)?; // The chunk includes a CRC.
+        data.strip_prefix(b"Comment\0")?
+    };
+    PREVIEW_BLACKS.iter().position(|text| text.as_bytes() == comment).map(|rich| rich == 1)
+}
+
+/// A JPEG segment's payload and the bytes after it. The length includes its own two bytes.
+fn jpeg_segment(bytes: &[u8]) -> Option<(&[u8], &[u8])> {
+    let len = usize::from(u16::from_be_bytes(bytes.get(2..4)?.try_into().ok()?));
+    let (segment, rest) = bytes.get(2..)?.split_at_checked(len)?;
+    Some((segment.get(2..)?, rest))
+}
+
+/// Whether the saved preview `bytes` shows file `key` as a frame does now that has the active color
+/// settings and shows pure CMYK black as RGB black when `rich_black` is set. A preview of which
+/// nothing was ever known, as one of a document just opened, counts as made with the color settings it is
+/// first drawn in.
+fn preview_shows_now(key: &str, bytes: &Arc<Vec<u8>>, rich_black: bool) -> bool {
     let cms = vectorcraft_color::cms::active();
     let (id, now) = (file_preview(key, bytes), preview_colors(&cms));
-    lock(&PREVIEW_COLORS).shows_now(id, now)
+    let same_colors = lock(&PREVIEW_COLORS).shows_now(id, now);
+    same_colors && preview_black(bytes).unwrap_or(false) == rich_black
 }
 
 /// How a bitmap's images are drawn: (marked when undecoded, smoothed
@@ -936,6 +986,9 @@ struct NestedRead {
     last_read: u64,
     /// When the pause ends that followed the last failed read for a bitmap ([`read_for_bitmap`]).
     bitmap_pause: u64,
+    /// When the pause ends that followed the last read for effects and live objects that failed or
+    /// reached the retry limit ([`note_pause`]).
+    reshaped_pause: u64,
     /// The files of the document drawn that show it, which draw again once it is read.
     hosts: HashSet<String>,
 }
@@ -1047,6 +1100,7 @@ pub(crate) fn end_pauses() {
     nested.files.values_mut().for_each(|file| {
         file.last_read = 0;
         file.bitmap_pause = 0;
+        file.reshaped_pause = 0;
     });
     nested.pauses.iter_mut().for_each(|end| *end = 0);
     nested.waiting.values_mut().for_each(|end| *end = 0);
@@ -1113,6 +1167,9 @@ fn read_nested(mut job: NestedJob) {
                 file.failed = !done;
                 file.reads = file.reads.saturating_add(u8::from(done));
                 file.last_read = crate::clock::now();
+                if again {
+                    file.reshaped_pause = file.last_read.saturating_add(NESTED_READS_PAUSE);
+                }
                 for host in hosts {
                     wait_for_pause(waiting, host, file.last_read.saturating_add(NESTED_READS_PAUSE));
                 }
@@ -1221,10 +1278,19 @@ pub(crate) fn enter_layer(n: &Node) -> Option<InMode> {
 }
 
 /// Render `art` of a placed document's file (`doc`, its resources) into `w`×`h` transparent
-/// display-color pixels through `view`, matching exact placement in a display frame, with the
-/// placed documents inside it one level deeper.
-pub fn render_inside(r: &mut Renderer, doc: &vectorcraft_doc::Document, art: &Arc<Node>, w: u16, h: u16, view: Affine) -> Option<crate::Rendered> {
-    render_inside_marked(r, doc, art, w, h, view, (false, (true, false), true, false))
+/// display-color pixels through `view`, matching exact placement in a display frame that shows pure
+/// CMYK black as `rich_black` says ([`crate::RenderOptions::rich_black`]), with the placed documents
+/// inside it one level deeper.
+pub fn render_inside(
+    r: &mut Renderer,
+    doc: &vectorcraft_doc::Document,
+    art: &Arc<Node>,
+    w: u16,
+    h: u16,
+    view: Affine,
+    rich_black: bool,
+) -> Option<crate::Rendered> {
+    render_inside_marked(r, doc, art, w, h, view, (false, (true, false), true, rich_black))
 }
 
 /// [`render_inside`], drawing images whose pixels can't be decoded as crossed boxes when
@@ -1255,15 +1321,15 @@ fn render_inside_marked(
 }
 
 /// `object`'s file (`blob`) as a bitmap of `step` device pixels per point of its box: from its
-/// preview when that is all there is, is fine enough and shows the active color settings
-/// ([`preview_shows_now`]), else from the file (read again when needed; the preview when it can't be).
-/// Images whose pixels can't be decoded are drawn as crossed boxes when its first flag is set, and
-/// images are smoothed when its second is. With it, what the art read from outside the file
-/// ([`Inputs`]), taken before the art is drawn.
+/// preview when that is all there is, is fine enough and shows the active color settings and the pure
+/// CMYK black of `images` ([`preview_shows_now`]), else from the file (read again when needed; the
+/// preview when it can't be). Images whose pixels can't be decoded are drawn as crossed boxes when its
+/// first flag is set, and images are smoothed when its second is. With it, what the art read from
+/// outside the file ([`Inputs`]), taken before the art is drawn.
 fn make(r: &mut Renderer, object: &PlacedDocument, blob: &ImageBlob, step: f64, images: Images) -> Option<(Pixmap, Inputs)> {
     let (w, h) = (pixels(object.width * step), pixels(object.height * step));
     let preview = if blob.is_proxy() { Some(blob.bytes.clone()) } else { blob.proxy.clone() };
-    let other_colors = preview.as_ref().is_some_and(|preview| !preview_shows_now(&object.key, preview));
+    let other_colors = preview.as_ref().is_some_and(|preview| !preview_shows_now(&object.key, preview, images.3));
     let wanted_file = !blob.is_proxy() || other_colors || step > preview_density(object, &blob.bytes) * 1.01;
     let stand_ins = Some(vectorcraft_doc::placed_document::stand_ins_revision());
     let (ended, paused) = (pauses_ended(), PAUSED_READS.get());
@@ -1774,6 +1840,8 @@ struct FileReads {
     /// The reads of those nested files, or of the saved preview of a file that could not be read,
     /// each gone once it is let go.
     nested: Vec<Weak<ReadDocument>>,
+    /// The keys of the nested files of which only the preview is stored.
+    nested_previews: Vec<String>,
     /// The keys of those of the files that could not be read, or are past the limits on them.
     unread: Vec<String>,
     /// Whether a file could not be read, other than one past the limits.
@@ -1826,9 +1894,12 @@ fn wants_read_after_pause(p: &PlacedDocument) -> bool {
 }
 
 /// Whether the file of `p`, a placed document of `doc`, is to be read again now that the pause after
-/// its last read in the background ([`note_pause`]) is over.
+/// its last read in the background ([`note_pause`]) is over. A read made for another document that does
+/// not show in `doc` ([`kept_without_bytes`]) leaves the file to be read again too.
 fn retries_after_pause(p: &PlacedDocument, doc: &Document) -> bool {
-    !wants_read(p, true) && wants_read_after_pause(p) && doc.images.get(&p.key).is_some_and(|blob| pause_over(&nested_key(p, blob, true)))
+    !wants_read(p, true)
+        && (wants_read_after_pause(p) || kept_without_bytes(p, doc))
+        && doc.images.get(&p.key).is_some_and(|blob| pause_over(&nested_key(p, blob, true)))
 }
 
 /// Whether the last reshaped read of `p` failed or reached the retry limit.
@@ -1851,8 +1922,9 @@ fn note_pause(p: &PlacedDocument, blob: &ImageBlob) {
         nested.files.retain(|_, file| file.reading);
     }
     let now = crate::clock::now();
-    nested.files.entry(key).or_default().last_read = now;
     let end = now.saturating_add(NESTED_READS_PAUSE);
+    let file = nested.files.entry(key).or_default();
+    (file.last_read, file.reshaped_pause) = (now, end);
     nested.pauses.push_back(end);
     if waits {
         wait_for_pause(&mut nested.waiting, p.key.clone(), end);
@@ -1863,10 +1935,23 @@ fn note_pause(p: &PlacedDocument, blob: &ImageBlob) {
 
 /// Whether `doc` stores only the preview of `p`'s file and the file's bytes are not at hand for this
 /// caller, so that a read made for another document does not show here
-/// ([`PlacedDocument::art_read`]). False once a background read was tried [`MOST_READS`] times.
+/// ([`PlacedDocument::art_read`]).
+fn lacks_bytes(p: &PlacedDocument, doc: &Document) -> bool {
+    doc.images.get(&p.key).is_some_and(|blob| vectorcraft_doc::placed_document::full_bytes_cached(p, blob).is_none())
+}
+
+/// Whether `p`'s file is kept read, but for another document: `doc` can't show it ([`lacks_bytes`]).
+fn kept_without_bytes(p: &PlacedDocument, doc: &Document) -> bool {
+    lacks_bytes(p, doc) && read_of_file(p).is_some()
+}
+
+/// Whether `doc` still needs the bytes of `p`'s file ([`lacks_bytes`]). False once a background read
+/// could not read them, or was tried [`MOST_READS`] times, and in the pause after that read
+/// ([`note_pause`]), also when a document that stores the whole file has had it read since.
 fn wants_bytes(p: &PlacedDocument, doc: &Document) -> bool {
     let tried = lock(&FILE_READS).get(&unread_key(p)).is_some_and(|known| known.times >= MOST_READS);
-    !tried && doc.images.get(&p.key).is_some_and(|blob| vectorcraft_doc::placed_document::full_bytes_cached(p, blob).is_none())
+    let paused = |blob| lock(&NESTED).files.get(&nested_key(p, blob, true)).is_some_and(|file| crate::clock::now() < file.reshaped_pause);
+    !tried && lacks_bytes(p, doc) && !doc.images.get(&p.key).is_some_and(paused)
 }
 
 /// Note the files that the last read of `p`'s could not read ([`FileReads::unread`]) for the pattern
@@ -1880,14 +1965,20 @@ fn note_known_unread(p: &PlacedDocument) {
 }
 
 /// What effects and live objects make art of `p` from now: a number that changes once its file, or
-/// one placed in it, is read or let go of.
-fn reads_state(p: &PlacedDocument) -> u64 {
+/// one placed in it, is read or let go of, or once the bytes of such a file, needed to show it where
+/// only its preview is stored, are read again or let go of.
+pub(crate) fn reads_state(p: &PlacedDocument) -> u64 {
     let mut h = DefaultHasher::new();
     let address = |read: Arc<ReadDocument>| Arc::as_ptr(&read) as usize;
+    let bytes_of = |key: &str| vectorcraft_doc::placed_document::bytes_read_again(key).map(|bytes| Arc::as_ptr(&bytes) as usize);
     vectorcraft_doc::placed_document::read_cached(p).map(address).hash(&mut h);
+    bytes_of(&p.key).hash(&mut h);
+    let mut previews = vec![];
     if let Some(known) = lock(&FILE_READS).get(&unread_key(p)) {
         known.nested.iter().for_each(|read| read.upgrade().map(address).hash(&mut h));
+        previews.clone_from(&known.nested_previews);
     }
+    previews.iter().for_each(|key| bytes_of(key).hash(&mut h));
     h.finish()
 }
 
@@ -1896,11 +1987,14 @@ fn reads_state(p: &PlacedDocument) -> u64 {
 /// most [`MAX_PLACED_READS`] of them. A file that can't be read has its saved preview read. With
 /// `background` files are read again where only their previews are stored, as inside another placed
 /// document ([`read_placed`]), one job at a time for each file ([`read_in_turn`]), and `p`'s is not
-/// tried again when it can't be.
+/// tried again when it can't be. A file that can't be read but is kept read for another document
+/// counts as one that can't be read: the files placed in it are read, and its bytes are tried again
+/// after the pause.
 fn read_file(p: &PlacedDocument, blob: &ImageBlob, background: bool) {
     use vectorcraft_doc::placed_document::{full_bytes, full_bytes_cached, read, read_saved_preview};
     let given_up = background && lock(&FILE_READS).get(&unread_key(p)).is_some_and(|k| k.times >= MOST_READS);
     let (mut whole, mut nested, mut unread, mut files) = (None, vec![], vec![], 0);
+    let mut nested_previews = vec![];
     let mut seen = HashSet::from([p.key.clone()]);
     let mut left = VecDeque::from([(p.clone(), blob.clone(), depth())]);
     // Those in pattern tiles are read after all others.
@@ -1908,11 +2002,16 @@ fn read_file(p: &PlacedDocument, blob: &ImageBlob, background: bool) {
     // Whether a file that is not at hand was left out, which a background read gets.
     let mut left_out = false;
     let mut failed = false;
+    // Whether `p`'s own bytes could not be read, also when its file is kept read for another document.
+    let mut outer_without_bytes = false;
     while let Some((q, blob, at)) = left.pop_front().or_else(|| tiles.pop_front()) {
         let outer = q.key == p.key;
         // Used last, it stays read when there is no room for all the files placed in it.
         let _ = read_of_file(p);
         let past_limits = !outer && (at >= MAX_DEPTH || files >= MAX_PLACED_READS);
+        if !outer && !past_limits && blob.is_proxy() {
+            nested_previews.push(q.key.clone());
+        }
         let file = if (outer && given_up) || past_limits {
             None
         } else if background {
@@ -1923,6 +2022,9 @@ fn read_file(p: &PlacedDocument, blob: &ImageBlob, background: bool) {
             bytes.and_then(|bytes| read(&q, &bytes))
         };
         files += usize::from(!outer);
+        let without_bytes = file.is_none() && !past_limits && full_bytes_cached(&q, &blob).is_none();
+        failed |= without_bytes;
+        outer_without_bytes |= outer && without_bytes;
         let Some(file) = file.or_else(|| read_of_file(&q)) else {
             note_unread(&q.key, false);
             nested.extend(read_saved_preview(&q, &blob).map(|read| Arc::downgrade(&read)));
@@ -1960,12 +2062,13 @@ fn read_file(p: &PlacedDocument, blob: &ImageBlob, background: bool) {
         }
         let k = known.entry(unread_key(p)).or_default();
         k.times = match background {
-            true if whole.is_some() || given_up => k.times.saturating_add(1),
+            true if given_up || whole.is_some() && !outer_without_bytes => k.times.saturating_add(1),
             true => MOST_READS,
             false if FOR_CANVAS.get() && !failed && k.times >= MOST_READS => 0,
             false => k.times,
         };
         (k.whole, k.nested, k.unread, k.failed) = (whole.unwrap_or_default(), nested, unread, failed);
+        k.nested_previews = nested_previews;
     }
 }
 
@@ -2008,7 +2111,7 @@ pub(crate) fn read_reshaped_files(symbols: &SymbolBoxes, art: &Node) {
     for p in found {
         let Some(blob) = doc.images.get(&p.key) else { continue };
         if reads_later() {
-            if !wants_read(&p, true) && wants_bytes(&p, doc) {
+            if !wants_read(&p, true) && kept_without_bytes(&p, doc) {
                 leave_file_without_bytes(&p, blob, doc);
             } else {
                 leave_reshaped_file(&p, blob);
@@ -2061,13 +2164,13 @@ fn leave_reshaped_file(p: &PlacedDocument, blob: &ImageBlob) {
 }
 
 /// Have a worker read the bytes of `p`'s file (`blob`) for a later canvas frame, when the file is kept
-/// read for another document and `doc` can't show that read ([`wants_bytes`]). This frame makes the
+/// read for another document and `doc` can't show that read ([`kept_without_bytes`]). This frame makes the
 /// art of effects and live objects of the saved preview.
 fn leave_file_without_bytes(p: &PlacedDocument, blob: &ImageBlob, doc: &Document) {
     // As a file drawn as it is: one whose bytes can't be read has failed, though it is kept read.
     let later = read_later(p, blob, false);
     // Where no worker started, the bytes were read here and are at hand now.
-    if !wants_bytes(p, doc) {
+    if !lacks_bytes(p, doc) {
         return;
     }
     note_unread(&p.key, true);
@@ -2087,7 +2190,7 @@ fn unread_files(symbols: &SymbolBoxes, n: &Node, background: bool) -> Vec<Placed
     let doc = symbols.document();
     any_placed_document(symbols, n, &mut |p| {
         if !unread.iter().any(|u| u.key == p.key && u.link.path == p.link.path) && !doc.prepared_placement(&p.key) {
-            let shown_later = if background { wants_bytes(p, doc) || retries_after_pause(p, doc) } else { holds_unreadable(p) };
+            let shown_later = if background { kept_without_bytes(p, doc) || retries_after_pause(p, doc) } else { holds_unreadable(p) };
             if wants_read(p, background) || shown_later {
                 unread.push(p.clone());
             } else {
@@ -2144,6 +2247,13 @@ pub fn read_drawn_files(doc: &Document) {
                 let _reads = file.doc.use_prepared_placed_reads();
                 read(&file.doc, Some(&file.art), depth + 1, seen);
             }
+        }
+    }
+    let _kept = vectorcraft_doc::placed_document::KeptReads::begin();
+    // Keep cached root bytes available while reading nested files.
+    for p in &drawn_placements(doc, None, false) {
+        if let Some(blob) = doc.images.get(&p.key) {
+            let _ = vectorcraft_doc::placed_document::full_bytes_cached(p, blob);
         }
     }
     read(doc, None, 0, &mut HashSet::new());
@@ -2282,6 +2392,8 @@ struct PastBitmap {
     /// document is cropped to it ([`painted_past_crop`]).
     frame: Rect,
     painted: Option<Rect>,
+    /// How many files deep `painted` was measured, the file itself included.
+    files: usize,
 }
 
 /// The plug-in revision, the layout inputs, for a file that places others the revision of the files
@@ -2293,30 +2405,48 @@ impl PastBitmap {
     fn shows_in(&self, n: &Node) -> bool {
         (self.blends && !n.isolate) || self.painted.is_some()
     }
+
+    /// Was it measured no deeper than [`MAX_DEPTH`] files from the outermost file being measured? One that
+    /// no file is around always fits.
+    fn fits_depth(&self) -> bool {
+        let outside = MEASURED.with_borrow(Vec::len);
+        outside == 0 || outside + self.files <= MAX_DEPTH
+    }
+
+    /// Count the files it was measured from in the measurement under way.
+    fn count_depth(&self) {
+        let outside = MEASURED.with_borrow(Vec::len);
+        MOST_FILES.set(MOST_FILES.get().max(outside + self.files));
+    }
 }
 
 thread_local! {
-    /// The files whose art this thread is measuring ([`measured_past_crop`]): a file can place itself.
+    /// The files whose art this thread is measuring, from the outermost file to the current one.
+    /// The outermost file counts as the first of up to [`MAX_DEPTH`] files, as it does when drawing.
     static MEASURED: RefCell<Vec<String>> = const { RefCell::new(vec![]) };
-    /// How many times this thread left out the art of a file because it was being measured.
+    /// How many times this thread skipped measuring a file already on the stack or past [`MAX_DEPTH`].
     static LEFT_OUT: Cell<u64> = const { Cell::new(0) };
+    /// The most files deep that the measurement under way went, counted as [`MEASURED`] counts them.
+    static MOST_FILES: Cell<usize> = const { Cell::new(0) };
+    #[cfg(test)]
+    static CROP_MEASUREMENTS: Cell<usize> = const { Cell::new(0) };
 }
 
 /// The key of a file in [`MEASURED`] while its art is measured.
 struct Measuring;
 
 impl Measuring {
-    /// `None` while the art of the file under `key` is being measured.
+    /// Start measuring the file under `key`. Count it in [`LEFT_OUT`] and return `None` if it is
+    /// already being measured or if [`MAX_DEPTH`] files are already being measured.
     fn begin(key: &str) -> Option<Self> {
         MEASURED.with_borrow_mut(|files| {
-            let new = !files.iter().any(|k| k == key);
-            if !new {
+            if files.len() >= MAX_DEPTH || files.iter().any(|k| k == key) {
                 LEFT_OUT.set(LEFT_OUT.get().wrapping_add(1));
+                return None;
             }
-            new.then(|| {
-                files.push(key.to_owned());
-                Self
-            })
+            files.push(key.to_owned());
+            MOST_FILES.set(MOST_FILES.get().max(files.len()));
+            Some(Self)
         })
     }
 }
@@ -2344,8 +2474,8 @@ pub(crate) fn painted_past_crop(doc: &Document, p: &PlacedDocument) -> Option<Re
 }
 
 /// What the art of `read`, `p`'s file, paints when that reaches past the frame. Only the own fills,
-/// strokes and effects of a layer and the files placed in the file do. `None` while the art is being
-/// measured.
+/// strokes and effects of a layer and the files placed in the file do. `None` if the file is already
+/// being measured or is past the depth limit.
 fn measured_past_crop(p: &PlacedDocument, read: &ReadDocument) -> Option<Option<Rect>> {
     let paints = |n: &Node| !n.clips() && crate::effects::has_container_appearance(n);
     let own = paints(&read.art) || read.art.children().is_some_and(|c| c.iter().any(|c| paints(c)));
@@ -2353,8 +2483,12 @@ fn measured_past_crop(p: &PlacedDocument, read: &ReadDocument) -> Option<Option<
         return Some(None);
     }
     let _measuring = Measuring::begin(&p.key)?;
+    #[cfg(test)]
+    CROP_MEASUREMENTS.set(CROP_MEASUREMENTS.get() + 1);
     // What is found is kept for Preview.
     let _preview = LayerMode::now().filter(|m| m.outline).map(|m| LayerMode { outline: false, ..m }.enter());
+    // With the resources of the file, as it is drawn.
+    let _reads = read.doc.use_prepared_placed_reads();
     let _lent = vectorcraft_text::FontDb::global().lend_document_composite_fonts(&read.doc.composite_fonts);
     let symbols = read.doc.symbol_boxes();
     let measure = || crate::effects::measuring_effects(|| crate::brush_fx::cull_bounds(&symbols, &read.art));
@@ -2364,24 +2498,44 @@ fn measured_past_crop(p: &PlacedDocument, read: &ReadDocument) -> Option<Option<
 }
 
 /// The [`PastBitmap`] of the files looked at last, by [`past_key`], up to [`PAST_BITMAPS_KEPT`]: it also
-/// tells of a file whose read was let go ([`ask_for_let_go_file`]).
+/// tells of a file whose read was let go ([`ask_for_let_go_file`]). A file has two, one with Layer Options.
 static PAST_BITMAPS: LazyLock<Mutex<HashMap<PastKey, PastBitmap>>> = LazyLock::new(Default::default);
-const PAST_BITMAPS_KEPT: usize = 1024;
+const PAST_BITMAPS_KEPT: usize = 2048;
 
-/// The key of a file, the folder it is in and the number of the caller that reads it.
-type PastKey = (String, String, u64);
+/// The key of a file, the folder it is in, the number of the caller that reads it and whether Layer Options
+/// count.
+type PastKey = (String, String, u64, bool);
 
 /// The [`PastKey`] of `p`'s file here: equal files in two folders, and the reads of two callers, can show
-/// different linked files.
+/// different linked files, and with Layer Options ([`LayerMode::options`]) a layer whose Preview is off
+/// paints without its effects and past its clip.
 fn past_key(p: &PlacedDocument) -> PastKey {
     use vectorcraft_doc::placed_document::{caller_number, link_folder};
-    (p.key.clone(), link_folder(&p.link.path).to_owned(), caller_number())
+    let options = LayerMode::now().is_some_and(|m| m.options);
+    (p.key.clone(), link_folder(&p.link.path).to_owned(), caller_number(), options)
+}
+
+/// Whether the bitmap of `p`'s file could not show how `n` draws, as found last with or without Layer
+/// Options: the bitmap is made without them, and the canvas draws with them.
+fn remembered_past_shows_in(p: &PlacedDocument, n: &Node) -> bool {
+    let mut key = past_key(p);
+    let known = lock(&PAST_BITMAPS);
+    [false, true].into_iter().any(|options| {
+        key.3 = options;
+        known.get(&key).is_some_and(|past| past.shows_in(n))
+    })
 }
 
 /// What was found last of `p`'s file ([`past_bitmap`]), also after its read was let go.
 fn remembered_past(p: &PlacedDocument) -> Option<PastBitmap> {
     let key = past_key(p);
-    lock(&PAST_BITMAPS).get(&key).cloned()
+    let past = lock(&PAST_BITMAPS).get(&key).cloned()?;
+    if !past.fits_depth() {
+        LEFT_OUT.set(LEFT_OUT.get().wrapping_add(1));
+        return None;
+    }
+    past.count_depth();
+    Some(past)
 }
 
 /// Whether the art of `p`'s file, which `n` shows, draws what its bitmap cannot show, so that `n` is
@@ -2391,31 +2545,53 @@ fn draws_past_bitmap(f: &Frame, n: &Node, p: &PlacedDocument) -> bool {
     read_at_hand(f, p).is_some_and(|read| past_bitmap(p, &read).shows_in(n))
 }
 
-/// The [`PastBitmap`] of `p`'s file as `read`, found once for each read and its inputs.
+/// The [`PastBitmap`] of `p`'s file as `read`. Only the outermost file checks both Layer Options
+/// settings. Each outer measurement asks nested files for the current setting alone. Complete
+/// nested results can be remembered for both settings across the two measurements. Remembered
+/// results are available after the read is released.
 fn past_bitmap(p: &PlacedDocument, read: &Arc<ReadDocument>) -> PastBitmap {
+    let found = past_bitmap_now(p, read);
+    if MEASURED.with_borrow(Vec::is_empty) {
+        let mode = LayerMode::now().unwrap_or(LayerMode::EXPORT);
+        let _other = LayerMode { options: !mode.options, ..mode }.enter();
+        past_bitmap_now(p, read);
+    }
+    found
+}
+
+/// [`past_bitmap`] for this frame's Layer Options alone. What was found is used again inside another file
+/// only when it was measured no deeper than [`MAX_DEPTH`] files from the outermost one.
+fn past_bitmap_now(p: &PlacedDocument, read: &Arc<ReadDocument>) -> PastBitmap {
     let revision = read.places_files().then(vectorcraft_doc::placed_document::reads_revision);
     let inputs = (crate::effects::plugin_revision(), vectorcraft_text::shared_layout_inputs(), revision, p.bounding);
     let source = Arc::downgrade(read);
-    let current = |known: &&PastBitmap| known.inputs == inputs && Weak::ptr_eq(&known.read, &source);
+    let outside = MEASURED.with_borrow(Vec::len);
+    let current = |known: &&PastBitmap| known.inputs == inputs && Weak::ptr_eq(&known.read, &source) && known.fits_depth();
     let key = past_key(p);
     if let Some(known) = lock(&PAST_BITMAPS).get(&key).filter(current) {
+        known.count_depth();
         return known.clone();
     }
     let few = few_objects(read);
     let blends = few && read.art_blends(vectorcraft_brush::is_brush);
     let left_out = LEFT_OUT.get();
+    let most = MOST_FILES.replace(outside);
     let measured = if few && p.bounding { measured_past_crop(p, read) } else { Some(None) };
-    let found = PastBitmap { read: source, inputs, blends, frame: read.frame, painted: measured.flatten() };
-    // Measured inside a file that it shows, which was left out, it can lack what it paints by itself.
-    let lacks = LEFT_OUT.get() != left_out && MEASURED.with_borrow(|files| !files.is_empty());
+    let files = MOST_FILES.get() - outside;
+    MOST_FILES.set(MOST_FILES.get().max(most));
+    let found = PastBitmap { read: source, inputs, blends, frame: read.frame, painted: measured.flatten(), files };
+    // A nested result can miss art skipped because of a cycle or the depth limit.
+    let lacks = LEFT_OUT.get() != left_out && outside > 0;
     if lacks || crate::effects::render_allowance::refused() {
         return found;
     }
     let mut known = lock(&PAST_BITMAPS);
     if known.len() >= PAST_BITMAPS_KEPT && !known.contains_key(&key) {
-        // One goes, whichever comes first, and the others stay known.
-        let other = known.keys().next().cloned();
-        if let Some(other) = other {
+        // Another file goes, whichever comes first, and the others stay known.
+        let other = known.keys().find(|k| (&k.0, &k.1, k.2) != (&key.0, &key.1, key.2)).cloned();
+        if let Some(mut other) = other {
+            known.remove(&other);
+            other.3 = !other.3;
             known.remove(&other);
         }
     }
@@ -2433,6 +2609,7 @@ fn few_objects(read: &Arc<ReadDocument>) -> bool {
         let Some(rest) = room.checked_sub(read.object_count().max(1)) else { return false };
         room = rest;
         if files < MAX_DEPTH && read.places_files() {
+            let _reads = read.doc.use_prepared_placed_reads();
             read.visit_placed(|p| left.extend(read_in(&read.doc, p).map(|inner| (inner, files + 1))));
         }
     }
@@ -2458,8 +2635,7 @@ fn ask_for_let_go_file(f: &Frame, n: &Node, p: &PlacedDocument) {
         let key = bitmap_key(f, p, &vectorcraft_color::cms::active());
         key.is_some_and(|(key, _)| lock(&BITMAPS).map.get(&key).is_some_and(|b| b.inputs.image_places))
     };
-    let past = || remembered_past(p).is_some_and(|past| past.shows_in(n));
-    if past() || vectorcraft_doc::symbol_overrides::counts_images_when(n, places) {
+    if remembered_past_shows_in(p, n) || vectorcraft_doc::symbol_overrides::counts_images_when(n, places) {
         ask_for_file(f, p.clone(), |p| {
             let times = lock(&FILE_READS).get(&unread_key(p)).map_or(0, |known| known.times);
             times < MOST_READS && read_at_hand(f, p).is_none()
@@ -2534,6 +2710,9 @@ pub(crate) struct CompositeProof {
     read: Weak<ReadDocument>,
     /// Discard White Overprint of the document that shows the file.
     discard_white: bool,
+    /// The layout inputs of type with which the marks of a brush decided for a stroke of the file, when any did
+    /// ([`crate::proof::Prepared::brush_marks`]).
+    brush_marks: Option<u64>,
     /// None when preparation uses the original art unchanged and the file has that setting too.
     doc: Option<Arc<Document>>,
 }
@@ -2542,9 +2721,12 @@ impl CompositeProof {
     /// A weak reference keeps the read's allocation, even after its contents have been dropped.
     const OVERHEAD: usize = size_of::<ReadDocument>() + size_of::<Self>() + size_of::<usize>();
 
-    /// Whether this is the proof of `read` in a document whose Discard White Overprint is `discard_white`.
+    /// Whether this is the proof of `read` in a document whose Discard White Overprint is `discard_white`, as the type
+    /// in the marks of its brushes is laid out now.
     fn is_of(&self, read: &Weak<ReadDocument>, discard_white: bool) -> bool {
-        Weak::ptr_eq(&self.read, read) && self.discard_white == discard_white
+        Weak::ptr_eq(&self.read, read)
+            && self.discard_white == discard_white
+            && self.brush_marks.is_none_or(|was| was == vectorcraft_text::layout_inputs())
     }
 
     /// About how many bytes the proof keeps once its read is dropped. `None` when the estimate cannot
@@ -2953,13 +3135,15 @@ impl Renderer {
         file.drop_editable_read();
         file.setup.discard_white_overprint = discard_white;
         file.layers = vec![read.art.clone()];
-        let prepared = match crate::proof::prepare(&file, opts, &mut None) {
+        let mut kept = None;
+        let prepared = match crate::proof::prepare(&file, opts, &mut kept) {
             std::borrow::Cow::Owned(prepared) => Some(prepared),
             std::borrow::Cow::Borrowed(_) => None,
         };
+        let brush_marks = kept.and_then(|kept| kept.brush_marks);
         // Characters and the files placed in this one read the setting as they are drawn.
         let doc = prepared.or_else(|| (read.doc.setup.discard_white_overprint != discard_white).then(|| file.clone())).map(Arc::new);
-        let proof = CompositeProof { read: weak, discard_white, doc: doc.clone() };
+        let proof = CompositeProof { read: weak, discard_white, brush_marks, doc: doc.clone() };
         let bytes = proof.bytes().filter(|&bytes| bytes <= crate::lru::PLACED_COMPOSITE_PROOF_BUDGET);
         let cached = bytes.is_some_and(|bytes| self.placed_composite_proof.insert(key, proof.clone(), bytes, self.stamp));
         if !cached {
@@ -3169,6 +3353,82 @@ mod tests {
         assert_eq!(reads.each_ref().map(|(p, _)| remembered_past(p).map(|past| past.blends)), [Some(true), Some(false)]);
     }
 
+    /// What the art of a file paints past its crop is found again for a frame with the other Layer Options
+    /// setting: a layer whose Preview is off paints past its clip on screen, and an export clips it.
+    #[test]
+    fn what_a_file_paints_past_its_crop_follows_the_layer_options() {
+        use vectorcraft_color::{Color, Paint};
+        use vectorcraft_doc::{Appearance, NodeId};
+
+        let _serial = serial();
+        let frame = Rect::new(0.0, 0.0, 40.0, 20.0);
+        let page = |id, x: f64, fill| {
+            let shape = craft_geom::shapes::rectangle(Rect::new(x, 0.0, x + 40.0, 20.0));
+            Arc::new(Node::path(NodeId(id), shape, Appearance::basic(fill, Paint::None, 0.0)))
+        };
+        let mut layer = Node::layer(NodeId(2), "Outlined", vectorcraft_doc::LayerColor::Preset(0));
+        let NodeKind::Layer { children, clip, preview, .. } = &mut layer.kind else { panic!("a layer") };
+        *children = vec![page(3, 0.0, Paint::None), page(4, 500.0, Paint::solid(Color::BLACK))];
+        (*clip, *preview) = (true, false);
+        let mut file = Document::new(40.0, 20.0);
+        file.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Outlined".into(), art: Arc::new(layer) });
+        let instance = Node::new(NodeId(5), NodeKind::SymbolInstance { symbol: "Outlined".into(), xf: Affine::IDENTITY });
+        // Files with a layer that has effects of its own are measured.
+        let mut shadowed = Node::group(NodeId(6), vec![page(7, 0.0, Paint::solid(Color::BLACK))]);
+        let params = serde_json::json!({"x": 14, "y": 10, "blur": 1, "opacity": 100});
+        shadowed.appearance.effects.push(vectorcraft_doc::Effect { id: "stylize.dropShadow".into(), params, visible: true });
+        let art = Node::group(NodeId(1), vec![Arc::new(shadowed), Arc::new(instance)]);
+        let key = "past-layer-options";
+        let p = PlacedDocument { bounding: true, ..linked_placement(key, "/art/options.vectorcraft") };
+        let blob = ImageBlob::new("application/json", key.as_bytes().to_vec());
+        vectorcraft_doc::placed_document::prime(&p, blob.bytes.clone(), (file, art, frame));
+        let mut host = Document::new(100.0, 100.0);
+        host.images.insert(key.into(), blob);
+
+        for options in [false, true, false] {
+            let _mode = LayerMode { options, ..LayerMode::EXPORT }.enter();
+            let painted = painted_past_crop(&host, &p).expect("the shadow reaches past the crop");
+            assert_eq!(painted.x1 > 500.0, options, "with Layer Options {options}: {painted:?}");
+        }
+    }
+
+    /// The shadow of a layer whose Preview is off reaches past the crop only where Layer Options do not count:
+    /// in outline, the layer draws without its effects. Measured for one of the two, both are remembered.
+    #[test]
+    fn what_a_layer_without_preview_draws_past_the_crop_is_remembered_for_layer_options() {
+        use vectorcraft_color::{Color, Paint};
+        use vectorcraft_doc::placed_document::{prime, read_cached_file};
+        use vectorcraft_doc::{Appearance, NodeId};
+
+        let _serial = serial();
+        let key = "past-crop-layer-options";
+        let frame = Rect::new(0.0, 0.0, 40.0, 20.0);
+        let look = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+        let mut file = Document::new(40.0, 20.0);
+        let id = file.layers[0].id;
+        file.insert(Some(id), 0, Node::path(NodeId(3), craft_geom::shapes::rectangle(frame), look)).unwrap();
+        let layer = Arc::make_mut(&mut file.layers[0]);
+        let params = serde_json::json!({"x": 14, "y": 10, "blur": 1, "opacity": 100});
+        layer.appearance.effects.push(vectorcraft_doc::Effect { id: "stylize.dropShadow".into(), params, visible: true });
+        let NodeKind::Layer { preview, .. } = &mut layer.kind else { panic!("a layer") };
+        *preview = false;
+        let art = Node::group(NodeId(90), vec![file.layers[0].clone()]);
+
+        let p = PlacedDocument { bounding: true, ..linked_placement(key, "/art/layer-options.vectorcraft") };
+        let blob = ImageBlob::new("application/json", key.as_bytes().to_vec());
+        prime(&p, blob.bytes.clone(), (file, art, frame));
+        let read = read_cached_file(&p, &blob.bytes).expect("the read");
+        let mode = |options: bool| LayerMode { options, ..LayerMode::EXPORT }.enter();
+        {
+            let _mode = mode(false);
+            assert!(past_bitmap(&p, &read).painted.is_some_and(|b| b.x1 > 53.0), "measured without Layer Options");
+        }
+        for options in [false, true] {
+            let _mode = mode(options);
+            assert_eq!(remembered_past(&p).unwrap().painted.is_some(), !options, "remembered with Layer Options {options}");
+        }
+    }
+
     /// The art of a file is not measured again while it is being measured, so that a file whose art shows
     /// the file itself is measured to an end.
     #[test]
@@ -3212,6 +3472,88 @@ mod tests {
             vectorcraft_doc::placed_document::prime(&cropped(key), blob.bytes.clone(), (file, Node::group(NodeId(1), art), frame));
         }
         assert_eq!(keys.map(|key| painted_past_crop(&host, &cropped(key)).is_some()), [true, true]);
+    }
+
+    /// What a file placed in another one paints past its crop is found when only the outer file holds its read.
+    #[test]
+    fn a_nested_file_that_only_its_file_holds_is_measured_past_the_crop() {
+        use vectorcraft_color::{Color, Paint};
+        use vectorcraft_doc::{Appearance, NodeId};
+
+        let _serial = serial();
+        let frame = Rect::new(0.0, 0.0, 40.0, 20.0);
+        let cropped = |key: &str| PlacedDocument { bounding: true, ..linked_placement(key, "/art/held-by-its-file.vectorcraft") };
+        let [outer, inner] = ["past-crop-outer", "past-crop-inner"].map(cropped);
+        let [outer_blob, inner_blob] = [&outer, &inner].map(|p| ImageBlob::new("application/json", p.key.as_bytes().to_vec()));
+        // A layer with a stroke of its own that reaches past the page.
+        let page = Node::path(NodeId(3), craft_geom::shapes::rectangle(frame), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+        let mut layer = Node::group(NodeId(4), vec![Arc::new(page)]);
+        layer.appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 8.0).into();
+        let mut file = Document::new(40.0, 20.0);
+        file.images.insert(inner.key.clone(), inner_blob.clone());
+        file.keep_placed_read(&inner, inner_blob.bytes, (Document::new(40.0, 20.0), Node::group(NodeId(1), vec![Arc::new(layer)]), frame));
+        let placed = Node::new(NodeId(2), NodeKind::PlacedDocument(Box::new(inner)));
+        let art = Node::group(NodeId(1), vec![Arc::new(placed)]);
+        vectorcraft_doc::placed_document::prime(&outer, outer_blob.bytes.clone(), (file, art, frame));
+        let mut host = Document::new(100.0, 100.0);
+        host.images.insert(outer.key.clone(), outer_blob);
+        assert!(painted_past_crop(&host, &outer).is_some_and(|b| b.x1 > 43.0));
+    }
+
+    #[test]
+    fn rings_of_cropped_files_are_measured_once_per_layer_options_setting() {
+        use vectorcraft_color::{Color, Paint};
+        use vectorcraft_doc::NodeId;
+        use vectorcraft_doc::placed_document::read_cached_file;
+
+        let _serial = serial();
+        let _mode = LayerMode::EXPORT.enter();
+        let frame = Rect::new(0.0, 0.0, 40.0, 20.0);
+        let look = vectorcraft_doc::Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+        let page = Node::path(NodeId(3), craft_geom::shapes::rectangle(frame), look);
+        // The eight-file ring fits in MAX_DEPTH. Its next placement points back to the first file.
+        for (size, expected) in [(2, 4), (4, 8), (8, 16)] {
+            let ring: Vec<_> = (0..size)
+                .map(|i| {
+                    let key = format!("past-crop-measurement-ring-{size}-{i}");
+                    let p = PlacedDocument { bounding: true, ..linked_placement(&key, "/art/measurement-ring.vectorcraft") };
+                    let blob = ImageBlob::new("application/json", key.into_bytes());
+                    (p, blob)
+                })
+                .collect();
+            for (i, (p, blob)) in ring.iter().enumerate() {
+                let (next, next_blob) = &ring[(i + 1) % ring.len()];
+                let mut file = Document::new(40.0, 20.0);
+                let id = file.layers[0].id;
+                file.insert(Some(id), 0, page.clone()).unwrap();
+                Arc::make_mut(&mut file.layers[0]).appearance =
+                    vectorcraft_doc::Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 8.0).into();
+                file.images.insert(next.key.clone(), next_blob.clone());
+                let placed = Node::new(NodeId(2), NodeKind::PlacedDocument(Box::new(next.clone())));
+                let art = Node::group(NodeId(90), vec![file.layers[0].clone(), Arc::new(placed)]);
+                vectorcraft_doc::placed_document::prime(p, blob.bytes.clone(), (file, art, frame));
+            }
+            let (first, blob) = &ring[0];
+            let read = read_cached_file(first, &blob.bytes).expect("the read");
+            CROP_MEASUREMENTS.set(0);
+            past_bitmap(first, &read);
+            let count = CROP_MEASUREMENTS.replace(0);
+            let remembered = [false, true].map(|options| {
+                let _mode = LayerMode { options, ..LayerMode::EXPORT }.enter();
+                remembered_past(first).is_some_and(|past| past.painted.is_some_and(|b| b.x1 > 43.0))
+            });
+            {
+                let mut known = lock(&PAST_BITMAPS);
+                for (p, _) in &ring {
+                    let mut key = past_key(p);
+                    known.remove(&key);
+                    key.3 = true;
+                    known.remove(&key);
+                }
+            }
+            assert_eq!(count, expected, "{size} files");
+            assert_eq!(remembered, [true, true], "both Layer Options results for the first of {size} files");
+        }
     }
 
     /// The objects of the files placed in a file count for each place that shows them, also when a file
@@ -3619,9 +3961,14 @@ mod tests {
         let mut look = vectorcraft_doc::Appearance::basic(Paint::solid(Color::rgb8(0, 0, 255)), Paint::None, 0.0);
         look.fill_mut().expect("a fill").overprint = true;
         let square = Node::path(vectorcraft_doc::NodeId(1), craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), look);
+        read_of(key, file, square)
+    }
+
+    /// The read of `file` showing `art`, held by nothing else.
+    fn read_of(key: &str, file: Document, art: Node) -> Arc<ReadDocument> {
         let placed = placed_file(key);
         let mut host = Document::new(100.0, 100.0);
-        host.keep_placed_read(&placed, Arc::new(key.as_bytes().to_vec()), (file, square, Rect::new(0.0, 0.0, 40.0, 20.0)));
+        host.keep_placed_read(&placed, Arc::new(key.as_bytes().to_vec()), (file, art, Rect::new(0.0, 0.0, 40.0, 20.0)));
         let _reads = host.use_prepared_placed_reads();
         placed.art_read(Some(&host)).0.expect("the read kept by the host")
     }
@@ -3753,6 +4100,45 @@ mod tests {
         renderer.frame_placed_composite_proofs.drawn(&read);
         assert_eq!(proof.strong_count(), 0);
         assert_eq!(renderer.frame_placed_composite_proofs.bytes, 0);
+    }
+
+    /// A font that is added later can draw a white letter of a brush as a color glyph. A white stroke of a placed file then
+    /// overprints by that mark, so the proof kept from an earlier frame is prepared again.
+    #[test]
+    fn an_added_font_prepares_the_overprint_proof_of_a_brushed_file_again() {
+        use craft_geom::Point;
+        use vectorcraft_brush::{Brush, BrushKind, Scatter};
+        use vectorcraft_color::{Color, Paint};
+        use vectorcraft_doc::text::{CharStyle, TextObject};
+        use vectorcraft_doc::{Appearance, NodeId};
+        use vectorcraft_text::test_fonts::{COLOUR_CHAR, COLOUR_PPEM, colour_bitmap_font_as, solid_png};
+
+        let _adding = crate::tests_fontchange::adding_fonts();
+        let family = "Placed Brush Overprint Font Change";
+        let white = Paint::solid(Color::gray(0.0));
+        let style = CharStyle { font_family: family.into(), fill: white.clone(), ..Default::default() };
+        let letter = TextObject::point(Point::ZERO, &COLOUR_CHAR.to_string(), style);
+        let art = Node::new(NodeId(1), NodeKind::Text(Box::new(letter)));
+        let mut file = Document::new(40.0, 20.0);
+        let kind = BrushKind::Scatter(Scatter { art, ..Default::default() });
+        vectorcraft_brush::store(&mut file, &[Brush { name: "Letter".into(), kind }]);
+        let mut look = Appearance::basic(Paint::None, white, 1.0);
+        let stroke = look.stroke_mut().expect("a stroke");
+        (stroke.brush, stroke.overprint) = (Some("Letter".into()), true);
+        let line = Node::path(NodeId(2), craft_geom::shapes::line(Point::new(0.0, 10.0), Point::new(40.0, 10.0)), look);
+        let read = read_of("overprint-letter", file, line);
+
+        let opts = RenderOptions { overprint_preview: true, ..Default::default() };
+        let mut renderer = Renderer::new();
+        let mut darkens = || {
+            renderer.begin_frame();
+            let proof = renderer.composite_placed_proof(&read, true, &opts);
+            proof.is_some_and(|proof| proof.layers[0].appearance.stroke().is_some_and(|stroke| stroke.darkened))
+        };
+        assert!(!darkens(), "the white letter knocks out with the stroke");
+        let png = solid_png(COLOUR_PPEM.into(), [0, 255, 255, 255]);
+        assert!(vectorcraft_text::FontDb::global().add_font(colour_bitmap_font_as(family, true, &png).unwrap()) > 0);
+        assert!(darkens(), "the color glyph overprints");
     }
 
     /// A file drawn in the art of an opacity mask is not prepared, but reading it can let earlier reads go.

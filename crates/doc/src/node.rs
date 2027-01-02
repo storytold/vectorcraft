@@ -34,8 +34,8 @@ pub use attributes::{
     ForeignAttribute, ImageMap, MAX_SVG_SCRIPTS, MAX_TAG_TEXT, MAX_TAGS, ObjectAttributes, ObjectTag, SVG_EVENTS, attribute_copies,
 };
 #[cfg(test)]
-pub(crate) use changed::COUNTERPART_LOOKUPS;
-pub use changed::changed_nodes;
+pub(crate) use changed::{COUNTERPART_LOOKUPS, COUNTERPARTS_LISTED};
+pub use changed::{changed_nodes, changed_nodes_where};
 pub use clip::{ClipArea, ClipHooks, ClipPaint, ClipShapes, Intersector, Uniter};
 pub use extras::{BentType, ClipPaintBounds, Extras, ExtrasMut, HiddenTextPaint, ImageMarks, NodeExtras, ShapeSource, WovenPart};
 pub use ids::{LAYER_COLORS, LayerColor, NodeId};

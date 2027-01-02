@@ -145,15 +145,14 @@ fn the_save_summary_button_writes_the_summary() {
         s.borrow_mut().push(name.clone());
         Some(format!("/tmp/{name}"))
     });
+    std::sync::Arc::make_mut(&mut app.session.doc_mut().unwrap().doc).title = "project.v2".into();
     app.run("file.export.pdf", json!({})).unwrap();
     let untouched = line_count(&summary(&app));
     set_field(&app, "thumbnails", json!(true));
     // The button is in the Summary section, which the user opens first.
     set_field(&app, "section", json!("summary"));
     press_save_summary(&mut app);
-    let title = app.session.active().unwrap().title();
-    let stem = std::path::Path::new(&title).file_stem().unwrap().to_string_lossy().into_owned();
-    let name = format!("{stem} PDF Summary.txt");
+    let name = "project.v2 PDF Summary.txt".to_string();
     assert_eq!(suggested.borrow()[..], *std::slice::from_ref(&name));
     {
         let w = written.borrow();

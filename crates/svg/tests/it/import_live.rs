@@ -69,6 +69,25 @@ fn metadata_ids_preserve_attribute_selector_colors_and_metadata() {
     }
 }
 
+/// The attribute selectors of a style sheet match the lengths that the file has in a symbol with a `viewBox`,
+/// and not those that import writes there.
+#[test]
+fn symbol_sizes_preserve_attribute_selector_matches() {
+    for (rule, content, expected) in [
+        ("svg[width] > rect", r##"<svg><rect width="20" height="20" fill="#00f"/></svg>"##, [0, 0, 255, 255]),
+        (r#"rect[width="50%"]"#, r##"<rect width="50%" height="20" fill="#00f"/>"##, [255, 0, 0, 255]),
+    ] {
+        let body = format!(
+            r##"<style>{rule} {{ fill:#f00 }}</style><symbol id="s" viewBox="0 0 100 100">{content}</symbol>
+            <use id="instance" href="#s" width="100" height="100"/>"##
+        );
+        let (doc, _) = open(&body);
+        let actual = render_artboard(&doc);
+        let at = 4 * (10 * actual.width + 10) as usize;
+        assert_eq!(&actual.rgba[at..at + 4], &expected, "{rule}");
+    }
+}
+
 #[test]
 fn metadata_id_styles_keep_the_original_cascade_and_structure() {
     for body in [
@@ -198,6 +217,58 @@ fn uses_the_symbol_cant_stand_for_stay_art() {
     let instances = a.iter().filter(|n| matches!(n.kind, NodeKind::SymbolInstance { .. })).count();
     assert_eq!(instances, 2, "the red ones not scaled: {a:?}");
     assert_similar(&render_artboard(&d), &resvg_render(&svg(body), 200, 120), 24.0, 0.003);
+}
+
+/// A clip path on a `<use>` that cuts the symbol's art only between its corners stays, and the art is no
+/// instance. One that leaves all of the art is left out.
+#[test]
+fn a_clip_path_on_a_use_stays_when_it_cuts_the_art_between_its_corners() {
+    for (case, clip, instances) in [
+        ("a hole", r#"<path clip-rule="evenodd" d="M0 0H60V60H0Z M20 20H40V40H20Z"/>"#, 0),
+        ("a notch", r#"<path d="M0 0H25V30H35V0H60V60H0Z"/>"#, 0),
+        ("a gap between two shapes", r#"<rect width="25" height="60"/><rect x="35" width="25" height="60"/>"#, 0),
+        ("two shapes side by side", r#"<rect width="30" height="60"/><rect x="30" width="30" height="60"/>"#, 1),
+        ("a circle around the art", r#"<circle cx="30" cy="30" r="40"/>"#, 1),
+        ("a ring around the art", r#"<path clip-rule="evenodd" d="M-9 -9H69V69H-9Z M0 0H60V60H0Z"/>"#, 0),
+        ("a path without its last side", r#"<path d="M0 0H60V60H0"/>"#, 1),
+        ("a triangle without its last side", r#"<path d="M60 0H0V60"/>"#, 0),
+    ] {
+        let body = format!(
+            r##"<defs><symbol id="S" overflow="visible"><rect x="10" y="10" width="40" height="40" fill="#c00"/></symbol><clipPath id="c">{clip}</clipPath></defs>
+            <use href="#S" clip-path="url(#c)"/>"##
+        );
+        let (d, w) = open(&body);
+        assert!(w.is_empty(), "{case}: {w:?}");
+        let made = art(&d).into_iter().filter(|n| matches!(n.kind, NodeKind::SymbolInstance { .. })).count();
+        assert_eq!(made, instances, "{case}: {:?}", art(&d));
+        assert_similar(&render_artboard(&d), &resvg_render(&svg(&body), 200, 120), 24.0, 0.003);
+    }
+}
+
+/// A clip path on a `<use>` that cuts only the shadow of an object in the symbol's art stays. One that leaves
+/// the shadow whole is left out.
+#[test]
+fn a_clip_path_on_a_use_stays_when_it_cuts_a_shadow_in_the_art() {
+    let shadowed = r##"<rect x="10" y="10" width="40" height="40" fill="#c00" filter="url(#f)"/>"##;
+    let several = format!(r#"<rect x="10" y="52" width="40" height="4"/>{shadowed}"#);
+    for (case, objects, width, instances) in [
+        ("the only object", shadowed, 60, 0),
+        ("the only object, with room for its shadow", shadowed, 120, 1),
+        ("one of two objects", several.as_str(), 60, 0),
+        ("one of two objects, with room for its shadow", several.as_str(), 120, 1),
+    ] {
+        let (d, w) = open(&format!(
+            r##"<defs><filter id="f" filterUnits="userSpaceOnUse" x="-50" y="-50" width="300" height="300">
+              <feDropShadow dx="40" dy="0" stdDeviation="2" flood-color="blue"/>
+            </filter><symbol id="S" overflow="visible">{objects}</symbol><clipPath id="c"><rect width="{width}" height="60"/></clipPath></defs>
+            <use href="#S" clip-path="url(#c)"/>"##
+        ));
+        assert!(w.is_empty(), "{case}: {w:?}");
+        let made = art(&d).into_iter().filter(|n| matches!(n.kind, NodeKind::SymbolInstance { .. })).count();
+        assert_eq!(made, instances, "{case}: {:?}", art(&d));
+        let shown = render_artboard(&d).over_white(75, 30) != [255, 255, 255];
+        assert_eq!(shown, instances == 1, "{case}: the shadow past x = 60");
+    }
 }
 
 /// #14053: symbols no `<use>` shows are counted in a warning, in a file with nothing else (an icon
@@ -1081,6 +1152,24 @@ fn filters_styled_by_the_document_are_reported() {
     );
     assert!(w.iter().any(|w| w.contains("filter")), "{w:?}");
     assert!(effects(&d).is_empty());
+}
+
+/// A filter in a nested SVG of zero size, which shows nothing, stays on the art outside that uses it, as one in
+/// an SVG with a size does.
+#[test]
+fn a_filter_from_a_zero_size_svg_is_kept() {
+    let filters = |size: &str| {
+        let (d, w) = open(&format!(
+            r##"<svg {size}><filter id="t"><feTurbulence baseFrequency="0.05"/></filter></svg><rect width="60" height="40" filter="url(#t)"/>"##
+        ));
+        assert!(w.is_empty(), "{size}: {w:?}");
+        effects(&d)
+    };
+    let kept = filters(r#"width="20" height="20""#);
+    assert_eq!(kept.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), ["svg.filter"]);
+    for size in [r#"width="0" height="20""#, r#"width="0" height="0" overflow="visible""#] {
+        assert_eq!(filters(size), kept, "{size}");
+    }
 }
 
 /// Among many filters, art that uses one twice keeps it both times (the second use is a copy
@@ -2375,6 +2464,23 @@ fn an_inner_glow_filter_in_box_units_reopens_live_on_each_object() {
         assert!(warnings.is_empty(), "{warnings:?}");
         assert_eq!(effect_ids(&d), ["stylize.innerGlow", "stylize.innerGlow"], "{body}");
     }
+    // In each copy of a pattern that holds the image too, which usvg fits to the box of each object.
+    let patterned = format!(
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="400" height="120">
+        <pattern id="p" width="1" height="1">{}</pattern>
+        <rect width="200" height="120" fill="url(#p)"/><rect x="200" width="200" height="120" fill="url(#p)"/></svg>"##,
+        as_image(&svg(body))
+    );
+    let (d, warnings) = import_with_report(&patterned).unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert_eq!(d.patterns.len(), 2);
+    for pattern in &d.patterns {
+        let mut ids = vec![];
+        for art in &pattern.art {
+            art.walk(&mut |n: &Node| ids.extend(n.appearance.effects.iter().map(|e| e.id.clone())));
+        }
+        assert_eq!(ids, ["stylize.innerGlow", "stylize.innerGlow"]);
+    }
     // A shadow of a style isn't of the only `<filter>` with a shadow, not even one with the same numbers.
     let (d, warnings) = open(
         r##"<filter id="s" data-vc-blend="multiply"><feDropShadow dx="5" dy="0" stdDeviation="2"/></filter><rect x="10" y="10" width="20" height="20" filter="url(#s)"/><rect x="60" y="10" width="20" height="20" style="filter:drop-shadow(8px 0 3px red)"/><rect x="110" y="10" width="20" height="20" style="filter:drop-shadow(5px 0 2px black)"/>"##,
@@ -2905,6 +3011,29 @@ fn exported_inner_glows_follow_the_shape_of_other_faint_art() {
     assert!(warnings.is_empty(), "{warnings:?}");
     let read: Vec<_> = art(&back).into_iter().rev().flat_map(|n| n.appearance.effects.iter().map(|e| e.id.as_str())).collect();
     assert_eq!(read, ["stylize.feather", "stylize.innerGlow"]);
+}
+
+/// The opacity of characters without a fill changes nothing of the Inner Glow on their type.
+#[test]
+fn an_inner_glow_on_type_ignores_the_opacity_of_a_missing_fill() {
+    use vectorcraft_doc::{CharStyle, NodeId, TextObject, TextRun};
+    let black = || Paint::solid(Color::BLACK);
+    for (what, fill, fill_opacity, gain) in [
+        ("no fill", Paint::None, 1.0, None),
+        ("no fill at half opacity", Paint::None, 0.5, None),
+        ("a fill at half opacity", black(), 0.5, Some("255")),
+    ] {
+        let style = CharStyle { size: 40.0, fill: black(), ..CharStyle::default() };
+        let mut text = TextObject::point(Point::new(20.0, 60.0), "A", style.clone());
+        text.runs.push(TextRun::new("B", CharStyle { fill, fill_opacity, ..style }));
+        let mut n = Node::new(NodeId(100), NodeKind::Text(Box::new(text)));
+        n.appearance.effects.push(Effect { id: "stylize.innerGlow".into(), params: json!({"blur": 8.0}), visible: true });
+        let mut d = Document::new(200.0, 120.0);
+        d.insert(Some(d.layers[0].id), 0, n).unwrap();
+        let svg = export(&d, &ExportOptions::default());
+        assert_eq!(svg.matches("<feFlood").count(), 1, "{what}: the glow is written: {svg}");
+        assert_eq!(glow_gains(&svg), gain.into_iter().collect::<Vec<_>>(), "{what}: {svg}");
+    }
 }
 
 /// A Feather that export writes from the outline of art with a see-through fill and stroke reopens live.
@@ -3497,6 +3626,35 @@ fn an_outer_filter_region_clips_effects_inside_its_translucent_child() {
         Some(Rect::new(40.0, 40.0, 60.0, 60.0)),
         "a region that contains the paint leaves tight selection bounds"
     );
+}
+
+/// The region of a filter cuts the shadow of an opaque object that the filter stays around, and that of one
+/// of several objects or of an object in a symbol.
+#[test]
+fn an_outer_filter_region_clips_the_shadows_of_opaque_objects() {
+    let shadowed = r##"<rect x="40" y="40" width="20" height="20" filter="url(#inner)"/>"##;
+    for (case, marker, objects) in [
+        ("one object", r#"data-vc-from-outline="true""#, shadowed.to_string()),
+        ("two objects", "", format!(r#"{shadowed}<rect x="20" y="5" width="10" height="10"/>"#)),
+        ("an object in a symbol", "", format!(r##"<symbol id="S" overflow="visible">{shadowed}</symbol><use href="#S"/>"##)),
+    ] {
+        let (doc, warnings) = open(&format!(
+            r##"<defs>
+            <filter id="inner" filterUnits="userSpaceOnUse" x="-100" y="-100" width="400" height="320">
+              <feDropShadow dx="50" dy="0" stdDeviation="2" flood-color="blue"/>
+            </filter>
+            <filter id="outer" filterUnits="userSpaceOnUse" x="10" y="0" width="90" height="120" {marker}>
+              <feGaussianBlur stdDeviation="1"/>
+            </filter>
+            </defs>
+            <g filter="url(#outer)">{objects}</g>"##
+        ));
+        assert!(warnings.is_empty(), "{case}: {warnings:?}");
+        let image = render_artboard(&doc);
+        let [r, g, b] = image.over_white(95, 50);
+        assert!(r < 220 && g < 220 && b > 240, "{case}: the shadow inside the region: {r}, {g}, {b}");
+        assert_eq!(image.over_white(105, 50), [255, 255, 255], "{case}: the shadow outside the region");
+    }
 }
 
 #[test]

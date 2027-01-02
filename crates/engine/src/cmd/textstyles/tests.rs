@@ -287,6 +287,51 @@ fn loaded_styles_out_of_range_are_skipped() {
     assert_eq!(listed(&mut s, "charStyle"), [NORMAL_CHAR, "Fine"]);
 }
 
+/// Saves out-of-range opacities in both kinds of named style.
+fn file_with_invalid_style_opacities(d: &Document) -> String {
+    let mut d = d.clone();
+    let attrs = || json!({"fill_opacity": -0.2, "stroke_opacity": 1.2}).as_object().unwrap().clone();
+    d.char_styles.push(TextStyleDef::new("Invalid Character", attrs()));
+    d.para_styles.push(TextStyleDef { char_attrs: attrs(), ..TextStyleDef::new("Invalid Paragraph", Map::new()) });
+    d.char_styles.push(TextStyleDef::new("Valid Character", Map::new()));
+    d.para_styles.push(TextStyleDef::new("Valid Paragraph", Map::new()));
+    vectorcraft_format::base64_encode(&vectorcraft_format::save(&d, false))
+}
+
+/// The style repair also applies to characters styled after the document opens.
+#[test]
+fn opened_named_styles_apply_clamped_character_opacities() {
+    for (kind, name) in [("charStyle", "Invalid Character"), ("paraStyle", "Invalid Paragraph")] {
+        let (mut s, id) = session_with_text("Title");
+        let data = file_with_invalid_style_opacities(&s.doc().unwrap().doc);
+        s.execute("document.open", &json!({"name": "Styles.vectorcraft", "dataBase64": data})).unwrap();
+        let d = &s.doc().unwrap().doc;
+        let attrs = if kind == "charStyle" {
+            &d.char_styles.iter().find(|st| st.name == name).unwrap().attrs
+        } else {
+            &d.para_styles.iter().find(|st| st.name == name).unwrap().char_attrs
+        };
+        assert_eq!((attrs["fill_opacity"].as_f64(), attrs["stroke_opacity"].as_f64()), (Some(0.0), Some(1.0)));
+        s.execute(&format!("{kind}.apply"), &json!({"name": name, "id": id, "clearOverrides": true})).unwrap();
+        let st = &runs(&s, id)[0].style;
+        assert_eq!((st.fill_opacity, st.stroke_opacity), (0.0, 1.0));
+    }
+}
+
+/// Styles loaded from another file come in with their character opacities in range.
+#[test]
+fn loaded_named_styles_have_their_character_opacities_in_range() {
+    let (mut s, _) = session_with_text("Title");
+    let data = file_with_invalid_style_opacities(&s.doc().unwrap().doc);
+    s.execute("textStyle.loadAll", &json!({"name": "Styles.vectorcraft", "dataBase64": data})).unwrap();
+    let d = &s.doc().unwrap().doc;
+    let ch = &d.char_styles.iter().find(|st| st.name == "Invalid Character").unwrap().attrs;
+    let para = &d.para_styles.iter().find(|st| st.name == "Invalid Paragraph").unwrap().char_attrs;
+    for attrs in [ch, para] {
+        assert_eq!((attrs["fill_opacity"].as_f64(), attrs["stroke_opacity"].as_f64()), (Some(0.0), Some(1.0)));
+    }
+}
+
 /// A loaded style brings the pattern it paints with, renamed when the document has another pattern
 /// of that name, as Paste brings it; a global color whose name the document gives another color
 /// is the document's.
@@ -630,6 +675,62 @@ fn char_style_redefined_to_the_defaults_updates_its_text() {
     s.execute("charStyle.setAttrs", &json!({"name": "Body", "attrs": {"charAlign": "romanBaseline"}})).unwrap();
     assert_eq!((kerning(&s), aligns(&s)), ([None, None, Some(60.0)], [CharAlign::RomanBaseline; 3]));
     assert_eq!(Value::Object(s.doc().unwrap().doc.char_styles[0].attrs.clone()), json!({"charAlign": "romanBaseline"}));
+}
+
+/// A character style takes the paint opacity of its text, gives it to other text, saves it, and refuses one
+/// outside 0 to 1.
+#[test]
+fn character_style_paint_opacities_capture_apply_and_redefine() {
+    let (mut s, source) = session_with_text("Source");
+    let [linked, local] =
+        ["Linked", "Local"].map(|text| s.execute("text.create", &json!({"x": 10, "y": 90, "text": text})).unwrap()["id"].as_u64().unwrap());
+    let set = |s: &mut Session, id, fill, stroke| {
+        s.edit("Set character paint opacities", |d, _| {
+            let NodeKind::Text(t) = &mut d.node_mut(NodeId(id)).unwrap().kind else { panic!("expected text") };
+            for r in &mut t.runs {
+                (r.style.fill_opacity, r.style.stroke_opacity) = (fill, stroke);
+            }
+            Ok(())
+        })
+        .unwrap();
+    };
+    let ids = [source, linked, local];
+    let opacities = |s: &Session| {
+        ids.map(|id| {
+            let st = &runs(s, id)[0].style;
+            (st.fill_opacity, st.stroke_opacity)
+        })
+    };
+    let def = |s: &Session| s.doc().unwrap().doc.char_styles.iter().find(|d| d.name == "Halo").unwrap().attrs.clone();
+    set(&mut s, source, 0.25, 0.5);
+    s.execute("charStyle.new", &json!({"name": "Halo", "id": source})).unwrap();
+    let translucent = def(&s);
+    assert_eq!((&translucent["fill_opacity"], &translucent["stroke_opacity"]), (&json!(0.25), &json!(0.5)));
+    s.execute("charStyle.apply", &json!({"name": "Halo", "ids": ids})).unwrap();
+    assert_eq!(opacities(&s), [(0.25, 0.5); 3]);
+
+    let saved = vectorcraft_format::load(&vectorcraft_format::save(&s.doc().unwrap().doc, false)).unwrap();
+    assert_eq!(saved.char_styles.iter().find(|d| d.name == "Halo").unwrap().attrs, translucent);
+
+    set(&mut s, local, 0.75, 0.5);
+    set(&mut s, source, 1.0, 1.0);
+    s.execute("charStyle.redefine", &json!({"name": "Halo", "id": source})).unwrap();
+    let opaque = def(&s);
+    assert_eq!((&opaque["fill_opacity"], &opaque["stroke_opacity"]), (&json!(1.0), &json!(1.0)));
+    let restored = [(1.0, 1.0), (1.0, 1.0), (0.75, 1.0)];
+    assert_eq!(opacities(&s), restored);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(def(&s), translucent);
+    assert_eq!(opacities(&s), [(1.0, 1.0), (0.25, 0.5), (0.75, 0.5)]);
+    s.execute("edit.redo", &json!({})).unwrap();
+    assert_eq!(def(&s), opaque);
+    assert_eq!(opacities(&s), restored);
+
+    for attrs in [json!({"fill_opacity": -0.1}), json!({"stroke_opacity": 1.1})] {
+        assert!(s.execute("charStyle.setAttrs", &json!({"name": "Halo", "attrs": attrs})).is_err());
+    }
+    assert_eq!(def(&s), opaque);
+    assert_eq!(opacities(&s), restored);
 }
 
 /// A style that changes the font, applied or redefined, leaves none of the old font's

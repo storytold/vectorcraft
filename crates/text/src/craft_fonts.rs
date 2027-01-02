@@ -10,9 +10,7 @@
 
 use std::sync::LazyLock;
 
-#[cfg(target_arch = "wasm32")]
-pub use craft_fonts_build::ServedFace;
-pub use craft_fonts_build::{EmbeddedFace, PackedFace};
+pub use craft_fonts_build::{EmbeddedFace, PackedFace, ServedFace};
 use craft_fonts_build::{PackedFont, UnpackError};
 
 /// The craft-fonts faces compiled in, deflated: the tab-title face on the desktop, BIZ UDPGothic
@@ -98,8 +96,9 @@ pub fn packed_interface_faces() -> &'static [PackedFace] {
 }
 
 /// The craft-fonts faces the web build's interface font stack fetches from beside the wasm when its
-/// text needs them: the `startup` and `demand` lines of `crates/text/web-fonts.txt` (empty unless
-/// built with `CRAFT_FONTS_DIR`).
+/// text needs them: the `startup`, `demand` and `background+interface` lines of
+/// `crates/text/web-fonts.txt` (empty unless built with `CRAFT_FONTS_DIR`). Documents take the
+/// `demand` ones from here too ([`crate::FontDb::take_demand_faces`]).
 #[cfg(target_arch = "wasm32")]
 pub static SERVED_FONTS: &[ServedFace] = include!(concat!(env!("OUT_DIR"), "/craft_fonts_served.rs"));
 
@@ -110,22 +109,30 @@ pub static SERVED_FONTS: &[ServedFace] = include!(concat!(env!("OUT_DIR"), "/cra
 pub static LANGUAGE_NAME_FACES: &[EmbeddedFace] = include!(concat!(env!("OUT_DIR"), "/language_name_faces.rs"));
 
 /// A craft-fonts face the web (wasm32) build fetches from beside the wasm instead of embedding,
-/// listed in `crates/text/web-fonts.txt` (empty unless built with `CRAFT_FONTS_DIR`). Fetched into
-/// the document font database by `apps/vectorcraft-web/src/fonts.rs`; copied into the site by
-/// `cargo xtask web-fonts`.
+/// listed in `crates/text/web-fonts.txt` (empty unless built with `CRAFT_FONTS_DIR`).
+/// `apps/vectorcraft-web/src/fonts.rs` fetches it into the document font database, a `demand` one when
+/// type needs it. `cargo xtask web-fonts` copies the files into the site.
 pub struct WebFont {
+    /// The family name in the face's craft-fonts manifest row.
     pub family: &'static str,
+    /// The style name in the face's craft-fonts manifest row.
     pub style: &'static str,
     /// Fetched before the app starts (a fallback the first frame needs).
     pub startup: bool,
-    /// Fetched only by the interface font stack, when its text needs one of the face's scripts
-    /// ([`SERVED_FONTS`]). With neither this nor `startup`, fetched in the background.
+    /// Fetched only when it is needed. The interface font stack needs it for text in one of the face's
+    /// scripts ([`SERVED_FONTS`]). Type in a document needs it when its own font lacks a character of
+    /// such a script and no other loaded font draws and shapes it, or when it names the face as its
+    /// font ([`crate::FontDb::take_demand_faces`]). With neither this nor `startup`, fetched in the
+    /// background.
     pub demand: bool,
+    /// Included in the web interface stack, even when loaded in the background for documents.
+    pub interface: bool,
     /// ISO 15924 scripts the face is for (its craft-fonts manifest row), e.g. `"Hang"`.
     pub scripts: &'static [&'static str],
-    /// Site-relative URL, `fonts/<first 16 hex digits of the SHA-256>/<file name>`.
+    /// Site-relative URL, `fonts/<first 16 hex digits of the SHA-256>/<file name>`. `SERVED_FONTS` has
+    /// the same URL for an `interface` face.
     pub url: &'static str,
-    /// Subresource Integrity value, `sha256-<base64>`; the browser rejects other bytes.
+    /// Subresource Integrity value, `sha256-<base64>`; the app rejects other bytes.
     pub integrity: &'static str,
 }
 
@@ -341,7 +348,7 @@ mod tests {
             .collect();
         assert_eq!(WEB_FONTS.len(), listed.len());
         for (l, w) in listed.iter().zip(WEB_FONTS) {
-            assert_eq!((l.family, l.style, l.startup, l.demand), (w.family, w.style, w.startup, w.demand));
+            assert_eq!((l.family, l.style, l.startup, l.demand, l.interface), (w.family, w.style, w.startup, w.demand, w.interface));
             let face = CRAFT_FONTS.iter().find(|f| f.family == w.family && f.style == w.style);
             assert_eq!(face.map(|f| f.scripts), Some(w.scripts), "{} {}: the manifest's scripts", w.family, w.style);
             let (dir, name) = w.url.strip_prefix("fonts/").and_then(|r| r.split_once('/')).unwrap();
@@ -355,15 +362,27 @@ mod tests {
         let expected: Vec<_> =
             ["Noto Sans Arabic", "Noto Sans Thai", "Noto Sans Georgian"].into_iter().filter(|n| CRAFT_FONTS.iter().any(|f| f.family == *n)).collect();
         assert_eq!(startup, expected);
-        // Korean, Devanagari, Gujarati, Lao, Hebrew, Tamil and Chinese faces are fetched only on demand, never at startup
-        // or in the background queue every session runs.
+        if CRAFT_FONTS.iter().any(|f| f.family == "NanumGothic" && f.style == "Regular") {
+            let korean = WEB_FONTS.iter().find(|w| w.family == "NanumGothic" && w.style == "Regular").expect("the listed Korean face");
+            assert!(!korean.startup && !korean.demand, "Korean document fallback loads in the background");
+            assert!(korean.interface, "the Korean interface can request the same face");
+        }
+        // Other demand faces stay out of both startup and background document loading.
         let demand: Vec<_> = WEB_FONTS.iter().filter(|w| w.demand).map(|w| w.family).collect();
         let expected: Vec<_> =
-            ["NanumGothic", "Noto Sans Devanagari", "Noto Sans Gujarati", "Noto Sans Lao", "Noto Sans Hebrew", "Noto Sans Tamil", "Noto Sans CJK SC"]
+            ["Noto Sans Devanagari", "Noto Sans Gujarati", "Noto Sans Lao", "Noto Sans Hebrew", "Noto Sans Tamil", "Noto Sans CJK SC"]
                 .into_iter()
                 .filter(|n| CRAFT_FONTS.iter().any(|f| f.family == *n))
                 .collect();
         assert_eq!(demand, expected);
         assert!(WEB_FONTS.iter().all(|w| !(w.startup && w.demand)));
+    }
+
+    #[test]
+    fn korean_document_fallback_stays_background_loaded_and_in_interface_stack() {
+        let list = include_str!("../web-fonts.txt");
+        let faces = crate::web_fonts_build::parse_list(list).unwrap();
+        let korean = faces.iter().find(|face| face.family == "NanumGothic" && face.style == "Regular").map(|f| (f.startup, f.demand, f.interface));
+        assert_eq!(korean, Some((false, false, true)));
     }
 }

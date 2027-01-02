@@ -75,7 +75,7 @@ impl<'a> TypeRows<'a> {
     fn outline(&self) -> &BezPath {
         self.outline.get_or_init(|| {
             let db = FontDb::global();
-            let layout = vectorcraft_text::layout(db, &self.text);
+            let layout = vectorcraft_text::laid_out(&self.text);
             let bars = vectorcraft_text::decorations(&layout, db, &self.text);
             let mut paths = crate::whole_type_outline(&layout, &bars, &self.n.appearance.items);
             paths.apply_affine(self.text.xf);

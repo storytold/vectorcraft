@@ -382,11 +382,26 @@ pub(crate) enum MoreRow {
     Item(Shown, Offer),
     /// A menu of the menu bar, or one of its submenus, by its title in the interface language.
     Menu(String, Vec<MoreRow>),
+    /// A dividing line between two groups of rows.
+    Divider,
+    /// A caption over the rows that follow it, in the interface language.
+    Heading(String),
+}
+
+impl MoreRow {
+    /// What the row is to [`items::grouped`].
+    fn part(&self) -> items::Part {
+        match self {
+            MoreRow::Item(..) | MoreRow::Menu(..) => items::Part::Entry,
+            MoreRow::Divider => items::Part::Divider,
+            MoreRow::Heading(_) => items::Part::Heading,
+        }
+    }
 }
 
 /// The rows of the More Quick Actions menu for the selection: the default Quick Actions it offers that the Quick
 /// Actions do not show (the user removed them), then the Object menu, and the Type menu for a selection that holds
-/// type, in their submenus as the menu bar has them, with each item whose command acts on the selection
+/// type, in their submenus and groups as the menu bar has them, with each item whose command acts on the selection
 /// ([`acting_on_selection`]) and is on in the menu bar. A submenu with no such item is left out. An item that runs what the
 /// Image Trace button runs counts as shown while the section shows that button.
 pub(crate) fn more_rows(app: &mut VectorcraftApp, shown: &[Shown]) -> Vec<MoreRow> {
@@ -435,6 +450,7 @@ fn commands_of<'a>(rows: &[items::Row], all: &'a items::MenuBarItems, out: &mut 
         match row {
             items::Row::Menu(_, inner) => commands_of(inner, all, out),
             items::Row::Item(at, _) => out.extend(all.items.get(*at).filter(|item| item.built()).map(|item| item.command.id.as_str())),
+            items::Row::Divider | items::Row::Heading(_) => {}
         }
     }
 }
@@ -459,7 +475,8 @@ struct Walk<'a> {
 
 impl Walk<'_> {
     /// The rows of [`more_rows`] for the menu bar's rows `rows`: the enabled items the menu bar shows that act on the
-    /// selection and are new to `seen`, in their submenus.
+    /// selection and are new to `seen`, in their submenus, with the dividers between the groups that are left
+    /// ([`items::grouped`]).
     fn rows(&self, rows: &[items::Row], seen: &mut HashSet<String>) -> Vec<MoreRow> {
         let lang = crate::i18n::current();
         let mut out = Vec::new();
@@ -492,9 +509,11 @@ impl Walk<'_> {
                     };
                     out.push(MoreRow::Item(Shown { id: id.to_string(), label: shown_label, run, enabled: true }, offer));
                 }
+                items::Row::Divider => out.push(MoreRow::Divider),
+                items::Row::Heading(label) => out.push(MoreRow::Heading(crate::i18n::tr(lang, label).to_string())),
             }
         }
-        out
+        items::grouped(out, MoreRow::part)
     }
 }
 
@@ -504,6 +523,7 @@ fn flattened(rows: &[MoreRow], out: &mut Vec<(Shown, Offer)>) {
         match row {
             MoreRow::Item(entry, offer) => out.push((entry.clone(), *offer)),
             MoreRow::Menu(_, inner) => flattened(inner, out),
+            MoreRow::Divider | MoreRow::Heading(_) => {}
         }
     }
 }
@@ -606,7 +626,14 @@ fn action_icon(id: &str, tools: crate::icons::ToolIcons) -> Option<&'static str>
 /// One Quick Actions button, the `place.0`th of `place.1`, with its context menu: Move Left, Move Right and Remove
 /// from Quick Actions. Unite is the Pathfinder panel's Shape Mode, which the caller runs: it returns whether Alt was
 /// held when Unite was clicked, and `None` for any other button or no click.
-pub(super) fn button(ui: &mut Ui, action: &Shown, place: (usize, usize), rtl: bool, tools: crate::icons::ToolIcons) -> Option<bool> {
+pub(super) fn button(
+    ui: &mut Ui,
+    action: &Shown,
+    unite_tip: Option<&str>,
+    place: (usize, usize),
+    rtl: bool,
+    tools: crate::icons::ToolIcons,
+) -> Option<bool> {
     let mut response = None;
     let mut unite = None;
     // A menu owned by a dimmed button takes no clicks, so the row around the button owns the menu and a right click
@@ -617,6 +644,10 @@ pub(super) fn button(ui: &mut Ui, action: &Shown, place: (usize, usize), rtl: bo
                 if action.id == UNITE { Button::new(action.label.clone()) } else { Button::command(action.run.clone()).label(action.label.clone()) };
             let button = match action_icon(&action.id, tools) {
                 Some(icon) => button.icon(IconId::new(icon)),
+                None => button,
+            };
+            let button = match unite_tip.filter(|_| action.id == UNITE) {
+                Some(tip) => button.tooltip(tip.to_owned()),
                 None => button,
             };
             let out = button.enabled(action.enabled).show(ui);
@@ -636,6 +667,13 @@ pub(super) fn button(ui: &mut Ui, action: &Shown, place: (usize, usize), rtl: bo
 
 /// The Unite Quick Action's command.
 pub(super) const UNITE: &str = "object.pathfinder.unite";
+
+/// The shortcut tooltip of the Unite Quick Action, when shown.
+pub(super) fn unite_tip(app: &VectorcraftApp, ctx: &egui::Context, actions: &[Shown]) -> Option<String> {
+    let unite = actions.iter().find(|action| action.enabled && action.id == UNITE)?;
+    let members = !vectorcraft_engine::cmd::selected_member_modes(&app.session).is_empty();
+    super::super::pathfinder::shape_mode_shortcut_tip(app, UNITE, &unite.label, members, ctx.input(|i| i.modifiers.alt))
+}
 
 /// Move Left, Move Right and Remove from Quick Actions for the Quick Action `action`, the `place.0`th of `place.1`.
 fn edit_items(ui: &mut Ui, action: &Shown, place: (usize, usize), rtl: bool) {
@@ -665,11 +703,14 @@ pub(super) fn more_button(app: &mut VectorcraftApp, ui: &mut Ui, shown: &[Shown]
     let mut unite = None;
     Menu::new(tl!("More Quick Actions")).opened_by(&opener, Trigger::Click).show(ui, |ui, _| {
         let rows = more_rows(app, shown);
-        more_menu_rows(ui, &rows, false, &mut unite);
+        let members = !vectorcraft_engine::cmd::selected_member_modes(&app.session).is_empty();
+        let alt = ui.input(|i| i.modifiers.alt);
+        let shortcuts = super::super::pathfinder::shape_mode_shortcuts(app, UNITE, members, alt);
+        more_menu_rows(ui, &rows, false, shortcuts.first().copied(), &mut unite);
         Divider::horizontal().show(ui);
         let tools = tool_rows(app, shown);
         Menu::submenu_row(ui, tl!("Add to Quick Actions"), |ui, _| {
-            more_menu_rows(ui, &rows, true, &mut unite);
+            more_menu_rows(ui, &rows, true, None, &mut unite);
             Divider::horizontal().show(ui);
             Menu::submenu_row(ui, tl!("Tools"), |ui, _| {
                 for (heading, rows) in &tools {
@@ -695,24 +736,35 @@ pub(super) fn more_button(app: &mut VectorcraftApp, ui: &mut Ui, shown: &[Shown]
 /// Draws `rows` of the More Quick Actions menu: a click on a command runs it, or with `adding` adds it to the Quick
 /// Actions. A click on Unite sets `unite` to whether Alt was held at the click ([`activation_alt`]), for the caller to
 /// run.
-fn more_menu_rows(ui: &mut Ui, rows: &[MoreRow], adding: bool, unite: &mut Option<bool>) {
+fn more_menu_rows(ui: &mut Ui, rows: &[MoreRow], adding: bool, unite_shortcut: Option<craft::keymap::Chord>, unite: &mut Option<bool>) {
     for row in rows {
         match row {
             MoreRow::Menu(title, inner) => {
-                Menu::submenu_row(ui, title.clone(), |ui, _| more_menu_rows(ui, inner, adding, unite));
+                Menu::submenu_row(ui, title.clone(), |ui, _| more_menu_rows(ui, inner, adding, unite_shortcut, unite));
             }
             MoreRow::Item(entry, offer) if adding => {
                 let add = CommandRef::with_params(ADD, json!({ "command": entry.id }));
                 MenuItem::command(add).label(entry.label.clone()).enabled(*offer == Offer::Addable).show(ui);
             }
             MoreRow::Item(entry, _) if entry.id == UNITE => {
-                let out = MenuItem::new(entry.label.clone()).show(ui);
+                let item = MenuItem::new(entry.label.clone());
+                let item = match unite_shortcut {
+                    Some(chord) => item.shortcut(chord.display(crate::keymap::platform())),
+                    None => item,
+                };
+                let out = item.show(ui);
                 if out.ran {
                     *unite = Some(activation_alt(ui, &out.response));
                 }
             }
             MoreRow::Item(entry, _) => {
                 MenuItem::command(entry.run.clone()).label(entry.label.clone()).show(ui);
+            }
+            MoreRow::Divider => {
+                Divider::horizontal().show(ui);
+            }
+            MoreRow::Heading(label) => {
+                MenuItem::heading(label.clone()).show(ui);
             }
         }
     }

@@ -359,9 +359,13 @@ pub struct PixelSpace {
     /// where the Pixelate filters' patterns are anchored (so they move with the object).
     pub center: Point,
     /// The width and height of the object's bounds (document units), centred on `center`: Radial
-    /// Blur's Blur Center lies at a share of them, Stained Glass's lead runs along them, and Dark
-    /// Strokes, Ink Outlines and Sumi-e turn a share of them black and white.
+    /// Blur's Blur Center lies at a share of them. They can hold room that nothing paints, such as
+    /// the room for the farthest miter of a stroke.
     pub size: Vec2,
+    /// The object's painted bounds (document units), the box of what it paints. The filters that
+    /// choose tones by their shares of the object, lay paper under it or draw along its sides go by
+    /// these. `None`: `size` around `center`.
+    pub painted: Option<Rect>,
     /// What the colour channels hold.
     pub channels: Channels,
     /// The height of a line of the document's raster grid (document units: 72 / Document Raster
@@ -382,6 +386,13 @@ pub struct ArtBounds {
 }
 
 impl PixelSpace {
+    /// This space with the object's painted bounds as its `center` and `size`. A pattern keeps its
+    /// place by the space itself.
+    fn on_paint(&self) -> PixelSpace {
+        let Some(painted) = self.painted.filter(|b| b.is_finite()) else { return *self };
+        PixelSpace { center: painted.center(), size: painted.size().to_vec2(), ..*self }
+    }
+
     /// This space with the document turned back by `basis` ([`pattern_turn`]) about the object's
     /// centre, so that a pattern laid out in it lies in the document as `basis` carries it. The
     /// space itself when the result has no finite inverse.

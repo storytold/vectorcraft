@@ -667,6 +667,52 @@ fn a_shape_all_around_an_area_traced_alone_may_hold_a_light_letter_that_is_cut_o
     }
 }
 
+/// A black cross through all of the art traced around an area. The paper between its arms goes on past that art and is
+/// no letter. A light shape on the cross that goes on past it is reported when it has a bend, or when a letter lies
+/// on the cross too, so that it may be an I. A letter on the cross tells nothing about a bar on a dark shape beside it.
+#[test]
+fn a_light_letter_that_goes_on_past_the_art_around_an_area_is_told_from_the_paper() {
+    use super::super::image::{LeftOut, letters_around};
+    let (seen, around) = (Rect::new(250.0, 250.0, 350.0, 350.0), Rect::new(150.0, 150.0, 450.0, 450.0));
+    let reported = |cut: &str, whole_letter: bool, ring: bool| {
+        let source = vectorcraft_trace::Raster::from_fn(600, 600, |x, y| {
+            let cross = (100..500).contains(&x) && (262..286).contains(&y) || (320..330).contains(&x) && (100..500).contains(&y);
+            // An L from `left` to `right`, its foot from `foot` on.
+            let l = |left: u32, stem: u32, right: u32, foot: u32| (left..right).contains(&x) && (266..282).contains(&y) && (x < stem || y >= foot);
+            let light = match cut {
+                "L" => l(140, 170, 260, 276),
+                "bar" => l(140, 260, 260, 266),
+                // It reaches into the area, leaves the art by the top and by the right, and the corner between them is dark.
+                "corner" => (336..342).contains(&x) && y < 256 || x >= 336 && (250..256).contains(&y),
+                _ => false,
+            };
+            let band = match cut {
+                "band" => 100..200,
+                "corner" => 100..286,
+                _ => 0..0,
+            };
+            let cross = cross || (320..500).contains(&x) && band.contains(&y);
+            let light = light || whole_letter && l(290, 296, 310, 276);
+            // A shape with a hole, so that the light pixels are read for letters.
+            let in_square = |from: u32, to: u32| (from..to).contains(&x) && (from..to).contains(&y);
+            let ring = ring && in_square(400, 430) && !in_square(408, 422);
+            // A black shape below the arm, with a white bar from its left end into the area.
+            let bar_beside = (100..262).contains(&x) && (312..330).contains(&y);
+            let beside = cut == "bar beside" && (100..275).contains(&x) && (296..346).contains(&y) && !bar_beside;
+            if cross && !light || ring || beside { [0, 0, 0, 255] } else { [255; 4] }
+        });
+        letters_around(&source, seen, around, 90_000, true, &mut LeftOut::default()).unwrap().1.across
+    };
+    for ring in [false, true] {
+        for (cut, across) in [("", false), ("L", true), ("bar", false), ("band", false), ("corner", true), ("bar beside", false)] {
+            assert_eq!(reported(cut, false, ring), across, "cut: {cut:?}, ring: {ring}");
+        }
+        for (cut, across) in [("", false), ("bar", true), ("bar beside", false)] {
+            assert_eq!(reported(cut, true, ring), across, "beside a letter, cut: {cut:?}, ring: {ring}");
+        }
+    }
+}
+
 /// Black lettering on a white label on black: the black around the label is no letter.
 #[test]
 fn an_area_inside_a_light_label_on_a_dark_ground_reads_its_dark_letters() {

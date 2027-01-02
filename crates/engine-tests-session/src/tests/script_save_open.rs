@@ -147,11 +147,12 @@ fn svg_save_and_export_refuse_resolved_destination_collisions() {
     assert_eq!(images.len(), 1);
     std::fs::remove_file(&images[0]).unwrap();
     std::os::unix::fs::symlink(&svg, &images[0]).unwrap();
+    let saved = std::fs::read(&svg).unwrap();
+    s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
     for call in [export.clone(), format!("app.activeDocument.saveAs(new File({}));", quoted(&svg))] {
-        std::fs::write(&svg, "original").unwrap();
         let error = failure(&mut s, &base, &format!("Folder.userData; {call}"));
         assert!(error.contains("resolve to the same file"), "{error}");
-        assert_eq!(std::fs::read(&svg).unwrap(), b"original");
+        assert_eq!(std::fs::read(&svg).unwrap(), saved, "{call}");
         assert!(std::fs::symlink_metadata(&images[0]).unwrap().file_type().is_symlink());
     }
     // With no primary file yet, the image's link leads nowhere but still names the primary.
@@ -282,12 +283,13 @@ fn svg_sidecar_directories_are_refused_before_any_output_changes() {
     let image = &images[0];
     std::fs::remove_file(image).unwrap();
     std::fs::create_dir(image).unwrap();
+    let saved = std::fs::read(&svg).unwrap();
+    s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
     for save in [false, true] {
-        std::fs::write(&svg, "original SVG").unwrap();
         let call = if save { format!("app.activeDocument.saveAs(new File({}));", quoted(&svg)) } else { export.clone() };
         let error = failure(&mut s, &base, &format!("Folder.userData; {call}"));
         assert!(error.contains("not a file"), "{call}: {error}");
-        assert_eq!(std::fs::read_to_string(&svg).unwrap(), "original SVG");
+        assert_eq!(std::fs::read(&svg).unwrap(), saved, "{call}");
         assert!(image.is_dir());
     }
     let _ = std::fs::remove_dir_all(base);

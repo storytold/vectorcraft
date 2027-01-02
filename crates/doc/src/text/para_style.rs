@@ -1,5 +1,7 @@
 use std::sync::Arc;
 
+use crate::mojikumi_names::known;
+
 use super::char_style::CharStyle;
 use super::kinsoku_set::KinsokuSet;
 use super::mojikumi_set::MojikumiSet;
@@ -267,7 +269,7 @@ pub struct ParaStyle {
     /// it and imported text (already set) keep [`Mojikumi::None`].
     pub mojikumi: Mojikumi,
     /// A copy of the named custom set, carried with the paragraph and its styles.
-    /// The built-in `mojikumi` value is the fallback for older applications.
+    /// The file also stores the closest preset for older apps.
     pub mojikumi_set: Option<Arc<MojikumiSet>>,
     /// Spacing between Japanese and Latin text in thousandths of a Japanese em.
     /// Each unset side uses the selected Mojikumi set.
@@ -603,7 +605,7 @@ impl From<ParaStyle> for ParaStyleFile {
             default_tab_interval,
             list,
             style_name,
-            mojikumi: mojikumi_set.as_ref().map_or(mojikumi, |set| set.base),
+            mojikumi: mojikumi_set.as_ref().map_or(mojikumi, |set| known(set.base).unwrap_or(set.base)),
             mojikumi_set,
             mojikumi_before_roman,
             mojikumi_after_roman,

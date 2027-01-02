@@ -427,7 +427,12 @@ fn run_held(app: &mut VectorcraftApp, jobs: &HeldJobs) {
 fn a_second_write_to_one_free_name_asks_about_the_file_of_the_first() {
     use vectorcraft_engine::cmd::fileio;
 
-    for (cmd, name) in [("file.exportAs", "card.png"), ("file.saveAs", "card.vectorcraft")] {
+    // One of the two saves is a copy: a second Save As is refused while the first gives its document the file.
+    for (first_cmd, cmd, name) in [
+        ("file.exportAs", "file.exportAs", "card.png"),
+        ("file.saveCopy", "file.saveAs", "card.vectorcraft"),
+        ("file.saveAs", "file.saveCopy", "card.vectorcraft"),
+    ] {
         for proceed in [false, true] {
             let (mut app, _, dir) = on_disk("one-free-name");
             let jobs = Arc::new(HeldJobs::default());
@@ -441,14 +446,14 @@ fn a_second_write_to_one_free_name_asks_about_the_file_of_the_first() {
             }));
             let path = in_dir(&dir, name);
             let params = if cmd == "file.exportAs" { json!({"format": "png", "path": path}) } else { json!({"path": path, "options": {}}) };
-            for size in [20, 60] {
+            for (write, size) in [(first_cmd, 20), (cmd, 60)] {
                 app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
                 app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": size, "height": size})).unwrap();
                 // The save panel answers with a name that is free.
                 fileio::expect_new(&path);
-                let r = app.run(cmd, params.clone()).unwrap();
-                assert_eq!(r["background"], true, "{r}");
-                assert!(!Path::new(&path).exists(), "{cmd}: the job waits");
+                let r = app.run(write, params.clone()).unwrap();
+                assert_eq!(r["background"], true, "{write}: {r}");
+                assert!(!Path::new(&path).exists(), "{write}: the job waits");
             }
             run_held(&mut app, &jobs);
             assert_eq!(crate::dialogs::confirm::open_replace_files(&app), Some(vec![path.clone()]), "{cmd}: {}", app.ui.status);
@@ -1289,6 +1294,48 @@ fn an_export_keeps_a_typed_extension_of_the_format_it_writes() {
     assert_eq!(dialog_path(&app).as_deref(), Some("/tmp/sel.pdf"));
     answer_top(&mut app, &[], true);
     assert_eq!(last(&w), "/tmp/sel.pdf", "Export Selection takes its format from the typed name");
+}
+
+/// Save As suggests the whole name of a document without a file, less a file extension the app
+/// knows. A recovered document's name has none left to take off, and a folder in a title goes.
+#[test]
+fn save_as_suggests_every_part_of_a_name_with_a_dot() {
+    let rows = [
+        ("project.v2", false, "project.v2"),
+        ("art.png", false, "art"),
+        ("logo.svg", true, "logo.svg"),
+        ("a/project.v2", true, "project.v2"),
+        ("drafts/.svg", false, ".svg"),
+        ("drafts/..svg", false, "."),
+    ];
+    for (title, recovered, name) in rows {
+        let (mut app, picker, _) = saving_app();
+        let st = app.session.doc_mut().unwrap();
+        Arc::make_mut(&mut st.doc).title = title.into();
+        if recovered {
+            st.mark_recovered();
+        }
+        let _ = app.run("file.saveAs", json!({}));
+        assert_eq!(suggested_name(&picker), Some(format!("{name}.vectorcraft")), "{title}, recovered: {recovered}");
+    }
+}
+
+/// Export As, Save for Web and Document Info suggest the same name for a document without a file as
+/// Save As does.
+#[test]
+fn exports_suggest_every_part_of_a_name_with_a_dot() {
+    for (title, stem) in [("project.v2", "project.v2"), ("art.png", "art")] {
+        for (cmd, params, end) in [
+            ("file.exportAs", json!({"format": "jpg"}), ".jpg"),
+            ("file.saveForWeb", json!({"format": "png24"}), ".png"),
+            ("docInfo.save", json!({}), " Info.txt"),
+        ] {
+            let (mut app, picker, _) = saving_app();
+            Arc::make_mut(&mut app.session.doc_mut().unwrap().doc).title = title.into();
+            let _ = if cmd == "file.exportAs" { export_as(&mut app, params) } else { app.run(cmd, params) };
+            assert_eq!(suggested_name(&picker), Some(format!("{stem}{end}")), "{cmd} of {title}");
+        }
+    }
 }
 
 /// Save As in the document portal with PDF picked and the suggested `Untitled-1.vectorcraft` kept:

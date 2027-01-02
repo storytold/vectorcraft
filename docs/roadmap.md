@@ -185,7 +185,7 @@ At 03:40 UTC, the issue tracker had 1,115 open VectorCraft issues and 381 open
 pull requests. The `dotCooCoo` account had 91 open VectorCraft pull requests
 and 15 open Craft Libs pull requests. All 91 VectorCraft PRs were marked ready for review
 at the snapshot. An open pull request is in progress until it
-merges. See the [feature assessment](target-app-parity.md#current-status-review-2026-12-28)
+merges. See the [feature assessment](target-app-parity.md#current-status-review-2026-12-31)
 for the behavior of the nine requests audited individually.
 
 The following table lists those open VectorCraft pull requests. Counts include

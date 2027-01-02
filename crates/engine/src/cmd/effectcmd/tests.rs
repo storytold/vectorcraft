@@ -54,6 +54,79 @@ fn the_random_blend_warning_goes_with_the_resources_that_joined() {
     }
 }
 
+/// Two members of a group whose files both name the pattern `Tile`, which only the second file has: the
+/// group's art is not in the document yet when the second file joins, and its pattern does not fill the
+/// name that the first member shows nothing for. Once the first expansion is discarded, the name is free.
+#[test]
+fn a_member_that_expands_later_does_not_fill_the_names_of_an_earlier_one() {
+    use std::sync::Arc;
+
+    use craft_geom::{Rect, shapes};
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{Appearance, Document, Node, PatternDef, pattern::pattern_paint};
+
+    let square =
+        |id: u64, paint: Paint| Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, 2.0, 2.0)), Appearance::basic(paint, Paint::None, 0.0));
+    let lacks = Document::new(100.0, 100.0);
+    let mut has = Document::new(100.0, 100.0);
+    has.patterns.push(PatternDef::new("Tile", vec![Arc::new(square(20, Paint::solid(Color::BLACK)))]));
+    // The pattern that the member of `file` names once the file's resources have joined.
+    let join = |d: &mut Document, file: &Document, raster: &mut super::RasterBudget| {
+        let mut art = Node::group(NodeId(30), vec![Arc::new(square(31, pattern_paint("Tile")))]);
+        assert!(super::join_file_resources(d, &mut file.clone(), &mut art, raster));
+        let Paint::Pattern { pattern, .. } = &art.children().unwrap()[0].appearance.fill().unwrap().paint else { panic!("a pattern") };
+        pattern.clone()
+    };
+    for (discarded, want) in [(false, "Tile 2"), (true, "Tile")] {
+        let mut d = Document::new(100.0, 100.0);
+        let mut raster = super::RasterBudget::new();
+        let unexpanded = super::Unexpanded::of(&d, true, true, &raster);
+        assert_eq!(join(&mut d, &lacks, &mut raster), "Tile", "discarded: {discarded}");
+        if discarded {
+            unexpanded.restore(&mut d, &mut raster);
+        }
+        assert_eq!(join(&mut d, &has, &mut raster), want, "discarded: {discarded}");
+        assert_eq!(d.patterns.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), [want], "discarded: {discarded}");
+    }
+}
+
+/// The paints that a graph keeps and the appearances that a Shaper group keeps need the resources of a
+/// placed file too, also when no visible piece shows them.
+#[test]
+fn detects_placed_resources_in_what_graphs_and_shaper_groups_keep() {
+    use craft_geom::Point;
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::placed_document::RESOURCE_PREFIX;
+    use vectorcraft_doc::shaper::{EdgeEdit, ShaperSpec};
+    use vectorcraft_doc::{Appearance, Document, GraphSpec, Node, PatternDef, SeriesPaint, pattern::pattern_paint};
+
+    let tile = format!("{RESOURCE_PREFIX}file/Tile");
+    let shaper = |look: Appearance| {
+        let edge = EdgeEdit { source: 0, sides: [vec![0], vec![]], anchor: Point::ZERO, erase: false, paint: Some(look) };
+        let mut n = Node::group(NodeId(1), vec![]);
+        n.extras_mut().shaper = Some(Box::new(ShaperSpec { edges: vec![edge], ..Default::default() }));
+        n
+    };
+    let mut graph = Node::group(NodeId(2), vec![]);
+    let series_paints = vec![SeriesPaint { fill: Some(pattern_paint(&tile)), ..Default::default() }];
+    graph.extras_mut().graph = Some(Box::new(GraphSpec { series_paints, ..Default::default() }));
+    let edges = shaper(Appearance::basic(pattern_paint(&tile), Paint::None, 0.0));
+
+    let without = Document::new(100.0, 100.0);
+    let mut with = without.clone();
+    with.patterns.push(PatternDef::new(&tile, vec![]));
+    for (n, what) in [(&graph, "graph"), (&edges, "Shaper group")] {
+        assert_eq!([&without, &with].map(|d| super::keeps_placed_looks(d, n)), [true, false], "{what}");
+    }
+
+    let mut look = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+    let stroke = look.stroke_mut().unwrap();
+    (stroke.brush, stroke.brush_placement) = (Some("Nib".into()), Some("unread file".into()));
+    let brushed = shaper(look);
+    let plain = super::without_placed_brushes(&with, &brushed).expect("the stroke names a brush");
+    assert_eq!([&brushed, &plain].map(|n| super::keeps_placed_looks(&with, n)), [true, false]);
+}
+
 /// Art of a placed file needs the file's images, patterns and material textures, on type paths as
 /// well, until the document holds them.
 #[test]
@@ -1156,6 +1229,135 @@ fn crop_marks_the_raster_budget_leaves_keep_their_random_move() {
     assert!(draw(&d) == drawn, "the object draws as before");
     assert_eq!(d.images.keys().cloned().collect::<Vec<_>>(), keys, "no image is added");
     assert_eq!((budget.images, budget.pixels), (0, u64::MAX), "the budget is as it was");
+}
+
+/// Write the file `card.vectorcraft` into `dir`, a card filled with its pattern `Tile`, and place it in a new
+/// document. Returns the document and the placed document in it.
+fn placed_card_with_a_pattern(dir: &crate::tests_links::Folder) -> (vectorcraft_doc::Document, vectorcraft_doc::Node) {
+    use std::sync::Arc;
+
+    use craft_geom::{Rect, shapes};
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{Appearance, Document, Node, PatternDef, pattern::pattern_paint};
+
+    let square = |id: NodeId, w: f64, h: f64, paint: Paint| {
+        Node::path(id, shapes::rectangle(Rect::new(0.0, 0.0, w, h)), Appearance::basic(paint, Paint::None, 0.0))
+    };
+    let mut file = Document::new(100.0, 50.0);
+    file.patterns.push(PatternDef::new("Tile", vec![Arc::new(square(NodeId(900), 10.0, 10.0, Paint::solid(Color::BLACK)))]));
+    let (id, layer) = (file.alloc_id(), file.layers[0].id);
+    file.insert(Some(layer), 0, square(id, 100.0, 50.0, pattern_paint("Tile"))).unwrap();
+    let src = dir.file("card.vectorcraft");
+    crate::tests_links::write(&src, &vectorcraft_format::save_file(&file));
+
+    let mut s = Session::new();
+    s.execute("file.new", &json!({})).unwrap();
+    let card = NodeId(s.execute("file.place", &json!({"path": src})).unwrap()["ids"][0].as_u64().unwrap());
+    let d = s.doc().unwrap().doc.as_ref().clone();
+    let card = d.node(card).unwrap().clone();
+    (d, card)
+}
+
+/// The names of the patterns that the fills in `n` paint with.
+fn pattern_fills(n: &vectorcraft_doc::Node) -> Vec<String> {
+    let mut names = vec![];
+    n.walk(&mut |part| {
+        names.extend(part.appearance.items.iter().filter_map(|item| match item.paint() {
+            vectorcraft_color::Paint::Pattern { pattern, .. } => Some(pattern.clone()),
+            _ => None,
+        }));
+    });
+    names
+}
+
+/// A symbol instance in the art of another object, with a shadow and Offset Path on its fill, expands to art
+/// that keeps the pattern of the placed file in its symbol. The pattern joins the document.
+#[test]
+fn a_nested_instance_brings_in_the_pattern_of_a_placed_file() {
+    use craft_geom::Affine;
+    use vectorcraft_color::Paint;
+    use vectorcraft_doc::{Appearance, Node, Symbol};
+
+    let dir = crate::tests_links::Folder::new("nested-instance-placed-pattern");
+    let (mut d, card) = placed_card_with_a_pattern(&dir);
+    let art = std::sync::Arc::new(Node::group(d.alloc_id(), vec![std::sync::Arc::new(card)]));
+    d.symbols.push(Symbol { name: "Card".into(), art, dynamic: false });
+    let mut instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Card".into(), xf: Affine::IDENTITY });
+    *instance.appearance = Appearance::basic(Paint::None, Paint::None, 0.0);
+    for (effect, params) in [("path.offsetPath", json!({"offset": 3})), ("stylize.dropShadow", json!({"x": 5, "y": 5, "blur": 0}))] {
+        instance.appearance.items[0].effects_mut().push(effects::new_effect(effect, &params).unwrap());
+    }
+    assert!(d.pattern("Tile").is_none());
+
+    let (mut nodes, mut splits, mut raster) = (vectorcraft_doc::MAX_SYMBOL_NODES, false, super::RasterBudget::new());
+    let expanded = super::expanded_instance(&mut d, &instance, 1, &mut nodes, &mut splits, &mut raster).expect("the instance expands");
+    let mut names = pattern_fills(&expanded);
+    names.dedup();
+    assert_eq!(names, ["Tile"]);
+    assert!(d.pattern("Tile").is_some(), "the pattern joins the document");
+    assert_eq!((raster.effects_left, raster.files_joined), (0, 1));
+}
+
+/// Art that is made again in a copy of the document with the resources of its placed file takes from the
+/// object limit once.
+#[test]
+fn art_made_again_with_the_resources_of_its_file_counts_its_objects_once() {
+    use craft_geom::{Rect, shapes};
+    use vectorcraft_color::Paint;
+    use vectorcraft_doc::placed_document::RESOURCE_PREFIX;
+    use vectorcraft_doc::{Appearance, Document, Node, pattern::pattern_paint};
+
+    let dir = crate::tests_links::Folder::new("art-made-again-objects");
+    let (mut d, card) = placed_card_with_a_pattern(&dir);
+    let made = std::cell::Cell::new(0);
+    // Art of five objects, painted with the file's pattern as the art of a placed document names it.
+    let evaluate = |d: &Document| {
+        made.set(made.get() + 1);
+        assert!(vectorcraft_doc::live::reserve_placement_work(|| 5));
+        let held = d.patterns.iter().find(|p| p.name.starts_with(RESOURCE_PREFIX)).map(|p| p.name.clone());
+        let fill = pattern_paint(&held.unwrap_or_else(|| format!("{RESOURCE_PREFIX}card/Tile")));
+        Some(Node::path(NodeId(800), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::basic(fill, Paint::None, 0.0)))
+    };
+    let mut raster = super::RasterBudget { objects_left: 8, ..super::RasterBudget::new() };
+    let art = raster.within_object_limit(|raster| super::art_with_file_resources(&mut d, &card, None, raster, &evaluate));
+    let art = art.expect("within the object limit").expect("the pattern joins").expect("art");
+    assert_eq!(pattern_fills(&art), ["Tile"]);
+    assert_eq!((made.get(), raster.objects_left), (2, 3));
+}
+
+/// Art that names a graph design of its placed file can't join a document that has as many designs as it
+/// keeps. The document stays as it was, without the file's pattern, and the object counts as left.
+#[test]
+fn art_whose_graph_design_has_no_room_leaves_the_document_as_it_was() {
+    use std::sync::Arc;
+
+    use craft_geom::{Rect, shapes};
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{Appearance, Document, GraphDesign, GraphSpec, Node, PatternDef, pattern::pattern_paint};
+
+    let square =
+        |id: u64, paint: Paint| Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, 5.0, 5.0)), Appearance::basic(paint, Paint::None, 0.0));
+    let design = |name: String| GraphDesign { name, art: Arc::new(square(900, Paint::solid(Color::BLACK))) };
+    let mut within = Document::new(100.0, 100.0);
+    within.patterns.push(PatternDef::new("Tile", vec![Arc::new(square(901, Paint::solid(Color::BLACK)))]));
+    within.graph_designs.push(design("Coin".into()));
+    let evaluate = |_: &Document| {
+        let mut graph = Node::group(NodeId(802), vec![Arc::new(square(803, Paint::solid(Color::BLACK)))]);
+        graph.extras_mut().graph = Some(Box::new(GraphSpec { series_markers: vec![Some("Coin".into())], ..Default::default() }));
+        Some(Node::group(NodeId(800), vec![Arc::new(square(801, pattern_paint("Tile"))), Arc::new(graph)]))
+    };
+    let n = square(10, Paint::None);
+    for (designs, joins) in [(GraphDesign::MAX - 1, true), (GraphDesign::MAX, false)] {
+        let mut d = Document::new(100.0, 100.0);
+        d.graph_designs = (0..designs).map(|i| design(format!("Design {i}"))).collect();
+        let before = d.clone();
+        let mut raster = super::RasterBudget::new();
+        let art = super::art_with_file_resources(&mut d, &n, Some(within.clone()), &mut raster, &evaluate);
+        assert_eq!(art.is_ok(), joins, "{designs} designs");
+        assert_eq!((raster.effects_left, raster.files_joined), if joins { (0, 1) } else { (1, 0) }, "{designs} designs");
+        assert_eq!(d.pattern("Tile").is_some(), joins, "{designs} designs");
+        assert_eq!(d.graph_designs == before.graph_designs, !joins, "{designs} designs");
+    }
 }
 
 /// A group with Crop Marks stays as it is when the stroke of one member can't be outlined. The pattern

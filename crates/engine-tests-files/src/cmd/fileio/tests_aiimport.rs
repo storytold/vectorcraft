@@ -129,6 +129,191 @@ fn an_illustrator_ai_file_opens_from_its_editing_data() {
     assert_ne!(names(&s.doc().unwrap().doc.layers), ["Art", "Hidden"]);
 }
 
+/// A `.ai` of point type objects, each as its text, size, Horizontal Scale, Vertical Scale and leading,
+/// one under another.
+fn sized_type_ai(s: &mut Session, objects: &[(&str, f64, f64, f64, Value)]) -> Vec<u8> {
+    s.execute("file.new", &json!({"width": 600, "height": 900})).unwrap();
+    for (i, (text, size, h_scale, v_scale, leading)) in objects.iter().enumerate() {
+        // Side by side, so that no two of them read as lines of one object.
+        let made = s.execute("text.create", &json!({"text": text, "x": 30 + i % 2 * 250, "y": 70 + i * 85, "size": size})).unwrap();
+        s.execute("text.setFormat", &json!({"ids": [made["id"]], "hScale": h_scale, "vScale": v_scale})).unwrap();
+        s.execute("text.setStyle", &json!({"ids": [made["id"]], "leading": leading})).unwrap();
+    }
+    let saved = s.execute("document.save", &json!({"format": "ai"})).unwrap();
+    vectorcraft_format::base64_decode(saved["dataBase64"].as_str().unwrap()).unwrap()
+}
+
+/// The size, Horizontal Scale and Vertical Scale of the type objects of `doc` by their text, as the
+/// Character panel shows them, rounded to hundredths.
+fn shown_sizes(doc: &Document) -> Vec<(String, [f64; 3])> {
+    let mut out = vec![];
+    doc.walk(|n| {
+        if let NodeKind::Text(t) = &n.kind {
+            let style = t.effective_char_style(&t.first_style()).unwrap();
+            out.push((t.plain_text(), [style.size, style.h_scale, style.v_scale].map(|v| (v * 100.0).round() / 100.0)));
+        }
+    });
+    out.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    out
+}
+
+/// A page picked from a `.ai` comes in as its PDF art, where 40 pt type at 125% Vertical Scale and 50 pt
+/// type are as high. Each keeps its own size and scales, opened and placed, also where two labels have
+/// the same text. Two sizes that draw the same can't be told apart.
+#[test]
+fn a_picked_ai_page_keeps_the_font_size_and_the_character_scales() {
+    let auto = || json!("auto");
+    let mut s = Session::new();
+    let objects = [
+        ("Actual", 50.0, 100.0, 100.0, auto()),
+        ("Both", 40.0, 125.0, 125.0, auto()),
+        ("Repeated", 40.0, 100.0, 125.0, auto()),
+        ("Repeated", 50.0, 100.0, 100.0, auto()),
+        ("Same", 40.0, 125.0, 125.0, auto()),
+        ("Same", 50.0, 100.0, 100.0, auto()),
+        ("Smaller", 40.0, 90.0, 80.0, auto()),
+        ("Wide", 40.0, 125.0, 100.0, auto()),
+    ];
+    let bytes = sized_type_ai(&mut s, &objects);
+    let sizes = |text: &str, sizes: [f64; 3]| (text.to_string(), sizes);
+    let expected = [
+        sizes("Actual", [50.0, 100.0, 100.0]),
+        sizes("Both", [40.0, 125.0, 125.0]),
+        sizes("Repeated", [40.0, 100.0, 125.0]),
+        sizes("Repeated", [50.0, 100.0, 100.0]),
+        sizes("Same", [50.0, 100.0, 100.0]),
+        sizes("Same", [50.0, 100.0, 100.0]),
+        sizes("Smaller", [40.0, 90.0, 80.0]),
+        sizes("Wide", [40.0, 125.0, 100.0]),
+    ];
+    let r = open(&mut s, "type.ai", &bytes, json!({"pages": "1"})).unwrap();
+    assert_eq!(r["restored"], json!(false), "{r}");
+    assert_eq!(shown_sizes(&s.doc().unwrap().doc), expected);
+
+    s.execute("file.new", &json!({"width": 600, "height": 900})).unwrap();
+    s.execute("file.place", &json!({"name": "type.ai", "dataBase64": vectorcraft_format::base64_encode(&bytes), "link": false})).unwrap();
+    assert_eq!(shown_sizes(&s.doc().unwrap().doc), expected);
+
+    // Recovery requires both layers and editing data.
+    for options in [json!({"pages": "1", "editingData": false}), json!({"pages": "1", "layers": false})] {
+        open(&mut s, "type.ai", &bytes, options).unwrap();
+        assert!(shown_sizes(&s.doc().unwrap().doc).contains(&sizes("Both", [50.0, 100.0, 100.0])));
+    }
+}
+
+/// A PDF page with live type and a square, and a separate text document for the type.
+fn ai_page_with_type_sizes() -> (Vec<u8>, Vec<u8>) {
+    let document = "\
+/0 << /1 << /0 [ << /0 << /0 << /0 (Helvetica) >> >> >> ] >> \
+/8 << /0 [ << /0 << /0 [ 0 0 ] /2 << /2 [ 1 0 0 1 0 0 ] >> >> >> ] >> >>
+/1 << /1 [ << /0 << /0 (Tall) /6 << /0 [ << /0 << /0 << /0 () /5 0 /6 << /0 0 /1 40.0 /7 1.25 >> >> >> /1 4 >> ] >> >> \
+/1 << /0 [ << /0 0 >> ] >> >> ] /2 << /1 12.0 >> >>";
+    let lines = ascii85(document.as_bytes()).as_bytes().chunks(60).map(|line| format!("%{}", String::from_utf8_lossy(line))).collect::<Vec<_>>();
+    let block = format!("%AI11_BeginTextDocument\n/AI11TextDocument : /ASCII85Decode ,\n{}\n%AI11_EndTextDocument", lines.join("\n"));
+    let private = compressed(ai::editing_data(200.0, 100.0, &block).as_bytes());
+    let page = "0 g 10 10 40 40 re f BT /F1 50 Tf 80 Tz 100 30 Td (Tall) Tj ET";
+    let broken = ai::ai(b"%AI12_CompressedData not zlib", page);
+    (ai::ai(&private, page), broken)
+}
+
+#[test]
+fn a_picked_ai_page_opens_with_page_sizes_if_the_editing_copy_cannot_be_decoded() {
+    let (_, broken) = ai_page_with_type_sizes();
+    let pdf = vectorcraft_pdf::open_pdf(&broken, None).unwrap();
+    assert!(vectorcraft_eps::AiLayers::read_data(&pdf).is_some_and(|data| data.is_err()));
+    let mut s = Session::new();
+    let r = open(&mut s, "broken.ai", &broken, json!({"pages": "1"})).unwrap();
+    assert_eq!(r["restored"], json!(false), "{r}");
+    assert_eq!(shown_sizes(&s.doc().unwrap().doc), [("Tall".to_string(), [50.0, 80.0, 100.0])]);
+}
+
+#[test]
+fn clipboard_pdf_fallback_recovers_type_sizes_only_with_editing_data() {
+    let (bytes, _) = ai_page_with_type_sizes();
+    let mut s = Session::new();
+    for (editing, expected) in [(true, [40.0, 100.0, 125.0]), (false, [50.0, 80.0, 100.0])] {
+        s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+        let p = json!({"dataBase64": vectorcraft_format::base64_encode(&bytes), "page": 1, "editingData": editing});
+        let r = s.execute("clipboard.importPdf", &p).unwrap();
+        assert_eq!(r["count"], json!(2), "{r}");
+        s.execute("edit.paste", &json!({})).unwrap();
+        assert_eq!(shown_sizes(&s.doc().unwrap().doc), [("Tall".to_string(), expected)], "editingData: {editing}");
+    }
+}
+
+#[test]
+fn embedding_a_linked_ai_page_recovers_the_sizes_of_an_embedded_placement() {
+    let dir = vectorcraft_testkit::TempDir::new("embed-ai-type-size");
+    let path = dir.join("type.ai");
+    let mut s = Session::new();
+    let bytes = sized_type_ai(&mut s, &[("Tall", 40.0, 100.0, 125.0, json!("auto"))]);
+    std::fs::write(&path, &bytes).unwrap();
+
+    s.execute("file.new", &json!({"width": 600, "height": 900})).unwrap();
+    s.execute("file.place", &json!({"path": path, "page": 1, "link": false})).unwrap();
+    let expected = shown_sizes(&s.doc().unwrap().doc);
+    assert_eq!(expected, [("Tall".to_string(), [40.0, 100.0, 125.0])]);
+
+    s.execute("file.new", &json!({"width": 600, "height": 900})).unwrap();
+    let placed = s.execute("file.place", &json!({"path": path, "page": 1, "link": true})).unwrap();
+    assert_eq!(placed["linked"], json!(true), "{placed}");
+    let embedded = s.execute("links.embed", &json!({"ids": placed["ids"]})).unwrap();
+    assert_eq!(embedded["embedded"], placed["ids"], "{embedded}");
+    assert_eq!(shown_sizes(&s.doc().unwrap().doc), expected);
+}
+
+#[test]
+fn saving_a_linked_ai_page_as_an_editable_group_recovers_its_type_sizes() {
+    let dir = vectorcraft_testkit::TempDir::new("older-ai-type-size");
+    let source = dir.join("type.ai");
+    let older = dir.join("older.vectorcraft");
+    let mut s = Session::new();
+    let bytes = sized_type_ai(&mut s, &[("Tall", 40.0, 100.0, 125.0, json!("auto"))]);
+    std::fs::write(&source, &bytes).unwrap();
+    s.execute("file.new", &json!({"width": 600, "height": 900})).unwrap();
+    let placed = s.execute("file.place", &json!({"path": source, "page": 1, "link": true})).unwrap();
+    assert_eq!(placed["linked"], json!(true), "{placed}");
+    s.execute("file.saveCopy", &json!({"path": older, "version": vectorcraft_format::PLACED_SINCE - 1})).unwrap();
+    s.execute("document.open", &json!({"path": older})).unwrap();
+    let doc = &s.doc().unwrap().doc;
+    let id = NodeId(placed["ids"][0].as_u64().unwrap());
+    assert!(!doc.has_placed());
+    assert!(matches!(doc.node(id).unwrap().kind, NodeKind::Group { .. }));
+    assert_eq!(shown_sizes(doc), [("Tall".to_string(), [40.0, 100.0, 125.0])]);
+}
+
+/// The lines of type at 125% Vertical Scale are where the whole file has them when one page of it is
+/// opened, with Auto leading and with a fixed one that is the Auto leading of the drawn size.
+#[test]
+fn a_picked_ai_page_keeps_its_lines_apart_as_the_whole_file_has_them() {
+    let baselines = |doc: &Document| {
+        let mut out: Vec<f64> = vec![];
+        doc.walk(|n| {
+            if let NodeKind::Text(t) = &n.kind {
+                let laid = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
+                out.extend(laid.lines.iter().map(|l| (t.xf * kurbo::Point::new(l.x0, l.baseline)).y));
+            }
+        });
+        out.sort_by(f64::total_cmp);
+        out
+    };
+    for leading in [json!("auto"), json!(60)] {
+        let mut s = Session::new();
+        let bytes = sized_type_ai(&mut s, &[("One\nTwo\nThree", 40.0, 100.0, 125.0, leading.clone())]);
+        open(&mut s, "lines.ai", &bytes, json!({"pages": "1"})).unwrap();
+        let page = Document::clone(&s.doc().unwrap().doc);
+        let whole = load_with("lines.ai", &bytes, &LoadOptions { native: false, ..Default::default() }).unwrap().doc;
+        for doc in [&page, &whole] {
+            let sizes = shown_sizes(doc);
+            assert!(!sizes.is_empty());
+            assert!(sizes.iter().all(|(_, sizes)| *sizes == [40.0, 100.0, 125.0]), "{leading}: {sizes:?}");
+        }
+        let (page, whole) = (baselines(&page), baselines(&whole));
+        assert_eq!((page.len(), whole.len()), (3, 3), "{leading}");
+        assert!(page.iter().zip(&whole).all(|(a, b)| (a - b).abs() < 0.05), "{leading}: {page:?}, not {whole:?}");
+    }
+}
+
 #[test]
 fn an_ai_file_opened_from_its_layers_keeps_the_cmyk_profile_of_its_pdf_part() {
     // Opening it registers a profile, which changes the generation other tests read.
@@ -2022,19 +2207,128 @@ fn what_the_reader_doesnt_read_opens_as_before_with_a_warning() {
     assert!(r["warnings"].to_string().contains("symbols") && r["warnings"].to_string().contains("PDF part"), "{r}");
 }
 
-/// A `.ai` whose PDF part's art goes on the layers of its editing data keeps those layers when its type
-/// comes in as the outlines that the default for a `.ai` asks for.
-#[test]
-fn the_layers_keep_the_pdf_parts_art_when_its_type_opens_as_outlines() {
-    // The page has the type in the box on the second layer, and nothing of the look of the group on the
-    // first layer.
+/// A `.ai` of 200 × 100 pt whose PDF part's art goes on the layers of its editing data, "Dots" and "Label". The
+/// page has the type in the box on the second layer, and nothing of the look of the group on the first layer.
+/// `entries`: more of the page's dictionary.
+fn dots_and_label(entries: &str) -> Vec<u8> {
     let symbol = format!("%AI14_BeginSymbol\n(Dot) 0 Ae\n0 0 0 1 k\n{}f\n%AI10_EndSymbol\n", ai::rect(0.0, 0.0, 10.0, 10.0));
     let group = "0 Ae\nu\n/SymbolInstance :\n(Dot) /SymbolRef ,\n[1 0 0 1 10 10] /Matrix ,\n;\nU\n0 0.5 0 0 0 Xy\n0 0 Xd\n6 () XW\n";
     let boxed = format!("0 0 0 0.1 k\n{}f\n", ai::rect(100.0, 10.0, 190.0, 60.0));
     let data = ai::editing_data(200.0, 100.0, &(symbol + &ai::layer("Dots", group) + &ai::layer("Label", &boxed)));
     let page = "0 g 10 10 10 10 re f 0.9 g 100 10 90 50 re f 0 g BT /F1 14 Tf 110 30 Td (Hi) Tj ET";
-    let file = ai::ai(&compressed(data.as_bytes()), page);
-    for (params, texts) in [(json!({}), 1), (json!({"textAsDefault": "outlines", "textAsDefaultForAi": true}), 0)] {
+    ai::ai_with(&compressed(data.as_bytes()), page, entries)
+}
+
+/// The params that open the type of a `.ai` as type and as the outlines that the default for a `.ai` asks for.
+fn type_and_outlines() -> [Value; 2] {
+    [json!({}), json!({"textAsDefault": "outlines", "textAsDefaultForAi": true})]
+}
+
+/// A link annotation over `rect` to the page `name`.
+fn link(rect: &str, name: &str) -> String {
+    format!("<< /Subtype /Link /Rect [{rect}] /A << /S /URI /URI (https://example.com/{name}) >> >> ")
+}
+
+/// A link annotation over `rect` whose address is too long for an import.
+fn link_left_out(rect: &str) -> String {
+    link(rect, &"x".repeat(40_000))
+}
+
+/// The name of each layer, with the URLs of the objects in it.
+fn urls_by_layer(doc: &Document) -> Vec<(String, Vec<String>)> {
+    doc.layers
+        .iter()
+        .map(|layer| {
+            let mut urls = vec![];
+            layer.walk(&mut |n| urls.extend(n.url().map(String::from)));
+            (layer.name.clone().unwrap_or_default(), urls)
+        })
+        .collect()
+}
+
+/// The web links of the PDF part of a `.ai` come in with its art: on the object that one covers, and on a
+/// layer above those of the editing data where one covers no object. The warning for one that is left out is
+/// given once, also when the PDF part is read again for its type as outlines.
+#[test]
+fn the_layers_keep_the_web_links_of_the_pdf_part() {
+    let links = [link("100 10 190 60", "box"), link("20 70 80 90", "area"), link_left_out("20 30 60 50")].concat();
+    let file = dots_and_label(&format!("/Annots [{links}]"));
+    for params in type_and_outlines() {
+        let mut s = Session::new();
+        let r = open(&mut s, "label.ai", &file, params.clone()).unwrap();
+        let doc = &s.doc().unwrap().doc;
+        let links = urls_by_layer(doc);
+        let [(dots, no_links), (label, on_label), (_, above)] = links.as_slice() else { panic!("{params}: {links:?}, {r}") };
+        assert_eq!((dots.as_str(), label.as_str(), no_links.len()), ("Dots", "Label", 0), "{params}");
+        assert_eq!(on_label, &["https://example.com/box"], "{params}");
+        assert_eq!(above, &["https://example.com/area"], "{params}");
+        let losses = |r: &Value| r["warnings"].as_array().unwrap().iter().filter(|w| vectorcraft_pdf::is_loss(w.as_str().unwrap())).count();
+        let without_links = open(&mut Session::new(), "label.ai", &dots_and_label(""), params.clone()).unwrap();
+        assert_eq!(losses(&r), losses(&without_links) + 1, "{params}: {r}");
+    }
+}
+
+/// A `.ai` that opens from its editing data has the URLs of that data alone. The web links of its PDF part, one on the
+/// same square and one over an empty area, stay out.
+#[test]
+fn a_file_that_opens_from_its_editing_data_has_the_urls_of_that_data() {
+    let square = format!("0 g\n{}f\n/AdobeURL (https://example.com/data) XT\n", ai::rect(20.0, 20.0, 60.0, 60.0));
+    let data = ai::editing_data(200.0, 100.0, &ai::layer("Editing Art", &square));
+    let entries = format!("/Annots [{}{}]", link("20 20 60 60", "page"), link("100 20 140 60", "area"));
+    let file = ai::ai_with(&compressed(data.as_bytes()), "0 g 20 20 40 40 re f", &entries);
+    let loaded = load_with("linked.ai", &file, &LoadOptions::default()).unwrap();
+    assert!(loaded.editing_data, "{:?}", loaded.warnings);
+    assert!(!loaded.warnings.iter().any(|w| w.contains("PDF part")), "{:?}", loaded.warnings);
+    assert_eq!(urls_by_layer(&loaded.doc), [("Editing Art".to_string(), vec!["https://example.com/data".to_string()])]);
+}
+
+/// What the editing data of a `.ai` takes from the page, the type of a text object and the art of an object that can't
+/// be read, comes in without the web link that the page has on it. The object has the URL of that data, or none. A link
+/// of the page that an import leaves out is a loss only when the page opens alone.
+#[test]
+fn art_from_the_page_has_no_web_link_of_the_page_in_the_editing_data() {
+    let text = "/AI11Text :\n0 /FreeUndo ,\n0 /FrameIndex ,\n0 /StoryIndex ,\n;\n".to_string();
+    let unread = format!("u\n0 0 1 0 k\n{}f\nZZ\nU\n", ai::rect(150.0, 40.0, 166.0, 56.0));
+    for (what, object, drawn) in
+        [("type", text, "0 g BT /F1 12 Tf 100 50 Td (Hi) Tj ET"), ("an object that can't be read", unread, "0 0 1 0 k 150 40 16 16 re f")]
+    {
+        let load = |tag: &str, entries: &str, editing_data: bool| {
+            let art = format!("0 g\n{}f\n{object}{tag}", ai::rect(10.0, 10.0, 50.0, 50.0));
+            let data = ai::editing_data(200.0, 100.0, &ai::layer("Art", &art));
+            let file = ai::ai_with(&compressed(data.as_bytes()), &format!("0 g 10 10 40 40 re f {drawn}"), entries);
+            load_with("linked.ai", &file, &LoadOptions { editing_data, ..LoadOptions::default() }).unwrap()
+        };
+        // The link is over the second object that the page draws, which has its address when the page opens alone.
+        let page = load("", "", false).doc;
+        let on_page = page.layers[0].children().unwrap().last().unwrap().visual_bounds().unwrap();
+        let over = link(&format!("{} {} {} {}", on_page.x0, 100.0 - on_page.y1, on_page.x1, 100.0 - on_page.y0), "page");
+        let entries = format!("/Annots [{over}]");
+        let page = load("", &entries, false).doc;
+        let urls: Vec<Option<&str>> = page.layers[0].children().unwrap().iter().map(|n| n.url()).collect();
+        assert_eq!(urls, [None, Some("https://example.com/page")], "{what}: the page alone");
+
+        for (tag, expected) in [("", vec![]), ("/AdobeURL (https://example.com/data) XT\n", vec!["https://example.com/data".to_string()])] {
+            let loaded = load(tag, &entries, true);
+            assert!(loaded.editing_data, "{what}: {:?}", loaded.warnings);
+            assert_eq!(urls_by_layer(&loaded.doc), [("Art".to_string(), expected)], "{what}");
+        }
+
+        let left_out = format!("/Annots [{}]", link_left_out("10 10 50 50"));
+        let losses = |warnings: &[String]| warnings.iter().filter(|w| vectorcraft_pdf::is_loss(w)).count();
+        for (editing_data, more) in [(false, 1), (true, 0)] {
+            let (without_link, loaded) = (load("", "", editing_data), load("", &left_out, editing_data));
+            assert_eq!(loaded.editing_data, editing_data, "{what}: {:?}", loaded.warnings);
+            assert_eq!(losses(&loaded.warnings), losses(&without_link.warnings) + more, "{what}, {editing_data}: {:?}", loaded.warnings);
+        }
+    }
+}
+
+/// A `.ai` whose PDF part's art goes on the layers of its editing data keeps those layers when its type
+/// comes in as the outlines that the default for a `.ai` asks for.
+#[test]
+fn the_layers_keep_the_pdf_parts_art_when_its_type_opens_as_outlines() {
+    let file = dots_and_label("");
+    for (params, texts) in type_and_outlines().into_iter().zip([1, 0]) {
         let mut s = Session::new();
         let r = open(&mut s, "label.ai", &file, params.clone()).unwrap();
         assert!(r["warnings"].to_string().contains("they hold the art of its PDF part"), "{params}: {r}");
@@ -2047,8 +2341,108 @@ fn the_layers_keep_the_pdf_parts_art_when_its_type_opens_as_outlines() {
     }
 }
 
+/// A `.ai` of two artboards, One and Two, whose layers can't be read: editing data with the first artboard
+/// `side` wide and high and the second one `second` (left, top, right and bottom), after the lines `setup`, and a
+/// PDF part with a page of 100 × 100 and one of 300 × 100 points. The first page has a line of type and a bar
+/// that covers more of the second page in the PDF part's row than of its own, and the second a red square.
+fn two_boards_ai(setup: &str, side: i32, second: [i32; 4]) -> Vec<u8> {
+    let board = |name: &str, [x0, y0, x1, y1]: [i32; 4]| {
+        format!(
+            "%_/Dictionary :\n%_{x0} {y0} /RealPointRelToROrigin\n%_ (PositionPoint1) ,\n%_{x1} {y1} /RealPointRelToROrigin\n%_ (PositionPoint2) ,\n%_({name}) /UnicodeString (Name) ,\n%_; ,\n"
+        )
+    };
+    let boards = format!(
+        "{setup}%_/Document :\n%_/Dictionary :\n%_/Array :\n{}{}%_; (ArtboardArray) ,\n%_1 /Int (CropAreaActive) ,\n%_; /NotRecorded ,\n%_;\n",
+        board("One", [0, side, side, 0]),
+        board("Two", second)
+    );
+    let size = f64::from(side);
+    let data = ai::editing_data(size, size, &(boards + &ai::layer("Art", "/SymbolInstance :\n(Dot) /SymbolRef ,\n;\n")));
+    let stream = format!("<< /Length {} >>\nstream\n{data}\nendstream", data.len());
+    let page = |width: f64, content: &str| PdfPage {
+        resources: "/Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >>".into(),
+        entries: format!("/PieceInfo << /Illustrator << /Private << /AIPrivateData1 {} 0 R /NumBlock 1 >> >> >>", first_extra(2)),
+        ..PdfPage::new(width, 100.0, content)
+    };
+    let pages = [page(100.0, "0 g 60 10 140 20 re f BT /F1 12 Tf 10 50 Td (Hi) Tj ET"), page(300.0, "1 0 0 rg 150 10 20 20 re f")];
+    pdf_with(&pages, &[&stream], None)
+}
+
+/// A `.ai` whose layers can't be read and whose artboards, at the scale of its large canvas, would lie past
+/// the largest coordinate opens with the pages of its PDF part in a row, where it can be edited. One warning
+/// says so, also when the file is read a second time to open its type as outlines.
+#[test]
+fn a_large_canvas_ai_with_an_artboard_past_the_canvas_opens_where_it_can_be_edited() {
+    let file = two_boards_ai("%AI24_LargeCanvasScale: 10\n", 10, [500_000, 10, 500_030, 0]);
+    for params in [json!({}), json!({"textAsDefault": "outlines", "textAsDefaultForAi": true})] {
+        let mut s = Session::new();
+        let r = open(&mut s, "far.ai", &file, params.clone()).unwrap();
+        let warnings = r["warnings"].to_string();
+        assert!(warnings.contains("they come from its PDF part"), "{params}: {r}");
+        assert_eq!(warnings.matches("the artboards come in side by side").count(), 1, "{params}: {r}");
+        let d = &s.doc().unwrap().doc;
+        assert_eq!(d.artboards.iter().map(|a| a.name.as_str()).collect::<Vec<_>>(), ["One", "Two"], "{params}: {r}");
+        let (one, two) = (d.artboards[0].rect, d.artboards[1].rect);
+        assert!(two.x0 > one.x1 && two.x0 < 2.0 * one.x1 && two.y0 == one.y0, "{params}: side by side: {one:?}, {two:?}");
+        s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap_or_else(|e| panic!("{params}: {e}"));
+    }
+}
+
+/// #951: a `.ai` of two artboards whose layers can't be read opens from its PDF part on the artboards of
+/// its editing data, as type and as outlines. A bar of the first page that covers more of the second page in
+/// the PDF part's row than of its own stays with the first artboard.
+#[test]
+fn the_pdf_parts_pages_go_on_their_artboards_when_its_type_opens_as_outlines() {
+    let file = two_boards_ai("", 100, [0, -50, 300, -150]);
+    let near = |a: craft_geom::Rect, b: craft_geom::Rect| [a.x0 - b.x0, a.y0 - b.y0, a.x1 - b.x1, a.y1 - b.y1].iter().all(|d| d.abs() < 0.01);
+    for (params, texts) in [(json!({}), 1), (json!({"textAsDefault": "outlines", "textAsDefaultForAi": true}), 0)] {
+        let mut s = Session::new();
+        let r = open(&mut s, "boards.ai", &file, params.clone()).unwrap();
+        assert!(r["warnings"].to_string().contains("they come from its PDF part"), "{params}: {r}");
+        let d = &s.doc().unwrap().doc;
+        let [one, two] = d.artboards.as_slice() else { panic!("{params}: two artboards") };
+        assert_eq!((one.name.as_str(), two.name.as_str()), ("One", "Two"), "{params}: {r}");
+        assert!(near(one.rect, craft_geom::Rect::new(0.0, 0.0, 100.0, 100.0)), "{params}: {:?}", one.rect);
+        assert!(near(two.rect, craft_geom::Rect::new(0.0, 150.0, 300.0, 250.0)), "{params}: {:?}", two.rect);
+        assert_eq!(d.opened_artboard, Some(two.id), "{params}: {r}");
+        let (mut found, mut boxes) = (0, vec![]);
+        d.walk(|n| {
+            found += usize::from(matches!(n.kind, NodeKind::Text(_)));
+            boxes.extend(n.visual_bounds().filter(|_| matches!(n.kind, NodeKind::Path { .. })));
+        });
+        assert_eq!(found, texts, "{params}: {r}");
+        assert_eq!(boxes.iter().any(|r| r.x1 < 40.0), texts == 0, "{params}: the outlines of the type in {boxes:?}");
+        for art in [craft_geom::Rect::new(60.0, 70.0, 200.0, 90.0), craft_geom::Rect::new(150.0, 220.0, 170.0, 240.0)] {
+            assert!(boxes.iter().any(|r| near(*r, art)), "{params}: {art:?} in {boxes:?}");
+        }
+    }
+}
+
+/// A `.ai` that opens from its PDF part has the swatches, color groups, variables and data sets of its editing
+/// data, also when its type comes in as the outlines that the default for a `.ai` asks for.
+#[test]
+fn the_pdf_part_keeps_the_files_swatches_and_variables_when_its_type_opens_as_outlines() {
+    let palette = "%AI5_BeginPalette\n0 0 Pb\n0 0 0 0 1 1 1 Xa\n(White)\nPc\n1 (Inks) 1 Pg\n0.06 0.98 1 0 (Red ink) 0 x\n(Red ink)\nPc\nPB\n\
+                   %AI5_EndPalette\n";
+    let library = ai::variable_library(&["Name"], &["Set"]);
+    let body = format!("{palette}{library}{}", ai::layer("Art", "/SymbolInstance :\n(Dot) /SymbolRef ,\n;\n"));
+    let file = ai::ai(&compressed(ai::editing_data(200.0, 100.0, &body).as_bytes()), SQUARE_AND_TYPE);
+    for (params, texts) in [(json!({}), 1), (json!({"textAsDefault": "outlines", "textAsDefaultForAi": true}), 0)] {
+        let mut s = Session::new();
+        let r = open(&mut s, "library.ai", &file, params.clone()).unwrap();
+        let doc = &s.doc().unwrap().doc;
+        let mut found = 0;
+        doc.walk(|n| found += usize::from(matches!(n.kind, NodeKind::Text(_))));
+        assert_eq!(found, texts, "{params}: {r}");
+        assert_eq!(doc.swatch_groups.iter().map(|g| g.name.as_str()).collect::<Vec<_>>(), ["Inks"], "{params}: {r}");
+        assert!(doc.swatch("Red ink").is_some_and(|ink| ink.spot), "{params}: {r}");
+        assert_eq!(doc.variables.variables.iter().map(|v| v.name.as_str()).collect::<Vec<_>>(), ["Name"], "{params}: {r}");
+        assert_eq!(doc.variables.datasets.iter().map(|d| d.name.as_str()).collect::<Vec<_>>(), ["Set"], "{params}: {r}");
+    }
+}
+
 /// Type with Crop Marks and a Transform that copies it opens from a `.ai` save's editing copy as its
-/// copies, and a data set changes the text of each, as it changes what the effect draws.
+/// copies,and a data set changes the text of each, as it changes what the effect draws.
 #[test]
 fn a_data_set_changes_every_copy_of_type_in_an_ai_save() {
     let mut s = Session::new();
@@ -2557,20 +2951,21 @@ fn an_ai_file_whose_pdf_part_draws_nothing_opens_from_its_editing_data() {
 }
 
 /// Editing data with an operator the reader doesn't know in one group opens with the rest of its art,
-/// and a note that names the operator, where the PDF part is a notice or an empty page. A PDF part of
-/// text is the art instead.
+/// and a note that names the operator, where the PDF part is a notice or an empty page. A web link on
+/// that page is no art, also one that an import leaves out. A PDF part of text is the art instead.
 #[test]
 fn editing_data_with_art_that_cant_be_read_opens_without_it_where_no_page_has_it() {
     let mut data = ai::sample_data();
     let group = b"0 Ae\nu\n";
     let at = data.windows(group.len()).position(|w| w == group).unwrap() + group.len();
     data.splice(at..at, *b"ZZ\n");
-    for page in [PLACEHOLDER, ""] {
+    let linked = format!("/Annots [{}{}]", link("20 20 60 60", "page"), link_left_out("100 20 140 60"));
+    for (page, entries) in [(PLACEHOLDER, ""), ("", ""), ("", linked.as_str())] {
         let mut s = Session::new();
-        let r = open(&mut s, "art.ai", &ai::ai(&compressed(&data), page), json!({})).unwrap();
+        let r = open(&mut s, "art.ai", &ai::ai_with(&compressed(&data), page, entries), json!({})).unwrap();
         check_sample(&s);
         let told = r["warnings"].as_array().unwrap().iter().filter(|w| w.as_str().unwrap().contains("(`ZZ`)")).count();
-        assert_eq!(told, 1, "{page:?}: {r}");
+        assert_eq!(told, 1, "{page:?}, {} bytes of links: {r}", entries.len());
     }
     let mut s = Session::new();
     open(&mut s, "text.ai", &ai::ai_with(&compressed(&data), TEXT_ART, "/ArtBox [0 0 200 100]"), json!({})).unwrap();
@@ -2678,6 +3073,114 @@ fn ai_area_type_fits_its_original_frame_in_the_embedded_font() {
     assert!((height(LoadOptions::default()) - 8.0).abs() < 1e-6, "the embedded font fits the original frame");
     let media = LoadOptions { crop: vectorcraft_pdf::CropTo::Media, ..Default::default() };
     assert!((height(media) - 8.0).abs() < 1e-6, "the embedded font fits when the editing copy opens after PDF import");
+}
+
+/// Editing data with `count` area type objects "Hi", each in a frame that it fits in its own font, where
+/// it is 11.2 pt wide ([`narrow_font`]), and not in the substitute, where it is wider.
+fn narrow_frames_document(count: u32) -> String {
+    let frame = |i: u32| {
+        let (x, y) = (8191.5 - f64::from(i % 4) * 16.0, 8191.5 - f64::from(i / 4) * 22.0);
+        let corners = [(x, y), (x, y + 20.0), (x + 12.5, y + 20.0), (x + 12.5, y), (x, y)];
+        let segments: Vec<String> = corners.windows(2).map(|w| format!("{0} {1} {0} {1} {2} {3} {2} {3}", w[0].0, w[0].1, w[1].0, w[1].1)).collect();
+        ((x, y), format!("<< /0 << /0 [ 0 0 ] /1 << /0 [ {} ] >> /2 << /0 1 >> >> >>", segments.join(" ")))
+    };
+    typed_document_in_frames("Zyxwvu-Serif", &(0..count).map(frame).collect::<Vec<_>>())
+}
+
+/// The ids of the type in the open document whose text goes past its frame.
+fn overset(s: &Session) -> Vec<u64> {
+    let mut over = vec![];
+    s.doc().unwrap().doc.walk(|n| match &n.kind {
+        NodeKind::Text(t) if vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t).overflow => over.push(n.id.0),
+        _ => {}
+    });
+    over
+}
+
+/// The warnings of the reply `r` that text is hidden.
+fn hidden_notes(r: &Value) -> Vec<&str> {
+    r["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str).filter(|w| w.contains("is hidden")).collect()
+}
+
+/// Opening type that no longer fits its frame, in a substitute font, says which text object hides text
+/// (#6332).
+#[test]
+fn an_ai_file_whose_type_no_longer_fits_its_frame_opens_with_a_warning() {
+    let file = built_carried_font_ai(CARRIED_FONT_TEXT, Some([0.0, 0.0, 100.0, 100.0]), &narrow_frames_document(1), &['H', 'i']);
+    for (embedded, hidden) in [(true, false), (false, true)] {
+        let mut s = Session::new();
+        let r = open(&mut s, "narrow.ai", &file, json!({"embeddedFonts": embedded})).unwrap();
+        let over = overset(&s);
+        assert_eq!(over.len(), usize::from(hidden), "embedded fonts {embedded}: {r}");
+        let notes = hidden_notes(&r);
+        assert_eq!(notes.len(), over.len(), "{r}");
+        // The id is the one the open document has.
+        assert!(notes.iter().zip(&over).all(|(note, id)| note.ends_with(&format!("(id {id})"))), "{over:?}: {r}");
+        assert!(s.doc().unwrap().doc.text_shown.is_empty(), "what the file showed isn't kept");
+    }
+}
+
+#[test]
+fn the_warning_on_hidden_text_names_twenty_text_objects_and_counts_the_rest() {
+    for (count, more) in [(2, None), (20, None), (23, Some(3))] {
+        // With a page that draws nothing, the editing data alone is the art.
+        let file = ai::ai(&compressed(narrow_frames_document(count).as_bytes()), "");
+        let mut s = Session::new();
+        let r = open(&mut s, "many.ai", &file, json!({})).unwrap();
+        let (over, notes) = (overset(&s), hidden_notes(&r));
+        assert_eq!((over.len(), notes.len()), (count as usize, 1), "{r}");
+        let ids = over.iter().take(20).map(u64::to_string).collect::<Vec<_>>().join(", ");
+        let list = more.map_or(format!("(ids {ids})"), |more| format!("(ids {ids} and {more} more)"));
+        assert!(notes[0].starts_with(&format!("{count} text objects ")) && notes[0].ends_with(&list), "{notes:?}");
+    }
+}
+
+/// An EPS file whose type no longer fits its frame, placed or pasted: the objects get new ids, and those
+/// in a linked file aren't in the document, so the warning names none (#6332).
+#[test]
+fn placing_or_pasting_type_that_no_longer_fits_warns_without_ids() {
+    let page = "0 setgray /Helvetica findfont 14 scalefont setfont 50 50 moveto (Hi) show\n";
+    let eps = String::from_utf8(ai::eps(narrow_frames_document(1).as_bytes(), page)).unwrap().replace("0 0 200 100", "0 0 100 100");
+    let dir = vectorcraft_testkit::TempDir::new("place-hidden-text");
+    let path = dir.join("narrow.eps");
+    std::fs::write(&path, &eps).unwrap();
+    const NOTE: &str = "1 text object no longer fits its frame: text that the file shows at the end of the frame is hidden";
+    // Opened, the warning has the id.
+    let mut s = Session::new();
+    let r = s.execute("document.open", &json!({"path": path})).unwrap();
+    assert_eq!(hidden_notes(&r), [format!("{NOTE} (id {})", overset(&s)[0])], "{r}");
+
+    s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+    for link in [false, true] {
+        let r = s.execute("file.place", &json!({"path": path, "link": link})).unwrap();
+        assert_eq!(hidden_notes(&r), [NOTE], "link {link}: {r}");
+        assert_eq!(overset(&s).len(), 1, "only the copy is type of the document");
+    }
+    let r = s.execute("clipboard.importEps", &json!({"dataBase64": vectorcraft_format::base64_encode(eps.as_bytes())})).unwrap();
+    assert_eq!(hidden_notes(&r), [NOTE], "{r}");
+}
+
+/// Type that fits its frame in its own font, which the folder `Fonts` beside the file has: the file
+/// opens without a warning that its text is hidden, which it would be in the substitute (#6332).
+#[test]
+fn type_that_fits_in_a_font_beside_the_ai_file_opens_without_a_warning() {
+    if !crate::tests::in_own_process("cmd::fileio::tests_aiimport::type_that_fits_in_a_font_beside_the_ai_file_opens_without_a_warning") {
+        return;
+    }
+    let dir = vectorcraft_testkit::TempDir::new("ai-hidden-text-beside-font");
+    std::fs::create_dir(dir.join("Fonts")).unwrap();
+    std::fs::write(dir.join("Fonts").join("Narrow.ttf"), narrow_font(&['H', 'i'])).unwrap();
+    let path = dir.join("narrow.ai");
+    std::fs::write(&path, ai::ai(&compressed(narrow_frames_document(1).as_bytes()), PLACEHOLDER)).unwrap();
+    crate::tests::stop_font_search_clock();
+    for load in [false, true] {
+        let mut s = Session::new();
+        s.execute("prefs.set", &json!({"key": "loadDocumentFonts", "value": load})).unwrap();
+        let r = s.execute("document.open", &json!({"path": path})).unwrap();
+        let fonts = s.execute("text.documentFonts", &json!({})).unwrap();
+        assert_eq!(fonts["fonts"].as_array().map_or(0, Vec::len), usize::from(load), "{fonts}");
+        assert_eq!((overset(&s).len(), hidden_notes(&r).len()), (usize::from(!load), usize::from(!load)), "fonts beside the file {load}: {r}");
+    }
 }
 
 /// Type asked for as outlines on a page that draws nothing: the editing data's type, outlined (the

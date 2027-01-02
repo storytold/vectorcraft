@@ -185,14 +185,17 @@ pub(crate) fn preference_switch(app: &mut VectorcraftApp, ui: &mut Ui, key: &str
 /// Interpolate Control Points When Moving Anchors, after the anchor buttons while anchor points are selected: a label
 /// that leaves a narrow bar before the switch does.
 fn interpolate_switch(app: &mut VectorcraftApp, ui: &mut Ui) {
+    const KEY: &str = "interpolateControlPoints";
     let on = app.session.prefs.interpolate_control_points;
+    let name = tl!("Interpolate Control Points When Moving Anchors");
+    let chords = crate::menus::command_chords(app)(&crate::shortcuts::switches::toggle_command(KEY));
+    let tip = crate::keymap::with_keys(name, &chords);
     ranked(ui, rank::GROUP, |ui| {
         ranked(ui, rank::DETAIL, |ui| {
             Text::new(tl!("Interpolate:")).show(ui);
         });
-        let name = tl!("Interpolate Control Points When Moving Anchors");
-        let switch = ToggleButton::new(name, Bind::given(on)).icon(IconId::new("dc-handles-interpolate")).icon_only().tooltip(name);
-        preference_switch(app, ui, "interpolateControlPoints", on, switch);
+        let switch = ToggleButton::new(name, Bind::given(on)).icon(IconId::new("dc-handles-interpolate")).icon_only().tooltip(tip.clone());
+        preference_switch(app, ui, KEY, on, switch);
     });
 }
 
@@ -381,9 +384,8 @@ fn with_icon(item: MenuItem<'_>, icon: Option<IconId>) -> MenuItem<'_> {
     }
 }
 
-/// `item` with the current keyboard shortcut of command `id` with `params` at its end, as the menu bar shows it, when it
-/// has one.
-fn with_shortcut<'a>(item: MenuItem<'a>, id: &str, params: &Value, ui: &Ui) -> MenuItem<'a> {
+/// Adds the current shortcut of command `id` with `params` to the end of the row.
+pub(crate) fn with_shortcut<'a>(item: MenuItem<'a>, id: &str, params: &Value, ui: &Ui) -> MenuItem<'a> {
     let command = craft::keymap::CommandRef::with_params(id, params.clone());
     match craft::ui::runtime::commands::chord(ui.ctx(), &command) {
         Some(chord) => item.shortcut(chord.display(crate::keymap::platform())),
@@ -557,6 +559,21 @@ fn isolation_button(app: &mut VectorcraftApp, ui: &mut Ui) {
         crate::menus::invoke(app, id, json!({}));
     }
 }
+
+/// The Control bar's Transform Each switch (`object.transformEachByKey`), shown while a key object is set that the
+/// transform drags can measure by ([`VectorcraftApp::key_object_box`]). It looks pressed while it is on.
+fn transform_each_switch(app: &mut VectorcraftApp, ui: &mut Ui) {
+    if app.key_object_box().is_none() {
+        return;
+    }
+    let on = app.session.prefs.transform_key_object_each;
+    group(ui, rank::GROUP, |ui| {
+        IconButton::command(IconId::new("dc-transform-each"), TRANSFORM_EACH_BY_KEY).label(tl!("Transform Each")).selected(on).show(ui);
+    });
+}
+
+/// The command of [`transform_each_switch`].
+const TRANSFORM_EACH_BY_KEY: &str = "object.transformEachByKey";
 
 /// The Control bar's Global Edit Options dropdown, shown while `select.globalEdit` can run. The help
 /// page places the options in the Control panel as well as in Properties
@@ -1078,6 +1095,10 @@ fn members(app: &mut VectorcraftApp, ui: &mut Ui) {
         let rank = if type_groups { rank::TYPE } else { rank::GROUP };
         group(ui, rank, |ui| crate::panels::align::control_bar_strip(app, ui));
     }
+    // After Align To, which sets the key object.
+    if object_options {
+        transform_each_switch(app, ui);
+    }
     if transform {
         // The Transform link opens the whole panel. The three inline groups keep their visual order as space changes.
         Divider::vertical().show(ui);
@@ -1191,7 +1212,7 @@ pub(crate) fn control_version(app: &VectorcraftApp, ctx: &egui::Context) -> Opti
             ),
             inputs::selection(app, ctx),
             (inputs::stroke_profiles(app, ctx), session.fill_active),
-            (crate::panels::color_key(), vectorcraft_text::layout_inputs(), vectorcraft_plugins::registry::revision()),
+            (crate::panels::picture_key(), vectorcraft_text::layout_inputs()),
             (vectorcraft_render::effects::stroke::trim_key(), app.ui.paint_popover, live),
         ),
     ))

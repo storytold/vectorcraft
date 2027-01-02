@@ -2094,6 +2094,131 @@ fn paste_centres_on_the_given_point() {
     assert_eq!(doc(&s).bounds_of(&ids_of(&v), false).unwrap().origin(), Point::new(5.0, 7.0));
 }
 
+/// Copies squares at x 0 and x 50, 10 pt wide, and isolates a compound path: its id. The first square has the heavier
+/// stroke, so that the box of the strokes has its center `off` points to the left of the center of the squares.
+fn stroked_squares_for_a_compound_path(s: &mut Session, off: f64) -> NodeId {
+    let (a, b) = (rect(s, 0.0, 0.0, 10.0, 10.0), rect(s, 50.0, 0.0, 10.0, 10.0));
+    for (id, weight) in [(a, 2.0 + 4.0 * off), (b, 2.0)] {
+        s.execute("stroke.set", &json!({"ids": [id.0], "weight": weight})).unwrap();
+    }
+    copy(s, &[a, b]);
+    let moved = s.clipboard.bounds().unwrap().center() - doc(s).bounds_of(&[a, b], false).unwrap().center();
+    assert!((moved.x + off).abs() < 1e-9 && moved.y.abs() < 1e-9, "setup: {moved:?}");
+    let members = [100.0, 130.0].map(|x| rect(s, x, 100.0, 20.0, 20.0));
+    sel(s, &members);
+    let compound = id_of(&s.execute("object.compoundPath.make", &json!({})).unwrap());
+    s.execute("object.isolate", &json!({"id": compound.0})).unwrap();
+    compound
+}
+
+/// A path that joins a compound path loses its own stroke. Paste centers the paths as they are then, in one undo step.
+#[test]
+fn paths_pasted_into_a_compound_path_are_centered_without_their_strokes() {
+    let mut s = session();
+    let compound = stroked_squares_for_a_compound_path(&mut s, 4.5);
+    let steps = s.doc().unwrap().history.undo.len();
+    let reply = s.execute("edit.paste", &json!({"center": [200, 150]})).unwrap();
+    assert_eq!(reply["warnings"], json!([]));
+    let ids = ids_of(&reply);
+    assert_eq!(ids.iter().map(|id| doc(&s).parent_of(*id)).collect::<Vec<_>>(), [Some(compound); 2]);
+    let b = doc(&s).bounds_of(&ids, true).unwrap();
+    assert!((b.width() - 60.0).abs() < 1e-9 && (b.center() - Point::new(200.0, 150.0)).hypot() < 1e-6, "{b:?}");
+    assert_eq!(s.doc().unwrap().history.undo.len(), steps + 1);
+}
+
+/// Next to the largest coordinate there is no room to center the paths by the size they get. They stay where they fit,
+/// the paste is not refused, and its reply has a warning, also when they are a quarter of a point off.
+#[test]
+fn a_paste_with_no_room_to_center_the_objects_leaves_them_where_they_fit() {
+    for off in [4.5, 0.25] {
+        let mut s = session();
+        let compound = stroked_squares_for_a_compound_path(&mut s, off);
+        let (steps, edge) = (s.doc().unwrap().history.undo.len(), -doc(&s).coord_limit());
+        // The squares start 30 pt left of their own center, which is `off` right of the center of their strokes.
+        let reply = s.execute("edit.paste", &json!({"center": [edge + 30.0 - off + 0.1, 150]})).unwrap();
+        assert_eq!(reply["warnings"], json!([crate::PASTE_NOT_CENTERED]), "{off}");
+        let ids = ids_of(&reply);
+        assert_eq!(ids.iter().map(|id| doc(&s).parent_of(*id)).collect::<Vec<_>>(), [Some(compound); 2], "{off}");
+        let b = doc(&s).bounds_of(&ids, true).unwrap();
+        assert!((b.x0 - edge - 0.1).abs() < 1e-6 && (b.center().y - 150.0).abs() < 1e-6, "{off}: {b:?}");
+        assert_eq!(s.doc().unwrap().history.undo.len(), steps + 1, "{off}");
+    }
+}
+
+/// At the largest coordinate and past it there is no room for the objects around the point. Paste and Libraries are not
+/// refused there: the objects go to the nearest place where they fit, in one undo step, and the reply has a warning.
+#[test]
+fn objects_centered_past_the_largest_coordinate_go_where_they_fit() {
+    let mut s = session();
+    let r = rect(&mut s, 0.0, 0.0, 40.0, 20.0);
+    copy(&mut s, &[r]);
+    let item = s.execute("library.add", &json!({"kind": "graphic"})).unwrap()["id"].clone();
+    let limit = doc(&s).coord_limit();
+    for (center, fits) in [
+        ([limit, 150.0], [limit - 20.0, 150.0]),
+        ([150.0, 5.0 - limit], [150.0, 10.0 - limit]),
+        ([-limit, limit], [20.0 - limit, limit - 10.0]),
+        // So far out that the size of the objects is less than the rounding of a coordinate.
+        ([1e300, -1e300], [limit - 20.0, 10.0 - limit]),
+    ] {
+        for (command, params) in
+            [("edit.paste", json!({"center": center})), ("library.use", json!({"kind": "graphic", "item": item, "center": center}))]
+        {
+            let (before, steps) = (s.doc().unwrap().doc.clone(), s.doc().unwrap().history.undo.len());
+            let reply = s.execute(command, &params).unwrap();
+            assert_eq!(reply["warnings"], json!([crate::PASTE_NOT_CENTERED]), "{command} {center:?}");
+            let b = doc(&s).bounds_of(&ids_of(&reply), false).unwrap();
+            assert!((b.width() - 40.0).abs() < 1e-6 && (b.height() - 20.0).abs() < 1e-6, "{command} {center:?}: {b:?}");
+            assert!((b.center() - Point::new(fits[0], fits[1])).hypot() < 0.01, "{command} {center:?}: {b:?}");
+            assert_eq!(s.doc().unwrap().history.undo.len(), steps + 1, "{command} {center:?}");
+            s.execute("edit.undo", &json!({})).unwrap();
+            assert_eq!(s.doc().unwrap().doc, before, "{command} {center:?}");
+        }
+    }
+}
+
+/// Objects wider than the canvas, copied from an infinite canvas, fit nowhere on it. Their paste is refused, and the
+/// document stays as it was.
+#[test]
+fn a_centered_paste_of_objects_wider_than_the_canvas_is_refused() {
+    let mut s = session();
+    s.execute("file.new", &json!({"width": 400, "height": 300, "canvas": "infinite"})).unwrap();
+    let wide = rect(&mut s, -1.5 * crate::MAX_COORD, 0.0, 3.0 * crate::MAX_COORD, 20.0);
+    copy(&mut s, &[wide]);
+    new_doc(&mut s);
+    let (before, steps) = (s.doc().unwrap().doc.clone(), s.doc().unwrap().history.undo.len());
+    let e = s.execute("edit.paste", &json!({"center": [200, 150]})).unwrap_err().to_string();
+    assert!(e.contains("exceed the canvas"), "{e}");
+    assert_eq!(s.doc().unwrap().doc, before);
+    assert_eq!(s.doc().unwrap().history.undo.len(), steps);
+}
+
+/// Auto Size type copied without the object it wraps around fills its lines once it is pasted, and its frame gets
+/// shorter. Paste and Libraries center the frame that it has then, each in one undo step.
+#[test]
+fn auto_size_type_copied_without_its_wrap_object_is_centered_as_it_flows_alone() {
+    let mut s = session();
+    let area = json!({"width": 120, "height": 40, "fit": "autoHeight"});
+    let id = id_of(&s.execute("text.create", &json!({"x": 20, "y": 20, "text": "word ".repeat(16), "size": 12, "area": area})).unwrap());
+    let alone = doc(&s).bounds_of(&[id], true).unwrap();
+    let beside = rect(&mut s, 80.0, 0.0, 100.0, 290.0);
+    s.execute("object.textWrap.make", &json!({"ids": [beside.0], "offset": 0})).unwrap();
+    let wrapped = doc(&s).bounds_of(&[id], true).unwrap();
+    assert!(wrapped.height() > alone.height() + 12.0, "CONTROL: half of each line is free: {wrapped:?} from {alone:?}");
+    copy(&mut s, &[id]);
+    let item = s.execute("library.add", &json!({"kind": "graphic"})).unwrap()["id"].clone();
+    for (command, params) in
+        [("edit.paste", json!({"center": [300, 150]})), ("library.use", json!({"kind": "graphic", "item": item, "center": [300, 150]}))]
+    {
+        let steps = s.doc().unwrap().history.undo.len();
+        let ids = ids_of(&s.execute(command, &params).unwrap());
+        let b = doc(&s).bounds_of(&ids, true).unwrap();
+        assert!((b.height() - alone.height()).abs() < 1e-6, "{command}: {b:?} from {alone:?}");
+        assert!((b.center() - Point::new(300.0, 150.0)).hypot() < 1e-6, "{command}: {b:?}");
+        assert_eq!(s.doc().unwrap().history.undo.len(), steps + 1, "{command}");
+    }
+}
+
 #[test]
 fn front_and_back_without_a_selection_use_the_current_layers_ends() {
     let mut s = session();
@@ -2748,6 +2873,28 @@ fn paste_remembers_layers_refuses_a_hidden_or_locked_layer() {
     let before = doc(&s).clone();
     assert!(s.execute("edit.paste", &json!({})).is_err());
     assert_eq!(*doc(&s), before, "no second Layer 1 is made");
+}
+
+/// The art of a mask has no layers. While an opacity mask is edited, a paste goes into the mask, also with Paste
+/// Remembers Layers on.
+#[test]
+fn paste_remembers_layers_leaves_pastes_in_the_opacity_mask_being_edited() {
+    let mut s = session();
+    let first = doc(&s).layers[0].id;
+    let [art, mask, shape] = [0.0, 20.0, 40.0].map(|x| rect(&mut s, x, 0.0, 10.0, 10.0));
+    s.execute("transparency.makeOpacityMask", &json!({"ids": [art.0, mask.0]})).unwrap();
+    copy(&mut s, &[shape]);
+    s.execute("layer.pasteRemembersLayers", &json!({"on": true})).unwrap();
+    s.execute("transparency.editOpacityMask", &json!({"id": art.0})).unwrap();
+    let editing = doc(&s).mask_edit.unwrap().layer;
+    for command in ["edit.paste", "edit.pasteInPlace"] {
+        let ids = ids_of(&s.execute(command, &json!({})).unwrap());
+        assert_eq!(doc(&s).parent_of(ids[0]), Some(editing), "{command}");
+    }
+    s.execute("transparency.stopEditingOpacityMask", &json!({})).unwrap();
+    assert_eq!(doc(&s).node(first).unwrap().children().unwrap().len(), 2, "no copy went to the page");
+    let held = node(&s, art).extras().mask.as_ref().unwrap().art.children().unwrap().len();
+    assert_eq!(held, 3, "the mask has its own art and both copies");
 }
 
 #[test]

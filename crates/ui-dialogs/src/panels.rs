@@ -82,8 +82,8 @@ pub fn color_key() -> u64 {
     vectorcraft_render::color_settings_key(&vectorcraft_color::cms::active())
 }
 
-/// What pictures of art show besides the document: [`color_key`] and the installed plug-ins, whose effects the art can
-/// hold.
+/// What pictures of art show besides the document: [`color_key`], the installed plug-ins, whose effects the art can hold,
+/// and pure CMYK black as the canvas shows it ([`vectorcraft_render::rich_black_on_screen`]).
 pub fn picture_key() -> u64 {
     picture_key_of(&vectorcraft_color::cms::active())
 }
@@ -91,7 +91,9 @@ pub fn picture_key() -> u64 {
 /// [`picture_key`] for a picture that is drawn with the color conversions `cms`, such as those of its own document.
 pub fn picture_key_of(cms: &vectorcraft_color::cms::Cms) -> u64 {
     let mut h = DefaultHasher::new();
-    (vectorcraft_render::color_settings_key(cms), vectorcraft_plugins::registry::revision()).hash(&mut h);
+    vectorcraft_render::color_settings_key(cms).hash(&mut h);
+    vectorcraft_plugins::registry::revision().hash(&mut h);
+    vectorcraft_render::rich_black_on_screen().hash(&mut h);
     h.finish()
 }
 

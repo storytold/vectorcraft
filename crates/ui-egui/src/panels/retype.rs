@@ -108,6 +108,9 @@ pub struct View {
     /// The installed fonts that the search the list comes from did not fully compare, being past its limits
     /// (`installed.skipped` of `type.retypeScan`'s reply).
     pub skipped: u64,
+    /// The ids of the selected images that the search the list comes from did not read (`imagesNotRead` of
+    /// `type.retypeScan`'s reply).
+    pub not_read: Vec<u64>,
     /// The script the next search is limited to.
     pub script: Script,
     pub size: Size,
@@ -193,9 +196,14 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     }
 }
 
-/// What the search the list comes from left out, a sentence for each limit it reached.
+/// What the search the list comes from left out: a sentence for the images it did not read and for each limit it
+/// reached.
 fn left_out(view: &View) -> Vec<String> {
     let mut lines = vec![];
+    if !view.not_read.is_empty() {
+        let (one, other) = ("{n} selected image was not read.", "{n} selected images were not read.");
+        lines.push(crate::i18n::msg(&crate::i18n::msg_n(view.not_read.len() as u64, one, other, &[])));
+    }
     if view.searched && view.truncated {
         lines.push(tl!("The selection reached a search limit, so some shapes or fonts were not compared.").to_string());
     }
@@ -361,6 +369,7 @@ pub(crate) fn command(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<R
             scan::clear_exit_filter(app);
             let v = &mut app.ui.retype;
             (v.searched, v.fonts, v.rest, v.shapes, v.truncated, v.skipped) = (false, vec![], vec![], 0, false, 0);
+            v.not_read.clear();
             similar::reset(app);
             Ok(list(app))
         }
@@ -369,7 +378,7 @@ pub(crate) fn command(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<R
 }
 
 /// `retype.list`: what the panel shows → `{searched, fonts: [{family, style, matched}], shapes,
-/// more, truncated, installedSkipped, script, size, text, similar}`.
+/// more, imagesNotRead, truncated, installedSkipped, script, size, text, similar}`.
 fn list(app: &VectorcraftApp) -> Value {
     let v = &app.ui.retype;
     json!({
@@ -378,6 +387,7 @@ fn list(app: &VectorcraftApp) -> Value {
         "fonts": v.fonts.iter().map(|f| json!({"family": f.family, "style": f.style, "matched": f.matched})).collect::<Vec<_>>(),
         "shapes": v.shapes,
         "more": !v.rest.is_empty(),
+        "imagesNotRead": v.not_read,
         "truncated": v.truncated,
         "installedSkipped": v.skipped,
         "script": script_name(v.script),
@@ -451,11 +461,12 @@ fn found(r: &Value) -> Vec<Found> {
 }
 
 /// Lists the first ten of `fonts`, found by comparing `shapes` shapes, and keeps the others for Find more font matches.
-/// `truncated` and `skipped` are what the search left out ([`View`]).
-fn list_fonts(app: &mut VectorcraftApp, mut fonts: Vec<Found>, shapes: u64, truncated: bool, skipped: u64) {
+/// `truncated`, `skipped` and `not_read` are what the search left out ([`View`]).
+fn list_fonts(app: &mut VectorcraftApp, mut fonts: Vec<Found>, shapes: u64, truncated: bool, skipped: u64, not_read: Vec<u64>) {
     let rest = fonts.split_off(fonts.len().min(FIRST));
     let v = &mut app.ui.retype;
     (v.searched, v.fonts, v.rest, v.shapes, v.truncated, v.skipped) = (true, fonts, rest, shapes, truncated, skipped);
+    v.not_read = not_read;
 }
 
 /// `retype.setScript {script}`: the script `retype.find` is limited to from now on (all, roman or

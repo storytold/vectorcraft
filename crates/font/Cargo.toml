@@ -30,7 +30,6 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 ttf-parser = "0.25.1"
 unicode-bidi = "0.3.18"
-unicode-bidi-mirroring = "0.4.0"
 unicode-normalization = "0.1.26"
 unicode-script = "0.5"
 url = "2.5.8"

@@ -17,6 +17,7 @@ use super::gradient::{StopOwner, item_paint_bounds, run_paint_mut};
 use super::{
     CommandSpec, Result, Session, bad, cmd, color_value, has_doc, index, is_reading_saved_step, number_or, point_indices, point_param, switch_or,
 };
+use crate::interaction::PreviewPointSelection;
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
@@ -226,11 +227,29 @@ impl Session {
 
     fn select_freeform_point(&mut self, i: Option<usize>, owner: StopOwner) {
         self.freeform_point = i.map(|i| (i, owner));
+        // The point selected here stays when the preview on show is undone.
+        if !self.previewing
+            && let Some(it) = self.active_mut().and_then(|st| st.interaction.as_mut())
+        {
+            it.preview_removed_point = None;
+        }
+        if !self.previewing
+            && let Some(removed) = self.held_removed_point()
+        {
+            *removed = None;
+        }
         // Outside commands change the selection a dropped press restores, including an explicit
         // deselection. Tool actions and previews keep the press's selection for cancellation.
         if !self.in_tool_actions && !self.previewing && self.press_point.is_some() {
             self.press_point = Some(self.freeform_point);
         }
+    }
+
+    /// The point selection kept by the active document's interaction while a command from outside it runs.
+    fn held_removed_point(&mut self) -> Option<&mut Option<PreviewPointSelection>> {
+        let uid = self.active()?.uid;
+        let held = self.held_interaction.as_mut().filter(|held| held.uid == uid)?;
+        Some(&mut held.interaction.preview_removed_point)
     }
 }
 
@@ -667,9 +686,11 @@ fn delete_point(s: &mut Session, p: &Value) -> Result<Value> {
     let selected = s.freeform_point;
     let saved = s.press_point;
     let outside = !s.in_tool_actions && !s.previewing;
+    let held = if outside { s.held_removed_point().and_then(|removed| *removed) } else { None };
     let count = |point: Option<(usize, StopOwner)>| point.and_then(|(_, owner)| owner.freeform_point_count(s));
     let selected_count = count(selected);
     let saved_count = if outside { count(saved.flatten()) } else { None };
+    let held_count = count(held.and_then(|removed| removed.before));
     let removed = edit(s, p, C, |f, _| {
         let i = i.in_paint(f)?;
         if f.remove_point(i) { Ok(i) } else { Err("a freeform gradient keeps at least one point".into()) }
@@ -694,10 +715,26 @@ fn delete_point(s: &mut Session, p: &Value) -> Result<Value> {
             }
         })
     };
-    let selected = adjust(selected, selected_count);
+    let after = adjust(selected, selected_count);
     let saved = if outside { saved.map(|point| adjust(point, saved_count)) } else { saved };
-    s.freeform_point = selected;
+    // The interaction set aside for this command brings its point back at the index it has now.
+    let held = held.map(|removed| PreviewPointSelection {
+        before: adjust(removed.before, held_count),
+        after: if removed.after == selected { after } else { removed.after },
+    });
+    s.freeform_point = after;
     s.press_point = saved;
+    if held.is_some()
+        && let Some(removed) = s.held_removed_point()
+    {
+        *removed = held;
+    }
+    if s.previewing
+        && let Some(it) = s.active_mut().and_then(|st| st.interaction.as_mut())
+    {
+        let before = it.preview_removed_point.map_or(selected, |removed| removed.before);
+        it.preview_removed_point = Some(PreviewPointSelection { before, after });
+    }
     Ok(json!({ "index": removed }))
 }
 

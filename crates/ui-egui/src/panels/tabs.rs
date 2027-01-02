@@ -86,6 +86,12 @@ pub(crate) struct TabsPanel {
     pub(crate) stop: usize,
     /// The committed X pick recovered for one paragraph.
     recovered_pick: Option<PositionPick>,
+    /// The paragraph of the recovered pick that set [`Self::stop`]; `None` for an index picked in any other way.
+    stop_recovered_in: Option<StopParagraph>,
+    /// The paragraph that lost all its stops after its recovered pick set [`Self::stop`]. Its first stop is picked in
+    /// place of that index, which other text keeps. With the number of paragraphs its text had then: another number
+    /// means that the paragraph can have another index, which ends this ([`retire_replaced_pick`]).
+    stop_cleared_in: Option<(StopParagraph, usize)>,
     /// The indent marker picked on the ruler; the fields show and edit it in place of the stop.
     marker: Option<RulerItem>,
     /// The alignment the buttons show while no stop is picked, and the one a new stop takes.
@@ -143,12 +149,27 @@ pub(crate) fn end_removed_ruler_drag(app: &mut VectorcraftApp, removed: &[Gestur
 impl TabsPanel {
     /// Read the recovered pick only on the paragraph and stop list that own it.
     fn stop_for(&self, target: StopTarget, stops: &[TabStop]) -> usize {
-        self.recovered_pick.as_ref().filter(|pick| pick.matches(target, stops)).map_or(self.stop.min(stops.len().saturating_sub(1)), |pick| pick.at)
+        let stop = if self.stop_cleared_in.is_some_and(|(paragraph, _)| paragraph == target.paragraph) { 0 } else { self.stop };
+        self.recovered_pick.as_ref().filter(|pick| pick.matches(target, stops)).map_or(stop.min(stops.len().saturating_sub(1)), |pick| pick.at)
     }
 
     fn select_stop(&mut self, target: StopTarget, at: usize) {
         self.recovered_pick.take_if(|pick| pick.target.paragraph == target.paragraph);
         self.stop = at;
+        self.stop_recovered_in = None;
+        self.stop_cleared_in = None;
+    }
+
+    /// Drop the recovered pick. When its paragraph lost all its stops (`cleared_among`, the number of paragraphs of its
+    /// text), the pick there goes back to the first stop until another one is picked, so stops made again do not
+    /// inherit the index that the recovered pick set. In a list that replaced the stops the index is from then on one
+    /// like any other.
+    fn retire_recovered_pick(&mut self, cleared_among: Option<usize>) {
+        let Some(pick) = self.recovered_pick.take() else { return };
+        let set_the_index = self.stop_recovered_in.take().filter(|paragraph| *paragraph == pick.target.paragraph);
+        if let Some(cleared) = set_the_index.zip(cleared_among) {
+            self.stop_cleared_in = Some(cleared);
+        }
     }
 }
 
@@ -304,33 +325,41 @@ fn bounded_marker_position(marker: IndentMarker, target: f64, span: f64, targets
 }
 
 /// The `text.setFormat` edit that moves an indent marker.
-enum IndentEdit<'a> {
-    /// The parameters every paragraph takes.
+enum IndentEdit {
+    /// The indents every paragraph takes.
     Shared(Value),
-    /// The undo step's name, and each paragraph's own left and first-line indents (`None`: as it is).
-    Each(&'static str, Vec<IndentChange<'a>>),
+    /// The marker's place on the ruler, from which `text.setFormat` gives each paragraph indents of its own. An action
+    /// that records it puts the marker there in the paragraphs selected when it plays.
+    Each {
+        /// The undo step's name.
+        label: &'static str,
+        params: Value,
+        /// Whether a paragraph's indents change.
+        changes: bool,
+    },
 }
 
-/// A paragraph and its new left and first-line indents (`None`: as it is).
-type IndentChange<'a> = (&'a IndentTarget, Option<f64>, Option<f64>);
+/// Whether [`IndentEdit::Each`] with `marker` at `target` changes the indents of `p`. An indent stops at 1296 pt either
+/// way, as `text.setFormat` keeps it.
+fn marker_moves(marker: IndentMarker, target: f64, p: &IndentTarget) -> bool {
+    let bound = |v: f64| v.clamp(-1296.0, 1296.0);
+    match marker {
+        IndentMarker::Upper => p.first_line != bound(target - p.left),
+        IndentMarker::Lower => p.left - p.level != bound(target - p.level),
+    }
+}
 
 /// The edit that puts `marker` at an absolute ruler position, kept in the paragraphs' bounds: one set
-/// of indents for them all, or each paragraph's own where they need values of their own.
-fn marker_edit<'a>(
-    marker: IndentMarker,
-    target: f64,
-    para: &ParaStyle,
-    span: f64,
-    targets: &'a [IndentTarget],
-    both: bool,
-) -> Option<IndentEdit<'a>> {
+/// of indents for them all, or the position where the paragraphs need values of their own.
+fn marker_edit(marker: IndentMarker, target: f64, para: &ParaStyle, span: f64, targets: &[IndentTarget], both: bool) -> Option<IndentEdit> {
     let target = bounded_marker_position(marker, target, span, targets, both)?;
+    let changes = || targets.iter().any(|p| marker_moves(marker, target, p));
     if marker == IndentMarker::Upper {
         if targets.iter().all(|p| p.left == para.left_indent) {
             return Some(IndentEdit::Shared(json!({"firstLineIndent": target - para.left_indent})));
         }
-        let changes = targets.iter().map(|p| (p, None, Some(target - p.left))).collect();
-        return Some(IndentEdit::Each(tl!("First-line Left Indent"), changes));
+        let params = json!({"firstLinePosition": target});
+        return Some(IndentEdit::Each { label: tl!("First-line Left Indent"), params, changes: changes() });
     }
     // The ruler shows each paragraph's left indent with its list level's added; the paragraph
     // keeps its own.
@@ -342,20 +371,23 @@ fn marker_edit<'a>(
             IndentEdit::Shared(json!({"leftIndent": target - level, "firstLineIndent": upper - target}))
         }
         _ => {
-            let changes = targets.iter().map(|p| (p, Some(target - p.level), (!both).then_some(p.left + p.first_line - target))).collect();
-            IndentEdit::Each(tl!("Left Indent"), changes)
+            let mut params = json!({"leftIndentPosition": target});
+            if both {
+                params["moveFirstLine"] = json!(true);
+            }
+            IndentEdit::Each { label: tl!("Left Indent"), params, changes: changes() }
         }
     })
 }
 
-/// Apply an absolute ruler position through paragraph-format commands. When the paragraphs need
-/// values of their own, one command sets each paragraph's ([`set_each_indent`]), and threaded text
-/// flows again once.
+/// Apply an absolute ruler position through one paragraph-format command, so threaded text flows
+/// again once. Where the paragraphs need values of their own, it is one undo step with the marker's
+/// name, and nothing is run when every paragraph keeps its indents.
 fn set_marker(app: &mut VectorcraftApp, marker: IndentMarker, target: f64, para: &ParaStyle, span: f64, targets: &[IndentTarget], both: bool) {
     match marker_edit(marker, target, para, span, targets, both) {
         Some(IndentEdit::Shared(params)) => run_on_targets(app, targets, params),
-        Some(IndentEdit::Each(label, changes)) => set_each_indent(app, label, changes),
-        None => {}
+        Some(IndentEdit::Each { label, params, changes: true }) => run_named_on_targets(app, targets, label, params),
+        Some(IndentEdit::Each { changes: false, .. }) | None => {}
     }
 }
 
@@ -378,41 +410,11 @@ fn run_on_targets(app: &mut VectorcraftApp, targets: &[IndentTarget], mut params
     }
 }
 
-/// The `paragraphIndents` entries of `text.setFormat` for `changes`, without the paragraphs that keep
-/// their indents unless `all`.
-fn indent_entries(changes: Vec<IndentChange<'_>>, all: bool) -> Vec<Value> {
-    // As `text.setFormat` keeps a paragraph's indents, within 1296 pt either way.
-    let bound = |v: Option<f64>| v.map(|v| v.clamp(-1296.0, 1296.0));
-    changes
-        .into_iter()
-        .filter_map(|(p, left, first_line)| {
-            let (left, first_line) = (bound(left), bound(first_line));
-            let own_left = p.left - p.level;
-            if !all && left.is_none_or(|v| v == own_left) && first_line.is_none_or(|v| v == p.first_line) {
-                return None;
-            }
-            let mut entry = json!({"id": p.id, "start": p.start});
-            if let Some(v) = left {
-                entry["leftIndent"] = json!(v);
-            }
-            if let Some(v) = first_line {
-                entry["firstLineIndent"] = json!(v);
-            }
-            Some(entry)
-        })
-        .collect()
-}
-
-/// Give each paragraph its own left and first-line indents in one `text.setFormat` with
-/// `paragraphIndents`, one undo step named `label`. When every paragraph keeps its indents nothing
-/// is run.
-fn set_each_indent(app: &mut VectorcraftApp, label: &str, changes: Vec<IndentChange<'_>>) {
-    let entries = indent_entries(changes, false);
-    if entries.is_empty() {
-        return;
-    }
-    let command = json!({"command": "text.setFormat", "params": {"paragraphIndents": entries}});
-    if let Err(e) = app.run("command.batch", json!({"label": label, "commands": [command]})) {
+/// [`run_on_targets`] as one undo step named `label`.
+fn run_named_on_targets(app: &mut VectorcraftApp, targets: &[IndentTarget], label: &str, mut params: Value) {
+    let ran = aim_at_targets(app, targets, &mut params)
+        .and_then(|()| app.run("command.batch", json!({"label": label, "commands": [{"command": "text.setFormat", "params": params}]})));
+    if let Err(e) = ran {
         app.status(e);
     }
 }
@@ -593,13 +595,12 @@ fn stops_json(stops: &[TabStop]) -> Value {
 /// fails.
 fn apply(app: &mut VectorcraftApp, stops: &[TabStop]) -> bool {
     let Ok(editing) = super::character::text_editing_kept(app) else { return false };
-    let recovered = app
-        .ui
-        .tabs_panel
+    let panel = &app.ui.tabs_panel;
+    let recovered = panel
         .recovered_pick
         .as_ref()
         .filter(|pick| pick.is_committed(app) && pick.is_shown(app))
-        .map(|pick| (pick.target.paragraph, pick.at));
+        .map(|pick| (pick.target.paragraph, pick.at, panel.stop_recovered_in));
     let params = if let Some((id, a, b)) = editing {
         match super::character::text_story(app) {
             // After Select All in threaded text: every paragraph of every frame.
@@ -614,13 +615,14 @@ fn apply(app: &mut VectorcraftApp, stops: &[TabStop]) -> bool {
     if app.run("text.tabs.set", params).is_err() {
         return false;
     }
-    if let Some((owner, at)) = recovered
+    if let Some((owner, at, set_the_index_in)) = recovered
         && let Some((target, para)) = current_para(app).map(|(node, para, _)| (shown_stop_target(app, &node), para))
         && target.paragraph == owner
         && !para.tabs.is_empty()
     {
         // Format and Repeat edits replace the list while keeping the pick on this paragraph.
         app.ui.tabs_panel.recovered_pick = Some(PositionPick { at: at.min(para.tabs.len() - 1), target, stops: para.tabs });
+        app.ui.tabs_panel.stop_recovered_in = set_the_index_in;
     }
     true
 }
@@ -925,6 +927,18 @@ struct StopParagraph {
     index: usize,
 }
 
+impl StopParagraph {
+    /// The committed text of the paragraph. `None` when it or its document is gone.
+    fn committed_text(self, app: &VectorcraftApp) -> Option<&TextObject> {
+        let state = app.session.documents().iter().find(|st| Some((st.uid, st.reverts)) == self.document)?;
+        let doc = state.interaction.as_ref().map_or(&state.doc, |interaction| &interaction.doc);
+        match &doc.node(self.node)?.kind {
+            NodeKind::Text(text) => Some(text),
+            _ => None,
+        }
+    }
+}
+
 /// The visible paragraph and the restore counters that guard a pick still in transit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct StopTarget {
@@ -968,18 +982,24 @@ impl PositionPick {
         current_para(app).is_some_and(|(node, para, _)| self.matches(shown_stop_target(app, &node), &para.tabs))
     }
 
-    fn is_committed(&self, app: &VectorcraftApp) -> bool {
+    /// The committed stops of the pick's paragraph. `None` when its document or the paragraph is gone.
+    fn committed_stops<'a>(&self, app: &'a VectorcraftApp) -> Option<&'a [TabStop]> {
         let owner = self.target.paragraph;
-        let Some(state) = app.session.documents().iter().find(|st| Some((st.uid, st.reverts)) == owner.document) else { return false };
-        let doc = state.interaction.as_ref().map_or(&state.doc, |interaction| &interaction.doc);
-        let Some(NodeKind::Text(text)) = doc.node(owner.node).map(|node| &node.kind) else { return false };
-        (owner.index == 0 || owner.index < text.paragraph_count()) && text.para_at(owner.index).tabs == self.stops
+        let text = owner.committed_text(app)?;
+        (owner.index == 0 || owner.index < text.paragraph_count()).then(|| text.para_at(owner.index).tabs.as_slice())
     }
 
-    /// Pick the moved stop for as long as its paragraph keeps the stop list it was moved in.
+    fn is_committed(&self, app: &VectorcraftApp) -> bool {
+        self.committed_stops(app) == Some(self.stops.as_slice())
+    }
+
+    /// Pick the moved stop for as long as its paragraph keeps the stop list it was moved in. Its index stays picked in
+    /// a list that replaces that one, until the paragraph has no stops ([`TabsPanel::retire_recovered_pick`]).
     pub(crate) fn apply(self, app: &mut VectorcraftApp) {
-        app.ui.tabs_panel.select_stop(self.target, self.at);
-        app.ui.tabs_panel.recovered_pick = Some(self);
+        let panel = &mut app.ui.tabs_panel;
+        panel.select_stop(self.target, self.at);
+        panel.stop_recovered_in = Some(self.target.paragraph);
+        panel.recovered_pick = Some(self);
     }
 
     /// A canvas press can select a different text or move the Type insertion point.
@@ -995,8 +1015,15 @@ impl PositionPick {
 /// The pick of an X edit that waits for the panel's next frame after a command kept its preview is
 /// retired in the same way.
 pub(crate) fn retire_replaced_pick(app: &mut VectorcraftApp) {
-    if app.ui.tabs_panel.recovered_pick.as_ref().is_some_and(|pick| !pick.is_committed(app)) {
-        app.ui.tabs_panel.recovered_pick = None;
+    if let Some(pick) = app.ui.tabs_panel.recovered_pick.as_ref().filter(|pick| !pick.is_committed(app)) {
+        let cleared = pick.committed_stops(app).is_some_and(<[TabStop]>::is_empty);
+        let among = pick.target.paragraph.committed_text(app).filter(|_| cleared).map(TextObject::paragraph_count);
+        app.ui.tabs_panel.retire_recovered_pick(among);
+    }
+    if let Some((paragraph, among)) = app.ui.tabs_panel.stop_cleared_in
+        && paragraph.committed_text(app).map(TextObject::paragraph_count) != Some(among)
+    {
+        app.ui.tabs_panel.stop_cleared_in = None;
     }
     if pending_pick(app).is_some_and(|pick| !pick.is_committed(app))
         && let Some(edit) = &mut app.ui.tabs_panel.edit
@@ -1111,10 +1138,10 @@ pub(crate) fn picks_batch_clears(app: &VectorcraftApp, params: &Value) -> Cleare
     ClearedPicks { recovered: app.ui.tabs_panel.recovered_pick.as_ref().is_some_and(clears), pending: pending_pick(app).as_ref().is_some_and(clears) }
 }
 
-/// Whether one of the batch's `steps` clears all the stops of the text that holds `pick`, in its own document:
-/// another document can have an object with the same id. A step that names no object clears the stops of the
-/// selection, so it counts only while the steps before it in that document are tab commands, which leave the
-/// selection as it is. A step for a range of the text, or for a group that holds it, does not count.
+/// Whether one of the batch's `steps` clears all the stops of the text that holds `pick`, or sets an empty list there,
+/// in its own document: another document can have an object with the same id. A step that names no object clears the
+/// stops of the selection, so it counts only while the steps before it in that document are tab commands, which leave
+/// the selection as it is. A step for a range of the text, or for a group that holds it, does not count.
 fn steps_clear_pick(app: &VectorcraftApp, steps: &[Value], pick: &PositionPick) -> bool {
     let owner = pick.target.paragraph.node;
     let Some((uid, _)) = pick.target.paragraph.document else { return false };
@@ -1125,7 +1152,9 @@ fn steps_clear_pick(app: &VectorcraftApp, steps: &[Value], pick: &PositionPick) 
             return false;
         }
         let given = &step["params"];
-        let clears = step["command"] == "text.tabs.clear" && ["start", "end", "typeSelection"].iter().all(|key| given[key].is_null());
+        let empties =
+            step["command"] == "text.tabs.clear" || step["command"] == "text.tabs.set" && given["stops"].as_array().is_some_and(Vec::is_empty);
+        let clears = empties && given["start"].is_null() && given["end"].is_null() && given[TYPE_SELECTION] != true;
         selected &= step["command"].as_str().is_some_and(|id| id.starts_with("text.tabs."));
         let names = |id: &Value| id.as_u64() == Some(owner.0);
         clears
@@ -1140,7 +1169,9 @@ fn steps_clear_pick(app: &VectorcraftApp, steps: &[Value], pick: &PositionPick) 
 /// Drop those of the recovered pick and the pick of an X edit whose preview is kept that `cleared` names.
 pub(crate) fn retire_picks(app: &mut VectorcraftApp, cleared: ClearedPicks) {
     if cleared.recovered {
-        app.ui.tabs_panel.recovered_pick = None;
+        let text = app.ui.tabs_panel.recovered_pick.as_ref().and_then(|pick| pick.target.paragraph.committed_text(app));
+        let among = text.map(TextObject::paragraph_count);
+        app.ui.tabs_panel.retire_recovered_pick(among);
     }
     if cleared.pending
         && pending_pick(app).is_some()
@@ -1209,16 +1240,16 @@ fn preview_position(app: &mut VectorcraftApp, start: &PositionStart, value: f64,
             "text.setFormat"
         }
         Some(item) => {
-            match marker_edit(indent_marker(*item)?, value, para, *span, targets, false)? {
-                IndentEdit::Shared(Value::Object(indents)) => indents.into_iter().for_each(|(key, indent)| params[key] = indent),
-                IndentEdit::Shared(_) => return None,
-                // Each paragraph is named with its indents. One back at its own indent is named too, so the preview of
-                // an earlier value goes.
-                IndentEdit::Each(label, changes) => {
+            // A position that changes nothing runs too, so the preview of an earlier value goes.
+            let indents = match marker_edit(indent_marker(*item)?, value, para, *span, targets, false)? {
+                IndentEdit::Shared(indents) => indents,
+                IndentEdit::Each { label, params, .. } => {
                     name = Some(label);
-                    params = json!({"paragraphIndents": indent_entries(changes, true)});
+                    params
                 }
-            }
+            };
+            let Value::Object(indents) = indents else { return None };
+            indents.into_iter().for_each(|(key, indent)| params[key] = indent);
             "text.setFormat"
         }
         None => {

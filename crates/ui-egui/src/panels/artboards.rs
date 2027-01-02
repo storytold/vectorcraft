@@ -421,8 +421,8 @@ pub(crate) fn open_menu_facts(app: &VectorcraftApp) -> Option<&MenuFacts> {
 
 /// Run an artboard command chosen from a menu or the command palette while the Artboard tool is in
 /// use, with the view and the tool's selection following it as they do in the Artboards panel: a
-/// new artboard becomes active, the copies are selected, and a deletion makes a remaining artboard
-/// active. None for any other command or tool.
+/// new artboard becomes active, the copies are selected, also those that Transform Again makes, and a
+/// deletion makes a remaining artboard active. None for any other command or tool.
 pub(crate) fn run_menu_item(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<Value, String>> {
     if app.session.tool_id() != "artboard" {
         return None;
@@ -438,6 +438,15 @@ pub(crate) fn run_menu_item(app: &mut VectorcraftApp, id: &str, p: &Value) -> Op
             let all = picked(app, n);
             app.run(id, p.clone()).inspect(|r| select_copies(app, &all, r))
         }
+        "object.transformAgain" => {
+            let all = app.session.active().map(repeated_artboards).unwrap_or_default();
+            app.run(id, p.clone()).inspect(|r| {
+                // It repeated a copy of artboards.
+                if app.session.active().is_some_and(|d| d.doc.artboards.len() > n) {
+                    select_copies(app, &all, r);
+                }
+            })
+        }
         "artboard.delete" => app.run(id, p.clone()).inspect(|_| {
             let listed = p["indices"].as_array().and_then(|l| l.iter().filter_map(Value::as_u64).min());
             let first = listed.or(p["index"].as_u64()).unwrap_or(0) as usize;
@@ -446,6 +455,12 @@ pub(crate) fn run_menu_item(app: &mut VectorcraftApp, id: &str, p: &Value) -> Op
         "artboard.deleteEmpty" => delete_empty(app),
         _ => return None,
     })
+}
+
+/// The artboards that Transform Again moves or copies in `st`, in order.
+fn repeated_artboards(st: &vectorcraft_engine::DocState) -> Vec<usize> {
+    let Some(vectorcraft_engine::LastTransform::Artboards(again)) = &st.last_transform else { return vec![] };
+    st.doc.artboards.iter().enumerate().filter(|(_, a)| again.ids.contains(&a.id)).map(|(i, _)| i).collect()
 }
 
 /// `artboard.selectAll`: the Artboard tool, chosen first when another tool is in use, selects every

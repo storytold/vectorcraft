@@ -25,7 +25,7 @@ use super::plugin_time::{entries, package_of};
 use super::{File, Hit, Rule, contains, crate_of, enclosing_open, macro_calls, matching, skip_ws, split_args, words};
 
 /// The macros that read a file next to the source.
-const INCLUDES: &[&str] = &["include", "include_str", "include_bytes"];
+pub(super) const INCLUDES: &[&str] = &["include", "include_str", "include_bytes"];
 
 /// What the rule needs of the manifest of a member.
 #[derive(Clone, Default)]

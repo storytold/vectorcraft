@@ -20,6 +20,7 @@ use craft_doc::{Limits, Masks, PcraftBundle, PcraftLayers, RenditionKind, Sample
 use serde::Deserialize;
 use serde::de::{Deserializer, IgnoredAny, MapAccess, Visitor};
 use vectorcraft_doc::cancel;
+use vectorcraft_doc::named_space::{NamedSpace, named_rgb_space, png_embeds_profile};
 use vectorcraft_doc::source::{Chunks, Source, need_memory};
 
 use super::load::{MAX_RASTER_ALLOC, RasterImage, as_png, err, png_with_clip, raster_image};
@@ -63,8 +64,9 @@ pub(super) fn image_within(bytes: &[u8], limits: &Limits, max_work: u64) -> Resu
 }
 
 /// The image of the `.pcraft` bundle `file`, as [`image`] gives it, and whether its document is RGB and
-/// names no color profile: the image can lack the profile the document has. Of a file with a full-size
-/// image, neither the layers nor the preview are read. The preview is read before the layers are
+/// names no color profile: the image can lack the profile the document has. No for an image read from a
+/// PNG that says without a profile that its numbers are sRGB ([`named_rgb_space`]). Of a file with a
+/// full-size image, neither the layers nor the preview are read. The preview is read before the layers are
 /// combined. The limits on the manifest and on the work of combining the layers hold for each 64 MB of
 /// the file.
 pub fn image_of(file: Source<'_>) -> Result<(RasterImage, bool)> {
@@ -96,8 +98,8 @@ fn source_within(file: Source<'_>, limits: &Limits, max_work: u64, one_max_json:
             need_memory(bytes)?;
         }
         let canvas: Canvas = bundle.document().map_err(read_err)?;
-        let untagged_rgb = canvas.mode == "Rgb" && canvas.icc_profile.is_none();
-        Ok((read(&bundle, &canvas, max_work, manifest_memory)?, untagged_rgb))
+        let (img, srgb) = read(&bundle, &canvas, max_work, manifest_memory)?;
+        Ok((img, canvas.mode == "Rgb" && canvas.icc_profile.is_none() && !srgb))
     });
     ranges.check()?;
     let read = read?;
@@ -106,9 +108,9 @@ fn source_within(file: Source<'_>, limits: &Limits, max_work: u64, one_max_json:
     Ok(read)
 }
 
-/// The image of `bundle`, whose document has `canvas`, without the check that the work wasn't canceled
-/// at its end.
-fn read(bundle: &PcraftBundle<'_>, canvas: &Canvas, max_work: u64, manifest_memory: Option<u64>) -> Result<RasterImage> {
+/// The image of `bundle`, whose document has `canvas`, and whether it was read from a PNG that says
+/// without a profile that its numbers are sRGB. Without the check that the work wasn't canceled at its end.
+fn read(bundle: &PcraftBundle<'_>, canvas: &Canvas, max_work: u64, manifest_memory: Option<u64>) -> Result<(RasterImage, bool)> {
     let (w, h) = (canvas.size.width, canvas.size.height);
     if w == 0 || h == 0 {
         return Err(err(format!("the .pcraft document's canvas of {w} × {h} pixels is empty")));
@@ -119,10 +121,10 @@ fn read(bundle: &PcraftBundle<'_>, canvas: &Canvas, max_work: u64, manifest_memo
         if (img.width, img.height) != (w, h) {
             return Err(err(format!("the .pcraft document's full-size image is {} × {} pixels, not {w} × {h} as its canvas", img.width, img.height)));
         }
-        return tagged(img, &full.bytes, bundle, canvas);
+        return Ok((tagged(img, &full.bytes, bundle, canvas)?, names_srgb(&full.bytes)));
     }
     let reason = match combine(bundle, canvas, max_work, manifest_memory)? {
-        Ok(img) => return Ok(img),
+        Ok(img) => return Ok((img, false)),
         Err(reason) => reason,
     };
     let Some(preview) = composite else {
@@ -137,7 +139,7 @@ fn read(bundle: &PcraftBundle<'_>, canvas: &Canvas, max_work: u64, manifest_memo
     let reduced = (img.width, img.height) != (w, h);
     let (pw, ph) = (img.width, img.height);
     img.note = reduced.then(|| format!("only the {pw} × {ph} preview of this {w} × {h} pixel .pcraft document was read: {reason}"));
-    Ok(img)
+    Ok((img, names_srgb(&preview.bytes)))
 }
 
 /// `max_entry` limits the decoded size of an entry. `max_total` is twice that and covers one
@@ -195,7 +197,12 @@ fn tagged(img: RasterImage, png: &[u8], bundle: &PcraftBundle<'_>, canvas: &Canv
 
 /// Does PNG `png` say what space its colors are in, with an ICC profile or as a standard space?
 fn tells_its_colors(png: &[u8]) -> bool {
-    super::ppi::png_chunks(png).take_while(|(kind, _)| *kind != b"IDAT").any(|(kind, _)| kind == b"iCCP" || kind == b"sRGB" || kind == b"cICP")
+    png_embeds_profile(png) || named_rgb_space(png).is_some()
+}
+
+/// Does PNG `png` say without an ICC profile that its numbers are sRGB?
+fn names_srgb(png: &[u8]) -> bool {
+    named_rgb_space(png) == Some(NamedSpace::Srgb)
 }
 
 /// The document members that size the image and decide whether its layers can be combined.

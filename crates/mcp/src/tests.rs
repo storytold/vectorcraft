@@ -29,6 +29,24 @@ mod rotatectrl;
 mod shapewidgets;
 mod svg;
 
+/// Runs `name`, its full path in the crate, in a child process so the test can change process-wide
+/// settings. Returns true in the child and checks the child's result in the parent.
+fn in_own_process(name: &str) -> bool {
+    const CHILD: &str = "VECTORCRAFT_TEST_OWN_PROCESS";
+    if std::env::var_os(CHILD).is_some_and(|v| v == name) {
+        return true;
+    }
+    let output =
+        std::process::Command::new(std::env::current_exe().unwrap()).args(["--exact", name, "--nocapture"]).env(CHILD, name).output().unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.contains("test result: ok. 1 passed; 0 failed;"),
+        "{name} failed in its own process:\n{stdout}\n{}",
+        String::from_utf8_lossy(&output.stderr),
+    );
+    false
+}
+
 fn server() -> Server {
     Server::new(Box::new(Headless::with_document()))
 }
@@ -1366,6 +1384,126 @@ fn remote_does_not_replay_when_edit_reply_is_lost() {
 }
 
 #[test]
+fn remote_checks_the_replacement_apps_folders_before_sending_a_call() {
+    let dir = TempFolder::new("remote-reconnect-folders");
+    let (given, other) = (dir.file("given"), dir.file("other"));
+    std::fs::create_dir(&given).unwrap();
+    std::fs::create_dir(&other).unwrap();
+    let folder = given.to_str().unwrap();
+    for (folders, why) in [
+        (json!({"read_folder": other, "write_folder": other}), "uses other folders"),
+        (json!({"read_folder": null, "write_folder": null, "unrestricted": true}), "started without folders"),
+        (json!({"read_folder": folder, "write_folder": null}), "has no --automation-write-root"),
+        (json!({"read_folder": null, "write_folder": null}), "has no --automation-read-root"),
+    ] {
+        replacement_app_gets_no_call(&given, folders, why);
+    }
+}
+
+/// Connects to an app with the folder `given`, which another app then replaces, one that answers `agent.folders` with
+/// `folders`: the next call isn't sent to it, and its error has `why`.
+fn replacement_app_gets_no_call(given: &std::path::Path, folders: Value, why: &str) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut remote = remote_after_first_app_closed(&listener, given);
+
+    listener.set_nonblocking(true).unwrap();
+    let app = std::thread::spawn(move || {
+        let deadline = std::time::Instant::now() + WAIT;
+        let stream = loop {
+            match listener.accept() {
+                Ok((stream, _)) => break stream,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock && std::time::Instant::now() < deadline => std::thread::yield_now(),
+                Err(e) => panic!("accept failed: {e}"),
+            }
+        };
+        stream.set_nonblocking(false).unwrap();
+        stream.set_read_timeout(Some(WAIT)).unwrap();
+        let mut reader = BufReader::new(&stream);
+        accept_sign_in(&mut reader, &stream);
+        let question = read_remote_request(&mut reader, "agent.folders");
+        writeln!(&stream, "{}", json!({"id": question["id"], "ok": true, "result": folders})).unwrap();
+        let mut line = String::new();
+        assert_eq!(reader.read_line(&mut line).unwrap(), 0, "the replacement app received {line}");
+    });
+    let pending = remote.call("document.inspect", json!({}));
+    drop(remote);
+    app.join().unwrap();
+    let error = pending.unwrap_err();
+    assert!(error.contains(why) && error.contains("`document.inspect`: nothing was sent"), "{error}");
+}
+
+fn read_remote_request(reader: &mut impl BufRead, method: &str) -> Value {
+    let mut line = String::new();
+    reader.read_line(&mut line).unwrap();
+    let request: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(request["method"], method);
+    request
+}
+
+fn answer_remote_folders(mut stream: &std::net::TcpStream, question: &Value, folder: &std::path::Path) {
+    let folder = folder.to_str().unwrap();
+    let result = json!({"read_folder": folder, "write_folder": folder});
+    writeln!(stream, "{}", json!({"id": question["id"], "ok": true, "result": result})).unwrap();
+}
+
+fn remote_after_first_app_closed(listener: &std::net::TcpListener, given: &std::path::Path) -> Remote {
+    use vectorcraft_engine::file_access::AutomationRoots;
+
+    let roots = AutomationRoots::new(&[given], &[given]).unwrap().unwrap();
+    let (remote, first) = signed_in(listener);
+    let given = given.to_path_buf();
+    let app = std::thread::spawn(move || {
+        let question = read_remote_request(&mut BufReader::new(&first), "agent.folders");
+        answer_remote_folders(&first, &question, &given);
+    });
+    let remote = remote.within(roots).unwrap();
+    app.join().unwrap();
+    wait_until_unusable(&remote);
+    remote
+}
+
+#[test]
+fn remote_waits_for_the_replacement_apps_folders_before_sending_a_call() {
+    use vectorcraft_engine::cancel::{self, CancelToken};
+
+    let dir = TempFolder::new("remote-replacement-folders");
+    let inner = dir.file("inner");
+    std::fs::create_dir(&inner).unwrap();
+    for canceled in [false, true] {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut remote = remote_after_first_app_closed(&listener, &dir);
+        let token = CancelToken::new();
+        let raise = token.clone();
+        let inner = inner.clone();
+        let app = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            stream.set_read_timeout(Some(WAIT)).unwrap();
+            let mut reader = BufReader::new(&stream);
+            accept_sign_in(&mut reader, &stream);
+            let question = read_remote_request(&mut reader, "agent.folders");
+            if canceled {
+                raise.cancel();
+                let mut line = String::new();
+                assert_eq!(reader.read_line(&mut line).unwrap(), 0, "the replacement app received {line}");
+            } else {
+                answer_remote_folders(&stream, &question, &inner);
+                let request = read_remote_request(&mut reader, "document.inspect");
+                writeln!(&stream, "{}", json!({"id": request["id"], "ok": true, "result": 7})).unwrap();
+            }
+        });
+        let reply = cancel::scope(&token, None, || remote.call("document.inspect", json!({})));
+        drop(remote);
+        if canceled {
+            let error = reply.unwrap_err();
+            assert!(error.contains("cancelled") && error.contains("`document.inspect`: nothing was sent"), "{error}");
+        } else {
+            assert_eq!(reply, Ok(json!(7)));
+        }
+        app.join().unwrap();
+    }
+}
+
+#[test]
 fn remote_file_tools_send_absolute_paths() {
     let (addr, h) = fake_app();
     let mut s = Server::new(Box::new(Remote::connect(&addr, TOKEN).unwrap()));
@@ -2058,6 +2196,27 @@ fn headless_methods_refuse_params_of_the_wrong_type() {
     assert_ne!(h.call("document.json", json!({})).unwrap(), before, "null mods keep the packet's");
 }
 
+/// A picture is not written over a read-only file, as an export is not.
+#[test]
+fn headless_render_and_screenshot_leave_a_read_only_file_unchanged() {
+    let mut h = Headless::new();
+    h.call("engine.execute", json!({"command": "file.new", "params": {"width": 40, "height": 40}})).unwrap();
+    let dir = vectorcraft_testkit::TempDir::new("headless-render-readonly");
+    let path = dir.join("render.png");
+    std::fs::write(&path, b"old").unwrap();
+    let original = std::fs::metadata(&path).unwrap().permissions();
+    let mut readonly = original.clone();
+    readonly.set_readonly(true);
+    for method in ["ui.render", "ui.screenshot"] {
+        std::fs::set_permissions(&path, readonly.clone()).unwrap();
+        let result = h.call(method, json!({"path": path.to_str().unwrap()}));
+        std::fs::set_permissions(&path, original.clone()).unwrap();
+        let error = result.unwrap_err();
+        assert!(error.starts_with(vectorcraft_engine::READ_ONLY_LOCATION), "{method}: {error}");
+        assert_eq!(std::fs::read(&path).unwrap(), b"old", "{method}");
+    }
+}
+
 /// Place a red PNG and cut its pixel data short after the first `IDAT` chunk's type, as a document
 /// saved with a damaged image holds it: the renderer can't decode it, so it draws nothing.
 fn place_undecodable_png(session: &mut vectorcraft_engine::Session) {
@@ -2159,6 +2318,9 @@ fn headless_render_draws_artboard_colors_and_leaves_out_the_editing_layer() {
 /// sets it, whatever the canvas shows (`blackOnScreen`): every pixel is a PNG export's.
 #[test]
 fn headless_render_draws_pure_cmyk_black_as_the_black_output_preference_sets_it() {
+    if !in_own_process("tests::headless_render_draws_pure_cmyk_black_as_the_black_output_preference_sets_it") {
+        return;
+    }
     let mut h = Headless::new();
     for (command, params) in [
         ("file.new", json!({"width": 20, "height": 20, "colorMode": "cmyk"})),
@@ -2894,6 +3056,38 @@ fn modified_plane_keys_keep_their_commands() {
     assert_eq!(serde_json::from_str::<Value>(&text_of(&r)).unwrap()["handledBy"], "tool", "{r}");
     let r = call(&mut s, 4, "press_key", json!({"key": "3", "mods": {"cmd": true}}));
     assert_eq!(serde_json::from_str::<Value>(&text_of(&r)).unwrap()["command"], "object.hide", "{r}");
+}
+
+/// B while a Rotate drag runs switches it to the bounding box, with Alt held for a copy too: the release leaves the art
+/// where it was and makes no copy.
+#[test]
+fn b_turns_only_the_bounding_box_of_a_rotate_drag() {
+    for alt in [false, true] {
+        let mut s = server();
+        let r = call(&mut s, 1, "draw_shape", json!({"shape": "rectangle", "x": 100, "y": 100, "width": 80, "height": 40}));
+        assert_eq!(r["isError"], false, "{r}");
+        let bounds = |s: &mut Server| {
+            let doc: Value = serde_json::from_str(&text_of(&call(s, 9, "inspect_document", json!({})))).unwrap();
+            doc["layers"][0]["children"].as_array().unwrap().iter().map(|child| child["bounds"].clone()).collect::<Vec<_>>()
+        };
+        let before = bounds(&mut s);
+        assert_eq!((before.len(), before[0].is_null()), (1, false));
+        let mods = json!({"alt": alt});
+        let drag = json!([{"kind": "down", "x": 180, "y": 120, "mods": mods.clone()}, {"kind": "drag", "x": 150, "y": 190, "mods": mods.clone()}]);
+        let r = call(&mut s, 2, "pointer_gesture", json!({"tool": "rotate", "events": drag}));
+        assert_eq!(r["isError"], false, "{r}");
+        assert_ne!(bounds(&mut s), before);
+        let r = call(&mut s, 3, "press_key", json!({"key": "b", "mods": mods.clone()}));
+        assert_eq!(serde_json::from_str::<Value>(&text_of(&r)).unwrap()["handledBy"], "tool", "{r}");
+        let r = call(&mut s, 4, "pointer_gesture", json!({"events": [{"kind": "up", "x": 150, "y": 190, "mods": mods}]}));
+        assert_eq!(r["isError"], false, "{r}");
+        assert_eq!(bounds(&mut s), before, "alt {alt}");
+        let doc: Value = serde_json::from_str(&text_of(&call(&mut s, 10, "inspect_document", json!({})))).unwrap();
+        assert!(doc["layers"][0]["children"][0]["rotation"].as_f64().is_some_and(|angle| angle != 0.0), "alt {alt}: {doc}");
+        // With no drag, B chooses the Paintbrush.
+        let r = call(&mut s, 5, "press_key", json!({"key": "b"}));
+        assert_eq!(serde_json::from_str::<Value>(&text_of(&r)).unwrap()["tool"], "paintbrush", "{r}");
+    }
 }
 
 /// A click on one of two selected objects makes it the key object: `pointer_gesture` replies

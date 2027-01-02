@@ -35,7 +35,7 @@ use crate::import::{
 };
 use crate::ps;
 
-pub(in crate::ai_editing) const ENVELOPES: &str = "envelopes whose type is threaded, has text wrap options or is written as its outlines, envelopes holding symbols painted with freeform gradients or gradients along or across strokes, envelopes without contents, envelopes of objects with geometry or Pathfinder effects or a group's own fills and strokes, envelopes in opacity masks, pattern tiles, art cut to a clipping object or other envelopes' contents, envelopes in a turned or mirrored frame, warps drawn without their style's net, meshes and top objects that the data would open in another shape, envelopes with a Fidelity that isn't a whole number, envelopes that map from a box other than their contents' bounds with or without strokes or keep bounds margins with Distort Appearance off, envelopes after the first 256 envelopes, images with a Warp or a Transform, paths with a Warp or an effect on a fill or stroke and objects of type with a Warp, envelopes past the 2,048 comparisons with artboards they share, and envelopes nested more than 8 deep are written as their art in the editing data for other apps";
+pub(in crate::ai_editing) const ENVELOPES: &str = "envelopes whose type is threaded, has text wrap options or is written as its outlines, envelopes holding symbols painted with freeform gradients or gradients along or across strokes, envelopes without contents, envelopes of objects with geometry or Pathfinder effects or a group's own fills and strokes, envelopes in opacity masks, pattern tiles, art cut to a clipping object or other envelopes' contents, envelopes in a turned or mirrored frame, warps that bend and are drawn without their style's net, meshes and top objects that the data would open in another shape, envelopes with a Fidelity that isn't a whole number, envelopes that map from a box other than their contents' bounds with or without strokes or keep bounds margins with Distort Appearance off, envelopes after the first 256 envelopes, images with a Warp or a Transform, paths with a Warp or an effect on a fill or stroke and objects of type with a Warp, envelopes past the 2,048 comparisons with artboards they share, and envelopes nested more than 8 deep are written as their art in the editing data for other apps";
 
 /// The most rows or columns of an envelope's grid written (Make with Mesh's own limit, and the
 /// reader's).
@@ -119,7 +119,9 @@ fn record(
         EnvelopeKind::Warp { style, bend, h, v, horizontal, version } => {
             let fraction = |p: f64| (p.is_finite() && (-100.0..=100.0).contains(&p)).then_some(p / 100.0);
             let (number, bend, h, v) = (warp_number(style)?, fraction(*bend)?, fraction(*h)?, fraction(*v)?);
-            if *version != WARP_NET {
+            // The reader gives every warp the newest map. Without a bend and a distortion, every map
+            // leaves the contents as they are.
+            if *version != WARP_NET && [bend, h, v] != [0.0; 3] {
                 return None;
             }
             let _ = writeln!(keys, "{number} /Int (DeformStyle) ,");
@@ -128,7 +130,13 @@ fn record(
             real(&mut keys, v, "DeformVert");
             let _ = writeln!(keys, "{} /Bool (Rotate) ,", u8::from(!*horizontal));
             // The grid of the warp's shape, for apps that read it.
-            (1, warp_grid(n).and_then(|m| as_read(&m)).and_then(|(rows, cols, pts)| sized(rows, cols).map(|(r, c)| (r, c, pts))))
+            let mut newest = n.clone();
+            if let NodeKind::Envelope { kind, .. } = &mut newest.kind
+                && let EnvelopeKind::Warp { version, .. } = &mut **kind
+            {
+                *version = WARP_NET;
+            }
+            (1, warp_grid(&newest).and_then(|m| as_read(&m)).and_then(|(rows, cols, pts)| sized(rows, cols).map(|(r, c)| (r, c, pts))))
         }
         EnvelopeKind::Mesh { rows, cols, points, handles } => {
             let (r, c) = sized(*rows, *cols)?;

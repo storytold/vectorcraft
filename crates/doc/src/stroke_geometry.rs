@@ -23,6 +23,7 @@ mod dash_caps;
 mod enlarged;
 mod expand;
 mod gradient;
+mod kept_region;
 mod outline;
 mod outside;
 pub mod stretched;
@@ -52,6 +53,7 @@ pub use enlarged::{EnlargedStroke, enlarged_for_writer, writes_outline};
 pub use expand::expand;
 pub use gradient::gradient_meshes_reserving;
 pub use gradient::{Slice, WrittenSlices, gradient_meshes, gradient_slices, written_slices, written_slices_in_inks, written_slices_placed};
+pub use kept_region::{kept_region, regions_made};
 pub(crate) use outline::{
     Corner, PROBE_TOL, corner_outline_hit, corner_outline_hit_segment, ends_at_side, fill_edges, flattened_starts, flattens_to_a_line, paints_near,
     probe_on_side, segment_meets_outline,
@@ -106,7 +108,46 @@ thread_local! {
     static RASTER_LOBE_FALLBACKS: RefCell<Option<RasterLobeFallbacks>> = const { RefCell::new(None) };
 }
 
-type RasterLobeFallbacks = HashMap<*const Vec<u8>, Weak<Vec<u8>>>;
+/// Keyed by the address of each image's bytes, as a number so that the scope can be carried to another
+/// thread ([`OutlineState`]).
+type RasterLobeFallbacks = HashMap<usize, Weak<Vec<u8>>>;
+
+/// The outlining state of this thread that [`crate::depth::with_deep_stack`] carries to the thread that
+/// runs the work, and reads back when it ends: what the operation set or noted here.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone)]
+pub(crate) struct OutlineState {
+    scoped_trim: Option<bool>,
+    lobe_cutoff: f64,
+    lobe_fallback: Option<bool>,
+    trimmed: Option<bool>,
+    baked: bool,
+    raster: Option<RasterLobeFallbacks>,
+}
+
+/// This thread's [`OutlineState`].
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn outline_state() -> OutlineState {
+    OutlineState {
+        scoped_trim: SCOPED_TRIM.get(),
+        lobe_cutoff: LOBE_CUTOFF.get(),
+        lobe_fallback: LOBE_FALLBACK.get(),
+        trimmed: TRIMMED_OUTLINE.get(),
+        baked: BAKED_LOBE_FALLBACKS.get(),
+        raster: RASTER_LOBE_FALLBACKS.with_borrow(|raster| raster.clone()),
+    }
+}
+
+/// Puts `state` on this thread.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn set_outline_state(state: &OutlineState) {
+    SCOPED_TRIM.set(state.scoped_trim);
+    LOBE_CUTOFF.set(state.lobe_cutoff);
+    LOBE_FALLBACK.set(state.lobe_fallback);
+    TRIMMED_OUTLINE.set(state.trimmed);
+    BAKED_LOBE_FALLBACKS.set(state.baked);
+    RASTER_LOBE_FALLBACKS.replace(state.raster.clone());
+}
 
 /// Attach fallback reports to the geometry produced by baking, so a writer can report them
 /// when it visits that artwork. Ignore reports outside the scope of a baked object.
@@ -151,7 +192,7 @@ pub fn tracks_raster_lobe_fallbacks() -> bool {
 pub fn record_raster_lobe_fallback(bytes: &Arc<Vec<u8>>) {
     RASTER_LOBE_FALLBACKS.with_borrow_mut(|scope| {
         if let Some(images) = scope {
-            images.entry(Arc::as_ptr(bytes)).or_insert_with(|| Arc::downgrade(bytes));
+            images.entry(Arc::as_ptr(bytes) as usize).or_insert_with(|| Arc::downgrade(bytes));
         }
     });
 }
@@ -159,7 +200,7 @@ pub fn record_raster_lobe_fallback(bytes: &Arc<Vec<u8>>) {
 /// Report the fallback when the image's pixels are actually drawn or written.
 pub fn note_raster_lobe_fallback<'a>(bytes: impl FnOnce() -> Option<&'a Arc<Vec<u8>>>) {
     let fallback = RASTER_LOBE_FALLBACKS.with_borrow(|scope| {
-        scope.as_ref().is_some_and(|images| !images.is_empty() && bytes().is_some_and(|bytes| images.contains_key(&Arc::as_ptr(bytes))))
+        scope.as_ref().is_some_and(|images| !images.is_empty() && bytes().is_some_and(|bytes| images.contains_key(&(Arc::as_ptr(bytes) as usize))))
     });
     if fallback {
         note_lobe_fallback();

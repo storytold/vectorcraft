@@ -239,6 +239,9 @@ fn a_map_without_the_mark_lies_around_the_whole_side() {
     assert!(at.distance(Point::new(0.0, 20.0)) < 1.0, "{at:?}");
     let unmapped = outlined(FOOT_AND_WALL, json!({"mapArt": [], "mapRuns": false}));
     assert_eq!(walls(&unmapped), 2);
+    // A file can store the mark as a number: the maps then lie on the two parts.
+    let marked = [json!(true), json!(1), json!(0)].map(|mark| walls(&outlined(FOOT_AND_WALL, json!({"mapArt": corners_on(&[1]), "mapRuns": mark}))));
+    assert_eq!(marked, [2, 2, 0]);
 }
 
 #[test]

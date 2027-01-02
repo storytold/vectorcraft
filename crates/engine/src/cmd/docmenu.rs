@@ -805,6 +805,12 @@ fn clear_guides(s: &mut Session, _: &Value) -> Result<Value> {
     Ok(json!({ "count": n }))
 }
 
+/// The layer a new ruler guide goes on: where new art goes (refused when no layer is shown and
+/// unlocked), or that group's layer.
+pub(super) fn new_guide_layer(st: &crate::DocState) -> Result<Option<NodeId>> {
+    Ok(st.target_parent()?.and_then(|p| if st.doc.node(p).is_some_and(Node::is_layer) { Some(p) } else { st.doc.layer_containing(p) }))
+}
+
 fn guide_add(s: &mut Session, p: &Value) -> Result<Value> {
     let pos = f64_req(p, "pos", "guide.add")?;
     let vertical = switch_or(p, "vertical", false, "guide.add")?;
@@ -813,8 +819,7 @@ fn guide_add(s: &mut Session, p: &Value) -> Result<Value> {
     let layer = match id_param(p, "layer") {
         Some(l) if st.doc.node(l).is_some_and(Node::is_layer) => Some(l),
         Some(_) => return Err(bad("guide.add", "layer must name a layer or sublayer")),
-        // Where new art goes (refused when no layer is shown and unlocked), or that group's layer.
-        None => st.target_parent()?.and_then(|p| if st.doc.node(p).is_some_and(Node::is_layer) { Some(p) } else { st.doc.layer_containing(p) }),
+        None => new_guide_layer(st)?,
     };
     let id = s.edit("New Guide", |d, _| Ok(d.add_ruler_guide(&Guide { artboard, layer, ..Guide::new(vertical, pos) })))?;
     let i = guide_indexes(&s.doc()?.doc, &[id]).first().copied();

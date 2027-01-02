@@ -436,8 +436,8 @@ fn zoomed_about(shown: &PreviewView, at: egui::Pos2, picture: egui::Vec2, well: 
     next
 }
 
-/// `visible` of the snapshot at most `px` pixels: in colour without a highlight, else in grey with
-/// the highlighted art in `color`.
+/// `visible` of the snapshot at most `px` pixels: in colour (pure CMYK black as the canvas shows it) without a
+/// highlight, else in grey with the highlighted art in `color`.
 fn render(
     r: &mut vectorcraft_render::Renderer,
     shot: &Shot,
@@ -454,15 +454,13 @@ fn render(
         background: Some([255; 4]),
         skip_templates: true,
         overprint_preview: overprints == Overprints::Simulate,
-        ..Default::default()
+        ..RenderOptions::for_preview()
     };
     with_trim_inner_lobes(shot.taken.trim_inner_stroke_lobes, || {
         let mut img = r.render_words(&shot.doc, w, hh, view, &opts);
         if h != Highlight::None {
-            let mask = shot
-                .report
-                .highlight_art(&shot.doc, h)
-                .map(|art| r.render(&art, w, hh, view, &RenderOptions { skip_templates: true, ..Default::default() }));
+            let covered = RenderOptions { skip_templates: true, ..RenderOptions::for_preview() };
+            let mask = shot.report.highlight_art(&shot.doc, h).map(|art| r.render(&art, w, hh, view, &covered));
             let red = [color.r(), color.g(), color.b()].map(f32::from);
             let pixels: &mut [u8] = bytemuck::cast_slice_mut(&mut img.pixels);
             for (i, p) in pixels.as_chunks_mut::<4>().0.iter_mut().enumerate() {

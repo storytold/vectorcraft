@@ -287,7 +287,8 @@ fn assert_job_matches_a_render_made_here(doc: &Arc<Document>, n: &Arc<Node>) {
     let request = ThumbRequest::for_cell(24.0, 1.0);
     let ThumbRender::Later(job) = rendered(doc, n, &request) else { panic!("a heavy node is made on a lane") };
     let Ok(LoadedPicture::Image(there)) = job(&Cancel::new()) else { panic!("the job draws the node") };
-    let here = render_thumb(&mut vectorcraft_render::Renderer::new(), doc, n, request.side, None).expect("this thread draws the node");
+    let here =
+        render_thumb(&mut vectorcraft_render::Renderer::new(), doc, n, request.side, None, &thumb_options()).expect("this thread draws the node");
     let here = crate::canvas::raster::color_image_owned(here);
     assert!(here.pixels.iter().any(|p| p.a() > 0), "the thumbnail shows the art");
     assert_eq!((there.size, &there.pixels), (here.size, &here.pixels), "the same pixels");

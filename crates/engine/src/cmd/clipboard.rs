@@ -20,7 +20,7 @@ mod table;
 mod type_paste;
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
 
 use craft_geom::{PathData, Rect};
@@ -262,6 +262,9 @@ pub struct Clipboard {
     /// The Symbol Set Density recorded at Copy for each copied symbol set, by its id in
     /// [`Self::nodes`]: a pasted set packs from it.
     pub set_densities: BTreeMap<NodeId, Value>,
+    /// [`Self::set_densities`] for the symbol sets in the art of the symbols, patterns, graph designs and
+    /// brushes that the objects use, by their ids there.
+    pub stored_set_densities: BTreeMap<NodeId, Value>,
     /// The RGB and CMYK profiles the objects' colors showed through in the document they were
     /// copied from (its assigned profiles, else the working spaces then), by name. Shared copies
     /// that have already been converted carry the profiles their colors were decoded into.
@@ -606,6 +609,16 @@ pub(crate) fn copied_whole(node: &Node, selection: &Selection) -> bool {
     total_selected == 0 || total_selected == total_segs
 }
 
+/// An id above `other` and the ids of the objects in `nodes`, those in opacity masks included: a layer that takes
+/// it leaves them theirs ([`Document::fix_next_id`]).
+fn id_above(nodes: &[Node], other: u64) -> NodeId {
+    let (mut top, mut masks) = (other, HashSet::new());
+    for n in nodes {
+        vectorcraft_doc::swatches::walk_with_masks_once(n, &mut masks, &mut |c| top = top.max(c.id.0));
+    }
+    NodeId(top.saturating_add(1))
+}
+
 /// Union of the visual bounds of `nodes`, with symbol instances measured by the symbols of `d`.
 fn visual_bounds_in(d: &Document, nodes: &[Node]) -> Option<Rect> {
     let symbols = d.symbol_boxes();
@@ -638,6 +651,13 @@ fn shown_bounds_in(mut d: Document, nodes: &[Node]) -> Option<Rect> {
             shown.children()?.first()?.visual_bounds_with(&symbols)
         })
         .reduce(|a, b| a.union(b))
+}
+
+/// The bounds that the pasted objects `ids` have in `d`, measured as [`Clipboard::pasted_bounds`] measures the copies
+/// before they go in.
+pub(crate) fn placed_bounds(d: &Document, ids: &[NodeId], shown: bool) -> Option<Rect> {
+    let art = || shown_bounds_in(d.clone(), &ids.iter().filter_map(|id| d.node(*id).cloned()).collect::<Vec<_>>());
+    shown.then(art).flatten().or_else(|| d.bounds_of(ids, true))
 }
 
 #[cfg(test)]
@@ -1030,17 +1050,16 @@ impl Clipboard {
             vectorcraft_brush::store(&mut d, &lib);
         }
         // The layer's id is above every copied object's, so the document saves and reopens as
-        // a native file.
-        let mut top = 0;
-        for n in &self.nodes {
-            n.walk(&mut |c| top = top.max(c.id.0));
-        }
-        let mut layer = Node::layer(NodeId(top.saturating_add(1)), "Clipboard", vectorcraft_doc::LayerColor::Preset(0));
+        // a native file, and above those of the stored symbol sets, which keep theirs then.
+        let stored = self.stored_set_densities.keys().map(|id| id.0).max().unwrap_or(0);
+        let mut layer = Node::layer(id_above(&self.nodes, stored), "Clipboard", vectorcraft_doc::LayerColor::Preset(0));
         if let Some(ch) = layer.children_mut() {
             *ch = self.nodes.iter().cloned().map(Arc::new).collect();
         }
         d.layers = vec![Arc::new(layer)];
         d.text_threads = self.text_threads.clone();
+        d.add_set_densities(self.set_densities.clone());
+        d.add_set_densities(self.stored_set_densities.clone());
         d.fix_next_id();
         // Symbol instances and inline graphics are placed with their symbols' natural sizes and
         // 9-slice guides.
@@ -1135,6 +1154,8 @@ impl Clipboard {
     fn with_document(&self, d: &Document) -> Self {
         // `own_document` puts the objects in its one layer.
         let nodes = d.layers.first().and_then(|l| l.children()).map(|ch| ch.iter().map(|n| (**n).clone()).collect()).unwrap_or_default();
+        let brushes = vectorcraft_brush::library(d);
+        let [set_densities, stored_set_densities] = self.set_densities_from(d, &brushes);
         Self {
             nodes,
             text_threads: d.text_threads.clone(),
@@ -1146,7 +1167,7 @@ impl Clipboard {
             char_styles: d.char_styles.to_vec(),
             para_styles: d.para_styles.to_vec(),
             normal_type: self.normal_type.clone(),
-            brushes: vectorcraft_brush::library(d),
+            brushes,
             graph_designs: d.graph_designs.clone(),
             rewrapped_designs: self.rewrapped_designs.clone(),
             composite_fonts: d.composite_fonts.to_vec(),
@@ -1159,7 +1180,8 @@ impl Clipboard {
             copy_scope: self.copy_scope.clone(),
             artboards: self.artboards.clone(),
             guides: self.guides.clone(),
-            set_densities: self.set_densities.clone(),
+            set_densities,
+            stored_set_densities,
             source_profiles: self.source_profiles.clone(),
             colors_converted: self.colors_converted,
             unformatted: self.unformatted.clone(),
@@ -1186,7 +1208,40 @@ impl Clipboard {
         d.symbols.truncate(self.symbols.len());
         // `measuring_document` puts the objects in its one layer.
         let nodes = d.layers.first().and_then(|l| l.children()).map(|ch| ch.iter().map(|n| (**n).clone()).collect()).unwrap_or_default();
-        Self { nodes, text_threads: d.text_threads, symbols: d.symbols, patterns: d.patterns, graph_designs: d.graph_designs, ..self.clone() }
+        let [set_densities, stored_set_densities] = self.set_densities_from(&d, &self.brushes);
+        Self {
+            nodes,
+            text_threads: d.text_threads,
+            symbols: d.symbols,
+            patterns: d.patterns,
+            graph_designs: d.graph_designs,
+            set_densities,
+            stored_set_densities,
+            ..self.clone()
+        }
+    }
+
+    /// [`Self::set_densities`] and [`Self::stored_set_densities`] by the ids that the symbol sets have in `d`, a
+    /// document made of this clipboard, and in `brushes`: [`Self::linked_document`] gives an object whose id is
+    /// taken a new one.
+    fn set_densities_from(&self, d: &Document, brushes: &[Brush]) -> [BTreeMap<NodeId, Value>; 2] {
+        let mut placed = d.layers.first().map(|layer| d.set_densities_of(std::slice::from_ref(&**layer))).unwrap_or_default();
+        // `d` has one record for both, which keeps the old id of a stored set that got a new one. An object on the
+        // layer, or in an opacity mask there, can have that id.
+        let mut others = BTreeSet::new();
+        if let Some(layer) = d.layers.first().filter(|_| !placed.is_empty()) {
+            vectorcraft_doc::swatches::walk_with_masks(layer, &mut |n| {
+                if placed.contains_key(&n.id) && !vectorcraft_doc::is_symbol_set(n) {
+                    others.insert(n.id);
+                }
+            });
+        }
+        placed.retain(|id, _| self.set_densities.contains_key(id) || (!self.stored_set_densities.contains_key(id) && !others.contains(id)));
+        let symbols = d.symbols.iter().map(|s| &*s.art);
+        let patterns = d.patterns.iter().flat_map(|p| p.art.iter().map(|art| &**art));
+        let designs = d.graph_designs.iter().map(|g| &*g.art);
+        let stored = d.set_densities_in(symbols.chain(patterns).chain(designs).chain(brushes.iter().flat_map(Brush::art)));
+        [placed, stored]
     }
 
     /// The clipboard with every color of its objects and of the resources it carries (swatches,

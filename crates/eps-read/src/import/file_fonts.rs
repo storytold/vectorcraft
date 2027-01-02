@@ -410,7 +410,7 @@ impl PageFonts {
             groups[index].3 |= r.inline.is_none() && !r.text.is_empty();
         }
         let group_of = |st: &CharStyle| indices.get(&(st.font_family.as_str(), st.font_style.as_str())).copied().flatten();
-        for (st, needs) in GlyphNeeds::by_style(&t.runs, |st| group_of(st).is_some()) {
+        for (st, needs) in GlyphNeeds::by_style(t, |st| group_of(st).is_some()) {
             if let Some(index) = group_of(st) {
                 groups[index].2.extend(needs);
             }

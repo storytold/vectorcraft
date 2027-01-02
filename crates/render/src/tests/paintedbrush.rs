@@ -121,6 +121,42 @@ fn a_painted_piece_s_brush_art_is_in_its_drawn_bounds() {
     vectorcraft_plugins::registry::remove(ID);
 }
 
+/// Each copy of a painted piece draws and is measured with the shadow listed before the copies: the
+/// piece, 120..140 across with a 10 pt stroke, has a copy at 200 % 70..110 across, whose shadow is
+/// 80 pt to its right, up to 195. The effect scales about the center of the piece with its shadow, 20 pt
+/// to the right of the piece's own, so it also moves the copy 20 pt to the left. Culling leaves the room
+/// for the brush art of the copy past its shadow.
+#[test]
+fn each_copy_of_a_painted_piece_is_measured_with_its_own_shadow() {
+    const ID: &str = "test.render.paintedbrush.copies";
+    install(ID);
+    let effects = [
+        ("stylize.dropShadow", json!({"x": 40, "y": 0, "blur": 0, "opacity": 100, "mode": "normal", "color": "#000000"})),
+        ("distort.transform", json!({"scaleH": 200, "scaleV": 200, "moveH": -20, "copies": 1})),
+    ]
+    .map(|(id, params)| Effect { id: id.into(), params, visible: true });
+    let mut d = document();
+    let [plain, brushed] = [false, true].map(|brushed| {
+        let mut n = source(&mut d, ID, false, brushed);
+        n.appearance.effects.extend(effects.iter().cloned());
+        n
+    });
+    let drawn = with(d.clone(), plain.clone());
+    assert!(dark_at(&drawn, 185.0), "the shadow of the copy is drawn");
+    let held = crate::drawn_bounds(&drawn, &plain).unwrap();
+    assert!(held.y1 >= 154.9, "the copy ends at 75, and its shadow leaves 80 pt around it: {held:?}");
+    let visual = crate::fx::visual_bounds(&drawn.symbol_boxes(), &plain).unwrap();
+    assert!(visual.y1 >= 154.9, "so do the visual bounds, and the piece's own shadow leaves 40: {visual:?}");
+    let d = with(d, brushed.clone());
+    let art = crate::fx::brush_art_bounds(&d.symbol_boxes(), &brushed).unwrap();
+    assert!(art.x1 > 235.0 && art.x1 < 245.0, "the brush art of the copy with its shadow: {art:?}");
+    let b = crate::drawn_bounds(&d, &brushed).unwrap();
+    assert!(b.x1 > 235.0 && b.x1 < 245.0, "the brush art of the copy ends at 160: {b:?}");
+    let culled = crate::brush_fx::cull_bounds(&d.symbol_boxes(), &brushed).unwrap();
+    vectorcraft_plugins::registry::remove(ID);
+    assert!(culled.x1 >= 362.9, "168 pt past the copy's stroke, and 80 for its shadow: {culled:?}");
+}
+
 /// The pieces a plug-in paints come out of the budget of a measure of made brush art, which gives no
 /// bounds when they do not fit.
 #[test]

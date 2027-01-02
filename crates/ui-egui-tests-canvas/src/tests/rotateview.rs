@@ -260,6 +260,22 @@ fn rotate_view_without_an_angle_asks_for_one() {
     assert_eq!(empty.ui.status, "no document");
 }
 
+/// A shortcut given to Rotate View without an angle opens its dialog with the view's angle filled in, and the view
+/// keeps that angle.
+#[test]
+fn a_bare_rotate_view_shortcut_opens_the_dialog_at_the_current_angle() {
+    let mut w = Window::new();
+    let angle = 30.0;
+    w.app.run("view.rotate", json!({ "angle": angle })).unwrap();
+    w.app.run("shortcuts.set", json!({"id": "view.rotate", "shortcut": "F11", "force": true})).unwrap();
+    w.after(0.0, vec![]);
+    w.after(0.0, key(egui::Key::F11, false));
+    w.after(0.0, vec![]);
+    let dialog = super::picks::open_dialogs(&w.app).pop().expect("the Rotate View dialog");
+    assert_eq!(dialog.fields.expect("Rotate View fields")["angle"].as_f64(), Some(angle));
+    assert_eq!(w.rotation(), angle);
+}
+
 /// Selects the object `id` alone and turns it by `angle` degrees.
 fn turn(app: &mut VectorcraftApp, id: &Value, angle: f64) {
     app.run("select.set", json!({ "ids": [id] })).unwrap();

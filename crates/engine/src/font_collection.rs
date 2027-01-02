@@ -1,5 +1,5 @@
-use crate::cmd::{bad, fileio};
-use crate::font_export::{Style, export_saved_at, saved_family, saved_family_style};
+use crate::cmd::bad;
+use crate::font_export::{Destination, NOT_OVER_A_DRAWING, Style, export_saved_at, saved_family, saved_family_style};
 use serde_json::{Value, json};
 pub use vectorcraft_font::MAX_FONT_COLLECTION_BYTES;
 
@@ -145,25 +145,11 @@ pub(crate) fn check_explicit_options(p: &Value) -> crate::Result<()> {
 pub(crate) fn command(session: &mut crate::Session, p: &Value) -> crate::Result<Value> {
     let (format, documents) = options(p)?;
     let path = p.get("path").map(|v| v.as_str().filter(|s| !s.trim().is_empty()).ok_or_else(|| bad(CMD, "Specify a nonempty path."))).transpose()?;
-    if let Some(dest) = path {
-        crate::file_access::check_write_unrecorded(dest).map_err(crate::EngineError::Other)?;
-        // A drawing saved under a new name keeps the file it was read from in `links_from`.
-        if session
-            .documents()
-            .iter()
-            .flat_map(|doc| [doc.path.as_deref(), doc.links_from.as_deref()])
-            .flatten()
-            .any(|path| fileio::same_file(path, dest))
-        {
-            return Err(bad(CMD, "Choose a font destination other than an open drawing."));
-        }
-        for doc in session.documents() {
-            fileio::check_not_lossy_overwrite(doc, dest, p, CMD)?;
-        }
-    }
+    let destination = Destination { path, params: p, cmd: CMD, refusal: NOT_OVER_A_DRAWING };
+    destination.check(session)?;
     let collection = export_collection(session, format, documents.as_deref()).map_err(|e| bad(CMD, e))?;
     let styles: Vec<_> = collection.styles.iter().map(|style| style.label()).collect();
-    let result = fileio::write_or_return(path, &collection.bytes, json!({"format":format,"documents":collection.documents,"styles":styles}))?;
+    let result = destination.write(session, &collection.bytes, json!({"format":format,"documents":collection.documents,"styles":styles}))?;
     if path.is_some() {
         session.journal_query();
     }
@@ -312,6 +298,26 @@ mod tests {
             let error = session.execute(cmd, &json!({"format":format,"path":source})).err().map(|e| e.to_string()).unwrap_or_default();
             assert!(error.contains("other than an open drawing"), "{cmd}: {error}");
         }
+        Ok(())
+    }
+
+    /// The destination becomes a link to the drawing after the export checked it.
+    #[test]
+    fn a_font_export_refuses_a_late_link_to_an_open_drawing() -> crate::Result<()> {
+        let failed = |e: std::io::Error| bad(CMD, e.to_string());
+        let folder = vectorcraft_testkit::TempDir::new("font-late-link");
+        let (source, font) = (folder.join("source.svg"), folder.join("Poster.ttc"));
+        std::fs::write(&source, b"the drawing").map_err(failed)?;
+        let mut session = crate::Session::new();
+        drawing(&mut session, "Poster", "regular")?;
+        session.active_mut().ok_or_else(|| bad(CMD, "missing drawing"))?.path = Some(source.to_string_lossy().into_owned());
+        let (path, params) = (font.to_string_lossy(), json!({}));
+        let destination = Destination { path: Some(&path), params: &params, cmd: CMD, refusal: NOT_OVER_A_DRAWING };
+        destination.check(&session)?;
+        std::fs::hard_link(&source, &font).map_err(failed)?;
+        let error = destination.write(&session, b"a font", json!({})).err().map(|e| e.to_string()).unwrap_or_default();
+        assert!(error.contains(NOT_OVER_A_DRAWING), "{error}");
+        assert_eq!(std::fs::read(&source).map_err(failed)?, b"the drawing");
         Ok(())
     }
 

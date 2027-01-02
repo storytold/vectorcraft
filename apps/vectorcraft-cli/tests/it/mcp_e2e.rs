@@ -15,13 +15,11 @@ struct Mcp {
 
 impl Mcp {
     fn spawn() -> Self {
-        let mut child = Command::new(crate::bin())
-            .args(["mcp", "--headless"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("spawn vectorcraft-cli");
+        Self::start(&mut crate::headless_mcp(&vectorcraft_testkit::temp_dir("cli-mcp-e2e")))
+    }
+
+    fn start(command: &mut Command) -> Self {
+        let mut child = command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().expect("spawn vectorcraft-cli");
         let stdin = child.stdin.take();
         let stdout = BufReader::new(child.stdout.take().unwrap());
         Self { child, stdin, stdout, next: 1 }
@@ -98,6 +96,78 @@ impl Drop for Mcp {
 
 fn tmp(name: &str) -> String {
     vectorcraft_testkit::temp_dir("cli-mcp-e2e").join(name).to_string_lossy().to_string()
+}
+
+#[test]
+fn plain_mcp_without_a_settings_folder_uses_the_given_folders() {
+    let read = tempfile::tempdir().unwrap();
+    let write = tempfile::tempdir().unwrap();
+    let command = || {
+        let mut cmd = Command::new(crate::bin());
+        cmd.arg("mcp")
+            .arg("--automation-read-root")
+            .arg(read.path())
+            .arg("--automation-write-root")
+            .arg(write.path())
+            .env("VECTORCRAFT_CONFIG_DIR", "");
+        cmd
+    };
+    let mut m = Mcp::start(&mut command());
+    m.initialize();
+    let folders = m.tool_json("agent_folders", json!({}));
+    for (key, expected) in [("read_folder", read.path()), ("write_folder", write.path())] {
+        assert_eq!(std::fs::canonicalize(folders[key].as_str().unwrap()).unwrap(), std::fs::canonicalize(expected).unwrap(), "{folders}");
+    }
+    m.close();
+
+    let out = command().args(["--when-closed", "error"]).stdin(Stdio::null()).output().unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success() && err.contains("VectorCraft's settings folder can't be found"), "{err}");
+    assert!(!err.contains("MCP server on stdio"), "{err}");
+    assert!(out.stdout.is_empty());
+}
+
+/// Without folders, `mcp` starts while “Let agents use files outside their folders” is saved as on, says so, and stops
+/// working once the setting is turned off. One folder of the two is refused also with the setting on.
+#[test]
+fn mcp_starts_without_folders_while_the_setting_is_on() {
+    let config = tempfile::tempdir().unwrap();
+    let settings = config.path().join("agent-file-access.json");
+    let command = |args: &[&str]| {
+        let mut cmd = Command::new(crate::bin());
+        cmd.args(["mcp", "--headless"]).args(args).env("VECTORCRAFT_CONFIG_DIR", config.path()).env_remove("VECTORCRAFT_NO_PREFS");
+        cmd
+    };
+    let refused = |args: &[&str], why: &str| {
+        let out = command(args).stdin(Stdio::null()).output().unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success() && err.contains(why) && err.contains("“Let agents use files outside their folders”"), "{args:?}: {err}");
+    };
+    refused(&[], "neither was given");
+    std::fs::write(&settings, r#"{"filesOutsideFolders": "true"}"#).unwrap();
+    refused(&[], "neither was given");
+    std::fs::write(&settings, r#"{"filesOutsideFolders": true}"#).unwrap();
+    let folder = config.path().to_str().unwrap();
+    refused(&["--automation-read-root", folder], "--automation-write-root is missing");
+    refused(&["--automation-write-root", folder], "--automation-read-root is missing");
+    let without_preferences = command(&[]).env("VECTORCRAFT_NO_PREFS", "1").stdin(Stdio::null()).output().unwrap();
+    assert!(!without_preferences.status.success(), "a run without preferences reads no setting");
+    let started = command(&[]).stdin(Stdio::null()).output().unwrap();
+    let err = String::from_utf8_lossy(&started.stderr);
+    assert!(started.status.success() && err.contains("can open, change and replace any file that the person can"), "{err}");
+
+    let files = tempfile::tempdir().unwrap();
+    let saved = files.path().join("any.svg");
+    let mut m = Mcp::start(&mut command(&[]));
+    m.initialize();
+    m.tool_json("draw_shape", json!({"shape": "rectangle", "x": 20, "y": 20, "width": 10, "height": 10}));
+    m.tool("export", json!({"path": saved}));
+    assert!(saved.exists());
+    std::fs::write(&settings, r#"{"filesOutsideFolders": false}"#).unwrap();
+    let after = m.request("tools/call", json!({"name": "export", "arguments": {"path": files.path().join("after.svg")}}));
+    assert!(after.to_string().contains("this session was started without folders"), "{after}");
+    assert!(!files.path().join("after.svg").exists());
+    m.close();
 }
 
 #[test]

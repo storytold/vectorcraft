@@ -7,8 +7,8 @@ use vectorcraft_doc::LayerColor;
 
 use super::super::layers::page_with_most;
 use super::{
-    Affine, Arc, Document, MAX_PAIRS, MAX_SEARCHED, Node, NodeId, NodeKind, Object, OnLayers, Pieces, REACH, Rect, Structure, Text, Texts, filled,
-    holds_art, in_order, is_page_layer, layers_read, left_empty, object_of, searched, undrawn,
+    Affine, Arc, ArtPages, Document, MAX_PAIRS, MAX_SEARCHED, Node, NodeId, NodeKind, Object, OnLayers, Pieces, REACH, Rect, Structure, Text, Texts,
+    filled, holds_art, in_order, is_page_layer, layers_read, left_empty, object_of, searched, undrawn,
 };
 
 /// Most pairs of an object of a page and an object of the layers that are matched on all pages together.
@@ -54,23 +54,24 @@ struct PagesArt {
 }
 
 impl PagesArt {
-    /// The art of `layers`, on pages with the boxes `pages`. `None` when a layer that shows has a look of
-    /// its own, or holds one that doesn't show, or when there are more than [`MAX_PAIRS`] pairs of an object
-    /// and a page.
-    fn of(layers: &[Arc<Node>], pages: &[Rect]) -> Option<Self> {
+    /// The art of `layers`, on pages with the boxes `pages`. `art_pages`: the page that drew each object.
+    /// `None` when a layer that shows has a look of its own, or holds one that doesn't show, or when there
+    /// are more than [`MAX_PAIRS`] pairs of an object and a page.
+    fn of(layers: &[Arc<Node>], pages: &[Rect], art_pages: &ArtPages) -> Option<Self> {
         let mut art = Self { drawn: vec![vec![]; pages.len()], undrawn_layers: vec![], placed: 0 };
         for layer in layers.iter().filter(|l| holds_art(l)) {
             if undrawn(layer, false) {
                 art.undrawn_layers.push(layer.clone());
                 continue;
             }
-            art.add(layer, pages)?;
+            art.add(layer, pages, art_pages)?;
         }
         Some(art)
     }
 
-    /// Adds each object of `layer` to the page that it lies on. An object without bounds uses the previous object's page.
-    fn add(&mut self, layer: &Node, pages: &[Rect]) -> Option<()> {
+    /// Adds each object of `layer` to the page that drew it or, when `art_pages` doesn't have that, to the
+    /// page with most of it. An object without either uses the previous object's page.
+    fn add(&mut self, layer: &Node, pages: &[Rect], art_pages: &ArtPages) -> Option<()> {
         if !is_plain(layer) {
             return None;
         }
@@ -81,7 +82,8 @@ impl PagesArt {
                 if self.placed.saturating_mul(pages.len()) > MAX_PAIRS {
                     return None;
                 }
-                if let Some(page) = child.visual_bounds().and_then(|r| page_with_most(pages, r)) {
+                let drawn_by = art_pages.page_of(child).filter(|page| *page < pages.len());
+                if let Some(page) = drawn_by.or_else(|| child.visual_bounds().and_then(|r| page_with_most(pages, r))) {
                     on = page;
                 }
                 self.drawn.get_mut(on)?.push(child.clone());
@@ -89,7 +91,7 @@ impl PagesArt {
                 if undrawn(child, false) {
                     return None;
                 }
-                self.add(child, pages)?;
+                self.add(child, pages, art_pages)?;
             }
         }
         Some(())
@@ -142,15 +144,22 @@ impl Budget {
 }
 
 /// Put the art of `visible` on the layers of `data`, whose artboards `to_pages` move to the pages of
-/// `visible`, one for each. `texts`: the text document of that data. The art of a page over a quarter of
+/// `visible`, one for each. `art_pages`: the page that drew each object of `visible`. `texts`: the text
+/// document of that data. The art of a page over a quarter of
 /// which doesn't lie on the objects of the layers there comes in on a layer named for the page, over the
 /// others. Hidden layers may give their art to a hidden layer of `data` with the same name ([`put_undrawn`]).
 /// A page past the pair or text matching budget keeps its own layer without being compared.
 /// `None` leaves the layers of `visible` as they were when no page matches, a layer has no place, or the
 /// work limit for all pages together is exceeded.
-pub(super) fn put_pages_on_layers(visible: &mut Document, data: &Structure, texts: Option<&Texts>, to_pages: &[Affine]) -> Option<OnLayers> {
+pub(super) fn put_pages_on_layers(
+    visible: &mut Document,
+    art_pages: &ArtPages,
+    data: &Structure,
+    texts: Option<&Texts>,
+    to_pages: &[Affine],
+) -> Option<OnLayers> {
     let pages: Vec<Rect> = visible.artboards.iter().map(|a| a.rect).collect();
-    let PagesArt { drawn, undrawn_layers, .. } = PagesArt::of(&visible.layers, &pages)?;
+    let PagesArt { drawn, undrawn_layers, .. } = PagesArt::of(&visible.layers, &pages, art_pages)?;
     let (entries, objects) = layers_read(data, texts, Affine::IDENTITY, false);
     if too_many_page_visits(&objects, pages.len()) {
         return None;
@@ -254,8 +263,8 @@ mod tests {
     #[test]
     fn too_many_objects_for_the_pages_are_not_placed() {
         let pages = vec![Rect::ZERO; MAX_PAIRS / 16];
-        assert!(PagesArt::of(&[layer("Art", 16)], &pages).is_some());
-        assert!(PagesArt::of(&[layer("Art", 17)], &pages).is_none());
+        assert!(PagesArt::of(&[layer("Art", 16)], &pages, &ArtPages::default()).is_some());
+        assert!(PagesArt::of(&[layer("Art", 17)], &pages, &ArtPages::default()).is_none());
     }
 
     /// A page with too many pairs to match takes nothing from what is left for the others.
@@ -280,9 +289,23 @@ mod tests {
         let mut layer = layer("Art", 1);
         let children = Arc::make_mut(&mut layer).children_mut().unwrap();
         children.insert(0, Arc::new(Node::path(NodeId(2), shape, Default::default())));
-        let art = PagesArt::of(&[layer], &pages).unwrap();
+        let art = PagesArt::of(&[layer], &pages, &ArtPages::default()).unwrap();
         assert!(art.drawn[0].is_empty());
         assert_eq!(art.drawn[1].len(), 2);
+    }
+
+    /// An object that covers more of the next artboard than of its own goes to the page that drew it. One
+    /// whose page isn't known goes to the page with most of it.
+    #[test]
+    fn an_object_goes_to_the_page_that_drew_it() {
+        let pages = [Rect::new(0.0, 0.0, 100.0, 100.0), Rect::new(120.0, 0.0, 220.0, 100.0)];
+        let wide = craft_geom::shapes::rectangle(Rect::new(90.0, 30.0, 200.0, 70.0));
+        let mut layer = layer("Art", 0);
+        Arc::make_mut(&mut layer).children_mut().unwrap().push(Arc::new(Node::path(NodeId(2), wide, Default::default())));
+        for (art_pages, on) in [(ArtPages::new(vec![NodeId(2), NodeId(3)], NodeId(4)), 0), (ArtPages::default(), 1)] {
+            let art = PagesArt::of(std::slice::from_ref(&layer), &pages, &art_pages).unwrap();
+            assert_eq!(art.drawn[on].len(), 1, "page {on}");
+        }
     }
 
     /// A page's layer with art, or a second layer of a name that the file has once, scatters the layers. A

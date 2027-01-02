@@ -33,7 +33,7 @@ fn editable_art(
     let random_blend_refused = crate::placed::settle_random(&mut nodes);
     crate::placed::symbols::fit(src, &mut nodes, m, cmd)?;
     let (renamed, definition_blend_refused) = crate::placed::adopt::adopt(d, src, &mut nodes, cmd)?;
-    let (mut children, _) = crate::placed::copies(d, &nodes, &[]);
+    let (mut children, _) = crate::placed::copies(d, src, &nodes, &[]);
     if let Some(r) = clip {
         children.insert(0, Arc::new(crate::placed::clip_path(d.alloc_id(), r)));
     }

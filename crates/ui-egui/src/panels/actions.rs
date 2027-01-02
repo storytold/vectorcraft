@@ -19,6 +19,7 @@ use serde_json::{Value, json};
 use crate::{UiState, VectorcraftApp};
 
 pub(crate) mod edits;
+pub(crate) mod effect_values;
 pub(crate) mod files;
 use vectorcraft_ui_dialogs::panels::actions::keys;
 pub(crate) mod menu;
@@ -27,7 +28,6 @@ pub(crate) mod playback;
 pub(crate) use model::prefs;
 use vectorcraft_ui_dialogs::panels::actions::recorded;
 mod recording;
-pub(crate) mod scribble;
 mod step_dialogs;
 #[cfg(test)]
 pub(crate) mod tests_support;
@@ -208,7 +208,7 @@ fn apply(app: &mut VectorcraftApp, event: ActionsEvent) {
         ActionsEvent::BeginRecording { into, .. } => begin_recording(app, into),
         ActionsEvent::StopRecording => run(app, STOP_RECORDING, json!({})),
         ActionsEvent::PlaySet(_) => {
-            app.status(tl!("Select an action to play"));
+            app.status("Select an action to play");
             Ok(())
         }
         ActionsEvent::NewAction => command(app, ActionsPanelCommands::NewAction),

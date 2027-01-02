@@ -2317,6 +2317,19 @@ fn not_read_when(set: impl Fn(&mut Session, u64)) {
     assert!(e.contains("images that are locked, hidden, distorted, clipped, or have an opacity mask or effects are not read"), "{e}");
     assert_eq!(s.doc().unwrap().doc, before);
     s.execute("select.set", &json!({"ids": [img, word]})).unwrap();
+    // The lists of fonts name it too, one of an area only when the image reaches into the area.
+    let loaded = json!({"installed": false});
+    for (command, params) in [("type.retypeFonts", &loaded), ("type.retypeScan", &loaded), ("type.retypeSimilar", &json!({}))] {
+        let r = s.execute(command, params).unwrap();
+        assert_eq!(r["imagesNotRead"], json!([img]), "{command}: {r}");
+    }
+    let [a, b, c, d] = before.node(NodeId(img)).unwrap().image_corners().unwrap();
+    let bounds = kurbo::Rect::from_points(a, b).union(kurbo::Rect::from_points(c, d));
+    for (dx, named) in [(0.0, json!([img])), (bounds.width() + 1.0, json!([]))] {
+        let area = json!([bounds.x0 + dx, bounds.y0, bounds.x1 + dx, bounds.y1]);
+        let r = s.execute("type.retypeScan", &json!({"installed": false, "area": area})).unwrap();
+        assert_eq!(r["imagesNotRead"], named, "{r}");
+    }
     let r = s.execute("type.retype", &json!({})).unwrap();
     assert_eq!(r["texts"], json!(["Word"]), "{r}");
     assert_eq!(r["imagesNotRead"], json!([img]), "{r}");

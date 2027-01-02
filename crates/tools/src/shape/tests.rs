@@ -1,5 +1,4 @@
 use super::*;
-use crate::bbox::rotate_for_drag;
 use crate::testutil::*;
 use vectorcraft_doc::Selection;
 
@@ -1996,8 +1995,12 @@ fn a_shape_tool_moves_the_selection_by_its_centre_point_and_turns_it_from_a_corn
     // A turn begins with the press, as the Selection tool's does (its drags preview into it).
     assert_eq!(t.pointer(&c, &PointerEvent::new(PointerKind::Down, outside.x, outside.y)), vec![Action::Begin("Rotate".into())]);
     let a = t.pointer(&c, &PointerEvent::new(PointerKind::Drag, 150.0, 205.0));
-    let (want, _) = rotate_for_drag(centre, outside, Point::new(150.0, 205.0), None);
-    assert_eq!(a.last(), Some(&Action::Preview("object.transform".into(), json!({"matrix": matrix_json(want), "copy": false}))), "{a:?}");
+    let Some(Action::Preview(command, turn)) = a.last() else { panic!("{a:?}") };
+    assert_eq!((command.as_str(), &turn["copy"]), ("object.transform", &json!(false)), "{a:?}");
+    // An eighth of a turn, to the rounding of the system's sine: the pointer is straight below the centre.
+    let h = std::f64::consts::FRAC_1_SQRT_2;
+    let matrix: [f64; 6] = serde_json::from_value(turn["matrix"].clone()).unwrap();
+    assert!(matrix.iter().zip([h, h, -h, h, 150.0, 150.0 - 300.0 * h]).all(|(m, want)| (m - want).abs() < 1e-9), "{a:?}");
     assert!(t.transforming());
     // Escape turns it back.
     assert_eq!(t.key(&c, ToolKey::Escape, Mods::default()), vec![Action::Cancel]);

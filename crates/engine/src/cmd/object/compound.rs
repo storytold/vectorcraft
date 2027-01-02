@@ -633,7 +633,14 @@ pub(super) fn clip_make(s: &mut Session, _: &Value) -> Result<Value> {
 
 /// Whether Release Clipping Mask can act on an outermost selected object.
 pub fn selection_has_clipping_release_target(s: &Session) -> bool {
-    s.active().is_some_and(|st| selected_roots(s).is_ok_and(|ids| ids.into_iter().any(|id| releases_clipping_mask(&st.doc, id))))
+    can_release_clipping_selection(s).is_ok()
+}
+
+/// [`selection_has_clipping_release_target`], with the reason when there is none.
+pub(crate) fn can_release_clipping_selection(s: &Session) -> std::result::Result<(), String> {
+    let ids = selected_roots(s).map_err(|error| error.to_string())?;
+    let d = &s.doc().map_err(|error| error.to_string())?.doc;
+    if ids.iter().any(|id| releases_clipping_mask(d, *id)) { Ok(()) } else { Err("select a clip group".into()) }
 }
 
 fn releases_clipping_mask(d: &Document, id: NodeId) -> bool {

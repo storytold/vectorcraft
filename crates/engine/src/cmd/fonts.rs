@@ -19,7 +19,7 @@ use vectorcraft_render::effects::MeasuredClips;
 use vectorcraft_render::effects::clips_partly;
 use vectorcraft_text::TextLayout;
 
-use super::fileio::HiddenArtwork;
+use super::fileio::{HeldArt, HiddenArtwork};
 use super::panelcmds::listed_artboards;
 use super::select::on_artboard;
 use super::typecmd::refresh_bounds;
@@ -36,7 +36,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Fonts in Document",
             [],
             None,
-            "{selectionOnly?} (the type in the opacity masks of the objects in scope and in the art of the symbols and patterns in scope included: all of the document's, a pattern swatch that nothing paints and the art of graph designs included, or those the selected objects show through their instances and paints; disabled masks too) → [{family, style, runs, objects, missing, status: exact|substitute|missing, resolved: {family, style}, missingGlyphs, version?: the installed version the type names (when it names one)}] sorted by name. A font is found by any of its names (ヒラギノ角ゴシック = Hiragino Sans) among the loaded and installed fonts; substitute: the family is there but not the style (resolved names the stand-in); missing: the family is unknown (the fallback family stands in); missingGlyphs: how many of the different characters its text is drawn in (capitals in All Caps and for the lowercase letters of Small Caps) the resolved font lacks (drawn by a fallback font). For a composite font, status is the worst among the parts that draw its base text and Ruby readings. missingGlyphs counts the characters those parts' fonts lack. A letter and its marks in one run are left out when the font draws them with composed letters",
+            "{selectionOnly?} (the type in the opacity masks of the objects in scope and in the art of the symbols and patterns in scope included: all of the document's, a pattern swatch that nothing paints and the art of graph designs included, or those the selected objects show through their instances and paints; disabled masks too) → [{family, style, runs, objects, missing, status: exact|substitute|missing, resolved: {family, style}, missingGlyphs, version?: the installed version the type names (when it names one)}] sorted by name. A font is found by any of its names (ヒラギノ角ゴシック = Hiragino Sans) among the loaded and installed fonts; substitute: the family is there but not the style (resolved names the stand-in); missing: the family is unknown (the fallback family stands in); missingGlyphs: how many of the different characters its text is drawn in (capitals in All Caps and for the lowercase letters of Small Caps) the resolved font lacks (drawn by a fallback font). For a composite font, status is the worst among the parts that draw its base text and Ruby readings. missingGlyphs counts the characters those parts' fonts lack. A letter and its marks in one run are left out when the font draws them with composed letters. So is a bracket set right to left when the font has the one that mirrors it",
             has_doc,
             fonts
         ),
@@ -161,6 +161,33 @@ fn printed_patterns<'a>(n: &'a Node, runs: &[&'a TextRun]) -> Vec<&'a str> {
     out
 }
 
+/// Whether `n` and everything in it are paths, images and meshes, without type in them or in anything they
+/// draw with: an opacity mask, a brush, a pattern, or a symbol on a 3D effect. `in_blend`: a fill or stroke
+/// that does not draw counts too, because a step of a blend can show it. `combined`: also without a clipping
+/// path, compound shape or Pathfinder effect that can be too complex to combine.
+fn draws_shapes_alone(n: &Node, combined: bool, in_blend: bool) -> bool {
+    let children = match &n.kind {
+        NodeKind::Path { .. } | NodeKind::Image(_) | NodeKind::Mesh(_) | NodeKind::RulerGuide { .. } => &[],
+        NodeKind::Layer { children, .. }
+        | NodeKind::Group { children, .. }
+        | NodeKind::Compound { children, .. }
+        | NodeKind::Blend { children, .. }
+        | NodeKind::Envelope { content: children, .. }
+        | NodeKind::Intertwine { children } => children.as_slice(),
+        NodeKind::Text(_) | NodeKind::SymbolInstance { .. } | NodeKind::Repeat(_) | NodeKind::PlacedDocument(_) => return false,
+    };
+    let clips_by_art = || n.clips() && n.clipping_path().is_some_and(|c| c.holds_clip_overlap() || vectorcraft_doc::live::subtree_has_live(c));
+    let in_blend = in_blend || matches!(n.kind, NodeKind::Blend { .. });
+    let names_art = |i: &AppearanceItem| pattern_name(i.paint()).is_some() || matches!(i, AppearanceItem::Stroke(s) if s.brush.is_some());
+    n.extras().mask.is_none()
+        && !vectorcraft_brush::has_brush(n)
+        && printed_patterns(n, &[]).is_empty()
+        && !(in_blend && n.appearance.items.iter().any(names_art))
+        && vectorcraft_render::effects::graphic_symbols(n).is_empty()
+        && !(combined && (cuts_members(n) || clips_by_art()))
+        && children.iter().all(|c| draws_shapes_alone(c, combined, in_blend))
+}
+
 /// The patterns that paint the frame or path of type `n` when it prints.
 fn type_path_patterns(n: &Node) -> Vec<&str> {
     drawn_type_path_appearance(n).into_iter().flat_map(|a| a.items.iter()).filter(|i| paints(i)).filter_map(|i| pattern_name(i.paint())).collect()
@@ -201,7 +228,7 @@ fn ruby_runs(t: &TextObject) -> HashSet<*const TextRun> {
     if t.ruby.is_empty() || !t.runs.iter().any(patterned) {
         return HashSet::new();
     }
-    let lay = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
+    let lay = vectorcraft_text::laid_out(t);
     lay.ruby.iter().filter_map(|g| t.runs.get(g.run)).filter(|r| draws_inline(r)).map(std::ptr::from_ref).collect()
 }
 
@@ -713,6 +740,8 @@ pub(super) struct PrintedFallbacks {
     /// Placed documents past the limits of drawing that have no preview, so that nothing of them shows,
     /// by the key that the image of a preview would have.
     pub placed_left_out: BTreeSet<String>,
+    /// Placed documents whose files are not in the document, so that nothing of them shows, by the same key.
+    pub placed_without_file: BTreeSet<String>,
     /// Whether the art draws a placed document whose file is not mounted in the document: one past the
     /// limit of [`Document::with_bitmap_placed_art`], when that mounted only part of them.
     pub uninspected: bool,
@@ -733,16 +762,58 @@ pub(super) fn rasterized_fallbacks(d: &Document, node: &Node) -> (PrintedFallbac
 /// [`super::place::document::full_documents`] prepares it. `all` is what that gave for all the art
 /// of the document: with none, there is nothing to look for. Only the previews in the art of `d`
 /// over `areas` (document space; `None`: the whole of it) and in `extra`, art that the file holds
-/// besides, count, found as [`printed_art`] finds them for Print. `hidden` names the hidden objects
-/// the export writes anyway. The other warnings in `all` are kept.
+/// besides, count, found as [`printed_art`] finds them for Print. `held` says what the export writes besides
+/// shown objects. The masks and tiles that it leaves out, and the layers of symbols and placed files that do
+/// not print, count where halftones and the images that `images` tells of show them. The other warnings in
+/// `all` are kept.
 pub(super) fn drawn_preview_warnings(
     all: &[String],
     d: &Document,
     extra: &[Arc<Node>],
     areas: Option<&[Rect]>,
-    hidden: HiddenArtwork,
+    (held, images): (HeldArt, EffectImages),
 ) -> Vec<String> {
-    recounted_warnings(all, || drawn_fallbacks(d, (extra, false), areas, hidden, None))
+    recounted_warnings(all, || drawn_fallbacks(d, (extra, false), areas, (held, images), None))
+}
+
+/// The objects that an export draws into images for their effects.
+#[derive(Clone, Copy)]
+pub(super) enum EffectImages {
+    /// None: the file holds no images, or only the document's own.
+    Never,
+    /// Those with raster effects.
+    RasterEffects,
+    /// Those that SVG Tiny 1.2 preparation makes images of ([`super::rasterfx::tiny_svg_image`]).
+    SvgTiny,
+}
+
+impl EffectImages {
+    /// Whether an image or a halftone of an export of `d` draws the members of `n`, or its own fills and
+    /// strokes.
+    fn sample(self, d: &Document, n: &Node) -> bool {
+        use super::rasterfx::{bakes_whole, raster_fx, tiny_svg_image, tiny_svg_paint_image};
+
+        if vectorcraft_render::effects::addons::halftone::has_halftone(n) {
+            return true;
+        }
+        match self {
+            Self::Never => false,
+            // What a clipping path paints is taken apart from the region it clips to.
+            Self::RasterEffects if matches!(n.kind, NodeKind::Path { clipping: true, .. }) => {
+                let mut paint = n.clone();
+                paint.set_clipping_path(false);
+                vectorcraft_render::effects::clip_paints(n) && !raster_fx(&paint).is_empty()
+            }
+            Self::RasterEffects => !raster_fx(n).is_empty(),
+            Self::SvgTiny if !n.visible => self.sample(d, &Node { visible: true, ..n.clone() }),
+            // The fills and strokes of a group can get an image without its members
+            // ([`Printed::paint_drawn_as_image`]).
+            Self::SvgTiny => {
+                let paint_alone = matches!(&n.kind, NodeKind::Group { children, .. } if children.is_empty());
+                tiny_svg_image(d, n, bakes_whole(n)) || paint_alone && tiny_svg_paint_image(d, n).is_some()
+            }
+        }
+    }
 }
 
 /// `all` with its preview warnings replaced by those of what `count` finds. With none, nothing is counted.
@@ -759,13 +830,14 @@ fn recounted_warnings(all: &[String], count: impl FnOnce() -> PrintedFallbacks) 
     warnings
 }
 
-/// The placed documents in the art of `d`, an SVG's art as it is written, that are past the limits of
-/// drawing and have no preview.
-pub(super) fn placed_left_out(d: &Document, hidden: HiddenArtwork) -> BTreeSet<String> {
+/// The placed documents in the art of `d`, an SVG's art as it is written, that show nothing: those past the
+/// limits of drawing that have no preview, and those whose files are not in the document.
+pub(super) fn placed_left_out(d: &Document, held: HeldArt) -> (BTreeSet<String>, BTreeSet<String>) {
     if !super::links::with_brush_art(d).has_placed() {
-        return BTreeSet::new();
+        return Default::default();
     }
-    drawn_fallbacks(d, (&[], false), None, hidden, None).placed_left_out
+    let drawn = drawn_fallbacks(d, (&[], false), None, (held, EffectImages::SvgTiny), None);
+    (drawn.placed_left_out, drawn.placed_without_file)
 }
 
 /// [`drawn_preview_warnings`] of output drawn in pixels, which reads placed files at any count up to
@@ -779,7 +851,8 @@ pub(super) fn drawn_bitmap_preview_warnings(
     hidden: HiddenArtwork,
     trace_options: Option<&vectorcraft_render::RenderOptions>,
 ) -> Vec<String> {
-    recounted_warnings(all, || drawn_fallbacks(d, (extra, true), areas, hidden, trace_options))
+    let held = (HeldArt::with_hidden(hidden), EffectImages::RasterEffects);
+    recounted_warnings(all, || drawn_fallbacks(d, (extra, true), areas, held, trace_options))
 }
 
 /// The previews in the art of `d` and in `extra`, as [`drawn_preview_warnings`] counts them; with
@@ -788,7 +861,7 @@ fn drawn_fallbacks(
     d: &Document,
     (extra, bitmap): (&[Arc<Node>], bool),
     areas: Option<&[Rect]>,
-    hidden: HiddenArtwork,
+    (held, images): (HeldArt, EffectImages),
     trace_options: Option<&vectorcraft_render::RenderOptions>,
 ) -> PrintedFallbacks {
     let d = d.without_edit_modes();
@@ -797,9 +870,19 @@ fn drawn_fallbacks(
     let scoped = vectorcraft_brush::with_placed_brushes(&d);
     let (mounted, incomplete) = if bitmap { scoped.with_bitmap_placed_art() } else { (scoped.with_placed_art(), false) };
     let layers = [&mounted.layers[..], extra].concat();
+    // What the file leaves out still shows in the art that it draws into images and halftones.
+    let samples = |n: &Node| images.sample(&mounted, n);
     let mut walk = Printed::for_layers(&mounted, &layers);
     walk.fallbacks = Some(PrintedFallbacks::default());
-    walk.hidden = hidden;
+    walk.hidden = held.hidden;
+    walk.omit_non_printing = !held.non_printing;
+    walk.omit_masks = !held.masks;
+    walk.omit_pattern_tiles = !held.tiles;
+    if !(held.masks && held.tiles && held.non_printing) {
+        // The walk looks for that art while it collects images.
+        walk.images = Some(BTreeMap::new());
+        walk.makes_image = Some(&samples);
+    }
     walk.trace_options = trace_options;
     let areas = areas.map(PrintAreas::Sheet);
     walk.children(&mounted.layers, areas.as_ref());
@@ -1161,6 +1244,8 @@ struct Printed<'a> {
     omit_masks: bool,
     /// Whether to skip pattern tiles outside raster effects.
     omit_pattern_tiles: bool,
+    /// Whether to skip layers that do not print, outside the symbols and placed files that images show.
+    omit_non_printing: bool,
     /// Whether the output uses glyph outlines for every clipping region.
     count_clip_fonts: bool,
     /// What applies around the object being walked, without its own effects.
@@ -1481,13 +1566,14 @@ impl<'a> Printed<'a> {
     /// A walk of `layers` using the resources of `d`.
     fn for_layers(d: &'a Document, layers: &'a [Arc<Node>]) -> Self {
         let boxes = d.symbol_boxes();
+        let brushes = vectorcraft_brush::BrushLookup::of(&boxes);
         Self {
             d,
             layers,
             boxes,
             measured: std::cell::OnceCell::new(),
             paints_around: false,
-            brushes: Rc::default(),
+            brushes,
             own: true,
             fonts: BTreeSet::new(),
             overflow: BTreeSet::new(),
@@ -1518,6 +1604,7 @@ impl<'a> Printed<'a> {
             in_effect: false,
             omit_masks: false,
             omit_pattern_tiles: false,
+            omit_non_printing: false,
             count_clip_fonts: false,
             around: Around::default(),
             objects: HashSet::new(),
@@ -1587,9 +1674,31 @@ impl<'a> Printed<'a> {
         )
     }
 
+    /// Whether the walk collects only what type and the brushes, patterns and symbols that can hold type
+    /// add: neither images nor what a preflight reports, and not in a clipping region.
+    fn looks_for_type_alone(&self) -> bool {
+        self.fallbacks.is_none()
+            && self.images.is_none()
+            && self.preflight.is_none()
+            && self.raster_inputs.is_none()
+            && self.raster_depth.is_none()
+            && !self.region_only
+    }
+
     /// Whether the output draws `n` into an image with its raster effects ([`Printed::makes_image`]).
     fn drawn_as_image(&self, n: &Node) -> bool {
         self.images.is_some() && self.makes_image.map_or_else(|| !super::rasterfx::raster_fx(n).is_empty(), |makes| makes(n))
+    }
+
+    /// Whether an image holds the fills and strokes of `n`, for a group or layer also one without its members.
+    fn paint_drawn_as_image(&self, n: &Node) -> bool {
+        let alone = || {
+            let mut paint = Node::group(n.id, vec![]);
+            paint.visible = n.visible;
+            paint.appearance.items = n.appearance.items.clone();
+            self.drawn_as_image(&paint)
+        };
+        self.drawn_as_image(n) || self.images.is_some() && matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) && alone()
     }
 
     /// Whether that image holds the members of `n` too. An export turns the fills and strokes that a
@@ -1636,6 +1745,22 @@ impl<'a> Printed<'a> {
             return;
         }
         if (!n.visible && !force_root && !self.writes_when_hidden(n)) || n.is_template() {
+            return;
+        }
+        let in_image = self.in_effect && !self.own;
+        if self.omit_non_printing && !in_image && matches!(n.kind, NodeKind::Layer { printable: false, .. }) {
+            return;
+        }
+        // A container is looked through only where it would be measured next, which reads all of it too.
+        let looked_through = match &n.kind {
+            NodeKind::Path { .. } | NodeKind::Compound { .. } | NodeKind::Image(_) | NodeKind::Mesh(_) => true,
+            NodeKind::Layer { clip, .. } | NodeKind::Group { clip, .. } => {
+                let paints = vectorcraft_render::effects::has_container_appearance(n);
+                (*clip || areas.is_some()) && (paints || *clip && !self.unclipped)
+            }
+            _ => areas.is_some(),
+        };
+        if looked_through && self.looks_for_type_alone() && draws_shapes_alone(n, self.uncombined.is_some(), false) {
             return;
         }
         let painting = self.painting;
@@ -1739,7 +1864,7 @@ impl<'a> Printed<'a> {
         if !n.geometric_bounds().is_some_and(|bounds| area.meets(bounds)) {
             return;
         }
-        let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
+        let layout = vectorcraft_text::laid_out(t);
         if let (Some(report), Some(owner)) = (&mut self.preflight, self.owner) {
             if layout.overflow {
                 report.overflow.insert(owner);
@@ -1825,7 +1950,7 @@ impl<'a> Printed<'a> {
                 n,
                 mask.map(|m| &*m.art),
                 (&paint, &frame),
-                drawn.layout.as_ref(),
+                drawn.layout.as_deref(),
                 clipped.as_ref().or(areas),
                 reshaped_brushes.as_ref().map(|brushes| (brushes.room.as_deref(), placed)),
             );
@@ -2151,8 +2276,11 @@ impl<'a> Printed<'a> {
         if self.unbrushed || self.region_only || !(self.own || self.placed) || !(affected || file.is_some()) {
             return;
         }
-        // A file is read, and art made, only where it shows.
-        if !self.written_bounds(n).is_some_and(|bounds| areas.meets(bounds)) || !vectorcraft_render::can_hold_brush(&self.boxes.unmeasured(), n) {
+        // A file is read, and art made, only where it shows. Other objects are measured only with a brush in them.
+        let brushed = || vectorcraft_render::can_hold_brush(&self.boxes.unmeasured(), n);
+        let mut in_files = false;
+        n.walk(&mut |c| in_files |= matches!(c.kind, NodeKind::PlacedDocument(_)));
+        if (!in_files && !brushed()) || !self.written_bounds(n).is_some_and(|bounds| areas.meets(bounds)) || (in_files && !brushed()) {
             return;
         }
         if let Some(p) = file {
@@ -2312,9 +2440,15 @@ impl<'a> Printed<'a> {
         if self.brushes_only.is_some() {
             return;
         }
-        let Some(blob) = self.d.images.get(&p.key) else { return };
         use vectorcraft_render::placed_document::{ExactPlacedArt, exact_placed_art};
 
+        let Some(blob) = self.d.images.get(&p.key) else {
+            let preview = self.preview_key(&p.key);
+            if let Some(out) = &mut self.fallbacks {
+                out.placed_without_file.insert(preview);
+            }
+            return;
+        };
         let (read, saved_preview) = match exact_placed_art(p, blob, depth) {
             Some(ExactPlacedArt::Document { read, saved_preview }) => (read, saved_preview),
             Some(ExactPlacedArt::Preview(_)) => return self.record_rasterized_placed_preview(&p.key, depth),
@@ -2353,15 +2487,19 @@ impl<'a> Printed<'a> {
             out.image_read_limit.extend(inside.image_read_limit);
             out.placed.extend(inside.placed);
             out.placed_read_limit.extend(inside.placed_read_limit);
+            out.placed_without_file.extend(inside.placed_without_file);
         }
     }
 
     /// The art that placed document `p`, object `n`, shows. One that shows nothing, because it is past the
-    /// limits of drawing and has no preview, is recorded, and so is that a file is not mounted.
+    /// limits of drawing and has no preview or because its file is not in the document, is recorded, and so
+    /// is that a file is not mounted.
     fn placed_art(&mut self, n: &Node, p: &vectorcraft_doc::PlacedDocument) -> Vec<Node> {
         let art = p.art_in(n, Some(self.d));
         let left_out = art.is_empty() && self.d.placed_left_out(&p.key);
-        let uninspected = !self.d.prepared_placement(&p.key) && self.d.images.contains_key(&p.key);
+        let unmounted = !self.d.prepared_placement(&p.key);
+        let without_file = art.is_empty() && unmounted && !self.d.images.contains_key(&p.key);
+        let uninspected = unmounted && self.d.images.contains_key(&p.key);
         let preview = self.preview_key(&p.key);
         if self.painting
             && let Some(out) = &mut self.fallbacks
@@ -2369,6 +2507,8 @@ impl<'a> Printed<'a> {
             out.uninspected |= uninspected;
             if left_out {
                 out.placed_left_out.insert(preview);
+            } else if without_file {
+                out.placed_without_file.insert(preview);
             }
         }
         art
@@ -2506,7 +2646,7 @@ impl<'a> Printed<'a> {
         let in_effect = self.in_effect;
         if !paint.is_empty() {
             // The fills and strokes of a group or layer can have raster effects that leave its members out.
-            self.in_effect |= self.drawn_as_image(n);
+            self.in_effect |= self.paint_drawn_as_image(n);
             self.paint_art(paint);
             self.in_effect = in_effect;
         }
@@ -2524,7 +2664,7 @@ impl<'a> Printed<'a> {
             self.in_effect = in_effect;
         }
         if paint.brushed {
-            self.in_effect |= self.drawn_as_image(n);
+            self.in_effect |= self.paint_drawn_as_image(n);
             let bare = frame.brushed.then(|| without_brush_art(n, true));
             let n = bare.as_ref().unwrap_or(n);
             self.brush_art(n, n, layout, areas, self.around, room);
@@ -3156,6 +3296,8 @@ impl<'a> Printed<'a> {
     fn bounds_painted_in(&self, painted: bool, n: &Node) -> Option<Rect> {
         use vectorcraft_render::painted_bounds_within_limit;
 
+        #[cfg(test)]
+        MEASURED.with(|count| count.set(count.get() + 1));
         let Some(fits) = self.without_clip_copies() else { return painted_bounds_within_limit(&self.boxes.unmeasured(), n) };
         let changed = fits.clips.art(painted, n);
         painted_bounds_within_limit(&fits.d.symbol_boxes_by(&fits.symbols), changed.as_ref().unwrap_or(n))
@@ -3179,7 +3321,10 @@ impl<'a> Printed<'a> {
         if self.hidden != HiddenArtwork::Omitted && self.with_written_art_visible(n).is_some() {
             return false;
         }
-        // These boxes hold all the brush art of the symbols that `n` shows.
+        if vectorcraft_render::effects::draws_live_brush_art(&symbols, &Default::default(), n) {
+            return false;
+        }
+        // These boxes hold all the brush art of the symbols that `n` shows, which has no live effects.
         let brushed = self.boxes.unmeasured().with_brush_art(vectorcraft_brush::instance_reach);
         let visual = n.visual_bounds_with(&brushed);
         if visual.is_some_and(|b| areas.meets(b)) {
@@ -3227,6 +3372,8 @@ fn is_plain_stroke(n: &Node, drawn: &StrokeLayer) -> bool {
 
 #[cfg(test)]
 thread_local! {
+    /// The objects that [`Printed::bounds_painted_in`] measured on this thread.
+    pub(crate) static MEASURED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// The type objects whose outlines [`Printed::runs_over_a_page`] built on this thread.
     pub(crate) static EDGE_OUTLINES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// The clipping outlines [`Clip::outline`] made on this thread, and the boxes [`Clip::shown`]
@@ -3622,7 +3769,7 @@ struct DrawnRuns<'a> {
     places: Vec<usize>,
     /// Whether the text of area type or type on a path doesn't fit.
     overflows: bool,
-    layout: Option<TextLayout>,
+    layout: Option<Arc<TextLayout>>,
 }
 
 impl DrawnRuns<'_> {
@@ -3665,7 +3812,7 @@ fn laid_out_runs(t: &vectorcraft_doc::TextObject, check_ruby: bool) -> DrawnRuns
     if matches!(t.kind, TextKind::Point) && !check_ruby && !inline_ruby {
         return DrawnRuns { runs: t.runs.iter().collect(), places: (0..t.runs.len()).collect(), ..Default::default() };
     }
-    let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
+    let layout = vectorcraft_text::laid_out(t);
     let drawn: Option<BTreeSet<usize>> = (!matches!(t.kind, TextKind::Point) && layout.overflow)
         .then(|| layout.glyphs.iter().map(|g| g.run).chain(layout.inlines.iter().map(|i| i.run)).collect());
     let (places, runs) = t.runs.iter().enumerate().filter(|(i, _)| drawn.as_ref().is_none_or(|d| d.contains(i))).unzip();
@@ -3977,8 +4124,8 @@ fn font_inventory(s: &Session, selected: Option<&[NodeId]>) -> Result<Value> {
                 .into_iter()
                 .flat_map(|((font, file), clusters)| {
                     let face = file.and_then(|id| db.face_by_id(id)).or_else(|| face_of(&font).map(|(face, _)| face));
-                    clusters.into_iter().flat_map(move |(cluster, whole)| match &face {
-                        Some(face) => face.undrawn_in_cluster(&cluster, whole),
+                    clusters.into_iter().flat_map(move |(cluster, whole, mirrored)| match &face {
+                        Some(face) => face.undrawn_in_cluster(&cluster, whole, mirrored),
                         None => vectorcraft_text::drawn_chars(&cluster, Digits::Default).collect(),
                     })
                 })
@@ -4014,8 +4161,9 @@ fn font_inventory(s: &Session, selected: Option<&[NodeId]>) -> Result<Value> {
     Ok(json!(list))
 }
 
-/// Grapheme clusters, each with whether it is whole rather than split across runs.
-type DrawnClusters = BTreeSet<(String, bool)>;
+/// Grapheme clusters, each with whether it is whole rather than split across runs, and whether a bracket
+/// there is drawn as the one that mirrors it ([`vectorcraft_text::MirroredBytes`]).
+type DrawnClusters = BTreeSet<(String, bool, bool)>;
 
 /// What Find Font counts for one font.
 #[derive(Default)]
@@ -4036,7 +4184,11 @@ fn add_inventory_text(db: &vectorcraft_text::FontDb, t: &TextObject, found: &mut
     let clusters = vectorcraft_text::drawn_clusters(split_runs);
     // The cluster each character is in, with its length and whether it is drawn as capitals.
     let mut places = clusters.into_iter().enumerate().flat_map(|(n, (len, capitals))| std::iter::repeat_n((n, len, capitals), len));
+    let mirrored = vectorcraft_text::MirroredBytes::of(t);
+    let mut end = 0;
     for (i, r) in split_runs.iter().enumerate() {
+        let mut at = end;
+        end += r.text.len();
         let source = from.map_or(i, |from| from.get(i).copied().unwrap_or(i));
         let Some(named) = t.runs.get(source) else { continue };
         let file = file_faces.get(source).and_then(Option::as_ref).map(|face| face.id());
@@ -4049,7 +4201,8 @@ fn add_inventory_text(db: &vectorcraft_text::FontDb, t: &TextObject, found: &mut
         for cluster in chars.chunk_by(|(_, a), (_, b)| a.0 == b.0) {
             let Some(&(_, (_, len, capitals))) = cluster.first() else { continue };
             let typed: String = cluster.iter().map(|(c, _)| *c).collect();
-            drawn.insert((vectorcraft_text::cased_text(&typed, r.style.digits, capitals), cluster.len() == len));
+            drawn.insert((vectorcraft_text::cased_text(&typed, r.style.digits, capitals), cluster.len() == len, mirrored.holds(at)));
+            at += typed.len();
         }
     }
 }
@@ -4916,6 +5069,8 @@ mod tests {
         for (count, id, visible, expected) in [
             (1100, "pathfinder.add", true, true),
             (4, "pathfinder.add", true, false),
+            (1100, "pathfinder.subtract", true, true),
+            (4, "pathfinder.subtract", true, false),
             (1100, "pathfinder.add", false, false),
             (4, "pathfinder.trap", true, false),
         ] {
@@ -5265,6 +5420,35 @@ mod tests {
             walk.trace_options = Some(&opts);
             walk.children(std::slice::from_ref(&trace), Some(&sheet));
             assert_eq!(walk.fallbacks.unwrap().images.len(), expected, "{page:?}");
+        }
+    }
+
+    /// The steps of a blend can show a pattern that neither key shows: that of a hidden key's fill at 0%
+    /// opacity, next to a key with a plain fill.
+    #[test]
+    fn printed_fonts_hold_the_type_in_a_pattern_that_only_the_steps_of_a_blend_show() {
+        let mut doc = Document::new(100.0, 80.0);
+        let style = CharStyle { font_family: "Tile Font".into(), ..Default::default() };
+        let text = TextObject::point(craft_geom::Point::new(0.0, 10.0), "x", style);
+        let tile = Arc::new(Node::new(doc.alloc_id(), NodeKind::Text(Box::new(text))));
+        doc.patterns.push(vectorcraft_doc::PatternDef::new("Letters", vec![tile]));
+        let mut key = |x: f64, paint: Paint, opacity: f32| {
+            let mut appearance = vectorcraft_doc::Appearance::basic(paint, Paint::None, 0.0);
+            appearance.fill_mut().unwrap().opacity = opacity;
+            Node::path(doc.alloc_id(), craft_geom::shapes::rectangle(Rect::new(x, 0.0, x + 10.0, 10.0)), appearance)
+        };
+        let mut hidden = key(0.0, Paint::Pattern { pattern: "Letters".into(), xf: Default::default() }, 0.0);
+        hidden.visible = false;
+        let shown = key(60.0, Paint::solid(vectorcraft_color::Color::BLACK), 1.0);
+        let spec = vectorcraft_doc::BlendSpec { spacing: vectorcraft_doc::BlendSpacing::Steps(3), ..Default::default() };
+        let keys = vec![Arc::new(hidden), Arc::new(shown)];
+        let blend = Arc::new(Node::new(doc.alloc_id(), NodeKind::Blend { children: keys, spec: Box::new(spec) }));
+        let pages = [Rect::new(0.0, 0.0, 100.0, 80.0)];
+        for areas in [None, Some(&PrintAreas::Sheet(&pages))] {
+            let mut walk = Printed::new(&doc);
+            walk.children(std::slice::from_ref(&blend), areas);
+            let families: Vec<String> = walk.fonts.into_iter().map(|(family, ..)| family).collect();
+            assert_eq!(families, ["Tile Font"]);
         }
     }
 

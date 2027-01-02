@@ -8,8 +8,8 @@ use vectorcraft_doc::{Document, NodeId};
 use vectorcraft_svg::{CssOptions, CssSheet, WITHOUT_PICTURE, css_rules_with};
 
 use super::fileio::{
-    Note, ObjectCrops, OutputCrops, check_files_not_lossy_overwrite, default_name, encode_with_notes_and_base, lossy_source, note_texts,
-    write_export_file, write_file,
+    Note, ObjectCrops, OutputCrops, check_files_not_lossy_overwrite, check_replaceable, default_name, encode_with_notes_and_base, lossy_source,
+    note_texts, write_export_file,
 };
 use super::{CommandSpec, Result, Session, bad, cmd, has_doc, named_ids, switch_or, targets};
 
@@ -201,7 +201,6 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(C, why));
     }
     let css = format!("{}\n", sheet.text());
-    let doc = &s.doc()?.doc;
     // Add each warning of the pictures once. What CSS can't describe is a loss.
     let mut images = Vec::new();
     let mut notes: Vec<Note> = sheet.warnings.iter().cloned().map(Note::loss).collect();
@@ -220,21 +219,25 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
             let folder = std::path::Path::new(path).parent();
             let beside = |name: &String| folder.map_or_else(|| name.clone(), |f| f.join(name).to_string_lossy().into_owned());
             let written: Vec<String> = images.iter().map(|(name, _)| beside(name)).collect();
-            let lossy = lossy_source(s.doc()?, p);
-            if let Some(source) = &lossy {
-                check_files_not_lossy_overwrite(source, std::iter::once(path).chain(written.iter().map(String::as_str)), C)?;
+            let primary = lossy_source(s.doc()?, p).map(|source| source.writing(Some("css")));
+            let pictures = primary.clone().map(|source| source.writing(Some("png")));
+            if let (Some(primary), Some(pictures)) = (&primary, &pictures) {
+                check_files_not_lossy_overwrite(primary, [path], C)?;
+                check_files_not_lossy_overwrite(pictures, written.iter().map(String::as_str), C)?;
             }
-            write_file(path, css.as_bytes())?;
+            check_replaceable(std::iter::once(path).chain(written.iter().map(String::as_str)))?;
+            write_export_file(path, css.as_bytes(), None, primary.as_ref().map(|source| (source, C)))?;
             for (at, (_, bytes)) in written.iter().zip(&images) {
                 // An image's path may have come to lead to that file since.
-                write_export_file(at, bytes, None, lossy.as_ref().map(|source| (source, C)))?;
+                write_export_file(at, bytes, None, pictures.as_ref().map(|source| (source, C)))?;
             }
             Ok(json!({ "path": path, "bytes": css.len(), "rules": n, "images": written, "warnings": warnings }))
         }
         None => {
             let images: Vec<Value> =
                 images.iter().map(|(name, bytes)| json!({ "name": name, "dataBase64": vectorcraft_format::base64_encode(bytes) })).collect();
-            Ok(json!({ "data": css, "name": default_name(doc, "css"), "rules": n, "images": images, "warnings": warnings }))
+            let name = default_name(&s.doc()?.title_file_stem(), "css");
+            Ok(json!({ "data": css, "name": name, "rules": n, "images": images, "warnings": warnings }))
         }
     }
 }

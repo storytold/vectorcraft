@@ -31,14 +31,6 @@ pub(crate) fn follow_edit(before: &Document, doc: &mut Arc<Document>) -> bool {
     changed
 }
 
-/// [`follow_edit`] for a document that the edit already copied → whether a tile changed.
-pub(crate) fn follow_edit_in(before: &Document, d: &mut Document) -> bool {
-    let tiles = refitted(before, d, ArtChange::Edit);
-    let changed = !tiles.is_empty();
-    put(d, tiles);
-    changed
-}
-
 /// Whether `doc` has a tile that [`follow_measuring`] can fit.
 pub(crate) fn has_fitted_tiles(doc: &Document) -> bool {
     doc.patterns.iter().chain(original_tile(doc)).any(|p| p.size_tile_to_art)

@@ -18,9 +18,12 @@ use vectorcraft_engine::DocState;
 use vectorcraft_engine::cmd::documentfonts::{self, Found, Search};
 use vectorcraft_engine::file_access::ScopeHandle;
 
+use super::POLL;
 use crate::VectorcraftApp;
 
 const READING: &str = "Reading the fonts next to the document…";
+/// The refusal of `useForDocument` when [`Part::offered`] is false.
+pub(super) const NOT_OFFERED: &str = "there is no Fonts folder next to the document that wasn't looked in already";
 
 /// What the dialog shows and edits for Use for This Document.
 #[derive(Clone, Default)]
@@ -48,9 +51,7 @@ impl Part {
     /// Set `useForDocument`; `None` for another field.
     pub fn set(&mut self, field: &str, value: &Value) -> Option<Result<(), String>> {
         match (field, value) {
-            ("useForDocument", Value::Bool(true)) if !self.offered => {
-                Some(Err("there is no Fonts folder next to the document that wasn't looked in already".into()))
-            }
+            ("useForDocument", Value::Bool(true)) if !self.offered => Some(Err(NOT_OFFERED.into())),
             ("useForDocument", Value::Bool(on)) => {
                 self.asked = (*on).then(ScopeHandle::capture);
                 Some(Ok(()))
@@ -84,6 +85,8 @@ pub(crate) struct Reading {
     search: Arc<Search>,
     scope: ScopeHandle,
     done: Receiver<Result<Found, String>>,
+    /// What the read gave, once it ended: kept while the fonts wait.
+    pub(super) found: Option<Result<Found, String>>,
 }
 
 /// Check that the document's Fonts folder can be read in the current scope.
@@ -122,21 +125,33 @@ fn read(app: &mut VectorcraftApp, uid: u64, reverts: u64, search: Search, scope:
         }),
     );
     app.status(READING);
-    app.document_fonts.push(Reading { uid, reverts, status_sets: app.ui.status_sets, search, scope, done });
+    app.document_fonts.push(Reading { uid, reverts, status_sets: app.ui.status_sets, search, scope, done, found: None });
 }
 
-/// Once per frame: use the fonts read for their documents and return the open documents whose
-/// reads finished so they can ask again about fonts that are still missing.
+/// Apply completed font reads and return the UIDs of the open documents whose reads finished.
+/// The caller uses them to refresh the open dialog and queue documents that may still need one.
+/// Keep results that arrive while [`VectorcraftApp::fonts_held`] is true.
 pub(super) fn finish(app: &mut VectorcraftApp) -> Vec<u64> {
+    for reading in &mut app.document_fonts {
+        if reading.found.is_none() {
+            reading.found = match reading.done.try_recv() {
+                Ok(found) => Some(found),
+                Err(TryRecvError::Empty) => None,
+                Err(TryRecvError::Disconnected) => Some(Err("the document's fonts couldn't be read".into())),
+            };
+        }
+    }
     let mut finished = vec![];
+    if app.fonts_held() {
+        if let Some(ctx) = app.ui_ctx.as_ref().filter(|_| !app.document_fonts.is_empty()) {
+            ctx.request_repaint_after(POLL);
+        }
+        return finished;
+    }
     for reading in std::mem::take(&mut app.document_fonts) {
-        let found = match reading.done.try_recv() {
-            Err(TryRecvError::Empty) => {
-                app.document_fonts.push(reading);
-                continue;
-            }
-            Ok(found) => found,
-            Err(TryRecvError::Disconnected) => Err("the document's fonts couldn't be read".into()),
+        let Some(found) = reading.found else {
+            app.document_fonts.push(reading);
+            continue;
         };
         let st = match app.session.documents().iter().find(|d| d.uid == reading.uid) {
             Some(st) if st.reverts == reading.reverts => st,

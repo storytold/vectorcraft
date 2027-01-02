@@ -485,6 +485,129 @@ fn a_dialog_field_that_is_no_commands_param_holds_a_path() {
     });
 }
 
+/// A folder that `prefs.set` sets, as its `value` or among its `values`, is a path that the request sends, also in a step
+/// of a batch, and a recorded step leaves it out. A scratch disk choice and the value of another preference are not.
+#[test]
+fn a_folder_that_prefs_set_sets_is_a_sent_path() {
+    let base = crate::tests_folder::Folder::new("prefs-set-paths");
+    let roots = vectorcraft_engine::file_access::AutomationRoots::new(&[&*base], &[]).unwrap();
+    let set = |params: Value| json!({"command": "prefs.set", "params": params});
+    let single = json!({"key": "scratchPrimary", "value": "private/job"});
+    let several = json!({"values": {"scratchPrimary": "Startup", "scratchSecondary": "private/job"}});
+    vectorcraft_engine::file_access::confine(roots.as_ref(), || {
+        let batch = json!({"command": "command.batch", "params": {"commands": [set(single.clone())]}});
+        for request in [set(single.clone()), set(several.clone()), batch] {
+            let mut sent = Vec::new();
+            super::sent_paths(&request, &mut sent);
+            assert_eq!(sent, [("loaded/private/job".to_string(), "loaded/job".to_string())], "{request}");
+        }
+        let mut sent = Vec::new();
+        super::sent_paths(&set(json!({"key": "scratchPrimary", "value": "Startup"})), &mut sent);
+        super::sent_paths(&set(json!({"key": "units", "value": "private/job"})), &mut sent);
+        assert_eq!(sent, []);
+        for (mut step, kept) in [(single, json!({"key": "scratchPrimary"})), (several, json!({"values": {"scratchPrimary": "Startup"}}))] {
+            super::leave_out_unreadable_step("prefs.set", step.as_object_mut().unwrap());
+            assert_eq!(step, kept);
+        }
+    });
+}
+
+/// The reply to a `prefs.set` that is refused names the folder it sends by its last part, whether the request gives the
+/// preference as its `key` or among its `values`.
+#[test]
+fn a_refused_folder_preference_is_named_by_its_last_part() {
+    let base = crate::tests_folder::Folder::new("prefs-set-refused");
+    let roots = vectorcraft_engine::file_access::AutomationRoots::new(&[&*base], &[&*base]).unwrap();
+    for params in [json!({"key": "recoveryFolder", "value": "elsewhere/job"}), json!({"values": {"recoveryFolder": "elsewhere/job"}})] {
+        let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Services::default()));
+        let request = json!({"command": "prefs.set", "params": params});
+        let reply = vectorcraft_engine::file_access::confine(roots.as_ref(), || crate::testing::control_reply(&mut app, "engine.execute", request));
+        let error = reply["error"].as_str().unwrap_or_default();
+        assert!(error.contains("outside the write root") && error.ends_with(": job"), "{reply}");
+    }
+}
+
+/// A command may name a path it was given with spaces around it without them, and the reply hides that path too. On
+/// Windows it also hides the folders of a path separated by colons, which is one file name on other systems.
+#[test]
+fn an_error_hides_the_folders_of_a_sent_path_however_it_is_written() {
+    let base = crate::tests_folder::Folder::new("sent-forms");
+    let roots = vectorcraft_engine::file_access::AutomationRoots::new(&[&*base], &[]).unwrap();
+    let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Services::default()));
+    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    let colons = "Disk:Folder:menu.js";
+    for (file, shown) in [(" private/menu.js ", "menu.js"), (colons, if cfg!(windows) { "menu.js" } else { colons })] {
+        let request = json!({"command": "svgInteractivity.removeFile", "params": {"file": file}});
+        let reply = vectorcraft_engine::file_access::confine(roots.as_ref(), || crate::testing::control_reply(&mut app, "engine.execute", request));
+        let error = reply["error"].as_str().unwrap_or_default();
+        assert!(error.contains(&format!("\"{shown}\" isn't linked")), "{reply}");
+    }
+}
+
+/// A reply without a `/`, a `\` or a `%` is searched for a colon-separated path the request sends on Windows or that
+/// is written for another platform.
+#[test]
+fn a_reply_is_searched_for_a_path_separated_by_colons_on_windows() {
+    let reply = json!({"error": "\"Disk:Folder:menu.js\" isn't linked"});
+    let sent = json!({"command": "svgInteractivity.removeFile", "params": {"file": "Disk:Folder:menu.js"}});
+    assert!(super::may_hold_a_path(&reply, &sent, true));
+    assert!(!super::may_hold_a_path(&reply, &sent, false));
+    assert!(!super::may_hold_a_path(&reply, &json!({"params": {"file": "menu.js"}}), true));
+    #[cfg(not(windows))]
+    {
+        let base = crate::tests_folder::Folder::new("sent-foreign-drive-relative");
+        let roots = vectorcraft_engine::file_access::AutomationRoots::new(&[&*base], &[]).unwrap();
+        let mut reply = json!({"error": "\"D:Work:menu.js\" isn't linked"});
+        let sent = json!({"command": "svgInteractivity.removeFile", "params": {"file": " D:Work:menu.js "}});
+        vectorcraft_engine::file_access::confine(roots.as_ref(), || super::Hiding::default().hide(&mut reply, &sent));
+        assert_eq!(reply["error"], "\"menu.js\" isn't linked");
+    }
+}
+
+/// JavaScript Files replies name unreadable selected files by their file names and show whole web links.
+#[test]
+fn a_file_selected_in_javascript_files_is_a_sent_path() {
+    let base = crate::tests_folder::Folder::new("sent-selected");
+    let roots = vectorcraft_engine::file_access::AutomationRoots::new(&[&*base], &[]).unwrap();
+    let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Services::default()));
+    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    let file = "private/menu.js";
+    let link = "https://example.com/menu.js";
+    for linked in [file, link] {
+        app.run("svgInteractivity.addFile", json!({"file": linked})).unwrap();
+    }
+    let set = |app: &mut VectorcraftApp, params| {
+        vectorcraft_engine::file_access::confine(roots.as_ref(), || crate::testing::control_reply(app, "ui.dialog.set", params))
+    };
+    crate::dialogs::javascript_files::open(&mut app).unwrap();
+    let reply = set(&mut app, json!({"fields": [{"field": "selected", "value": file}]}));
+    assert_eq!(reply["result"]["fields"]["selected"], "menu.js", "{reply}");
+    let reply = set(&mut app, json!({"fields": [{"field": "selected", "value": link}]}));
+    assert_eq!(reply["result"]["fields"]["selected"], link, "{reply}");
+
+    // The unknown field echoes the selected value in an error. The dialog snapshot's redaction does not apply here.
+    for (selected, shown) in [(file, "menu.js"), (link, link)] {
+        let reply = set(&mut app, json!({"fields": [{"field": "selected", "value": selected}, {"field": selected, "value": ""}]}));
+        let error = reply["error"].as_str().unwrap();
+        assert!(error.contains(&format!("no field `{shown}`")), "{reply}");
+    }
+
+    let reply = set(&mut app, json!({"fields": [{"field": "selected", "value": file}], "action": "cancel"}));
+    assert_eq!(reply["result"]["dialog"]["fields"]["selected"], "menu.js", "{reply}");
+    assert!(!app.dialogs().unwrap().with(|host| host.is_open::<crate::dialogs::javascript_files::JavaScriptFiles>()));
+
+    crate::dialogs::javascript_files::open(&mut app).unwrap();
+    crate::dialogs::confirm::ask(&mut app, "Really?", "", "edit.undo", json!({}));
+    let params = json!({"fields": [{"field": "selected", "value": file}]});
+    let reply = set(&mut app, params.clone());
+    assert!(reply["error"].is_string(), "{reply}");
+    // The top dialog refuses the field without echoing its value.
+    let hiding = super::Hiding { field_names: super::field_names(&app, &params), ..Default::default() };
+    let mut reply = json!({"error": format!("no file {file} here")});
+    vectorcraft_engine::file_access::confine(roots.as_ref(), || hiding.hide(&mut reply, &params));
+    assert_eq!(reply["error"], "no file private/menu.js here", "another dialog is on top");
+}
+
 /// Under a read root, a recorded step keeps a web link in the `file` param of a command that takes links,
 /// also inside a `command.batch` step, and loses a path (a colon-separated one on Windows too) or a `file:`
 /// URL there and a URL in a param that takes only files.

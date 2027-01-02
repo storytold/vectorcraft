@@ -58,6 +58,169 @@ fn pick(app: &mut VectorcraftApp, cell: GlyphCell, glyph: GlyphCell) {
     pick_alternate(app, cell, glyph);
 }
 
+/// The text color the cells of color glyphs are drawn in.
+const INK: Color32 = Color32::from_rgb(20, 90, 200);
+
+/// The app with the panel showing `family`, a font of these tests.
+fn browsing(family: &str, font: Option<Vec<u8>>) -> VectorcraftApp {
+    FontDb::global().add_font(font.expect("the test font builds"));
+    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+    app.ui.glyphs_font = Some((family.to_string(), "Regular".to_string()));
+    app
+}
+
+/// Whether the cell of `ch` has colors of its own in the font the panel shows, and its picture with [`INK`] as the text color.
+fn drawn_cell(app: &mut VectorcraftApp, ch: char) -> (bool, ColorImage) {
+    let (family, style) = browsed(app);
+    let source = source(app).in_ink(INK);
+    let cell = GlyphCell::Char(ch);
+    (source.own_colors(&family, &style, cell), source.glyph(&family, &style, cell, 128).expect("the font has the character"))
+}
+
+/// Whether a pixel of `image` is `color`, give or take the rounding of a renderer.
+fn shows_color(image: &ColorImage, color: Color32) -> bool {
+    image.pixels.iter().any(|p| p.to_array().iter().zip(color.to_array()).all(|(a, b)| a.abs_diff(b) <= 2))
+}
+
+/// A color bitmap is drawn in its colors on a clear cell, and a letter of the same font that has none is a mask for the panel's tint.
+#[test]
+fn a_color_bitmap_is_drawn_in_its_own_colors() {
+    use vectorcraft_text::test_fonts::{COLOUR_CHAR, COLOUR_LARGE, colour_bitmap_family, colour_bitmap_font};
+    let [r, g, b, _] = COLOUR_LARGE;
+    let bitmap = Color32::from_rgb(r, g, b);
+    for sbix in [true, false] {
+        let mut app = browsing(colour_bitmap_family(sbix), colour_bitmap_font(sbix));
+        let (own, image) = drawn_cell(&mut app, COLOUR_CHAR);
+        assert!(own, "sbix {sbix}");
+        assert!(shows_color(&image, bitmap), "sbix {sbix}: the bitmap");
+        assert!(!shows_color(&image, INK) && !shows_color(&image, Color32::WHITE), "sbix {sbix}: not the outline below it");
+        assert_eq!(image.pixels[0], Color32::TRANSPARENT, "sbix {sbix}: clear beside the bitmap");
+        let (own, image) = drawn_cell(&mut app, 'F');
+        assert!(!own, "sbix {sbix}: a plain letter");
+        assert!(shows_color(&image, Color32::WHITE), "sbix {sbix}: a plain letter is a mask");
+    }
+}
+
+/// A bitmap that type leaves out for its compressed metadata gives the outline in the text color, as
+/// type draws it. One whose pixels do not decode leaves the cell clear, as type draws nothing for it.
+#[test]
+fn an_unreadable_bitmap_is_shown_as_type_draws_it() {
+    use vectorcraft_text::test_fonts::{COLOUR_CHAR, COLOUR_LARGE, COLOUR_PPEM, colour_bitmap_font_as, solid_png};
+    let good = solid_png(COLOUR_PPEM.into(), COLOUR_LARGE);
+    // The signature (8 bytes) and the IHDR chunk (25 bytes).
+    let (header, rest) = good.split_at(33);
+    let metadata = [header, &[0, 0, 0, 2], b"zTXt", &[0; 6], rest].concat();
+    for sbix in [true, false] {
+        let family = format!("Metadata Emoji {sbix}");
+        let mut app = browsing(&family, colour_bitmap_font_as(&family, sbix, &metadata));
+        let (own, image) = drawn_cell(&mut app, COLOUR_CHAR);
+        assert!(own && shows_color(&image, INK), "{family}: the outline in the text color");
+        let family = format!("Cut Emoji {sbix}");
+        let mut app = browsing(&family, colour_bitmap_font_as(&family, sbix, header));
+        let (own, image) = drawn_cell(&mut app, COLOUR_CHAR);
+        assert!(own, "{family}");
+        assert_eq!(image, ColorImage::filled([128, 128], Color32::TRANSPARENT), "{family}: a clear cell");
+    }
+}
+
+/// A glyph of COLR layers is drawn in the font's palette, and its layer in the foreground color in the text color.
+#[test]
+fn a_layered_glyph_is_drawn_in_the_palette_and_the_text_color() {
+    use vectorcraft_text::test_fonts::{COLOUR_CHAR, COLR_RED, colr_family, colr_font};
+    let [r, g, b, _] = COLR_RED;
+    let mut app = browsing(colr_family(false), colr_font(false));
+    let (own, image) = drawn_cell(&mut app, COLOUR_CHAR);
+    assert!(own);
+    assert!(shows_color(&image, Color32::from_rgb(r, g, b)), "the palette's layer");
+    assert!(shows_color(&image, INK), "the foreground layer");
+    assert!(!drawn_cell(&mut app, 'F').0, "a letter without layers");
+}
+
+/// A glyph whose paint the app has no form for, a sweep gradient from red to blue, is drawn from its picture.
+#[test]
+fn a_glyph_painted_with_a_sweep_shows_its_colors() {
+    use vectorcraft_text::test_fonts::{COLR_SWEEP_CHAR, colr_family, colr_font};
+    let mut app = browsing(colr_family(true), colr_font(true));
+    let (own, image) = drawn_cell(&mut app, COLR_SWEEP_CHAR);
+    assert!(own);
+    let mostly = |of: fn(Color32) -> [u8; 2]| image.pixels.iter().any(|&p| p.a() == 255 && of(p)[0] > 200 && of(p)[1] < 60);
+    assert!(mostly(|p| [p.r(), p.b()]), "the red end");
+    assert!(mostly(|p| [p.b(), p.r()]), "the blue end");
+}
+
+/// A glyph of an SVG document is drawn as the document draws it. One whose document does not read is its outline in the text color.
+#[test]
+fn an_svg_glyph_is_drawn_from_its_document_or_as_its_outline() {
+    use vectorcraft_text::test_fonts::{SVG_CHAR, source_sans_gid, svg_font};
+    let g = source_sans_gid(SVG_CHAR).unwrap();
+    let green = format!("<svg xmlns=\"http://www.w3.org/2000/svg\"><g id=\"glyph{g}\"><path fill=\"#00ff00\" d=\"M0-700H600V0H0Z\"/></g></svg>");
+    for (family, document, color) in [("Svgtest Cell", green.as_str(), Color32::GREEN), ("Svgtest Broken Cell", "<svg", INK)] {
+        let mut app = browsing(family, svg_font(family, &[(g, g, document)]));
+        let (own, image) = drawn_cell(&mut app, SVG_CHAR);
+        assert!(own, "{family}");
+        assert!(shows_color(&image, color), "{family}");
+    }
+}
+
+/// The pictures of a font with color glyphs are made again when the text color changes. Those of another font are masks, which
+/// any text color tints.
+#[test]
+fn the_revision_follows_the_text_color_for_color_fonts_only() {
+    use vectorcraft_text::test_fonts::{alternates_family, alternates_font, colr_family, colr_font};
+    let revisions = |family: &str, font| {
+        let mut app = browsing(family, font);
+        [INK, INK, Color32::WHITE].map(|ink| source(&mut app).in_ink(ink).revision())
+    };
+    let [first, same, other] = revisions(colr_family(false), colr_font(false));
+    assert_eq!(first, same, "the same text color keeps the pictures");
+    assert_ne!(first, other, "another text color");
+    let [first, _, other] = revisions(alternates_family(true), alternates_font(true));
+    assert_eq!(first, other, "a font without color glyphs");
+}
+
+/// The pictures of a font with color glyphs are made again when the color settings they are shown through change. The active
+/// color settings are the whole process's, so the test runs in its own.
+#[test]
+fn the_revision_of_a_color_font_follows_the_color_settings() {
+    use vectorcraft_color::cms;
+    use vectorcraft_text::test_fonts::{colr_family, colr_font};
+    if !crate::testing::in_own_process("panels::glyphs::tests::the_revision_of_a_color_font_follows_the_color_settings") {
+        return;
+    }
+    let mut app = browsing(colr_family(false), colr_font(false));
+    let before = source(&mut app).in_ink(INK).revision();
+    cms::set_active(&cms::ColorSettings { rgb: cms::DISPLAY_P3.into(), ..Default::default() }).unwrap();
+    assert_ne!(source(&mut app).in_ink(INK).revision(), before);
+}
+
+/// The panel draws the foreground layer of a color glyph in the text color of the interface, also after the theme changes.
+#[test]
+fn the_panel_draws_color_glyphs_in_the_text_color_of_the_theme() {
+    use vectorcraft_text::test_fonts::{colr_family, colr_font};
+    let mut app = browsing(colr_family(false), colr_font(false));
+    show_category(&mut app, "Latin");
+    // Large enough for the strokes to have pixels that no edge softens.
+    app.ui.glyphs_panel.zoom = 2.5;
+    app.session.prefs.ui_brightness = "light".into();
+    let mut panel = crate::tests::panel_harness::Panel::recording(app, super::show);
+    for (brightness, dark_text) in [("mediumDark", false), ("light", true)] {
+        panel.app().session.prefs.ui_brightness = brightness.into();
+        let mut drawn = Vec::new();
+        for _ in 0..4 {
+            let (_, uploads) = panel.paint_at(1.0);
+            drawn.extend(uploads.into_iter().filter(|(id, _)| *id != egui::TextureId::default()).map(|(_, delta)| delta.image));
+        }
+        let text = |p: &Color32| {
+            let [r, g, b, a] = p.to_array();
+            a == 255 && r.abs_diff(g) < 40 && g.abs_diff(b) < 40 && (g < 128) == dark_text
+        };
+        let shows = |image: &egui::ImageData| match image {
+            egui::ImageData::Color(image) => shows_color(image, Color32::RED) && image.pixels.iter().any(text),
+        };
+        assert!(drawn.iter().any(shows), "{brightness}: the glyph is drawn again in the text color");
+    }
+}
+
 fn show_category(app: &mut VectorcraftApp, category: &str) {
     app.ui.glyphs_panel.category = category.into();
 }
@@ -1356,7 +1519,9 @@ fn a_selection_that_starts_with_a_placeholder_is_replaced_by_its_glyph() {
 #[test]
 fn a_selected_story_that_starts_with_a_placeholder_is_replaced_by_its_glyph() {
     let (_, _, face) = typed_ligatures("a", &[]);
-    let (mut app, ids) = threaded("中中中", json!({"width": 16, "height": 16}), &[json!([200, 10, 150, 60])]);
+    // An ideograph is 12 wide in a font that has it, and 7.8 as the test font's missing glyph. The first frame fits one of
+    // either, but not the picked S (6.4) and one more.
+    let (mut app, ids) = threaded("中中中", json!({"width": 13, "height": 16}), &[json!([200, 10, 150, 60])]);
     let (a, b) = (ids[0], ids[1]);
     for id in ids {
         app.run("text.setRangeStyle", json!({"id": id, "font": face.family})).unwrap();

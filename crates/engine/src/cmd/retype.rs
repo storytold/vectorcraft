@@ -2625,12 +2625,13 @@ fn keep_letter_fits(glyphs: &mut Vec<GlyphMatch>) {
 /// Shared point comparisons for fitting letters to faces confirmed by the letter search.
 const LETTER_REFIT_WORK: u64 = 2_000_000_000;
 
-/// Fit unchecked pairs and update the count of incomplete faces.
+/// Fit unchecked pairs and update the count of incomplete faces. With each face comes whether it stays
+/// counted however its letters fit ([`installed::Installed::outsides_left`]).
 /// Each fit considers at most 24 outlines, fewer for letters with multiple contours. Selection
 /// and search limits bound the number of letters and faces, and each index bounds glyph sampling.
 fn refit_installed_letters<'a>(
     db: &FontDb,
-    faces: impl Iterator<Item = (&'a Arc<vectorcraft_text::FontFace>, &'a installed::LetterMatches)>,
+    faces: impl Iterator<Item = (&'a Arc<vectorcraft_text::FontFace>, &'a installed::LetterMatches, bool)>,
     letters: &mut [(&BezPath, Vec<GlyphMatch>)],
     tolerance: f64,
     script: Option<Script>,
@@ -2641,7 +2642,7 @@ fn refit_installed_letters<'a>(
         return Ok(());
     }
     let (keys, near) = lookup_keys(letters.iter().map(|(path, _)| (*path, &[][..])), tolerance);
-    for (face, sample) in faces {
+    for (face, sample, stays_counted) in faces {
         vectorcraft_doc::cancel::check()?;
         let mut index = None;
         let mut incomplete = false;
@@ -2661,7 +2662,9 @@ fn refit_installed_letters<'a>(
             candidates.extend(traced_painted(index, fits, path, tolerance));
             incomplete |= !complete;
         }
-        *skipped = *skipped - usize::from(sample.incomplete) + usize::from(incomplete);
+        if !stays_counted {
+            *skipped = *skipped - usize::from(sample.incomplete) + usize::from(incomplete);
+        }
     }
     Ok(())
 }
@@ -2685,7 +2688,7 @@ fn complete_installed_letters(
     let sample = |face| installed.letter_matches.iter().find(|entry| installed.letter_tolerance == tolerance && entry.face == face);
     let mut letters: Vec<_> = paths.iter().map(|&path| (path, Vec::new())).collect();
     add_verified_letters(&mut letters, installed, tolerance);
-    let confirmed = faces.iter().filter_map(|&f| sample(f.id()).map(|entry| (f, entry)));
+    let confirmed = faces.iter().filter_map(|&f| sample(f.id()).map(|entry| (f, entry, installed.outsides_left.contains(&f.id()))));
     let mut skipped = installed.skipped;
     refit_installed_letters(db, confirmed, &mut letters, tolerance, script, work, &mut skipped)?;
     let outline_faces: Vec<_> = faces.iter().copied().filter(|f| sample(f.id()).is_none()).cloned().collect();
@@ -2748,6 +2751,31 @@ fn image_readable(d: &Document, n: &Node) -> bool {
         })
 }
 
+/// Whether the convex `quad`, its corners in order, and `area` share more than an edge: no side of either has them on
+/// its two sides.
+fn quad_overlaps(quad: &[Point; 4], area: Rect) -> bool {
+    let corners = [Point::new(area.x0, area.y0), Point::new(area.x1, area.y0), Point::new(area.x1, area.y1), Point::new(area.x0, area.y1)];
+    let range = |points: &[Point; 4], axis: Vec2| {
+        let along = points.iter().map(|p| p.to_vec2().dot(axis));
+        along.fold((f64::INFINITY, f64::NEG_INFINITY), |(least, most), at| (least.min(at), most.max(at)))
+    };
+    let apart = |axis: Vec2| {
+        let ((from, to), (area_from, area_to)) = (range(quad, axis), range(&corners, axis));
+        to <= area_from || area_to <= from
+    };
+    let sides = quad.iter().zip(quad.iter().cycle().skip(1)).map(|(a, b)| *b - *a).filter(|side| side.hypot2() > 0.0);
+    let mut axes = sides.map(|side| Vec2::new(-side.y, side.x)).chain([Vec2::new(1.0, 0.0), Vec2::new(0.0, 1.0)]);
+    !axes.any(apart)
+}
+
+/// The selected placed images among `roots` that are not read ([`image_readable`]), in their order: with an `area`,
+/// those that reach into it.
+fn images_not_read(d: &Document, roots: &[NodeId], area: Option<Rect>) -> Vec<NodeId> {
+    let reaches = |n: &Node| area.is_none_or(|area| n.image_corners().is_some_and(|quad| quad_overlaps(&quad, area)));
+    let not_read = |n: &Node| matches!(n.kind, NodeKind::Image(_)) && !image_readable(d, n) && reaches(n);
+    roots.iter().copied().filter(|id| d.node(*id).is_some_and(not_read)).collect()
+}
+
 /// The shapes `type.retype` compares for the selected `roots` of `d`, in paint order: the outlined
 /// shapes, and the letters traced at `threshold` from the selected placed images (with `None`, the
 /// images that are read are not traced and give no shape), those of each image followed by its letters
@@ -2777,7 +2805,7 @@ fn retype_pieces_in(d: &Document, roots: &[NodeId], threshold: Option<u8>, area:
     // Selected images traced, the selected images that are not read, and the id the next letter
     // traced from one takes.
     let mut images = 0usize;
-    let mut not_read = vec![];
+    let not_read = images_not_read(d, roots, area);
     // Letters are no objects: their ids start past every object's.
     let mut next_letter = d.peek_next_id();
     for r in roots {
@@ -2825,8 +2853,6 @@ fn retype_pieces_in(d: &Document, roots: &[NodeId], threshold: Option<u8>, area:
                         places.push((pieces.len(), others.len() - before));
                     }
                 }
-            } else {
-                not_read.push(n.id);
             }
             barrier = true;
             continue;
@@ -3031,9 +3057,8 @@ fn match_shapes(
     let matched_again = match_cut_again(&pieces, &groups, &mut found, &cut, &index, tolerance)?;
     // Stroked letters may be the outside of a glyph, which no index holds: exact, so before a near match.
     let unmatched = |i: usize| pieces.get(i).is_some_and(|pc| !pc.keeps_outline) && found.get(i).is_some_and(|parts| outside::no_exact(parts));
-    let outsides = outside::read(db, &pieces, unmatched, &cands, None)?;
+    let mut outsides = outside::read(db, &pieces, unmatched, &cands, None)?;
     outsides.fill(&mut found);
-    truncated |= outsides.limited_unmatched;
     let left = left_shapes(&pieces, &groups, &found);
     // Handed-in faces supply their matches below. The loaded scan covers letters at the same tolerance.
     compared.extend(handed.iter().flat_map(|found| found.faces.iter().map(|f| f.id()).chain(found.scanned.iter().copied())));
@@ -3103,11 +3128,18 @@ fn match_shapes(
         vectorcraft_doc::cancel::check()?;
         all
     };
+    // The stroked letters no glyph of the faces compared first is the outside for, in the faces found.
+    let unmatched = |i: usize| {
+        pieces.get(i).is_some_and(|pc| !pc.keeps_outline) && !outsides.holds(i) && found.get(i).is_some_and(|parts| outside::no_exact(parts))
+    };
+    let in_found = outside::read(db, &pieces, unmatched, &extra, None)?;
+    outsides.extend(in_found);
     // The outlines to compare again, by id, since the letters read below change the numbers.
     let cut: std::collections::HashMap<NodeId, usize> =
         cut.into_iter().filter(|i| !outsides.holds(*i)).filter_map(|i| Some((pieces.get(i)?.id, i))).collect();
     match_installed_letters(&pieces, &mut found, &installed, image_tolerance);
     outsides.fill(&mut found);
+    truncated |= outsides.limited_unmatched(&found);
     // The face most shapes match, so a glyph several fonts share is set in the same font as
     // the glyphs around it. Among faces that as many shapes match, the one whose glyphs fit
     // them closest in all (the least leftover distance summed over those shapes), so every
@@ -3532,6 +3564,7 @@ fn left_shapes<'a>(pieces: &'a [Piece], groups: &'a [Vec<BezPath>], found: &[Vec
             groups: g,
             fill: pc.filled.then_some(pc.nonzero),
             once: paints_once(pc.opacity, pc.blend, &pc.appearance),
+            stroked: outside::is_stroked(pc),
         })
         .collect()
 }

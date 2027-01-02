@@ -12,14 +12,14 @@ use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 
 use craft_geom::bez::unit;
-use craft_geom::{Affine, Point, Vec2};
+use craft_geom::{Affine, Homography, Point, Vec2};
 use serde_json::{Value, json};
-use vectorcraft_doc::hit::hit_test;
+use vectorcraft_doc::hit::{drawn_transform, hit_test};
 use vectorcraft_doc::text::CHAR_SCALE;
 use vectorcraft_doc::{CharStyle, Node, NodeId, NodeKind, TextObject};
 use vectorcraft_text::{FontDb, PositionedGlyph, TextLayout, edit};
 
-use crate::distort::perspective::in_quad;
+use crate::distort::perspective::{in_quad, resize_cursor};
 use crate::text::TypeTool;
 use crate::xform::BLUE;
 use crate::{Action, Cursor, Mods, Overlay, PointerEvent, PointerKind, Tool, ToolContext, ToolKey};
@@ -90,12 +90,47 @@ impl CharBox {
 
 const PARTS: [Part; 5] = [Part::Rotate, Part::VScale, Part::Scale, Part::HScale, Part::Move];
 
+/// How the canvas draws a type object, besides the transform of its text: in perspective, and where a blend puts the key
+/// that holds it.
+#[derive(Clone, Copy, Debug)]
+struct Placement {
+    projection: Option<Homography>,
+    /// From the object's stored coordinates to where it is drawn.
+    drawn: Affine,
+}
+
+impl Placement {
+    fn of(cx: &ToolContext, id: NodeId) -> Self {
+        Self { projection: cx.doc.node(id).and_then(Node::projection), drawn: drawn_transform(cx.doc, id) }
+    }
+
+    /// Where the canvas draws the text-space point `p` of `t`. `None` past the horizon of its perspective.
+    fn page(&self, t: &TextObject, p: Point) -> Option<Point> {
+        TypeTool::page_point(t, self.projection, p).map(|p| self.drawn * p)
+    }
+
+    /// The text-space point of `t` drawn at `p`. `None` past the horizon of its perspective.
+    fn text(&self, t: &TextObject, p: Point) -> Option<Point> {
+        TypeTool::unplaced(t, self.projection, self.drawn.inverse() * p)
+    }
+
+    /// The text-space move of what is drawn at `from` to `to`.
+    fn moved(&self, t: &TextObject, from: Point, to: Point) -> Option<Vec2> {
+        if self.projection.is_some() {
+            return Some(self.text(t, to)? - self.text(t, from)?);
+        }
+        Some(linear(t.xf.inverse() * self.drawn.inverse(), to - from))
+    }
+}
+
 /// A drag in progress.
 #[derive(Clone, Debug)]
 struct Drag {
     part: Part,
     /// Where the button went down (document space).
     press: Point,
+    /// How the type was drawn then: a preview can change the size of a blend key, and with it where the blend puts it.
+    placement: Placement,
     /// The character as it was then.
     from: CharBox,
     /// A preview has been sent (the interaction began).
@@ -277,25 +312,22 @@ impl TouchTypeTool {
     /// the nearest one in the object clicked.
     fn char_at(&self, cx: &ToolContext, p: Point) -> Option<(NodeId, usize)> {
         let h = hit_test(cx.doc, p, vectorcraft_doc::hit::HitOptions { type_path_only: false, ..cx.hit_options() })?;
-        let n = cx.doc.node(h.leaf)?;
-        let NodeKind::Text(t) = &n.kind else { return None };
-        let local = TypeTool::node_layout_point(n, t, crate::direct::to_stored(cx, h.leaf) * p)?;
+        let t = text_of(cx, h.leaf)?;
+        let local = Placement::of(cx, h.leaf).text(t, p)?;
         Some((h.leaf, char_under(&self.layout(t), local)?))
     }
 
-    /// The handle of `b` (of an object drawn through `xf`) under `p`, document space.
-    fn part_at(cx: &ToolContext, xf: Affine, b: &CharBox, p: Point) -> Option<Part> {
+    /// The handle of `b` (of the type `t`) drawn under `p`, document space.
+    fn part_at(cx: &ToolContext, placement: &Placement, t: &TextObject, b: &CharBox, p: Point) -> Option<Part> {
         let tol = cx.tol(5.0);
-        if let Some(part) = PARTS.into_iter().find(|part| (xf * b.handle(*part) - p).hypot() <= tol) {
-            return Some(part);
-        }
-        in_quad(&b.quad, xf.inverse() * p).then_some(Part::Move)
+        let under = |part: &Part| placement.page(t, b.handle(*part)).is_some_and(|at| (at - p).hypot() <= tol);
+        PARTS.into_iter().find(under).or_else(|| in_quad(&b.quad, placement.text(t, p)?).then_some(Part::Move))
     }
 
-    /// Document-space move for a character box (`b` of `t`): kerning along the line and baseline
-    /// shift up from it, whatever the character's rotation. The move (text space) is split into
-    /// its parts along the line and up from it; a character that is not kerned only moves up or
-    /// down. When the two axes are parallel, the params hold no move.
+    /// The `text.touchType` params for the move `moved` (text space) of a character box (`b` of
+    /// `t`): kerning along the line and baseline shift up from it, whatever the character's
+    /// rotation. The move is split into its parts along the line and up from it; a character that
+    /// is not kerned only moves up or down. When the two axes are parallel, the params hold no move.
     fn move_params(id: NodeId, t: &TextObject, b: &CharBox, moved: Vec2) -> Value {
         let doc_len = |v: Vec2| linear(t.xf, v).hypot();
         let det = b.along.cross(b.up);
@@ -317,23 +349,8 @@ impl TouchTypeTool {
         out
     }
 
-    /// Arrow-key nudge in document space.
-    fn nudge_params(id: NodeId, t: &TextObject, b: &CharBox, doc_dx: f64, doc_dy: f64) -> Value {
-        Self::move_params(id, t, b, linear(t.xf.inverse(), Vec2::new(doc_dx, doc_dy)))
-    }
-
-    fn arrow_nudge(key: ToolKey, vertical: bool, step: f64) -> Option<Vec2> {
-        let key = if vertical {
-            match key {
-                ToolKey::Up => ToolKey::Left,
-                ToolKey::Down => ToolKey::Right,
-                ToolKey::Right => ToolKey::Up,
-                ToolKey::Left => ToolKey::Down,
-                other => other,
-            }
-        } else {
-            key
-        };
+    /// The document-space move of the arrow key `key`.
+    fn arrow_nudge(key: ToolKey, step: f64) -> Option<Vec2> {
         match key {
             ToolKey::Left => Some(Vec2::new(-step, 0.0)),
             ToolKey::Right => Some(Vec2::new(step, 0.0)),
@@ -343,11 +360,11 @@ impl TouchTypeTool {
         }
     }
 
-    /// The `text.touchType` params for the drag `d` with the pointer at `p` (document space).
-    fn params(id: NodeId, t: &TextObject, d: &Drag, p: Point) -> Value {
+    /// The `text.touchType` params for the drag `d` with the pointer at `p` (document space). `None` where the
+    /// perspective of the type draws nothing.
+    fn params(id: NodeId, t: &TextObject, d: &Drag, p: Point) -> Option<Value> {
         let b = &d.from;
-        let inv = t.xf.inverse();
-        let moved = linear(inv, p - d.press);
+        let moved = d.placement.moved(t, d.press, p)?;
         let st = &b.style;
         let mut out = json!({"id": id.0, "start": b.start});
         // A drag past the scales the command takes stops at the limit.
@@ -369,7 +386,7 @@ impl TouchTypeTool {
                 out["vScale"] = scale(st.v_scale * s);
             }
             Part::Rotate => {
-                let (from, to) = (inv * d.press - b.pivot, inv * p - b.pivot);
+                let (from, to) = (d.placement.text(t, d.press)? - b.pivot, d.placement.text(t, p)? - b.pivot);
                 // Text space has y down, so a growing angle turns clockwise; rotation counts
                 // counter-clockwise.
                 // The angle between them, within half a turn: a drag can cross where atan2 starts over.
@@ -377,7 +394,7 @@ impl TouchTypeTool {
                 out["rotation"] = json!(st.rotation - turned);
             }
         }
-        out
+        Some(out)
     }
 }
 
@@ -394,8 +411,11 @@ impl Tool for TouchTypeTool {
         match ev.kind {
             PointerKind::Down => {
                 let mut out = vec![];
-                let on_box = self.current(cx).and_then(|(_, t, b)| Some((Self::part_at(cx, t.xf, &b, ev.pos)?, b)));
-                let (part, from) = match on_box {
+                let on_box = self.current(cx).and_then(|(id, t, b)| {
+                    let placement = Placement::of(cx, id);
+                    Some((Self::part_at(cx, &placement, t, &b, ev.pos)?, b, placement))
+                });
+                let (part, from, placement) = match on_box {
                     Some(hit) => hit,
                     None => {
                         // A click on another character selects it (and its type object).
@@ -412,10 +432,10 @@ impl Tool for TouchTypeTool {
                         let Some(b) = first.and_then(|gi| char_box(t, &lay, gi)) else {
                             return out;
                         };
-                        (Part::Move, b)
+                        (Part::Move, b, Placement::of(cx, id))
                     }
                 };
-                self.drag = Some(Drag { part, press: ev.pos, from, began: false });
+                self.drag = Some(Drag { part, press: ev.pos, placement, from, began: false });
                 out
             }
             PointerKind::Drag => {
@@ -424,12 +444,13 @@ impl Tool for TouchTypeTool {
                 if !d.began && (ev.pos - d.press).hypot() < cx.tol(1.0) {
                     return vec![];
                 }
+                let Some(params) = Self::params(id, t, d, ev.pos) else { return vec![] };
                 let mut out = vec![];
                 if !d.began {
                     d.began = true;
                     out.push(Action::Begin("Touch Type".into()));
                 }
-                out.push(Action::Preview("text.touchType".into(), Self::params(id, t, d, ev.pos)));
+                out.push(Action::Preview("text.touchType".into(), params));
                 out
             }
             PointerKind::Up => match self.drag.take() {
@@ -456,10 +477,12 @@ impl Tool for TouchTypeTool {
             return vec![];
         }
         let Some((id, t, b)) = self.current(cx) else { return vec![] };
-        let lay = self.layout(t);
         let step = cx.keyboard_increment * if mods.shift { 10.0 } else { 1.0 };
-        let Some(d) = Self::arrow_nudge(key, lay.vertical, step) else { return vec![] };
-        let params = Self::nudge_params(id, t, &b, d.x, d.y);
+        let Some(d) = Self::arrow_nudge(key, step) else { return vec![] };
+        // The step is measured on the canvas at the character's pen position.
+        let placement = Placement::of(cx, id);
+        let Some(moved) = placement.page(t, b.pen).and_then(|at| placement.moved(t, at, at + d)) else { return vec![] };
+        let params = Self::move_params(id, t, &b, moved);
         if params.get("dx").is_none() && params.get("dy").is_none() {
             return vec![];
         }
@@ -477,11 +500,13 @@ impl Tool for TouchTypeTool {
     }
 
     fn overlays(&self, cx: &ToolContext) -> Vec<Overlay> {
-        let Some((_, t, b)) = self.current(cx) else { return vec![] };
-        let q = b.quad.map(|p| t.xf * p);
-        let mut out: Vec<Overlay> = (0..4).map(|i| Overlay::Line { a: q[i], b: q[(i + 1) % 4], color: BLUE, dashed: false }).collect();
+        let Some((id, t, b)) = self.current(cx) else { return vec![] };
+        let placement = Placement::of(cx, id);
+        let q = b.quad.map(|p| placement.page(t, p));
+        let side = |i: usize| Some(Overlay::Line { a: q[i]?, b: q[(i + 1) % 4]?, color: BLUE, dashed: false });
+        let mut out: Vec<Overlay> = (0..4).filter_map(side).collect();
         for part in PARTS {
-            let p = t.xf * b.handle(part);
+            let Some(p) = placement.page(t, b.handle(part)) else { continue };
             out.push(match part {
                 Part::Rotate => Overlay::CurvePoint { p, color: BLUE, filled: false, size: 7.0 },
                 Part::Move => Overlay::Anchor { p, color: BLUE, filled: true, size: 7.0 },
@@ -492,12 +517,20 @@ impl Tool for TouchTypeTool {
     }
 
     fn cursor(&self, cx: &ToolContext, p: Point, _mods: Mods) -> Cursor {
-        let Some((_, t, b)) = self.current(cx) else { return Cursor::Arrow };
-        match Self::part_at(cx, t.xf, &b, p) {
-            Some(Part::Rotate) => Cursor::rotate_about(t.xf * b.pivot, p),
-            Some(Part::VScale) => Cursor::ResizeV,
-            Some(Part::HScale) => Cursor::ResizeH,
-            Some(Part::Scale) => Cursor::ResizeNeSw,
+        let Some((id, t, b)) = self.current(cx) else { return Cursor::Arrow };
+        let placement = Placement::of(cx, id);
+        // The way a scale handle is dragged on screen, where the view can be turned (Rotate View), measured from the
+        // box's side of the handle: a point beyond the box can lie past the horizon.
+        let view = craft_geom::rotate_deg(cx.view_angle());
+        let resize = |part: Part, axis: Vec2| {
+            let at = b.handle(part);
+            placement.page(t, at - axis).zip(placement.page(t, at)).map_or(Cursor::Move, |(from, to)| resize_cursor(linear(view, to - from)))
+        };
+        match Self::part_at(cx, &placement, t, &b, p) {
+            Some(Part::Rotate) => placement.page(t, b.pivot).map_or(Cursor::Rotate, |pivot| Cursor::rotate_about_in_view(pivot, p, cx.view_angle())),
+            Some(Part::VScale) => resize(Part::VScale, b.ey),
+            Some(Part::HScale) => resize(Part::HScale, b.ex),
+            Some(Part::Scale) => resize(Part::Scale, b.ex + b.ey),
             Some(Part::Move) => Cursor::Move,
             None => Cursor::Arrow,
         }

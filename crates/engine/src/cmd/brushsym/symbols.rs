@@ -5,18 +5,20 @@ use super::dynamic::{fit_overrides, type_id, type_param};
 use super::symbolism::{Grid, Mean, Method, Sides, look, mean, method_param, natural_side, record_set_density, spacing, spray_modes, wrap_angle};
 use super::{
     Affine, AppearanceItem, Arc, CURRENT_SYMBOL, Color, Document, EngineError, FLOWS_BETWEEN_LAYERS, FillLayer, HALF, Node, NodeId, NodeKind, Paint,
-    Point, Result, SIZES_KEY, Session, Symbol, SymbolExportType, SymbolNineSlice, SymbolRegistration, Value, Vec2, appearance_owner, bad, brush,
-    color_param, ids_json, joined_art, json, name_param, named_ids, number_or, ok, remove_each, roots, selected_roots, separate, set_unknown,
-    str_param, switch_or, symbol_art_roots,
+    Point, Result, Session, Symbol, SymbolExportType, SymbolNineSlice, SymbolRegistration, Value, Vec2, appearance_owner, bad, brush, color_param,
+    ids_json, joined_art, json, name_param, named_ids, number_or, ok, remove_each, roots, selected_roots, separate, set_unknown, str_param,
+    switch_or, symbol_art_roots,
 };
 use crate::cmd::expand::{LEFT_AS_THEY_ARE, before_breaking, report_left_because};
 use crate::cmd::object::check_shared_masks;
-use crate::cmd::repeater::same_stored_wrap_inputs;
+use crate::cmd::repeater::{WrappedMasks, refresh_stored_inline_wrap, same_stored_wrap_inputs};
 use crate::cmd::textwrap_results::{
     append_warning, drop_unjoined_wraps_unless, fit_made_wraps, note_dropped, settle_stored_wraps, warn_dropped, with_dropped,
 };
 use crate::cmd::{edit::roots_in_paint_order, textwrap::WrapRefreshBudget};
-use vectorcraft_doc::{VariantBases, VariantLookup, live::max_generated};
+pub(crate) use vectorcraft_doc::SYMBOL_SET;
+pub use vectorcraft_doc::is_symbol_set;
+use vectorcraft_doc::{ChangedMasks, VariantBases, VariantLookup, live::max_generated};
 use vectorcraft_flatten::own_paint::{PAINTED_OVER, before_stored, before_targets_with_budget, edited_layer_with_overrides};
 pub(crate) use vectorcraft_flatten::symbols::{
     InstanceClip, MAX_EXPAND_NODES, sampled_instance_stays_linked, sampling_makes_art, set_natural_size, stored_natural_size,
@@ -59,12 +61,12 @@ pub(super) fn rename_everywhere(d: &mut Document, from: &str, to: &str, bases: O
 
 /// Renames symbol `from` to `to` in the art of the stored brushes (the default ones show no
 /// symbols). An entry that does not name it, or that does not parse, stays as it was read; a
-/// changed one is merged into its entry, which keeps the fields the brush definition does not read.
+/// changed one keeps the fields that its brush doesn't have ([`brush::update_entry`]).
 fn rename_in_brushes(d: &mut Document, from: &str, to: &str, bases: Option<&VariantBases>) {
     let Some(stored) = d.unknown.get_mut(brush::DOC_KEY).and_then(Value::as_array_mut) else { return };
-    for raw in stored {
-        let Ok(mut b) = brush::Brush::from_json(raw.clone()) else { continue };
-        let base = json!(b);
+    for entry in stored {
+        let Ok(was) = brush::Brush::from_json(entry.clone()) else { continue };
+        let mut b = was.clone();
         let mut changed = false;
         for art in b.art_mut() {
             if let Some(renamed) = vectorcraft_render::effects::with_symbol_renamed(art, from, to, bases) {
@@ -73,7 +75,7 @@ fn rename_in_brushes(d: &mut Document, from: &str, to: &str, bases: Option<&Vari
             }
         }
         if changed {
-            *raw = crate::cmd::swatch::merge_stored(raw.take(), &base, json!(b));
+            brush::update_entry(entry, &was, &b);
         }
     }
 }
@@ -166,19 +168,6 @@ fn nine_slice_json(d: &Document, name: &str) -> Value {
     d.symbol_nine_slice(name).map_or(Value::Null, SymbolNineSlice::to_value)
 }
 
-fn rename_natural_size(d: &mut Document, from: &str, to: &str) {
-    if from == to {
-        return;
-    }
-    let size = d.unknown.get(SIZES_KEY).and_then(|m| m.get(from)).cloned();
-    set_natural_size(d, from, None);
-    if let Some(v) = size
-        && let (Some(w), Some(h)) = (v.get(0).and_then(Value::as_f64), v.get(1).and_then(Value::as_f64))
-    {
-        set_natural_size(d, to, Some((w, h)));
-    }
-}
-
 /// Normalise art for a symbol definition: returns (art, natural size, centre in the document).
 pub(crate) fn normalize(mut art: Node) -> Result<(Node, (f64, f64), Point)> {
     let b = art.geometric_bounds().ok_or_else(|| EngineError::Other("the art has no bounds".into()))?;
@@ -189,12 +178,11 @@ pub(crate) fn normalize(mut art: Node) -> Result<(Node, (f64, f64), Point)> {
     Ok((art, (w, h), c))
 }
 
-fn instances_of(d: &Document, name: Option<&str>) -> Vec<NodeId> {
+/// The symbol instances on the layers.
+fn all_instances(d: &Document) -> Vec<NodeId> {
     let mut v = vec![];
     d.walk(|n| {
-        if let NodeKind::SymbolInstance { symbol, .. } = &n.kind
-            && name.is_none_or(|x| x == symbol)
-        {
+        if matches!(n.kind, NodeKind::SymbolInstance { .. }) {
             v.push(n.id);
         }
     });
@@ -574,11 +562,7 @@ pub(super) fn symbol_options(s: &mut Session, p: &Value) -> Result<Value> {
                 sym.name = n.clone();
             }
             rename_everywhere(d, &name, n, Some(&bases));
-            rename_natural_size(d, &name, n);
-            d.rename_symbol_registration(&name, n);
-            d.rename_symbol_export_type(&name, n);
-            d.rename_symbol_nine_slice(&name, n);
-            d.rename_symbol_pixel_aligned(&name, n);
+            d.rename_symbol_settings(&name, n);
             d.rename_in_symbol_variants(&name, n);
             super::variants::rename_variants(d, n);
             if d.unknown.get(CURRENT_SYMBOL).and_then(Value::as_str) == Some(name.as_str()) {
@@ -593,13 +577,14 @@ pub(super) fn symbol_options(s: &mut Session, p: &Value) -> Result<Value> {
                 }
             }
         }
-        if let Some(r) = reg {
+        // Unchanged settings keep their stored values, including values this version can't read.
+        if let Some(r) = reg.filter(|r| d.symbol_registration(&final_name) != *r) {
             d.set_symbol_registration(&final_name, r);
         }
-        if let Some(kind) = export {
+        if let Some(kind) = export.filter(|kind| d.symbol_export_type(&final_name) != *kind) {
             d.set_symbol_export_type(&final_name, kind);
         }
-        if let Some(g) = nine {
+        if let Some(g) = nine.filter(|g| d.symbol_nine_slice(&final_name) != *g) {
             d.set_symbol_nine_slice(&final_name, g);
         }
         let mut wrap = WrapRefreshBudget::new();
@@ -609,11 +594,11 @@ pub(super) fn symbol_options(s: &mut Session, p: &Value) -> Result<Value> {
             // A static symbol's instances drop their own appearance changes and replaced nested symbols.
             sym.dynamic = dynamic;
             super::variants::derive_variants(d, &mut wrap)?;
-            fit_overrides(d, &instances_of(d, Some(&final_name)));
+            fit_all_overrides(d, &final_name)?;
         }
         // Turning it on snaps the art and the instances at actual size when the edit ends
         // (`object::refresh_pixel_aligned`).
-        if let Some(on) = pixel {
+        if let Some(on) = pixel.filter(|on| d.symbol_pixel_aligned(&final_name) != *on) {
             d.set_symbol_pixel_aligned(&final_name, on);
         }
         Ok((wrap.warning(), before != &*d))
@@ -700,7 +685,7 @@ fn break_link(d: &mut Document, id: NodeId, nested: Option<Nested<'_>>) -> Resul
     // The changes that the symbol's instances make to this one follow to its art by its id.
     if in_edited_dynamic_art(d, id) {
         art = with_own_look_inside(art, &inst);
-        art.id = id;
+        d.take_instance_id(&mut art, id);
     }
     take_nested_instance_wrap(&mut art, &inst, |art| {
         let (names, settled) = nested?;
@@ -910,18 +895,12 @@ pub(super) fn symbol_update(s: &mut Session, p: &Value) -> Result<Value> {
             sym.art = Arc::new(art);
         }
         set_natural_size(d, &name, Some(size));
-        let fix = Affine::scale_non_uniform(size.0 / old.0, size.1 / old.1);
-        let instances = family_instances(d, &name);
-        for i in &instances {
-            if let Some(NodeKind::SymbolInstance { xf, .. }) = d.node_mut(*i).map(|n| &mut n.kind) {
-                *xf *= fix;
-            }
-        }
         let mut wrap = WrapRefreshBudget::new();
+        resize_instances(d, &name, [size.0 / old.0, size.1 / old.1], &mut wrap)?;
         // A nested symbol replaced for one instance stays replaced while the new art has it.
         super::variants::derive_variants(d, &mut wrap)?;
         // Each instance keeps its appearance changes to the objects the new art still has.
-        fit_overrides(d, &instances);
+        fit_all_overrides(d, &name)?;
         if keep_art {
             // The art stays where it is and stays selected, apart from art that is hidden or
             // locked, in a hidden or locked group or layer, or on a locked artboard.
@@ -946,15 +925,119 @@ pub(super) fn symbol_update(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({ "name": name, "id": id.map(|i| i.0) }))
 }
 
+/// Scale each instance of symbol `name` and of its variants by `by`, across and down, from its middle, so
+/// that it shows the symbol's new art at the size that art has: in the layers and in stored art
+/// ([`edit_instances`]). The replacements in variants follow ([`super::variants::resize_replacements`]), and
+/// area type in the symbols, graph designs, pattern tiles, brushes and opacity masks flows around the
+/// instances at their new size. Fails when that exceeds the limit of `wrap`.
+fn resize_instances(d: &mut Document, name: &str, by: [f64; 2], wrap: &mut WrapRefreshBudget) -> Result<()> {
+    let scale = Affine::scale_non_uniform(by[0], by[1]);
+    if scale == Affine::IDENTITY {
+        return Ok(());
+    }
+    let before = d.clone();
+    let names = d.symbol_family(name);
+    let resize = &mut |n: &mut Node| {
+        if let NodeKind::SymbolInstance { xf, .. } = &mut n.kind {
+            *xf *= scale;
+        }
+    };
+    edit_instances(d, &names, Some(&mut *wrap), resize)?;
+    super::variants::resize_replacements(d, &names, by);
+    refresh_stored_inline_wrap(&before, d, wrap)?;
+    Ok(())
+}
+
+/// [`fit_overrides`] for each instance of symbol `name` and of its variants, in the layers and in stored
+/// art ([`edit_instances`]).
+fn fit_all_overrides(d: &mut Document, name: &str) -> Result<()> {
+    let names = d.symbol_family(name);
+    // Instances show the first definition of a name, so that one tells whether the symbol is dynamic.
+    let arts: HashMap<String, Option<Arc<Node>>> =
+        d.symbols.iter().rev().filter(|sym| names.contains(&sym.name)).map(|sym| (sym.name.clone(), sym.dynamic.then(|| sym.art.clone()))).collect();
+    edit_instances(d, &names, None, &mut |n| {
+        let art = match &n.kind {
+            NodeKind::SymbolInstance { symbol, .. } if !n.extras().symbol_overrides.is_empty() => arts.get(symbol).and_then(Option::as_ref),
+            _ => return,
+        };
+        let mut extras = n.extras_mut();
+        match art {
+            Some(art) => super::dynamic::fit_parts(&mut extras.symbol_overrides, art),
+            None => extras.symbol_overrides.clear(),
+        }
+    })
+}
+
+/// Run `f` on each instance of the symbols `names` in `d`: in the layers, the art of symbols, graph
+/// designs, pattern tiles (with the tile that pattern editing's Cancel puts back) and the stored brushes,
+/// their opacity masks included. Trees without such an instance stay shared. With `wrap`, area type in the
+/// changed brush art is wrapped again, which fails when it exceeds the limit of `wrap`. The caller wraps
+/// the type in the other art ([`refresh_stored_inline_wrap`]).
+fn edit_instances(d: &mut Document, names: &[String], mut wrap: Option<&mut WrapRefreshBudget>, f: &mut dyn FnMut(&mut Node)) -> Result<()> {
+    let mut masks = ChangedMasks::default();
+    for tree in d.art_roots_mut() {
+        if places_any(tree, names) {
+            edit_instances_in(Arc::make_mut(tree), names, &mut masks, f);
+        }
+    }
+    let Some(stored) = d.unknown.get_mut(brush::DOC_KEY).and_then(Value::as_array_mut) else { return Ok(()) };
+    let mut wrapped = WrappedMasks::default();
+    // An entry that does not parse, or that shows none, stays as it was read, and a changed one keeps the
+    // fields that its brush doesn't have, as in [`rename_in_brushes`].
+    for entry in stored {
+        let Ok(was) = brush::Brush::from_json(entry.clone()) else { continue };
+        if !was.art().into_iter().any(|n| places_any(n, names)) {
+            continue;
+        }
+        let mut b = was.clone();
+        for art in b.art_mut() {
+            if !places_any(art, names) {
+                continue;
+            }
+            let old = Arc::new(art.clone());
+            edit_instances_in(art, names, &mut masks, f);
+            if let Some(wrap) = wrap.as_deref_mut() {
+                *art = Arc::unwrap_or_clone(wrapped.resolved(&old, &Arc::new(art.clone()), wrap)?);
+            }
+        }
+        brush::update_entry(entry, &was, &b);
+    }
+    Ok(())
+}
+
+/// [`edit_instances`] for the tree `n`. `masks` is for all the trees of one pass, whose objects go on
+/// sharing their opacity masks.
+fn edit_instances_in(n: &mut Node, names: &[String], masks: &mut ChangedMasks, f: &mut dyn FnMut(&mut Node)) {
+    if instance_of(n, names) {
+        f(n);
+    }
+    if let Some(mask) = n.extras_if_any().and_then(|e| e.mask.as_deref_mut()) {
+        let edited = masks.changed(&mask.art, |art, masks| {
+            let mut art = places_any(art, names).then(|| art.clone())?;
+            edit_instances_in(Arc::make_mut(&mut art), names, masks, f);
+            Some(art)
+        });
+        if let Some(art) = edited {
+            mask.art = art;
+        }
+    }
+    for c in n.children_mut().into_iter().flatten() {
+        if places_any(c, names) {
+            edit_instances_in(Arc::make_mut(c), names, masks, f);
+        }
+    }
+}
+
 /// Is `n` an instance of one of the symbols `names`?
 fn instance_of(n: &Node, names: &[String]) -> bool {
     matches!(&n.kind, NodeKind::SymbolInstance { symbol, .. } if names.contains(symbol))
 }
 
-/// Does `n`, or a node under it (opacity masks included), place one of the symbols `names`?
+/// Does `n`, or a node under it (opacity masks included), place one of the symbols `names`? A mask that
+/// objects share is looked at once.
 fn places_any(n: &Node, names: &[String]) -> bool {
     let mut found = false;
-    vectorcraft_doc::swatches::walk_with_masks(n, &mut |m| found |= instance_of(m, names));
+    vectorcraft_doc::swatches::walk_with_masks_once(n, &mut HashSet::new(), &mut |m| found |= instance_of(m, names));
     found
 }
 
@@ -1086,16 +1169,16 @@ fn take_from_stored_art(d: &mut Document, names: &[String], expand: bool, left: 
             p.art = art;
         }
     }
-    // A changed brush is merged into its entry, which keeps the fields the brush definition does
-    // not read, as [`rename_in_brushes`] does.
+    // The entry of a changed brush keeps the fields that the brush doesn't have, as in
+    // [`rename_in_brushes`].
     let mut stored = d.unknown.get(brush::DOC_KEY).and_then(Value::as_array).cloned().unwrap_or_default();
     let mut changed = false;
-    for (i, raw) in stored.iter_mut().enumerate() {
-        let Ok(mut b) = brush::Brush::from_json(raw.clone()) else { continue };
-        if !b.art().into_iter().any(|n| places_any(n, names)) {
+    for (i, entry) in stored.iter_mut().enumerate() {
+        let Ok(was) = brush::Brush::from_json(entry.clone()) else { continue };
+        if !was.art().into_iter().any(|n| places_any(n, names)) {
             continue;
         }
-        let base = json!(b);
+        let mut b = was.clone();
         for (j, art) in b.art_mut().into_iter().enumerate() {
             let before = take.placed.len();
             take.stored_art = StoredArt::Brush(i, j);
@@ -1103,7 +1186,7 @@ fn take_from_stored_art(d: &mut Document, names: &[String], expand: bool, left: 
             // The check of the document's art below doesn't read the art of brushes.
             crate::cmd::intertwine::check_placed_in(art, &take.placed[before..], cmd)?;
         }
-        *raw = crate::cmd::swatch::merge_stored(raw.take(), &base, json!(b));
+        brush::update_entry(entry, &was, &b);
         changed = true;
     }
     if changed {
@@ -1344,7 +1427,7 @@ fn without_instances(d: &mut Document, mut n: Node, take: &mut Take, is_clip: bo
         take_nested_instance_wrap(&mut art, &n, |art| take.wraps.settled.of(d, art, take.names, !take.in_dynamic));
         art.visible &= n.visible;
         art.locked |= n.locked;
-        art.id = n.id;
+        d.take_instance_id(&mut art, n.id);
         take.placed.push(art.id);
         take.rewrapped.push(art.id);
         return Some(art);
@@ -1838,16 +1921,8 @@ pub(super) fn jitter(i: usize, q: Point) -> (f64, f64, f64) {
     (f(0), f(1), f(2))
 }
 
-/// The name that makes a group a symbol set ([`is_symbol_set`]).
-pub(crate) const SYMBOL_SET: &str = "Symbol Set";
-
 /// The Symbol Set Density the Symbol Sprayer gives a new set when none is given.
 pub(crate) const DEFAULT_SPRAY_DENSITY: f64 = 5.0;
-
-/// Whether `n` is a symbol set: the group the Symbol Sprayer sprays instances into.
-pub fn is_symbol_set(n: &Node) -> bool {
-    matches!(n.kind, NodeKind::Group { clip: false, .. }) && n.name.as_deref() == Some(SYMBOL_SET)
-}
 
 pub(super) fn symbol_spray(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "symbol.spray";
@@ -2039,8 +2114,7 @@ pub(super) fn symbol_adjust(s: &mut Session, p: &Value) -> Result<Value> {
     let style_fill = if tool == "style" { chosen_style_fill(&st.doc, p, method == Method::Average && !shift, C)? } else { None };
     let candidates: Vec<NodeId> = {
         let d = &st.doc;
-        let mut v =
-            if st.selection.is_empty() { instances_of(d, None) } else { instances_in(st.selection.objects.iter().filter_map(|id| d.node(*id))) };
+        let mut v = if st.selection.is_empty() { all_instances(d) } else { instances_in(st.selection.objects.iter().filter_map(|id| d.node(*id))) };
         let editable = st.editable_in_isolation();
         v.retain(|id| editable(*id));
         v
@@ -2592,6 +2666,55 @@ mod tests {
         }
     }
 
+    /// Area type in every kind of stored art, the opacity mask of a brush's art included, wraps around an
+    /// instance there at the size that Redefine Symbol gives it.
+    #[test]
+    fn redefining_a_symbol_wraps_the_type_in_stored_art_again() {
+        let mut s = type_under_instances();
+        let layer = s.doc().unwrap().doc.layers[0].id;
+        let big = s
+            .edit("Mask", |d, _| {
+                let library = d.unknown[brush::DOC_KEY].as_array().unwrap().clone();
+                let stroke = brush::Brush::from_json(library[0].clone()).unwrap();
+                let mut masked = triangles(d, 1);
+                masked.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(stroke.art()[0].clone(), true)));
+                let kind = brush::BrushKind::Scatter(brush::Scatter { art: masked, ..Default::default() });
+                let spray = brush::Brush { name: "Spray".into(), kind };
+                d.unknown.insert(brush::DOC_KEY.into(), json!([stroke, spray]));
+                let square = craft_geom::shapes::rectangle(craft_geom::Rect::new(300.0, 300.0, 450.0, 450.0));
+                let look = vectorcraft_doc::Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+                let big = Node::path(d.alloc_id(), square, look);
+                let id = big.id;
+                d.insert(Some(layer), 0, big)?;
+                Ok(id)
+            })
+            .unwrap();
+        // The size of the shape that each area type wraps around.
+        let sizes = |s: &Session| {
+            let mut found = vec![];
+            each_stored_art(&s.doc().unwrap().doc, &[], &mut |n| {
+                vectorcraft_doc::swatches::walk_with_masks(n, &mut |m| {
+                    if let NodeKind::Text(t) = &m.kind {
+                        assert_eq!(t.wrap.len(), 1);
+                        found.push(t.wrap[0].path.bounds().unwrap().size());
+                    }
+                });
+            });
+            found
+        };
+        let was = sizes(&s);
+        assert_eq!(was.len(), STORED + 1);
+        let old = natural_size(&s.doc().unwrap().doc, "Dot");
+        s.execute("symbol.update", &json!({"name": "Dot", "ids": [big.0], "keepArt": true})).unwrap();
+        let now = sizes(&s);
+        assert_eq!(now.len(), STORED + 1);
+        for (i, (was, now)) in was.iter().zip(&now).enumerate() {
+            let wanted = (was.width * 150.0 / old.0, was.height * 150.0 / old.1);
+            assert!((wanted.0 - was.width).abs() > 1.0, "{i}: the symbol has another size");
+            assert!((now.width - wanted.0).abs() < 1e-6 && (now.height - wanted.1).abs() < 1e-6, "{i}: {was:?} -> {now:?}");
+        }
+    }
+
     /// Past the work limit of an edit, the art that Delete Symbol puts in stored art loses its text wrap
     /// options there, as much of it as needed, and the command warns.
     #[test]
@@ -3112,6 +3235,25 @@ mod tests {
             }
             assert_eq!(made, copies, "{left} objects");
             assert_eq!(settled.left, 0, "{left} objects");
+        }
+    }
+
+    /// The search for instances looks once at a mask that objects share. With two objects at each of 60 levels
+    /// of masks, a look for each object would not end.
+    #[test]
+    fn instances_are_found_in_nested_shared_masks() {
+        for (symbol, found) in [("Dot", true), ("Star", false)] {
+            let mut art = Node::new(NodeId(1), NodeKind::SymbolInstance { symbol: "Dot".into(), xf: Affine::IDENTITY });
+            for level in 1..=60 {
+                let mask = vectorcraft_doc::OpacityMask::new(art, true);
+                let masked = [1, 2].map(|i| {
+                    let mut n = Node::group(NodeId(level * 10 + i), vec![]);
+                    n.extras_mut().mask = Some(Box::new(mask.clone()));
+                    Arc::new(n)
+                });
+                art = Node::group(NodeId(level * 10), masked.to_vec());
+            }
+            assert_eq!(places_any(&art, &[symbol.to_string()]), found, "{symbol}");
         }
     }
 

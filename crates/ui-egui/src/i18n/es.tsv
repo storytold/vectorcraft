@@ -554,7 +554,7 @@ font-technology	Variable	Variables
 	Close All	Cerrar todo
 	Close Library	Cerrar biblioteca
 	Close Path	Cerrar trazado
-	Close paths when ends are within:	Cerrar trazados cuando los extremos estén a menos de:
+	Close paths when ends are within	Cerrar trazados cuando los extremos estén a menos de
 	Cmd	Cmd
 	CMYK	CMYK
 	CMYK Color	Color CMYK
@@ -1102,7 +1102,9 @@ page-box	Trim	Formato final
 	Edit Pattern	Editar motivo
 	Edit PDF Preset	Editar preajuste de PDF
 	Edit Print Preset	Editar preajuste de impresión
-	Edit selected paths within:	Editar trazados seleccionados a menos de:
+	Edit selected paths	Editar trazados seleccionados
+	Edit selected paths within	Editar trazados seleccionados a menos de
+	Within:	A menos de:
 	Edit Selection	Editar selección
 	Edit Selection…	Editar selección…
 	Edit Symbol	Editar símbolo
@@ -2192,10 +2194,10 @@ page-box	Trim	Formato final
 	Join Tool	Herramienta Unir
 	Justification…	Justificación…
 	Justify all lines	Justificar todas las líneas
-	Align Top	Alinear arriba
-	Align Center	Alinear en el medio
-	Align Bottom	Alinear abajo
-	Justify Vertically	Justificar verticalmente
+	Align Text to Top	Alinear arriba
+	Center Text Vertically	Alinear en el medio
+	Align Text to Bottom	Alinear abajo
+	Justify Text Vertically	Justificar verticalmente
 	Justify with last line aligned center	Justificar con la última línea centrada
 	Justify with last line aligned left	Justificar con la última línea alineada a la izquierda
 	Justify with last line aligned right	Justificar con la última línea alineada a la derecha

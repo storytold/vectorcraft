@@ -1,6 +1,6 @@
 //! Action set files: the Actions panel menu's Save Actions…, Load Actions… and Replace Actions….
 //!
-//! An action set file (`.vcactions`) is JSON: `{"format": "vcactions", "version": 1 to 14, "name",
+//! An action set file (`.vcactions`) is JSON: `{"format": "vcactions", "version": 1 to 15, "name",
 //! "actions": [{"name", "steps": [{"command", "params", "excluded"?, "dialog"?}], "key"?, "color"?, "automaticAlignTo"?}]}`. Each step is a
 //! command id and its params, as `command.batch` takes them, or a stop: the command `action.stop`
 //! with `{"message", "allowContinue"}`. A Select Object step is the command `select.byNote` with
@@ -27,10 +27,14 @@
 //! left out. An `object.repeater.make` step with non-null `createMode` uses version 13, also in excluded
 //! steps and recorded batches, since older builds would fill another object. A step that paints or fades
 //! art and has `meshPoints` ([`names_painted_points`]) uses version 14 in the same places, since older
-//! builds don't read that list. So does an effect step with an SVG filter's origin from Action Studio
-//! ([`names_a_filter_origin`]), which older builds would leave out.
-//! The file holds a new Scribble's angle clockwise, as earlier builds play it, and says which way the
-//! angle of an effect edit turns ([`super::scribble`]).
+//! builds don't read that list. So does a step from Action Studio with an SVG filter's origin, or with
+//! the pivot of a transform beside a line ([`names_a_four_number_origin`]), which older builds would
+//! leave out or refuse. A step that applies a Pucker & Bloat with an amount past 100% either way, or an
+//! effect edit whose angle or amount counts as it does now ([`effect_values::needs_current_values`]),
+//! uses version 15 in the same places, since older builds would play it another way.
+//! The file holds a new Scribble's angle clockwise and a new Pucker & Bloat's amount doubled, as
+//! earlier builds play them, and says how the angle and the amount of an effect edit count
+//! ([`super::effect_values`]).
 //! Load Actions… also reads the action sets another app saves as text (`.aia`, through
 //! `actionSet.read`): steps with no values by their labels, and the steps recorded with values that
 //! [`super::recorded`] describes.
@@ -41,7 +45,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::keys::FunctionKey;
-use super::{model, scribble};
+use super::{effect_values, model};
 use crate::VectorcraftApp;
 use crate::file_asks::{self, Owner}; // PLAN: assumed home of fl.A3 and fl.A6
 
@@ -61,7 +65,7 @@ pub const ACTIONS_EXT: &str = "vcactions";
 pub(super) const MAX_SET_FILE: usize = 8 << 20;
 
 /// The newest version of an action set file that [`read_set`] reads.
-pub(super) const MAX_SET_VERSION: u32 = 14;
+pub(super) const MAX_SET_VERSION: u32 = 15;
 
 /// The most actions [`read_set`] reads from one file.
 pub(super) const MAX_SET_ACTIONS: usize = 1000;
@@ -207,7 +211,7 @@ pub(super) fn step_bytes(command: &str, params: &Value) -> usize {
         }
     }
     let mut count = Count::default();
-    let params = &*scribble::converted(command, params, scribble::Way::Save);
+    let params = &*effect_values::converted(command, params, effect_values::Way::Save);
     if serde_json::to_writer_pretty(&mut count, &IncludedStep { command, params }).is_err() {
         return MAX_SET_FILE + 1;
     }
@@ -304,16 +308,18 @@ fn names_painted_points(command: &str, params: &Value) -> bool {
     vectorcraft_engine::action_art::PAINTS_MESH_POINTS.contains(&command) && params.get("meshPoints").is_some_and(|points| !points.is_null())
 }
 
-/// Whether an effect step gives an SVG filter's origin in the four numbers that Action Studio records. Earlier builds
-/// read two and leave the origin out otherwise.
-fn names_a_filter_origin(params: &Value) -> bool {
-    params.pointer("/params/originRel").and_then(Value::as_array).is_some_and(|numbers| numbers.len() == 4)
+/// Whether an effect step gives an SVG filter's origin, or a transform its pivot, in the four numbers that Action Studio
+/// records. Earlier builds read two: they leave another origin out, or refuse the step.
+fn names_a_four_number_origin(params: &Value) -> bool {
+    let four = |at: &str| params.pointer(at).and_then(Value::as_array).is_some_and(|numbers| numbers.len() == 4);
+    four("/params/originRel") || four("/originRel")
 }
 
 /// The version a step requires, including steps in recorded batches and recorded Batch runs (`action.batch`).
 fn step_version(command: &str, params: &Value) -> u32 {
     match command {
-        _ if names_painted_points(command, params) || names_a_filter_origin(params) => 14,
+        _ if effect_values::needs_current_values(command, params) => 15,
+        _ if names_painted_points(command, params) || names_a_four_number_origin(params) => 14,
         "object.repeater.make" if params.get("createMode").is_some_and(|mode| !mode.is_null()) => 13,
         _ if names_a_resize_choice(command, params) => 12,
         "object.align" if params.get("to").and_then(Value::as_str) == Some("auto") => 7,
@@ -378,7 +384,7 @@ pub fn write_set(name: &str, actions: &[Action]) -> String {
                 .enumerate()
                 .map(|(i, s)| FileStep {
                     command: s.command.clone(),
-                    params: scribble::converted(&s.command, &s.params, scribble::Way::Save).into_owned(),
+                    params: effect_values::converted(&s.command, &s.params, effect_values::Way::Save).into_owned(),
                     excluded: a.disabled.contains(&i),
                     dialog: a.dialogs.contains(&i),
                 })
@@ -454,7 +460,7 @@ fn read_set_file(text: &str, name: &str) -> Result<(String, Vec<Action>, Vec<Unk
             let disabled = a.steps.iter().enumerate().filter_map(|(i, step)| step.excluded.then_some(i)).collect();
             let dialogs = a.steps.iter().enumerate().filter_map(|(i, step)| step.dialog.then_some(i)).collect();
             let step = |s: FileStep| {
-                let params = scribble::converted(&s.command, &s.params, scribble::Way::Read).into_owned();
+                let params = effect_values::converted(&s.command, &s.params, effect_values::Way::Read).into_owned();
                 ActionStep::new(s.command, params)
             };
             let steps = a.steps.into_iter().map(step).collect();
@@ -745,7 +751,7 @@ fn read_file(
         return then(app, read);
     }
     let exts = [&[ACTIONS_EXT], vectorcraft_engine::cmd::actionset::EXTS].concat();
-    let request = PickRequest::open("actions").filter("Action sets", &exts);
+    let request = PickRequest::open("actions").filter(file_asks::filter_name(crate::i18n::current(), "Action sets"), &exts);
     Ok(file_asks::ask(app, request, Owner::Free, move |app, picked| {
         let read = match picked {
             Picked::Contents(files) => {

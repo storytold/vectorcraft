@@ -5,21 +5,25 @@
 //! Preferences ▸ Units ▸ General changes them too and is also the units new documents start in (and
 //! the unit shown while no document is open). Stroke (weights, dashes), Type (sizes and baseline
 //! shift) and East Asian Type (leading in the Character controls) are application preferences. The
-//! current workspace may set its own Stroke and Type units ([`UnitOverrides`]), which are used in
-//! place of those preferences while it is current. Typed values with a unit ("5 mm", "12 pt",
-//! "13 Q") work in any unit.
+//! current workspace may set its own General, Stroke and Type units ([`UnitOverrides`]), which are
+//! used in place of the document's units and those preferences while it is current; the document
+//! keeps its units. Typed values with a unit ("5 mm", "12 pt", "13 Q") work in any unit.
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use vectorcraft_doc::Unit;
 
 use crate::{Result, Session};
 
-/// The units a workspace uses in place of Preferences ▸ Units ▸ Stroke and Type (Window ▸
-/// Workspace ▸ Workspace Options…). Each is `None` to follow its preference. Saved as the
-/// preference keys (`millimeters`, or `q` for Type); an unsupported value reads as `None`.
+/// The units a workspace uses in place of Preferences ▸ Units ▸ General, Stroke and Type (Window ▸
+/// Workspace ▸ Workspace Options…). Each is `None` to follow its preference (General: the
+/// document's units). Saved as the preference keys (`millimeters`, or `q` for Type); an unsupported
+/// value reads as `None`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct UnitOverrides {
+    /// Units ▸ General.
+    #[serde(skip_serializing_if = "Option::is_none", serialize_with = "write_unit", deserialize_with = "read_unit")]
+    pub general: Option<Unit>,
     /// Units ▸ Stroke.
     #[serde(skip_serializing_if = "Option::is_none", serialize_with = "write_unit", deserialize_with = "read_unit")]
     pub stroke: Option<Unit>,
@@ -34,23 +38,24 @@ impl UnitOverrides {
         *self == Self::default()
     }
 
-    /// The unit set for `m`; `None` when it follows the preference, and always for General and
-    /// East Asian Type.
+    /// The unit set for `m`; `None` when it follows the preference, and always for East Asian Type.
     pub fn get(&self, m: Measure) -> Option<Unit> {
         match m {
+            Measure::General => self.general,
             Measure::Stroke => self.stroke,
             Measure::Type => self.type_size,
-            Measure::General | Measure::AsianType => None,
+            Measure::AsianType => None,
         }
     }
 
     /// Set the unit `name` names for `m` (`None` follows the preference). An error, and nothing
-    /// changes, for General or East Asian Type, or for a unit the requested measure does not offer.
+    /// changes, for East Asian Type, or for a unit the requested measure does not offer.
     pub fn set(&mut self, m: Measure, name: Option<&str>) -> std::result::Result<(), String> {
         let slot = match m {
+            Measure::General => &mut self.general,
             Measure::Stroke => &mut self.stroke,
             Measure::Type => &mut self.type_size,
-            Measure::General | Measure::AsianType => return Err(format!("a workspace does not set the {} unit", m.name())),
+            Measure::AsianType => return Err(format!("a workspace does not set the {} unit", m.name())),
         };
         *slot = if let Some(name) = name {
             let unit = if m == Measure::Type { named_type_unit(name) } else { Unit::named(name) };
@@ -132,9 +137,17 @@ impl Session {
         }
     }
 
-    /// The General unit: the active document's units (Preferences ▸ Units ▸ General without one).
+    /// The General unit: the current workspace's when it sets one, else the active document's units
+    /// (Preferences ▸ Units ▸ General without one).
     pub fn general_unit(&self) -> Unit {
         self.unit(Measure::General)
+    }
+
+    /// How far an arrow key moves art, in points: the current workspace's
+    /// ([`Session::keyboard_increment_override`]) when it sets one, else Preferences ▸ General ▸
+    /// Keyboard Increment.
+    pub fn keyboard_increment(&self) -> f64 {
+        self.keyboard_increment_override.unwrap_or(self.prefs.keyboard_increment)
     }
 
     /// Units ▸ Type: the unit type sizes and baseline shift show in.

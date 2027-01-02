@@ -60,7 +60,7 @@ const IMAGE_ALPHA_L2: &str = "transparent image pixels are written white at Post
 const IMAGE_PARTLY: &str = "partly transparent image pixels are written over white";
 /// The warning for an image left out because it can't be decoded: the note raster exports give
 /// (`vectorcraft-engine`'s `rasterfx::undecoded_warning`).
-const UNDECODED: &str = "an image couldn't be decoded and is missing from the picture";
+pub(crate) const UNDECODED: &str = "an image couldn't be decoded and is missing from the picture";
 const LARGE_IMAGE: &str = "an image that is too large for EPS was left out";
 pub(crate) const SPOT_GRADIENTS_RGB: &str = "gradients mixing a spot color with RGB or Lab colors, or with a spot color named for a process ink, are written without the spot ink along or across strokes and in composite print jobs";
 const SPOT_GRADIENTS_CMYK: &str = "RGB and Lab colors in gradients with a spot color are written in CMYK, so the spot ink keeps its plate";
@@ -81,9 +81,10 @@ const SPREAD_CAPPED: &str =
 pub(crate) const SPREAD_STRAIGHTENED: &str =
     "gradients that repeat or reflect with more than 256 Smooth midpoints in all are written with those between a swatch and another color Straight";
 pub(crate) const SPREAD_SIMPLIFIED: &str = "gradients that repeat or reflect are written with fewer stops along the curves of their Smooth midpoints when all their runs would need more than 16384";
-const DCS_SPOTS: &str = "the spot plates of placed DCS files print in process colors when the output device separates the page";
-/// [`DCS_SPOTS`] for a page that no output device separates.
-const IMAGE_SPOTS: &str = "spot plates of images print in process colors: Level 3 PostScript in CMYK keeps those with a spot swatch of their ink's name, at most 28 in an image";
+/// Warns that the spot plates of placed DCS files print in process colors on a page the output device separates.
+pub(crate) const DCS_SPOTS: &str = "the spot plates of placed DCS files print in process colors when the output device separates the page";
+/// Warns that image spot plates print in process colors on a page that no output device separates.
+pub(crate) const IMAGE_SPOTS: &str = "spot plates of images print in process colors: Level 3 PostScript in CMYK keeps those with a spot swatch of their ink's name, at most 28 in an image";
 /// Wedges a conic gradient is written as: one a degree.
 const CONIC_WEDGE_COUNT: usize = 360;
 /// The most colorants a DeviceN color space may have (PostScript's limit).
@@ -96,6 +97,13 @@ pub(crate) const PATTERN_TILES: &str = "pattern fills with more tiles than a fil
 const PATTERN_OFF_PLATE: &str =
     "pattern fills with more tiles than a fill places are left out of plates when their art is an image, a symbol, type, a brush or another pattern";
 const BRUSH_ART_LEFT_OUT: &str = "some brush stamp artwork was left out because it exceeded the symbol expansion limit";
+/// The warning for inline graphics whose art is past a limit, on a page and in older `.ai` files.
+pub(crate) const TYPE_GRAPHICS: &str = "the symbols in some type are left out because their art has too many objects or is nested too deep";
+/// The warning for symbol instances past [`vectorcraft_doc::MAX_SYMBOL_NODES`], in legacy `.ai` files too.
+pub(crate) const SYMBOLS_LEFT_OUT: &str =
+    "symbol instances are left out where the art of all the symbol instances written would pass 16,000,000 objects";
+/// The warning for symbol instances past [`MAX_NEST`].
+pub(crate) const NESTED: &str = "symbols nested more than 8 deep in symbols and brush art are left out";
 const TOO_LARGE: &str = "the artwork is too large for EPS: what follows 256 MB of PostScript was left out";
 /// The most PostScript the page body may grow to: symbols and patterns that hold one another
 /// expand into every instance, so nesting depth alone doesn't bound the output. An image placed
@@ -669,6 +677,8 @@ pub(crate) struct Scene<'a> {
     device_n_inks: HashMap<String, (Vec<usize>, Vec<usize>)>,
     warnings: Vec<String>,
     brushes: vectorcraft_brush::BrushLookup,
+    /// Applies the live effects in brush art.
+    brush_effects: vectorcraft_effects::BrushArtBaker,
     /// Objects left to look at for the raster effects warning.
     look_left: usize,
     /// Images, and whether their placements are marked `pixelated` → the index in `codes` of what
@@ -705,6 +715,8 @@ pub(crate) struct Scene<'a> {
     cut_short: bool,
     /// Symbols and brush art being written inside one another.
     nest: u32,
+    /// Objects that the symbol instances written held, together ([`Self::symbol_art`]).
+    symbol_nodes: u64,
     /// Pattern tiles being written inside one another ([`Self::tiles`]).
     pattern_depth: u32,
     /// How many paths, compound paths, type objects and images the page holds so far, a clipping
@@ -781,6 +793,7 @@ impl<'a> Scene<'a> {
             device_n_inks: HashMap::new(),
             warnings: vec![],
             brushes: Default::default(),
+            brush_effects: Default::default(),
             look_left: vectorcraft_effects::MAX_LOOKED_AT,
             images: HashMap::new(),
             colorized_images: HashMap::new(),
@@ -798,6 +811,7 @@ impl<'a> Scene<'a> {
             left_out: 0,
             cut_short: false,
             nest: 0,
+            symbol_nodes: 0,
             pattern_depth: 0,
             painted: 0,
             undistorted_groups: false,
@@ -844,6 +858,13 @@ impl<'a> Scene<'a> {
     #[cfg(test)]
     pub fn with_tile_work(mut self, limit: usize) -> Self {
         self.tile_work = TileWork::with_limit(limit);
+        self
+    }
+
+    /// This scene with `used` objects of symbol instances written already.
+    #[cfg(test)]
+    pub fn with_symbol_nodes(mut self, used: u64) -> Self {
+        self.symbol_nodes = used;
         self
     }
 
@@ -1234,9 +1255,13 @@ impl<'a> Scene<'a> {
         // Off the region, an object is still written when brush art painted along its brushed
         // strokes, or those of the objects in it, can reach the region, or when its type can
         // paint past its box onto the region. Brush art along glyphs starts where they end, so the
-        // two add up.
+        // two add up. So does what live effects in the art add.
         let off = |b: Rect, reach: f64| !overlaps(b.inflate(1.0 + reach, 1.0 + reach), self.region);
-        let reach = || vectorcraft_brush::reach_within(&self.symbols, n) + vectorcraft_effects::type_reach_within(&self.symbols, n);
+        let reach = || {
+            vectorcraft_brush::reach_within(&self.symbols, n)
+                + vectorcraft_effects::type_reach_within(&self.symbols, n)
+                + self.brush_effects.reach(&self.symbols, &self.brushes, n)
+        };
         match n.visual_bounds_with(&self.symbols) {
             Some(b) if !force && off(b, 0.0) && off(b, reach()) => return,
             None if !n.is_container() => return,
@@ -1298,10 +1323,7 @@ impl<'a> Scene<'a> {
                 }
             }
             NodeKind::SymbolInstance { symbol, xf } => {
-                if let Some(sym) = self.doc.symbols.iter().find(|s| &s.name == symbol)
-                    && self.nest < MAX_NEST
-                    && let Some(art) = self.doc.place_symbol_art(symbol, &vectorcraft_doc::symbol_overrides::instance_art(&sym.art, n), *xf)
-                {
+                if let Some(art) = self.symbol_art(n, symbol, *xf) {
                     self.nest += 1;
                     self.node(&art, true);
                     self.nest -= 1;
@@ -1347,6 +1369,36 @@ impl<'a> Scene<'a> {
             self.forget_paint_warnings(warnings);
             self.warn(TOO_LARGE);
         }
+    }
+
+    /// The art of `n`, an instance of `symbol` placed by `xf`, within the objects that the symbol
+    /// instances of the page may hold together ([`vectorcraft_doc::MAX_SYMBOL_NODES`]). `None`, with a
+    /// warning, past that and past [`MAX_NEST`]. An instance that does not fit takes nothing from what
+    /// the later ones have left. One whose PostScript is taken back at the page limit stays counted:
+    /// the count also bounds how many instances are tried. The symbols in cut tiles
+    /// ([`Self::tile_cuts`]) are bounded by the search for the cuts and by [`Self::tile_work`].
+    fn symbol_art(&mut self, n: &Node, symbol: &str, xf: Affine) -> Option<Node> {
+        let doc = self.doc;
+        if self.symbol_nodes >= vectorcraft_doc::MAX_SYMBOL_NODES {
+            self.warn(SYMBOLS_LEFT_OUT);
+            return None;
+        }
+        let sym = doc.symbols.iter().find(|s| s.name == symbol)?;
+        if self.nest >= MAX_NEST {
+            self.warn(NESTED);
+            return None;
+        }
+        let art = vectorcraft_doc::symbol_overrides::instance_art(&sym.art, n);
+        let most = doc.symbol_slice_map(symbol, xf).map_or_else(|| art.count_with_masks() as u64, |m| m.most_placed(&art, doc));
+        let placed = vectorcraft_doc::charge_symbol_art(&mut self.symbol_nodes, most, || {
+            let placed = doc.place_symbol_art(symbol, &art, xf);
+            let count = placed.as_ref().map_or(0, |a| a.count_with_masks() as u64);
+            (placed, count)
+        });
+        if placed.is_none() {
+            self.warn(SYMBOLS_LEFT_OUT);
+        }
+        placed.flatten()
     }
 
     /// The art that live object or distorted image `n` is written as, with the fills and strokes of
@@ -1666,18 +1718,21 @@ impl<'a> Scene<'a> {
             gradients_by_ink: by_ink,
             solids_by_ink: by_ink && self.o.level != Level::Three,
             overprinting: by_ink && self.overprinting,
+            inline_depth: vectorcraft_doc::MAX_INLINE_DEPTH,
             ..TileWriter::default()
         }
         .drawn_under(self.placed * paint_xf);
-        let brushes = &self.brushes;
+        let (brushes, effects) = (&self.brushes, &self.brush_effects);
         let mut art = |path: Option<&BezPath>, st: &StrokeLayer, left: &mut usize| {
             let (brush, path) = (brushes.stroke(doc, st)?, path?);
-            Some(vectorcraft_brush::stroke_pieces_within(doc, &brush, path, st, left))
+            let pieces = vectorcraft_brush::stroke_pieces_within(doc, &brush, path, st, left);
+            // Pieces that already hold too much are measured as they are.
+            Some(if *left == 0 { pieces } else { effects.measure(doc, pieces) })
         };
         let fonts = self.fonts;
         let mut type_art = |n: &Node, t: &TextObject| {
             let fonts = fonts?.borrow();
-            let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
+            let layout = vectorcraft_text::laid_out(t);
             let mut shown = |run: &TextRun, _, g: &PositionedGlyph| {
                 matches!(run.style.fill, Paint::Solid { .. }) && fits_a_font(g) && fonts.shows(g.font_id, g.gid, g.outline.elements().len())
             };
@@ -1966,6 +2021,8 @@ impl<'a> Scene<'a> {
         let mut used = 0;
         let mut budget = vectorcraft_brush::BrushSymbolBudget::new(&mut used, vectorcraft_doc::MAX_SYMBOL_NODES);
         budget.depth_limit = (MAX_NEST - self.nest - 1) as usize;
+        let effects = |pieces| self.brush_effects.bake(doc, pieces);
+        budget.effects = Some(&effects);
         // On a page that the output device separates, brush colors separate as the art's do, once,
         // from the paint the stroke was given.
         let convert = doc.brush_plate.as_ref().filter(|_| self.in_rip);
@@ -1993,11 +2050,14 @@ impl<'a> Scene<'a> {
     // ---------- type ----------
 
     /// Type as glyph outlines with their underline and strikethrough bars: the object's own fills
-    /// and strokes below and above the characters, each run's fill and stroke in text space.
+    /// and strokes below and above the characters, each run's fill and stroke in text space, and the
+    /// inline graphics over the characters ([`Self::inline_graphics`]).
     fn text(&mut self, n: &Node, t: &TextObject) {
         if !self.draws_through(t.xf) {
             return;
         }
+        let resolved = self.doc.inline_resolved(t);
+        let t = &*resolved;
         // The type path's own fills and strokes paint behind the characters.
         if let Some(shape) = n.type_path_shape()
             && let NodeKind::Path { path, rule, .. } = &shape.kind
@@ -2005,7 +2065,7 @@ impl<'a> Scene<'a> {
             self.note_losses(&shape);
             self.shape(&shape, &path.to_bezpath(), *rule);
         }
-        let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
+        let layout = vectorcraft_text::laid_out(t);
         if layout.ruby_omitted {
             self.warn("Ruby readings were omitted to keep text layout bounded");
         }
@@ -2067,26 +2127,52 @@ impl<'a> Scene<'a> {
             if outlined.is_empty() {
                 continue;
             }
-            let overprint = self.overprints(run.style.overprint_fill, &run.style.fill);
-            if fonts.is_none() {
-                if !run.style.fill.is_none() {
+            // A fill or stroke at opacity 0 draws nothing and is left out.
+            if run.style.fill_opacity > 0.0 && !run.style.fill.is_none() {
+                self.note_item(run.style.fill_opacity, BlendMode::Normal);
+                let overprint = self.overprints(run.style.overprint_fill, &run.style.fill);
+                if fonts.is_none() {
                     self.fill(outlined.fill_with_stroke(), FillRule::NonZero, &run.style.fill, layout.bounds, overprint);
-                }
-            } else {
-                self.show(&shown, &run.style.fill, overprint);
-                if !art.elements().is_empty() {
-                    self.fill(&art, FillRule::NonZero, &run.style.fill, layout.bounds, overprint);
+                } else {
+                    self.show(&shown, &run.style.fill, overprint);
+                    if !art.elements().is_empty() {
+                        self.fill(&art, FillRule::NonZero, &run.style.fill, layout.bounds, overprint);
+                    }
                 }
             }
-            if run.style.has_stroke() {
+            if run.style.stroke_opacity > 0.0 && run.style.has_stroke() {
                 // Character strokes are drawn in text space, with their cap, join and dashes.
                 self.char_stroke(outlined.stroke(), &run.style.stroke_layer(), layout.bounds);
             }
         }
         (self.region, self.placed) = (region, placed);
         self.line("Q");
+        self.inline_graphics(n);
         if let Some(all) = &all {
             self.text_items(above, all, tb);
+        }
+    }
+
+    /// The art of the symbols that type `n` shows as inline graphics, where the type places it
+    /// ([`vectorcraft_effects::inline_graphics_art`]). When a limit leaves some of it out, none of the
+    /// graphics of `n` are written, with a warning. The fills and strokes of the groups in them, such as
+    /// the steps of a blend, are written as paths ([`vectorcraft_effects::expand_painted`]).
+    fn inline_graphics(&mut self, n: &Node) {
+        if vectorcraft_effects::inline_symbols(n).next().is_none() {
+            return;
+        }
+        let doc = self.doc;
+        let art = vectorcraft_doc::symbol_overrides::with_source_inks(|| vectorcraft_effects::inline_graphics_art(doc, n));
+        let Some(graphics) = art else {
+            self.warn(TYPE_GRAPHICS);
+            return;
+        };
+        for graphic in graphics {
+            let (graphic, painted) = vectorcraft_effects::expand_painted(doc, || graphic);
+            if !painted {
+                self.warn(vectorcraft_effects::GROUP_PAINT_LEFT_OUT);
+            }
+            self.node(&graphic, false);
         }
     }
 
@@ -3624,13 +3710,9 @@ impl<'a> Scene<'a> {
                 };
                 let spot_code = plates.as_ref().and_then(|p| self.encode_spot_plates(p));
                 let lost_spots = match &plates {
-                    // An image that is too large is left out, with a warning of its own.
-                    Some(plates) => spot_code.is_none() && !too_large(plates) && plates.spots().any(|p| self.prints_spot(p)),
+                    Some(plates) => spot_code.is_none() && plates.spots().any(|p| self.prints_spot(p)),
                     None => spotted,
                 };
-                if lost_spots {
-                    self.warn(if self.in_rip { DCS_SPOTS } else { IMAGE_SPOTS });
-                }
                 let plates = plates.filter(|_| self.in_rip && spot_code.is_none());
                 let own_inks = blob.filter(|_| plates.is_none() && spot_code.is_none());
                 let inks = match own_inks.map_or(Ok(None), |b| self.cmyk_samples(b)) {
@@ -3659,6 +3741,10 @@ impl<'a> Scene<'a> {
                     return;
                 }
                 let e = code.map(|c| self.add_code(c));
+                // An image that is left out has a warning of its own.
+                if lost_spots && e.is_some() {
+                    self.warn(if self.in_rip { DCS_SPOTS } else { IMAGE_SPOTS });
+                }
                 self.images.insert(cache, e);
                 e
             }
@@ -4114,7 +4200,7 @@ impl<'a> Scene<'a> {
             self.warn(LARGE_IMAGE);
             return None;
         }
-        Some(img.to_rgba8())
+        Some(img.into_rgba8())
     }
 
     /// Draw the image of `codes[i]` on the unit square mapped by `place`. Its operators go in when

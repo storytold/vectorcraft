@@ -13,7 +13,7 @@ use craft::theme::Srgba;
 use craft::ui::runtime::keys;
 use craft_geom::Point;
 use egui::{Context, Event, LayerId, Pos2, Rect, Ui, ViewportId};
-use serde_json::{Value, json};
+use serde_json::Value;
 use vectorcraft_color::recolor::ColorKey;
 use vectorcraft_color::swatch::REGISTRATION;
 use vectorcraft_color::{BlendMode, Color, Paint, cms};
@@ -24,7 +24,7 @@ use vectorcraft_engine::swatch_state::SwatchEdit;
 use crate::VectorcraftApp;
 use crate::panel_drag::PanelDrag;
 use crate::panels::swatches::follow;
-use crate::panels::{color_json, find_replace_art, srgba};
+use crate::panels::{search_replace, srgba};
 
 /// How far a channel of a sampled color can be from the art's own color, from rounding to 8 bits and blending.
 const SAMPLE_SLACK: f32 = 2.0 / 255.0;
@@ -32,8 +32,9 @@ const SAMPLE_SLACK: f32 = 2.0 / 255.0;
 /// A color field that can take picked colors.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum ColorField {
-    /// The Find color of a Color condition in the Find & Replace Art panel, or with `replace` its Replace color.
-    FindReplaceArt { row: u64, replace: bool },
+    /// The color of the condition `row` in the Advanced Search & Replace panel, or with `replace` the panel's Replace
+    /// color.
+    SearchReplace { row: u64, replace: bool },
 }
 
 /// A color as it was picked: a swatch of a document, or a color in its own model.
@@ -105,6 +106,11 @@ impl ColorPick {
         &self.paint
     }
 
+    /// The linked swatch, when the pick names one.
+    pub(crate) fn swatch_choice(&self) -> Option<(&str, Option<f64>)> {
+        self.swatch.as_ref().map(|swatch| (swatch.name.as_str(), swatch.tint.map(|tint| f64::from(tint) * 100.0)))
+    }
+
     /// The label shown for the pick: `none`, the name of a global or spot swatch, or the color's values in the
     /// form that commands read (`#ff0000`, `cmyk 0 100 100 0`).
     pub(crate) fn text(&self) -> String {
@@ -114,16 +120,6 @@ impl ColorPick {
             (Paint::Solid { color: color @ Color::Rgb { .. }, .. }, _) => color.to_hex(),
             (Paint::Solid { color, .. }, _) => ColorKey::of(color).to_string(),
             _ => "none".to_owned(),
-        }
-    }
-
-    /// The pick as a color param of `art.find` and `art.replace`.
-    pub(crate) fn param(&self) -> Value {
-        match (&self.swatch, self.paint.color()) {
-            (Some(PickedSwatch { name, tint: Some(tint), .. }), _) => json!({"swatch": name, "tint": f64::from(*tint) * 100.0}),
-            (Some(picked), _) => json!({"swatch": picked.name}),
-            (None, Some(color)) => color_json(&color),
-            (None, None) => json!("none"),
         }
     }
 
@@ -251,11 +247,6 @@ pub(crate) fn set_sampling(app: &mut VectorcraftApp, field: ColorField, on: bool
     if let Some(active) = app.ui.color_fields.active.as_mut().filter(|active| active.field == field) {
         active.sampling = on;
     }
-}
-
-/// Leaves no field active.
-pub(crate) fn deactivate(app: &mut VectorcraftApp) {
-    app.ui.color_fields.active = None;
 }
 
 /// Turns the active field's eyedropper off; the field stays active.
@@ -413,7 +404,7 @@ pub(crate) fn take_drop(app: &mut VectorcraftApp, field: ColorField, drag: &Pane
 /// Sets the color of `field`. A field that is gone takes nothing.
 fn give(app: &mut VectorcraftApp, field: ColorField, pick: ColorPick) {
     match field {
-        ColorField::FindReplaceArt { row, replace } => find_replace_art::set_color(app, row, replace, pick),
+        ColorField::SearchReplace { row, replace } => search_replace::set_color(app, row, replace, pick),
     }
     if let Some(ctx) = &app.ui_ctx {
         ctx.request_repaint();

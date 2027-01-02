@@ -42,8 +42,12 @@ object.textWrap.options
 text.areaOptions
 type.pathOptions
 ui.livePaintGapOptions
+view.rotate
 view.smartGuides.rotationShiftStep
 view.smartGuides.rotationTickStep
+
+reason: a copy of the text in a panel, as Edit › Copy has the icon
+ui.copyScriptConsole
 
 reason: about the app itself
 app.quit

@@ -2753,7 +2753,7 @@ fn default_paint(s: &mut Session, p: &Value) -> Result<Value> {
                 for (ids, look) in [(faces, &face), (edges, &edge)] {
                     for id in ids {
                         if let Some(n) = d.node_mut(*id) {
-                            n.appearance = look.clone().into();
+                            n.replace_look(look.clone());
                         }
                     }
                 }
@@ -2765,14 +2765,17 @@ fn default_paint(s: &mut Session, p: &Value) -> Result<Value> {
                     NodeKind::Text(t) => {
                         for r in &mut t.runs {
                             r.style.fill = black.clone();
+                            r.style.fill_opacity = 1.0;
                             r.style.stroke = Paint::None;
+                            r.style.stroke_opacity = 1.0;
                         }
                     }
                     _ => {
-                        n.appearance = match &style {
-                            Some(g) => g.appearance_on(n).into_owned().into(),
-                            None => basic.clone().into(),
-                        }
+                        let look = match &style {
+                            Some(g) => g.appearance_on(n).into_owned(),
+                            None => basic.clone(),
+                        };
+                        n.replace_look(look);
                     }
                 }
             }
@@ -2782,7 +2785,9 @@ fn default_paint(s: &mut Session, p: &Value) -> Result<Value> {
             // stays.
             let labels = super::graph::capture_label_styles(d, &ids, &|st| {
                 st.fill = black.clone();
+                st.fill_opacity = 1.0;
                 st.stroke = Paint::None;
+                st.stroke_opacity = 1.0;
             });
             let lines = super::graph::capture_line_fill_stroke_rows(d, &ids);
             Ok(super::appearance::count_changed(d, &before, &ids) + parts_changed + usize::from(kept || labels || lines))

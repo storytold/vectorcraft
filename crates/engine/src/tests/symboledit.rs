@@ -6,6 +6,82 @@ use crate::*;
 
 include!("support/symboledit.rs");
 
+/// An undo group, a batch, a script and a plug-in run can each enter symbol editing and change other art
+/// in one step. Leaving without an edit of the symbol keeps that step and adds one of its own, and Undo
+/// and Redo go through both.
+#[test]
+fn leaving_keeps_other_art_changed_in_the_step_that_entered() {
+    for entered_by in ["undo group", "batch", "script", "plug-in"] {
+        let (mut s, first, square) = instance_and_red_square();
+        let before = s.doc().unwrap().doc.clone();
+        let steps = s.doc().unwrap().history.undo.len();
+        let (entry, fill) = (json!({"id": first.0}), json!({"ids": [square.0], "color": "#00ff00"}));
+        match entered_by {
+            "undo group" => {
+                run(&mut s, "edit.undoGroup.begin", json!({}));
+                run(&mut s, "symbol.edit", entry);
+                run(&mut s, "paint.setFill", fill);
+                run(&mut s, "edit.undoGroup.end", json!({}));
+            }
+            "batch" => {
+                let commands = json!([{"command": "symbol.edit", "params": entry}, {"command": "paint.setFill", "params": fill}]);
+                run(&mut s, "command.batch", json!({"commands": commands}));
+            }
+            "script" => {
+                let source = format!("vc.run('symbol.edit', {entry}); vc.run('paint.setFill', {fill});");
+                run(&mut s, "script.run", json!({"source": source, "name": "t.js"}));
+            }
+            _ => {
+                crate::cmd::plugin_call::transaction(&mut s, "Plug-in", |s| {
+                    let calls = crate::cmd::plugin_call::Calls::of(s, true, true);
+                    for (command, params) in [("symbol.edit", &entry), ("paint.setFill", &fill)] {
+                        crate::cmd::plugin_call::call(s, &calls, command, params).expect(command);
+                    }
+                    Ok(json!({}))
+                })
+                .unwrap();
+            }
+        }
+        let editing = s.doc().unwrap().doc.clone();
+        assert!(editing.symbol_edit.is_some(), "{entered_by}");
+        assert_eq!(s.doc().unwrap().history.undo.len(), steps + 1, "{entered_by}: entering and filling are one step");
+
+        run(&mut s, "symbol.exitEditing", json!({}));
+        let left = s.doc().unwrap().doc.clone();
+        assert!(left.symbol_edit.is_none(), "{entered_by}");
+        assert_eq!(fill_of(&s, square), "#00ff00", "{entered_by}: leaving keeps the fill");
+        assert_eq!(s.doc().unwrap().history.undo.len(), steps + 2, "{entered_by}: leaving is a step");
+        for (command, state) in [("edit.undo", &editing), ("edit.undo", &before), ("edit.redo", &editing), ("edit.redo", &left)] {
+            run(&mut s, command, json!({}));
+            assert_eq!(s.doc().unwrap().doc, *state, "{entered_by}: {command}");
+        }
+    }
+}
+
+/// A script can enter symbol editing and change other art in one batch. Its run is then compared with the
+/// document from before it: leaving keeps a fill that stays, and takes the run's step back when the script
+/// gave the old fill again.
+#[test]
+fn leaving_keeps_the_fill_from_a_batch_of_the_script_that_entered() {
+    for (last, steps_added) in [("#00ff00", 2), ("#ff0000", 0)] {
+        let (mut s, first, square) = instance_and_red_square();
+        let steps = s.doc().unwrap().history.undo.len();
+        let fill = |color: &str| json!({"ids": [square.0], "color": color});
+        let batch = json!({"commands": [
+            {"command": "symbol.edit", "params": {"id": first.0}},
+            {"command": "paint.setFill", "params": fill("#00ff00")},
+        ]});
+        let source = format!("vc.run('command.batch', {batch}); vc.run('paint.setFill', {});", fill(last));
+        run(&mut s, "script.run", json!({"source": source, "name": "t.js"}));
+        assert!(s.doc().unwrap().doc.symbol_edit.is_some(), "{last}");
+        run(&mut s, "symbol.exitEditing", json!({}));
+        let st = s.doc().unwrap();
+        assert!(st.doc.symbol_edit.is_none(), "{last}");
+        assert_eq!(fill_of(&s, square), last);
+        assert_eq!(st.history.undo.len(), steps + steps_added, "{last}");
+    }
+}
+
 #[test]
 fn the_redo_steps_of_earlier_entries_count_against_the_history_budget_and_go_first() {
     let (mut s, first, _) = undone_entry_over_a_redo_step();

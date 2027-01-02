@@ -21,7 +21,6 @@ pub mod concept_vector;
 pub mod css_properties;
 pub mod discover;
 pub mod doc_info;
-pub mod find_replace_art;
 pub mod flattener_preview;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod fonts;
@@ -57,6 +56,7 @@ pub(crate) mod rename_key {
 pub mod repeater;
 pub mod retype;
 pub mod script_console;
+pub mod search_replace;
 pub mod separations;
 pub mod stroke;
 pub mod svg_interactivity;
@@ -804,7 +804,7 @@ pub fn show_icon_panel(app: &mut VectorcraftApp, ui: &mut Ui, id: &str) {
         "paraStyles" => text_styles::show(app, ui, text_styles::Kind::Para),
         "magicWand" => magic_wand::show(app, ui),
         "tabs" => tabs::show(app, ui),
-        find_replace_art::ID => find_replace_art::show(app, ui),
+        search_replace::ID => search_replace::show(app, ui),
         flattener_preview::ID => flattener_preview::show(app, ui),
         "attributes" => attributes::show(app, ui),
         svg_interactivity::ID => svg_interactivity::show(app, ui),
@@ -922,6 +922,7 @@ static PANEL_MENUS: &[PanelMenuSource] = &[
     menu!("charStyles", text_styles, text_styles::Kind::Char),
     menu!("paraStyles", text_styles, text_styles::Kind::Para),
     menu!("magicWand", magic_wand),
+    menu!(search_replace::ID, search_replace),
     menu!("tabs", tabs),
     menu!("libraries", libraries),
     menu!(flattener_preview::ID, flattener_preview),
@@ -1613,7 +1614,7 @@ fn drop_paint(app: &mut VectorcraftApp, well: Well, drag: &PanelDrag) {
         && paint.color().is_some()
         && !paint.is_registration()
     {
-        app.status(tl!("A linked color swatch can only be applied in its own document."));
+        app.status("A linked color swatch can only be applied in its own document.");
         return;
     }
     let cmd = if well == Well::Primary { "paint.setFill" } else { "paint.setStroke" };
@@ -2820,7 +2821,7 @@ mod tests {
                 if different_drawing {
                     assert_eq!(current_paints(&app), initial, "spot={spot}, collision={collision}");
                     assert_eq!(target.history.undo.len(), initial_undo);
-                    assert_eq!(app.ui.status, tl!("A linked color swatch can only be applied in its own document."));
+                    assert_eq!(app.ui.status, "A linked color swatch can only be applied in its own document.");
                 } else {
                     let linked = target.doc.tint_paint(name, 1.0).unwrap();
                     assert_eq!(current_paints(&app), (linked.clone(), linked));

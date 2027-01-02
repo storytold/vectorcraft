@@ -30,9 +30,13 @@ def run_smoke(results):
                        '<rect x="20" y="20" width="160" height="100" rx="12" fill="#2463eb"/>'
                        '<circle cx="100" cy="70" r="30" fill="#ffcc33"/></svg>')
     token = secrets.token_hex(32)
-    with tempfile.TemporaryDirectory(prefix="vectorcraft-runtime-") as runtime, (results / "gui.log").open("w") as log:
-        env = dict(os.environ, VECTORCRAFT_NO_PREFS="1", XDG_RUNTIME_DIR=runtime,
+    # The app starts as it does for a new user: the settings folder is empty and the app writes to it.
+    with tempfile.TemporaryDirectory(prefix="vectorcraft-runtime-") as runtime, \
+            tempfile.TemporaryDirectory(prefix="vectorcraft-settings-", ignore_cleanup_errors=True) as settings, \
+            (results / "gui.log").open("w") as log:
+        env = dict(os.environ, VECTORCRAFT_CONFIG_DIR=settings, XDG_RUNTIME_DIR=runtime,
                    VECTORCRAFT_CONTROL_TOKEN=token)
+        env.pop("VECTORCRAFT_NO_PREFS", None)
         app = subprocess.Popen([
             "vectorcraft", "--control", "32180", "--automation-read-root", str(results),
             "--automation-write-root", str(results), str(fixture),

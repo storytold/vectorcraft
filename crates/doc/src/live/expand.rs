@@ -1,6 +1,6 @@
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
-use std::ops::Range;
+use std::ops::{ControlFlow, Range};
 use std::rc::Rc;
 
 use craft_geom::Homography;
@@ -533,7 +533,7 @@ impl Tiles {
     }
 }
 
-impl Warper<'_> {
+impl<'a> Warper<'a> {
     /// Object `art` of a pattern's tile evaluated where the pattern stores it, for tiles placed by
     /// `placed` ([`TileArt`]). Its opacity masks are evaluated with it, unlinked ones included, as
     /// the tile's placement moves them all. Type keeps its strokes as strokes, whose weight the
@@ -565,7 +565,8 @@ impl Warper<'_> {
     /// This warper for art that its hooks skip ([`Hooks::skips`]). A hidden contour retains its effects,
     /// and a hidden clipping path still bakes its geometry effects. The art in a hidden clipping path that
     /// cannot clip stays unevaluated, as in a visible one.
-    fn for_hidden_art(&self) -> Self {
+    #[inline(never)]
+    fn for_hidden_art(&self) -> Box<Self> {
         let clipping = self.hooks.clipping;
         let hooks = Hooks {
             appearance: self.hooks.appearance.filter(|_| clipping),
@@ -575,7 +576,36 @@ impl Warper<'_> {
             geometry_only: true,
             ..self.hooks
         };
-        Self { hooks, ..*self }
+        Box::new(Self { hooks, ..*self })
+    }
+
+    /// This warper for a clip group in a clipping path whose placed documents are frames already
+    /// ([`Hooks::frame_placed`]).
+    #[inline(never)]
+    fn for_clipped_region(&self) -> Box<Self> {
+        Box::new(Self { hooks: Hooks { frame_placed: false, clipped_art: true, ..self.hooks }, ..*self })
+    }
+
+    /// This warper for `n` and the art generated from it, which bends in the scope of `n`.
+    #[inline(never)]
+    fn inside(&self, n: &Node) -> Box<Self> {
+        Box::new(Self { scope: self.scope.at(n), baked: false, ..*self })
+    }
+
+    /// This warper for member `c` of `n`, whose members have `hooks`. `clips`: whether `c` is the clipping
+    /// path of `n`, when `n` has one.
+    #[inline(never)]
+    fn for_member(&self, n: &Node, c: &Node, hooks: &Hooks<'a>, clips: Option<bool>) -> Box<Self> {
+        let mut hooks = hooks.members_of(n).member(clips == Some(true));
+        hooks.clipped_art |= clips == Some(false) && hooks.clipping && crate::intertwine::MarkRaised::on();
+        let tiles = self.tiles.member(c);
+        // The strokes left in the type outlines of a placed tile are type's: evaluating the
+        // tile baked the strokes of outlines that are plain art.
+        let type_outlines = self.type_outlines || tiles == Tiles::Bend;
+        // The masks in a tile, unlinked ones too, were placed with it and bend with it.
+        let scope = if tiles == Tiles::Bend { MaskScope::TILE } else { self.scope };
+        // The members of what stands for an instance are art of its symbol.
+        Box::new(Self { hooks, tiles, type_outlines, scope, stands_for_instance: false, ..*self })
     }
 
     /// The hook that bakes the appearance of painted art before it bends: [`Hooks::type_appearance`],
@@ -615,6 +645,7 @@ impl Warper<'_> {
         })
     }
 
+    #[inline(never)]
     fn map_generated(&self, node: &Node, before: usize) -> Option<Node> {
         // Remapping nodes already charged by their producer should use those reservations.
         // Keep that credit local to this output so a later sibling pays for its own work.
@@ -649,6 +680,7 @@ impl Warper<'_> {
     /// [`Self::plane`] first. The inner `None` is a refusal, and the outer one means that
     /// [`Hooks::separate_clip_paint`] keeps the group as it is: all of it is then still flat, and the
     /// effects of the group run before the plane draws it.
+    #[inline(never)]
     fn map_clip_paint(&self, n: &Node) -> Option<Option<Node>> {
         if !self.has_plane_room(|plane| plane.clip_cost(n), self.prepaid_left()) {
             return Some(None);
@@ -715,12 +747,14 @@ fn carry_look(from: &Node, mut to: Node) -> Node {
 }
 
 /// `art`, what an envelope bends in place of `from`, with the look of `from` ([`carry_look`]) and its
-/// attributes ([`Node::stand_in_for`]), marked when `from` is type ([`mark_bent_type`]), but not in a
-/// clipping path, which clips by flat outlines.
+/// attributes ([`Node::stand_in_for`]). When `from` is type and `art` the group of its outlines, it is
+/// marked ([`mark_bent_type`]), but not in a clipping path, which clips by flat outlines. Type can also
+/// be one path already, with the 3D effects of its own fills and strokes.
 fn art_to_bend(from: &Node, art: Node, clipping: bool) -> Node {
     let mut art = carry_look(from, art);
     art.stand_in_for(from);
-    if matches!(from.kind, NodeKind::Text(_)) && !clipping { mark_bent_type(from, art) } else { art }
+    let outlines = matches!(from.kind, NodeKind::Text(_)) && matches!(art.kind, NodeKind::Group { .. });
+    if outlines && !clipping { mark_bent_type(from, art) } else { art }
 }
 
 /// `outlines`, the group of the outlines of type `from`, marked as such, with the outlines that the
@@ -935,28 +969,38 @@ fn unmark_stored_outlines(n: &Node, symbols: Option<&crate::Document>, art: &mut
 }
 
 /// `n` with the knockout that [`group_knockout`] gives it: `n` itself when that is its own.
+#[inline(never)]
 fn with_group_knockout(n: &Node, enclosing: bool) -> std::borrow::Cow<'_, Node> {
     let knockout = group_knockout(n, enclosing);
     if knockout == n.knockout { std::borrow::Cow::Borrowed(n) } else { std::borrow::Cow::Owned(Node { knockout, ..n.clone() }) }
 }
 
-pub(super) fn map_node(n: &Node, w: &Warper) -> Option<Node> {
-    if PlacementBudget::refused() || !w.hooks.reserve.is_none_or(|reserve| reserve(0)) {
-        return None;
-    }
-    let baked = w.baked && matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. });
-    // The art generated from `n` below bends in the scope of `n`.
-    let w = &Warper { scope: w.scope.at(n), baked: false, ..*w };
-    // Flat art that stands for an instance in perspective is on the instance's plane. The art made
-    // from it below is on that plane too, without the mark.
-    let flat = n.extras().flat_of.as_deref().map(|own| {
-        let mut art = n.clone();
-        art.extras_mut().flat_of = None;
-        (art, Warper { plane: Some(Plane::of(*own, n, w.plane)), shown: None, ..*w })
-    });
-    let (n, w) = flat.as_ref().map_or((n, w), |(art, w)| (art, w));
-    // The effects of fills and strokes that make objects of them run on the plane, as on the page.
-    let before = PlacementBudget::left();
+/// An object with the warper that maps it, where they replace those that [`map_node`] got.
+type Replaced<'a> = Box<(Node, Warper<'a>)>;
+
+/// Flat art `n` that stands for an instance in perspective ([`crate::NodeExtras::flat_of`]), on the
+/// instance's plane. The art made from it is on that plane too, without the mark.
+#[inline(never)]
+fn on_own_plane<'a>(n: &Node, w: &Warper<'a>) -> Option<Replaced<'a>> {
+    let own = n.extras().flat_of.as_deref()?;
+    let mut art = n.clone();
+    art.extras_mut().flat_of = None;
+    Some(Box::new((art, Warper { plane: Some(Plane::of(*own, n, w.plane)), shown: None, ..*w })))
+}
+
+/// `n` as [`Warper::plane`] draws it on the page. The plane takes the triangle that clips an image piece
+/// along with the image.
+#[inline(never)]
+fn drawn_on_page<'a>(n: &Node, w: &Warper<'a>) -> Option<Replaced<'a>> {
+    let plane = w.plane?;
+    let shown = w.shown.and_then(|corners| plane.triangle(corners));
+    Some(Box::new((plane.draw(n)?, Warper { shown, ..w.on_page() })))
+}
+
+/// Maps the objects that the effects of the fills and strokes of path `n` make of them, on the plane of `n`,
+/// as on the page. Goes on when there are none.
+#[inline(never)]
+fn map_item_pieces(n: &Node, w: &Warper, before: usize) -> ControlFlow<Option<Node>> {
     if let Some(plane) = &w.plane
         && !(w.hidden || w.hooks.clipping || w.hooks.skips(n))
         && matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. })
@@ -969,7 +1013,7 @@ pub(super) fn map_node(n: &Node, w: &Warper) -> Option<Node> {
             && let Some(bake) = w.hooks.piece_group_effects
         {
             if !w.has_plane_room(|plane| plane.piece_cost(&pieces), before - PlacementBudget::left()) {
-                return None;
+                return ControlFlow::Break(None);
             }
             plane.draw_pieces(&mut pieces);
             // The solid that a 3D effect builds comes between the geometry effects around it. Without
@@ -980,19 +1024,35 @@ pub(super) fn map_node(n: &Node, w: &Warper) -> Option<Node> {
         }
         let added = pieces.count_with_masks().saturating_sub(n.count_with_masks());
         let _charging = RepeaterCharging::enter(n);
-        return if Generating::charge_unplaced(added) { d.map_generated(&pieces, before) } else { None };
+        return ControlFlow::Break(if Generating::charge_unplaced(added) { d.map_generated(&pieces, before) } else { None });
+    }
+    ControlFlow::Continue(())
+}
+
+/// `n` bent by `w`. `None` when a limit refuses it.
+///
+/// This and [`map_plain_node`] call one another for each level of objects, up to
+/// [`crate::depth::MAX_DRAWN_DEPTH`] deep, and the main thread has a stack of 1 MB on Windows. A [`Warper`]
+/// takes more than half a KB, so those that these keep are boxed, by functions that are not inlined here, and
+/// what only some objects need is made in such functions too.
+pub(super) fn map_node(n: &Node, w: &Warper) -> Option<Node> {
+    if PlacementBudget::refused() || !w.hooks.reserve.is_none_or(|reserve| reserve(0)) {
+        return None;
+    }
+    let baked = w.baked && matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. });
+    let w = &*w.inside(n);
+    let flat = on_own_plane(n, w);
+    let (n, w) = flat.as_deref().map_or((n, w), |(art, w)| (art, w));
+    if let ControlFlow::Break(mapped) = map_item_pieces(n, w, PlacementBudget::left()) {
+        return mapped;
     }
     // An object is drawn on its plane first, so that its strokes, effects and pattern tiles bake, and
     // the envelope bends it, as the page shows it.
     if !w.has_plane_room(|plane| plane.shape_cost(n), w.prepaid_left()) {
         return None;
     }
-    // The plane takes the triangle that clips an image piece along with the image.
-    let drawn = w.plane.and_then(|plane| {
-        let shown = w.shown.and_then(|corners| plane.triangle(corners));
-        Some((plane.draw(n)?, Warper { shown, ..w.on_page() }))
-    });
-    let (n, w) = drawn.as_ref().map_or((n, w), |(drawn, on_page)| (drawn, on_page));
+    let drawn = drawn_on_page(n, w);
+    let (n, w) = drawn.as_deref().map_or((n, w), |(drawn, on_page)| (drawn, on_page));
     if w.hidden {
         return map_plain_node(n, w);
     }
@@ -1001,19 +1061,14 @@ pub(super) fn map_node(n: &Node, w: &Warper) -> Option<Node> {
     // This goes by the address of `n`, so it takes the object that is expanded below.
     let _charging = RepeaterCharging::enter(n);
     let _hidden = w.hooks.enter_if_hidden(n);
-    let hidden = w.hooks.skips(n).then(|| w.for_hidden_art());
-    let w = hidden.as_ref().unwrap_or(w);
+    let hidden = if w.hooks.skips(n) { Some(w.for_hidden_art()) } else { None };
+    let w = hidden.as_deref().unwrap_or(w);
     // Before the hooks below bake the effects of a group that holds placed documents.
     let framed = if w.hooks.frame_placed { n.with_framed_placed_art() } else { None };
     let n = framed.as_ref().unwrap_or(n);
     // Only the clipping path of a clip group adds to a region, and it gives placed documents as frames.
-    let unframed;
-    let w = if w.hooks.frame_placed && n.clips() {
-        unframed = Warper { hooks: Hooks { frame_placed: false, clipped_art: true, ..w.hooks }, ..*w };
-        &unframed
-    } else {
-        w
-    };
+    let unframed = if w.hooks.frame_placed && n.clips() { Some(w.for_clipped_region()) } else { None };
+    let w = unframed.as_deref().unwrap_or(w);
     // The clip outline would replace clipping type with its unpainted glyphs, so its fills,
     // strokes, frame and inline art are kept apart from the region first. A clip group in a
     // clipping path gives only its region, which the separate art would widen.
@@ -1029,9 +1084,30 @@ pub(super) fn map_node(n: &Node, w: &Warper) -> Option<Node> {
     {
         return mapped;
     }
+    if let ControlFlow::Break(mapped) = map_baked_appearance(n, w, baked) {
+        return mapped;
+    }
+    if PlacementBudget::refused() {
+        return None;
+    }
+    if let ControlFlow::Break(mapped) = map_pattern_tiles(n, w) {
+        return mapped;
+    }
+    if PlacementBudget::refused() {
+        return None;
+    }
+    if let ControlFlow::Break(mapped) = map_expanded(n, w) {
+        return mapped;
+    }
+    map_plain_node(n, w)
+}
+
+/// Maps `n` with its strokes and geometry effects baked, for Distort Appearance, where they bend with the
+/// art. Those of a tile were baked when it was evaluated. `baked`: `n` is art that a hook baked already.
+/// Goes on when there is nothing to bake.
+#[inline(never)]
+fn map_baked_appearance(n: &Node, w: &Warper, baked: bool) -> ControlFlow<Option<Node>> {
     let deeper = w.deeper();
-    // Distort Appearance: strokes and geometry effects bend with the art. Those of a tile were
-    // baked when it was evaluated.
     let before = PlacementBudget::left();
     // A solid whose group keeps geometry effects listed after the 3D effect is not all baked yet.
     let last = if baked { n.appearance.effects.iter().rposition(|e| e.visible && crate::overprint::reshapes_only(&e.id)) } else { None };
@@ -1075,45 +1151,74 @@ pub(super) fn map_node(n: &Node, w: &Warper) -> Option<Node> {
             // (#6644). Outlines already in its members are plain art.
             if !d.type_outlines && container {
                 unmark_stored_outlines(n, w.hooks.symbols, &mut o);
-                return Warper { type_outlines: true, ..d }.map_generated(&o, before);
+                return ControlFlow::Break(Warper { type_outlines: true, ..d }.map_generated(&o, before));
             }
-            return d.map_generated(&o, before);
+            return ControlFlow::Break(d.map_generated(&o, before));
         }
     }
-    if PlacementBudget::refused() {
-        return None;
-    }
-    // Distort Pattern Fills: the tiles bend with the art (not the patterns inside them).
+    ControlFlow::Continue(())
+}
+
+/// Maps `n` with the tiles of its pattern fills as art, for Distort Pattern Fills: they bend with the art (not
+/// the patterns inside them). Goes on when `n` has none.
+#[inline(never)]
+fn map_pattern_tiles(n: &Node, w: &Warper) -> ControlFlow<Option<Node>> {
     let before = PlacementBudget::left();
     if w.options.patterns()
-        && let Some(d) = &deeper
+        && let Some(d) = &w.deeper()
         && let Some(o) = w.hooks.pattern.and_then(|p| pattern_art(n, p, w.hooks.mark_pattern_tiles, &|art, placed| d.tile_art(art, placed)))
     {
         let options = EnvelopeOptions { distort_pattern_fills: false, ..d.options };
         // The tiles lie over the object on the page, with any masks of their own.
         let inner = Warper { options, tiles: Tiles::Around, member_mask_plane: None, ..*d };
-        return inner.map_generated(&o, before);
+        return ControlFlow::Break(inner.map_generated(&o, before));
     }
-    if PlacementBudget::refused() {
-        return None;
+    ControlFlow::Continue(())
+}
+
+/// Maps the art that `n` stands for: that of a live object, type, a symbol instance or a placed document.
+/// Goes on for other objects, and past [`MAX_HOOK_DEPTH`].
+fn map_expanded(n: &Node, w: &Warper) -> ControlFlow<Option<Node>> {
+    match n.kind {
+        _ if w.tiles == Tiles::Bend => ControlFlow::Continue(()),
+        NodeKind::Blend { .. } | NodeKind::Envelope { .. } | NodeKind::Repeat(_) | NodeKind::Intertwine { .. } => {
+            if w.depth >= MAX_HOOK_DEPTH {
+                return ControlFlow::Continue(());
+            }
+            let before = PlacementBudget::left();
+            // Expanded here, so that no warper for the art is on the stack around the live objects in it.
+            let art = expanded_member(n, w.hooks);
+            ControlFlow::Break(map_live_art(&art, w, before))
+        }
+        NodeKind::Text(_) | NodeKind::SymbolInstance { .. } | NodeKind::PlacedDocument(_) => map_outlined(n, w),
+        _ => ControlFlow::Continue(()),
     }
+}
+
+/// Maps `art`, what a live object expanded to, for [`map_expanded`]. Type outlined while expanding it stays
+/// type under the outer warp.
+#[inline(never)]
+fn map_live_art(art: &Node, w: &Warper, before: usize) -> Option<Node> {
+    Warper { type_outlines: true, ..w.deeper()? }.map_generated(art, before)
+}
+
+/// [`map_expanded`] for type, a symbol instance or a placed document.
+#[inline(never)]
+fn map_outlined(n: &Node, w: &Warper) -> ControlFlow<Option<Node>> {
+    let deeper = w.deeper();
     let before = PlacementBudget::left();
     match &n.kind {
-        _ if w.tiles == Tiles::Bend => {}
-        NodeKind::Blend { .. } | NodeKind::Envelope { .. } | NodeKind::Repeat(_) | NodeKind::Intertwine { .. } => {
-            if let Some(d) = deeper {
-                // Type outlined while expanding this artwork stays type under the outer warp.
-                let d = Warper { type_outlines: true, ..d };
-                return d.map_generated(&expanded_member(n, w.hooks), before);
-            }
-        }
         NodeKind::Text(_) | NodeKind::SymbolInstance { .. } if !w.hooks.clipping || matches!(n.kind, NodeKind::Text(_)) => {
             if let Some(d) = deeper {
                 // An instance of a symbol in that symbol's own art bends without end, so it is left
                 // out, as the canvas leaves it out.
-                let Some(bending) = BendingSymbol::enter(n, w.hooks.symbols) else { return Some(Node::group(n.id, vec![])) };
+                let Some(bending) = BendingSymbol::enter(n, w.hooks.symbols) else {
+                    return ControlFlow::Break(Some(Node::group(n.id, vec![])));
+                };
                 let stands_for_instance = bending.0;
-                let Some(mut o) = w.hooks.outline_node(n) else { return map_plain_node(n, &Warper { stands_for_instance, ..*w }) };
+                let Some(mut o) = w.hooks.outline_node(n) else {
+                    return ControlFlow::Break(map_plain_node(n, &Warper { stands_for_instance, ..*w }));
+                };
                 if d.type_outlines && matches!(n.kind, NodeKind::SymbolInstance { .. }) {
                     unmark_stored_outlines(n, w.hooks.symbols, &mut o);
                 }
@@ -1122,7 +1227,7 @@ pub(super) fn map_node(n: &Node, w: &Warper) -> Option<Node> {
                 let plane = own.map(|own| Plane::of(own, &o, w.plane)).or(w.plane);
                 let type_outlines = d.type_outlines || matches!(n.kind, NodeKind::Text(_));
                 let d = Warper { type_outlines, plane, member_mask_plane: None, shown: None, stands_for_instance, ..d };
-                return d.map_generated(&art_to_bend(n, o, w.hooks.clipping), before);
+                return ControlFlow::Break(d.map_generated(&art_to_bend(n, o, w.hooks.clipping), before));
             }
         }
         // Its art is plain, so it warps at this depth.
@@ -1138,17 +1243,17 @@ pub(super) fn map_node(n: &Node, w: &Warper) -> Option<Node> {
                 if let NodeKind::PlacedDocument(p) = &mut kept.kind {
                     p.key.clear();
                 }
-                return map_plain_node(&kept, w);
+                return ControlFlow::Break(map_plain_node(&kept, w));
             }
             let mut art = expanded_member(n, hooks);
             if w.type_outlines {
                 unmark_stored_outlines(n, hooks.symbols, &mut art);
             }
-            return Warper { hooks, ..*w }.map_generated(&art, before);
+            return ControlFlow::Break(Warper { hooks, ..*w }.map_generated(&art, before));
         }
         _ => {}
     }
-    map_plain_node(n, w)
+    ControlFlow::Continue(())
 }
 
 /// `n` itself through the warp of `w`, whose scope is that of `n`'s own mask and children.
@@ -1188,23 +1293,8 @@ fn map_plain_node(n: &Node, w: &Warper) -> Option<Node> {
     // A linked opacity mask, and any mask of a design's copy in a graph, bends with the object it
     // masks; another unlinked one stays where it is, except in a pattern's tile being evaluated.
     if let Some(m) = out.extras_if_any().and_then(|e| e.mask.as_mut()).filter(|m| w.scope.moves(m)) {
-        let hooks = w.hooks.mask_art();
-        // A disabled mask, and the mask of an object that paints nothing, keeps its art, which does
-        // not show, without generating more of it.
-        let hidden = w.hidden || hooks.geometry_only || (m.disabled && hooks.visible_appearance_only);
-        let _mask = RepeatersInMask::enter();
-        let _hidden = if m.disabled || n.draws_nothing() { hooks.enter_hidden.map(|enter| enter()) } else { None };
-        // The mask of an instance can show the instance's symbol again.
-        let _outside = w.stands_for_instance.then(OutsideBendingSymbol::enter);
-        let visible = m.art.visible;
-        let art = if hidden || m.disabled { Arc::clone(&m.art) } else { m.drawn_art() };
-        let (scope, plane, tiles) = (w.scope.mask_art(), w.mask_plane, w.tiles.mask());
-        let inside = Warper { hidden, hooks, scope, shown: None, stands_for_instance: false, ..*w };
-        let mask = Warper { tiles, knocks_out: false, plane, member_mask_plane: None, ..inside };
-        m.art = Arc::new(Node { visible, ..map_node(&art, &mask)? });
+        m.art = map_mask_art(n, m, w)?;
     }
-    // The members of what stands for an instance are art of its symbol.
-    let w = &Warper { stands_for_instance: false, ..*w };
     match &mut out.kind {
         NodeKind::Path { path, live, .. } => {
             if placement_counts_anchors() && !w.reserve(if in_tile.is_some() { path.anchor_count() } else { mapped_anchors(path, w.piece) }) {
@@ -1218,50 +1308,7 @@ fn map_plain_node(n: &Node, w: &Warper) -> Option<Node> {
             *live = None;
         }
         NodeKind::Layer { children, .. } | NodeKind::Group { children, .. } | NodeKind::Compound { children, .. } => {
-            // Type's glyph outlines: with Distort Appearance too, their strokes paint along the
-            // bent outlines at their own weight, as `.ai` files draw them (#6644). Their pieces are
-            // baked by `type_appearance`, which keeps strokes as strokes; their geometry effects,
-            // gradients and pattern fills follow the options as a path's do. The group's opacity
-            // mask, mapped above, bends as other art does. In a pattern's tile that is stretched or
-            // slanted, where no weight fits them, the strokes are baked as a path's are.
-            let stretched = in_tile.is_some_and(|placed| crate::stroke_geometry::placed_width_scale(placed).is_none());
-            let appearance = if stretched { w.hooks.appearance } else { w.hooks.type_appearance };
-            let painted_hooks = w.hooks.painted_hooks.or(Some((w.hooks.appearance, w.hooks.pattern, w.hooks.outline_clip)));
-            let typed = Warper { hooks: Hooks { appearance, painted_hooks, ..w.hooks }, ..*w };
-            let w = if w.type_outlines && n.extras().type_outlines { &typed } else { w };
-            // The contours of a compound clipping path stay paths: baking the compound path applied
-            // their effects, and those on their own fills and strokes do not reshape the region.
-            let contours = Warper { hooks: Hooks { appearance: None, ..w.hooks }, ..*w };
-            let w = if w.hooks.clipping && matches!(n.kind, NodeKind::Compound { .. }) { &contours } else { w };
-            let geometry_children = geometry_children(n);
-            let clip_at = n.clipping_path_index();
-            let mask_plane = w.plane.or(w.member_mask_plane);
-            let piece_clip = n.clipping_path().filter(|_| n.extras().warp_piece);
-            // An effect on the clip, or on what it clips, can show the image outside the clip.
-            let shown = piece_clip.map_or(w.shown, |clip| warp_piece_corners(n).filter(|_| !has_effects(clip)));
-            // In a clipping path, a clip group gives only its own clipping path's region, except in an
-            // object that takes its members as shapes, which takes the clipped art too.
-            let visible_only = w.hooks.visible_appearance_only || w.hooks.geometry_only;
-            let region_only =
-                visible_only && w.hooks.clipping && matches!(n.kind, NodeKind::Group { clip: true, .. }) && !crate::intertwine::MarkRaised::on();
-            let knocks_out = n.knocks_out(w.knocks_out);
-            let _raised = w.hooks.mark_raised_in(n);
-            for (index, c) in children.iter_mut().enumerate() {
-                let hidden =
-                    w.hidden || (!geometry_children(index) && (region_only || w.hooks.skips(c) || (w.hooks.reserve.is_some() && !c.visible)));
-                let mut hooks = w.hooks.members_of(n).member(Some(index) == clip_at);
-                hooks.clipped_art |= clip_at.is_some_and(|clip| clip != index) && hooks.clipping && crate::intertwine::MarkRaised::on();
-                let shown = shown.filter(|_| !has_effects(c));
-                let tiles = w.tiles.member(c);
-                // The strokes left in the type outlines of a placed tile are type's: evaluating the
-                // tile baked the strokes of outlines that are plain art.
-                let type_outlines = w.type_outlines || tiles == Tiles::Bend;
-                // The masks in a tile, unlinked ones too, were placed with it and bend with it.
-                let scope = if tiles == Tiles::Bend { MaskScope::TILE } else { w.scope };
-                let mut mapped = map_node(c, &Warper { hidden, hooks, shown, tiles, type_outlines, scope, knocks_out, mask_plane, ..*w })?;
-                mapped.take_shape_mode(c);
-                *c = Arc::new(mapped);
-            }
+            map_members(n, children, w)?;
         }
         NodeKind::Mesh(m) if in_tile.is_none() => {
             m.map(w.f);
@@ -1277,6 +1324,80 @@ fn map_plain_node(n: &Node, w: &Warper) -> Option<Node> {
         _ => {}
     }
     Some(out)
+}
+
+/// The art of `m`, the opacity mask of `n`, through the warp of `w`, for [`map_plain_node`].
+#[inline(never)]
+fn map_mask_art(n: &Node, m: &crate::OpacityMask, w: &Warper) -> Option<Arc<Node>> {
+    let hooks = w.hooks.mask_art();
+    // A disabled mask, and the mask of an object that paints nothing, keeps its art, which does
+    // not show, without generating more of it.
+    let hidden = w.hidden || hooks.geometry_only || (m.disabled && hooks.visible_appearance_only);
+    let _mask = RepeatersInMask::enter();
+    let _hidden = if m.disabled || n.draws_nothing() { hooks.enter_hidden.map(|enter| enter()) } else { None };
+    // The mask of an instance can show the instance's symbol again.
+    let _outside = w.stands_for_instance.then(OutsideBendingSymbol::enter);
+    let visible = m.art.visible;
+    let art = if hidden || m.disabled { Arc::clone(&m.art) } else { m.drawn_art() };
+    let (scope, plane, tiles) = (w.scope.mask_art(), w.mask_plane, w.tiles.mask());
+    let mask =
+        Warper { hidden, hooks, scope, shown: None, stands_for_instance: false, tiles, knocks_out: false, plane, member_mask_plane: None, ..*w };
+    let mut mapped = map_node(&art, &mask)?;
+    mapped.visible = visible;
+    Some(Arc::new(mapped))
+}
+
+/// The hooks for the members of group, layer or compound path `n`.
+///
+/// Type's glyph outlines: with Distort Appearance too, their strokes paint along the bent outlines at their
+/// own weight, as `.ai` files draw them (#6644). Their pieces are baked by `type_appearance`, which keeps
+/// strokes as strokes; their geometry effects, gradients and pattern fills follow the options as a path's do.
+/// The group's opacity mask ([`map_mask_art`]) bends as other art does. In a pattern's tile that is stretched
+/// or slanted, where no weight fits them, the strokes are baked as a path's are.
+#[inline(never)]
+fn hooks_in<'a>(n: &Node, w: &Warper<'a>) -> Box<Hooks<'a>> {
+    let mut hooks = Box::new(w.hooks);
+    if w.type_outlines && n.extras().type_outlines {
+        let stretched = w.tiles.evaluated().is_some_and(|placed| crate::stroke_geometry::placed_width_scale(placed).is_none());
+        hooks.painted_hooks = hooks.painted_hooks.or(Some((hooks.appearance, hooks.pattern, hooks.outline_clip)));
+        if !stretched {
+            hooks.appearance = hooks.type_appearance;
+        }
+    }
+    // The contours of a compound clipping path stay paths: baking the compound path applied
+    // their effects, and those on their own fills and strokes do not reshape the region.
+    if hooks.clipping && matches!(n.kind, NodeKind::Compound { .. }) {
+        hooks.appearance = None;
+    }
+    hooks
+}
+
+/// Maps `children`, those of group, layer or compound path `n`, in place, for [`map_plain_node`].
+#[inline(never)]
+fn map_members(n: &Node, children: &mut [Arc<Node>], w: &Warper) -> Option<()> {
+    let hooks = &*hooks_in(n, w);
+    let geometry_children = geometry_children(n);
+    let clip_at = n.clipping_path_index();
+    let mask_plane = w.plane.or(w.member_mask_plane);
+    let piece_clip = n.clipping_path().filter(|_| n.extras().warp_piece);
+    // An effect on the clip, or on what it clips, can show the image outside the clip.
+    let shown = piece_clip.map_or(w.shown, |clip| warp_piece_corners(n).filter(|_| !has_effects(clip)));
+    // In a clipping path, a clip group gives only its own clipping path's region, except in an
+    // object that takes its members as shapes, which takes the clipped art too.
+    let visible_only = hooks.visible_appearance_only || hooks.geometry_only;
+    let region_only = visible_only && hooks.clipping && matches!(n.kind, NodeKind::Group { clip: true, .. }) && !crate::intertwine::MarkRaised::on();
+    let knocks_out = n.knocks_out(w.knocks_out);
+    let _raised = hooks.mark_raised_in(n);
+    for (index, c) in children.iter_mut().enumerate() {
+        let hidden = w.hidden || (!geometry_children(index) && (region_only || hooks.skips(c) || (hooks.reserve.is_some() && !c.visible)));
+        let shown = shown.filter(|_| !has_effects(c));
+        let mut member = w.for_member(n, c, hooks, clip_at.map(|clip| clip == index));
+        (member.hidden, member.shown, member.knocks_out, member.mask_plane) = (hidden, shown, knocks_out, mask_plane);
+        let mut mapped = map_node(c, &member)?;
+        mapped.take_shape_mode(c);
+        *c = Arc::new(mapped);
+    }
+    Some(())
 }
 
 /// Does `n` have a visible effect, of its own or on one of its fills and strokes?
@@ -1924,12 +2045,27 @@ pub fn expand_live_hooks(n: &Node, hooks: Hooks) -> Vec<Node> {
         return art;
     }
     let _generating = Generating::enter();
-    let reserve = |nodes| hooks.reserve.is_none_or(|charge| charge(nodes));
-    if !reserve(0) {
+    if !hooks.reserve.is_none_or(|charge| charge(0)) {
         return vec![];
     }
     let left_out = LEFT_OUT.get();
-    let expand = || match &n.kind {
+    let art = match &n.kind {
+        NodeKind::Envelope { content, kind, fidelity, options, frame, .. } => expand_envelope(content, kind, *fidelity, *options, **frame, hooks),
+        _ => expand_other_live(n, hooks),
+    };
+    // Art refused in a member can leave the whole object out, as in an envelope.
+    if art.is_empty() && LEFT_OUT.get() != left_out {
+        left_out_since(left_out, n, hooks);
+    }
+    art
+}
+
+/// [`expand_live_hooks`] for any object but an envelope. Not inlined, so that envelopes in one another keep
+/// nothing of this on the stack.
+#[inline(never)]
+fn expand_other_live(n: &Node, hooks: Hooks) -> Vec<Node> {
+    let reserve = |nodes| hooks.reserve.is_none_or(|charge| charge(nodes));
+    match &n.kind {
         NodeKind::Blend { children, spec } => {
             let mut counted = None;
             if let Some(charge) = hooks.reserve {
@@ -1949,7 +2085,6 @@ pub fn expand_live_hooks(n: &Node, hooks: Hooks) -> Vec<Node> {
             let left = Cell::new(countable());
             crate::blend::blend_expand_measured(children, spec, counted, placing, false, &|step| copy_anchors(step, hooks, &left)).unwrap_or_default()
         }
-        NodeKind::Envelope { content, kind, fidelity, options, frame, .. } => expand_envelope(content, kind, *fidelity, *options, **frame, hooks),
         NodeKind::Mesh(m) => {
             const SUBDIVISION: usize = 8;
             if let Some(reserve) = hooks.reserve {
@@ -1997,13 +2132,7 @@ pub fn expand_live_hooks(n: &Node, hooks: Hooks) -> Vec<Node> {
             crate::image_quad::distorted_art_budgeted(n, density, hooks.reserve).into_iter().collect()
         }
         _ => vec![n.clone()],
-    };
-    let art: Vec<Node> = expand();
-    // Art refused in a member can leave the whole object out, as in an envelope.
-    if art.is_empty() && LEFT_OUT.get() != left_out {
-        left_out_since(left_out, n, hooks);
     }
-    art
 }
 
 /// The most objects that may be evaluated to count the anchors of the copies of one live object
@@ -2123,8 +2252,24 @@ pub fn expanded_repeat_group_drawing(n: &Node, doc: &crate::Document, drawn: Vec
 /// Evaluate placed art with a work limit. Charge the greater of the work reserved by hooks
 /// and the caller's count of newly constructed nodes, even when placement is refused.
 pub fn with_placement_work<T>(left: &mut usize, build: impl FnOnce() -> (T, usize)) -> Option<(T, usize)> {
+    placement_work(left, false, build)
+}
+
+/// [`with_placement_work`] for the art that `build` makes of live objects, whose anchors come off
+/// `left` beside its objects, those of its opacity masks included.
+pub fn with_placement_size(left: &mut usize, build: impl FnOnce() -> Node) -> Option<Node> {
+    let made = placement_work(left, true, || {
+        let art = build();
+        let used = placement_size(&art);
+        (art, used)
+    });
+    made.map(|(art, _)| art)
+}
+
+/// [`with_placement_work`], whose limit counts anchors too with `anchors` ([`placement_counts_anchors`]).
+fn placement_work<T>(left: &mut usize, anchors: bool, build: impl FnOnce() -> (T, usize)) -> Option<(T, usize)> {
     let limit = *left;
-    let _budget = PlacementBudget::enter(limit, false);
+    let _budget = PlacementBudget::enter(limit, anchors);
     let copies_refused = COPY_WORK_LEFT.get().is_some_and(|work| work.refused);
     let (art, used) = build();
     // A copy that is refused in this work refuses this limit, and not the one around it.
@@ -2564,8 +2709,9 @@ pub fn max_generated() -> usize {
 }
 
 /// What `run` gives when [`max_generated`] is `limit`, or [`MAX_GENERATED`] when that is less. The
-/// limit holds for the whole process, as an export can use more threads than this one, so only one
-/// test at a time can run with it (the `generated-limit` feature, dev-dependencies only).
+/// limit holds for the whole process, as an export can use more threads than this one, so it also
+/// changes what the tests beside this one make. A unit test that uses it runs in a process of its own
+/// (the `generated-limit` feature, dev-dependencies only).
 #[cfg(feature = "generated-limit")]
 pub fn with_max_generated<T>(limit: usize, run: impl FnOnce() -> T) -> T {
     struct Restore(usize);
@@ -3423,7 +3569,8 @@ fn subtree_has_drawn_live(n: &Node) -> bool {
 /// only their overrides show included ([`crate::SymbolBoxes::shown_art`]), grown by
 /// [`crate::SymbolBoxes::scaled_brush_pad`]. In boxes made
 /// by [`crate::SymbolBoxes::without_art_strokes`], the outsets in the art do not count, and the pad
-/// does. The strokes of a blend's steps count where they reach past those of its keys
+/// does. Those made by [`crate::SymbolBoxes::beside_brush_art`] leave out the miter spikes of brushed
+/// strokes. The strokes of a blend's steps count where they reach past those of its keys
 /// ([`crate::blend::steps_outset`]). The paint of a group or layer adds to that of the type, compound
 /// shapes, clip groups and live objects in it, which it goes round, and not to that of paths, images
 /// and symbol instances ([`Node::visual_of_measured_members`]). Unpainted Repeater boundary subtrees
@@ -3456,9 +3603,10 @@ pub(crate) fn max_outset_enveloped(nodes: &[Arc<Node>], symbols: Option<&crate::
 /// `around` is what the objects around the nodes do to the corners of the brushed art in them.
 fn outset_of(nodes: &[Arc<Node>], symbols: Option<&crate::SymbolBoxes>, turned: Option<bool>, outer: f64, around: Reshaping) -> f64 {
     let brush_room = symbols.is_some_and(|s| s.leaves_brush_room());
+    let beside_brush_art = symbols.is_some_and(|s| s.measures_beside_brush_art());
     let mut o = 0.0f64;
     for c in nodes {
-        let own = c.appearance.outset();
+        let own = if beside_brush_art { c.appearance.outset_beside_brush_art() } else { c.appearance.outset() };
         let (art, turns) = match &c.kind {
             NodeKind::Repeat(r) => (r.repeated(), r.turns_copies()),
             NodeKind::Blend { children, spec } => (children.as_slice(), spec.turns_steps()),
@@ -3478,6 +3626,9 @@ fn outset_of(nodes: &[Arc<Node>], symbols: Option<&crate::SymbolBoxes>, turned: 
         if let NodeKind::Blend { children, .. } = &c.kind {
             let paint = |n: &Arc<Node>| outset_of(std::slice::from_ref(n), symbols, art_turned, 0.0, art_around);
             reach = reach.max(crate::blend::steps_outset(children, inner, &paint));
+        }
+        if let NodeKind::Repeat(repeat) = &c.kind {
+            reach += repeat.outlined_letters_past(symbols);
         }
         o = o.max(match c.kind {
             NodeKind::Path { .. } | NodeKind::Compound { .. } => reach.max(outer),

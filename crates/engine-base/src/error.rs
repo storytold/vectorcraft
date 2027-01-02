@@ -10,6 +10,9 @@ pub const PLUGIN_BUSY: &str = "a plug-in is running: cancel it or wait for it to
 /// Stable prefix for a save refused by the filesystem: choose another destination.
 pub const READ_ONLY_LOCATION: &str = "READ_ONLY_LOCATION";
 
+/// Stable prefix of [`EngineError::ChangedOnDisk`].
+pub const CHANGED_ON_DISK: &str = "CHANGED_ON_DISK";
+
 /// Why a command, or the code it runs, failed. The text is what frontends show.
 #[derive(Debug, thiserror::Error)]
 pub enum EngineError {
@@ -32,6 +35,10 @@ pub enum EngineError {
     /// system message. This never means an automation-root refusal or a recovery-copy failure.
     #[error("{code}: {0}", code = READ_ONLY_LOCATION)]
     ReadOnlyLocation(String),
+    /// Another program changed the document's own file since the app last read or wrote it, and nobody
+    /// can be asked whether to replace that version. The file was left as it is.
+    #[error("{code}: not written, because another program changed the file since VectorCraft read or wrote it. Write to another file", code = CHANGED_ON_DISK)]
+    ChangedOnDisk,
     /// The caller asked for the command to stop ([`cancel`]). It changed nothing.
     #[error("cancelled; nothing was changed")]
     Cancelled,

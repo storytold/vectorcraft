@@ -3866,6 +3866,15 @@ fn a_file_the_kept_include_folders_lack_is_past_a_limit_when_more_folders_are_na
     assert_eq!(status(65, "secret.jsxinc"), [IncludeStatus::NotFollowed]);
     assert_eq!(status(65, "/late.jsxinc"), [IncludeStatus::NotFollowed]);
     assert_eq!(status(65, ""), [IncludeStatus::Missing]);
+    // A name that leads out of the script's folder from every kept folder may lead into it from a
+    // later one.
+    let up = |n: usize| {
+        let src = format!("#includepath '{}lib'\n#include '../kept.jsxinc'\n", ".;".repeat(n));
+        let r = check("main.jsx", src.as_bytes(), Some(&mut mem(&[("kept.jsxinc", "1;\n")])), &Limits::default());
+        (r.includes[0].status, r.includes_limited)
+    };
+    assert_eq!(up(63), (IncludeStatus::Checked, 0));
+    assert_eq!(up(64), (IncludeStatus::Limit, 1));
     // An included file starts with the folders of the line that includes it, and may name its own.
     let mut m = mem(&[("d1/child.jsxinc", "#include 'x.jsxinc'\n#includepath 'd1'\n#include 'y.jsxinc'\n")]);
     let src = format!("#includepath '{}'\n#include 'child.jsxinc'\n", folders(65));
@@ -3951,6 +3960,112 @@ fn include_limits_stop_the_following() {
     // Each file is found at the first path looked up.
     let two_lookups = Limits { lookups: 2, ..Limits::default() };
     assert_eq!(statuses(&two_lookups), [IncludeStatus::Checked, IncludeStatus::Checked, IncludeStatus::Limit]);
+}
+
+/// Names and `#includepath` folders the checker doesn't look up cost nothing at the loader, but
+/// each is still worked through for every `#include`: that work is bounded, and the includes past
+/// it are reported as limit, instead of the script's size times its folders being worked through.
+#[test]
+fn includes_whose_folders_are_refused_have_bounded_work() {
+    let folder = format!("/{}", "d".repeat(4000));
+    let paths = vec![folder; 64].join(";");
+    let name = "n".repeat(4000);
+    let mut script = format!("#includepath '{paths}'\n");
+    for i in 0..1000 {
+        script.push_str(&format!("#include '{name}{i}'\n"));
+    }
+    let mut m = mem(&[]);
+    let r = check("main.jsx", script.as_bytes(), Some(&mut m), &Limits::default());
+    // Every folder is absolute, so none is followed: each include is looked up only as named.
+    assert!(m.asked.len() < 1000, "direct lookups should also stop: {}", m.asked.len());
+    assert!(r.includes.iter().any(|i| i.status == IncludeStatus::Limit), "the work stopped");
+    assert!(r.includes.iter().take(10).all(|i| i.status != IncludeStatus::Limit), "the first includes were followed");
+}
+
+/// An include with a path the loader refuses is `notFollowed` when a limit then ends its search, and
+/// `limit` when the limit ends the search before any path is tried.
+#[test]
+fn a_refused_include_is_not_followed_when_a_limit_ends_its_search() {
+    /// Refuses every path, and counts them.
+    struct Refusing(usize);
+    impl Loader for Refusing {
+        fn load(&mut self, _: &str, _: usize) -> Loaded {
+            self.0 += 1;
+            Loaded::Refused
+        }
+    }
+    // Each include works through 516,129 bytes: 4,001 for its name and 8,002 for each of 64 absolute
+    // folders. The 64 MiB run out in the folders of the 131st, whose name was looked up before.
+    let folder = format!("/{}", "d".repeat(4000));
+    let mut script = format!("#includepath '{}'\n", vec![folder; 64].join(";"));
+    for i in 0..200 {
+        script += &format!("#include '{}{i:03}'\n", "n".repeat(3997));
+    }
+    let mut loader = Refusing(0);
+    let r = check("main.jsx", script.as_bytes(), Some(&mut loader), &Limits::default());
+    let statuses: Vec<IncludeStatus> = r.includes.iter().map(|i| i.status).collect();
+    let mut want = vec![IncludeStatus::NotFollowed; 131];
+    want.resize(200, IncludeStatus::Limit);
+    assert_eq!(statuses, want);
+    assert_eq!(loader.0, 131);
+    assert_eq!(r.includes_limited, 70);
+    // The limit on the paths looked up ends a search the same way.
+    let mut loader = Refusing(0);
+    let two = "#includepath 'lib'\n#include 'a.jsxinc'\n#include 'b.jsxinc'\n";
+    let r = check("main.jsx", two.as_bytes(), Some(&mut loader), &Limits { lookups: 1, ..Limits::default() });
+    assert_eq!(r.includes.iter().map(|i| i.status).collect::<Vec<_>>(), [IncludeStatus::NotFollowed, IncludeStatus::Limit]);
+    // The report says that a limit ended the search also when every include has another status: the
+    // limit on the paths looked up, and the one on the folders of an `#includepath` line.
+    let not_followed = |script: &str, limits: &Limits| {
+        let r = check("main.jsx", script.as_bytes(), Some(&mut Refusing(0)), limits);
+        assert_eq!(r.includes.iter().map(|i| i.status).collect::<Vec<_>>(), [IncludeStatus::NotFollowed]);
+        r.includes_limited
+    };
+    let one = "#includepath 'lib'\n#include 'a.jsxinc'\n";
+    assert_eq!(not_followed(one, &Limits::default()), 0);
+    assert_eq!(not_followed(one, &Limits { lookups: 1, ..Limits::default() }), 1);
+    let folders: Vec<String> = (0..65).map(|i| format!("d{i}")).collect();
+    assert_eq!(not_followed(&format!("#includepath '{}'\n#include 'a.jsxinc'\n", folders.join(";")), &Limits::default()), 1);
+}
+
+/// The report says that a limit kept an include from being read also when its list is full.
+#[test]
+fn an_include_past_a_limit_is_reported_when_the_list_is_full() {
+    let files = [("a.jsxinc", "1;\n"), ("b.jsxinc", "#include 'c.jsxinc'\n#include 'd.jsxinc'\n"), ("c.jsxinc", "1;\n"), ("d.jsxinc", "1;\n")];
+    let limited = |script: &str, limits: &Limits| {
+        let mut m = mem(&files);
+        let r = check("main.jsx", script.as_bytes(), Some(&mut m), limits);
+        (r.includes.iter().map(|i| i.status).collect::<Vec<_>>(), r.truncated, r.includes_limited)
+    };
+    let script = "#include 'a.jsxinc'\n#include 'b.jsxinc'\n";
+    let checked = vec![IncludeStatus::Checked; 2];
+    let two = Limits { entries: 2, ..Limits::default() };
+    assert_eq!(limited(script, &two), (checked.clone(), true, 0), "every file was read");
+    assert_eq!(limited(script, &Limits { include_depth: 1, ..two.clone() }), (checked.clone(), true, 2));
+    // A file's lines past the most entries are not followed.
+    let unfollowed = format!("{script}#include ''\n#include '/outside.jsxinc'\n");
+    assert_eq!(limited(&unfollowed, &two), (checked.clone(), true, 0));
+    let three = format!("{script}#include 'c.jsxinc'\n");
+    assert_eq!(limited(&three, &two), (checked, true, 1));
+    let one = Limits { entries: 1, ..Limits::default() };
+    assert_eq!(limited("#include 'b.jsxinc'\n", &one), (vec![IncludeStatus::Checked], true, 1));
+    let r = check("main.jsx", three.as_bytes(), None, &two);
+    assert_eq!((r.truncated, r.includes_limited), (true, 0), "no included file was to be read");
+    // An include the report lists counts too.
+    let listed = limited("#include 'a.jsxinc'\n", &Limits { include_depth: 0, ..Limits::default() });
+    assert_eq!(listed, (vec![IncludeStatus::Limit], false, 1));
+}
+
+#[test]
+fn a_cached_file_limit_counts_for_each_include() {
+    let limits = Limits { file_bytes: 64, ..Limits::default() };
+    let file = "a".repeat(limits.file_bytes + 1);
+    let mut m = mem(&[("a.jsxinc", &file)]);
+    let script = "#include 'a.jsxinc'\n#include 'a.jsxinc'\n";
+    let r = check("main.jsx", script.as_bytes(), Some(&mut m), &limits);
+    assert_eq!(m.asked, ["a.jsxinc"]);
+    assert_eq!(r.includes.iter().map(|i| i.status).collect::<Vec<_>>(), [IncludeStatus::Limit, IncludeStatus::Limit]);
+    assert_eq!(r.includes_limited, 2);
 }
 
 #[test]

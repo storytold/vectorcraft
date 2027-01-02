@@ -1767,6 +1767,44 @@ fn an_in_rip_pdf_page_converts_brush_art_with_the_other_art() {
     assert_eq!((art, nib), (converted, converted), "brush art converts as the fill does");
 }
 
+/// On an In-RIP page, too, the effects in a symbol that a brush stamps apply to its source colors: the stamps
+/// print the inks that the same pieces print as objects.
+#[test]
+fn an_in_rip_page_applies_the_effects_in_a_stamped_symbol_before_its_inks() {
+    use vectorcraft_brush::{Brush, BrushKind, Scatter};
+    use vectorcraft_doc::{Effect, NodeId, Symbol};
+
+    let printed = |hue: Option<f64>| {
+        let mut brushed = doc(200.0, 100.0, &[]);
+        let red = Appearance::basic(Paint::solid(Color::rgb(0.9, 0.2, 0.1)), Paint::None, 0.0);
+        let mut art = Node::path(NodeId(0), shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0)), red);
+        art.appearance.effects =
+            hue.map(|hue| Effect { id: "adjust.hueSaturation".into(), params: json!({"hue": hue}), visible: true }).into_iter().collect();
+        brushed.symbols.push(Symbol { name: "Stamp".into(), art: Arc::new(art), dynamic: false });
+        let art = Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: "Stamp".into(), xf: craft_geom::Affine::IDENTITY });
+        let brush = Brush { name: "Stamps".into(), kind: BrushKind::Scatter(Scatter { art, ..Default::default() }) };
+        let mut look = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+        look.stroke_mut().unwrap().brush = Some(brush.name.clone());
+        let line = Node::path(brushed.alloc_id(), shapes::line((20.0, 50.0).into(), (180.0, 50.0).into()), look);
+        let path = line.path_data().unwrap().to_bezpath();
+        let mut objects = brushed.clone();
+        for mut piece in vectorcraft_brush::stroke_pieces(&brushed, &brush, &path, line.appearance.stroke().unwrap()) {
+            piece.id = objects.alloc_id();
+            objects.insert(objects.default_layer(), usize::MAX, piece).unwrap();
+        }
+        brushed.insert(brushed.default_layer(), 0, line).unwrap();
+        vectorcraft_brush::store(&mut brushed, &[brush]);
+        [brushed, objects].map(|d| {
+            let report = job(&d, json!({"output": {"mode": "inRipSeparations"}}));
+            pages(&report.bytes).remove(0).1.into_iter().map(|(_, paint)| paint.color().unwrap()).collect::<Vec<_>>()
+        })
+    };
+    let [brushed, objects] = printed(Some(120.0));
+    assert!(!brushed.is_empty());
+    assert_eq!(brushed, objects);
+    assert_ne!(brushed, printed(None)[0], "the stamps print other inks without the effect");
+}
+
 #[test]
 fn in_rip_separations_need_an_ink_and_only_postscript_asks_for_them() {
     let d = doc(200.0, 100.0, &[(Rect::new(10.0, 10.0, 30.0, 30.0), Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 1.0)))]);

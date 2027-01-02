@@ -52,6 +52,31 @@ fn an_installed_tool_joins_the_toolbars_and_a_removed_one_leaves_them() {
     app.run("plugin.remove", json!({"id": id})).unwrap();
 }
 
+/// Reset in the options of a plug-in's tool gives the defaults of its manifest and leaves the window open.
+#[test]
+fn reset_gives_a_plugin_tool_the_defaults_of_its_manifest() {
+    let (id, tool) = ("test.ui.tool.reset", "plugin.test.ui.tool.reset");
+    let app = app(id, "pen", json!({"size": {"type": "number", "default": 5, "min": 1, "max": 100}}));
+    let mut panel = crate::tests::panel_harness::Panel::new(app, crate::tests::picks::dialogs);
+    panel.room(egui::vec2(900.0, 900.0));
+    let size = |panel: &crate::tests::panel_harness::Panel| super::tests::num(&panel.app(), "size");
+    let press = |panel: &mut crate::tests::panel_harness::Panel, name: &str| {
+        panel.click(name);
+        panel.frame();
+        panel.frame();
+    };
+    crate::toolbar::open_options(&mut panel.app(), tool).unwrap();
+    super::tests::set(&mut panel.app(), "size", json!(44.0));
+    panel.frame();
+    press(&mut panel, "OK");
+    crate::toolbar::open_options(&mut panel.app(), tool).unwrap();
+    panel.frame();
+    assert_eq!(size(&panel), 44.0);
+    press(&mut panel, "Reset");
+    assert_eq!(size(&panel), 5.0);
+    panel.app().run("plugin.remove", json!({"id": id})).unwrap();
+}
+
 /// Letting go of a tool that stood in for a plug-in's, removed meanwhile, chooses the Selection tool.
 #[test]
 fn a_removed_tool_does_not_come_back_after_the_one_that_stood_in_for_it() {

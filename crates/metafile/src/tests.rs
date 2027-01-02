@@ -14,6 +14,7 @@ use crate::*;
 mod cgm;
 mod document_inks;
 mod import;
+mod invert;
 mod pict;
 mod pict_export;
 
@@ -1208,6 +1209,58 @@ fn art_at_no_opacity_is_left_out() {
     assert!(!art.images && art.warnings.is_empty(), "{:?}", art.warnings);
 }
 
+/// The art tells of a group when paths of it are written: also when only its brush art reaches the
+/// region, and not when it is the unpainted clipping path of a clip group, or when the clipping path
+/// around it encloses no area.
+#[test]
+fn the_painted_layers_tell_of_a_group_whose_paths_are_written() {
+    use vectorcraft_brush::{Brush, BrushKind, Scatter, store};
+    const RECT: Rect = Rect::new(20.0, 20.0, 80.0, 80.0);
+    let square = |fill: Paint| path(shapes::rectangle(RECT), fill, Paint::None, 0.0);
+    let line = |points: [(f64, f64); 3]| {
+        let mut p = craft_geom::BezPath::new();
+        p.move_to(points[0]);
+        p.line_to(points[1]);
+        p.line_to(points[2]);
+        PathData::from_bezpath(&p)
+    };
+    // Ids of their own, since the walk finds a group by its id.
+    let ids = std::cell::Cell::new(100);
+    let group = |children: Vec<Node>, clip: bool| {
+        let with_id = |mut n: Node| {
+            if n.id == NodeId(0) {
+                ids.set(ids.get() + 1);
+                n.id = NodeId(ids.get());
+            }
+            Arc::new(n)
+        };
+        let group = Node::new(NodeId(0), NodeKind::Group { children: children.into_iter().map(with_id).collect(), clip });
+        Arc::unwrap_or_clone(with_id(group))
+    };
+    let mut brushed = path(line([(-7.0, 20.0), (-7.0, 50.0), (-7.0, 80.0)]), Paint::None, red(), 1.0);
+    let mut look = Appearance::basic(Paint::None, red(), 1.0);
+    look.stroke_mut().unwrap().brush = Some("Dots".into());
+    brushed.appearance = look.into();
+    let mut unpainted = group(vec![square(Paint::None), square(Paint::None)], false);
+    unpainted.extras_mut().clip_intersect = true;
+    let clip_by = |middle: f64| path(line([(10.0, 40.0), (50.0, middle), (90.0, 60.0)]), Paint::None, Paint::None, 0.0);
+    let art = path(shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 40.0)), red(), Paint::None, 0.0);
+    for (what, node, written, told) in [
+        ("a group", group(vec![square(red())], false), true, true),
+        ("a path", square(red()), true, false),
+        ("brush art of a path left of the region", group(vec![brushed], false), true, true),
+        ("a group as the clipping path", group(vec![unpainted, square(red())], true), true, false),
+        ("a group in a bent clipping path", group(vec![clip_by(80.0), group(vec![square(red())], false)], true), true, true),
+        ("a group in a straight clipping path", group(vec![clip_by(50.0), group(vec![square(red())], false)], true), false, false),
+    ] {
+        let mut d = doc_with(100.0, 100.0, vec![node]);
+        store(&mut d, &[Brush { name: "Dots".into(), kind: BrushKind::Scatter(Scatter { art: art.clone(), ..Default::default() }) }]);
+        let art = painted_layers(&d, d.artboards[0].rect).unwrap();
+        assert_eq!(art.layers.iter().any(|(_, painted)| !painted.is_empty()), written, "{what}: {:?}", art.layers);
+        assert_eq!(art.groups, told, "{what}");
+    }
+}
+
 /// A brushed stroke without a paint writes no brush art, on a path and on type, and the blending
 /// mode of a fill or stroke without a paint gives no warning. With a paint the art is written.
 #[test]
@@ -1903,6 +1956,69 @@ fn many_images_count_as_overlapping_without_comparing_them() {
     assert!(images_overlap(&apart(MAX_COMPARED_IMAGES + 1)));
 }
 
+fn instance(symbol: &str) -> Node {
+    Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: symbol.into(), xf: Affine::IDENTITY })
+}
+
+/// Symbols in symbols are written until the picture's symbol instances hold the most objects they may.
+/// Each instance past that is left out, with one warning. One that does not fit takes nothing from what
+/// a later, smaller one has left, which keeps the color a Repeater sampled for it.
+#[test]
+fn symbols_in_symbols_past_the_object_limit_are_left_out_with_a_warning() {
+    use crate::scene::{Op, SYMBOLS_LEFT_OUT, Scene, keeps_look};
+    let mut recolored = instance("S0");
+    recolored.extras_mut().repeater_color = Some(Box::new(blue()));
+    let mut d = doc_with(100.0, 100.0, vec![instance("S2"), recolored]);
+    let square = path(shapes::rectangle(Rect::new(10.0, 10.0, 60.0, 60.0)), red(), Paint::None, 0.0);
+    d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "S0".into(), art: Arc::new(square) });
+    for (name, below) in [("S1", "S0"), ("S2", "S1")] {
+        let art = Node::group(d.alloc_id(), (0..10).map(|_| Arc::new(instance(below))).collect());
+        d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: name.into(), art: Arc::new(art) });
+    }
+    // The groups of `S2` and its ten `S1` hold 11 objects each, and each square is one.
+    let all = 11 + 10 * 11 + 10 * 10 + 1;
+    for clips in [true, false] {
+        let run = |used: u64| {
+            let (ops, warnings) = Scene::new(&d, d.artboards[0].rect, clips).with_symbol_nodes(used).run();
+            let fills = |color: [u8; 3]| ops.iter().filter(|op| matches!(op, Op::Fill { rgb, .. } if *rgb == color)).count();
+            (fills([255, 0, 0]), fills([0, 0, 255]), warnings)
+        };
+        assert_eq!(run(0), (100, 1, vec![]), "clips {clips}");
+        assert_eq!(run(vectorcraft_doc::MAX_SYMBOL_NODES - all), (100, 1, vec![]), "clips {clips}");
+        // One object short, the blue square is left out. With 30, the first `S1` and eight of its
+        // squares fit. With 20, no `S1` fits, and the blue square does.
+        for (left, reds, blues) in [(all - 1, 100, 0), (30, 8, 0), (20, 0, 1), (0, 0, 0)] {
+            let expected = (reds, blues, vec![SYMBOLS_LEFT_OUT.to_string()]);
+            assert_eq!(run(vectorcraft_doc::MAX_SYMBOL_NODES - left), expected, "room for {left}, clips {clips}");
+        }
+    }
+    assert!(!keeps_look(SYMBOLS_LEFT_OUT));
+}
+
+/// A gradient square across the guides of a 9-sliced symbol is a clip group for each cell in a format
+/// that clips, and one object in the others: each counts what it writes.
+#[test]
+fn a_sliced_symbol_counts_the_objects_it_is_written_as() {
+    use crate::scene::{SYMBOLS_LEFT_OUT, Scene};
+    let gradient = Paint::Gradient(Box::new(GradientPaint::new(Gradient::default())));
+    let square = path(shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)), gradient, Paint::None, 0.0);
+    let xf = Affine::scale_non_uniform(2.0, 1.5);
+    let mut d = doc_with(200.0, 150.0, vec![Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: "S".into(), xf })]);
+    d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "S".into(), art: Arc::new(square) });
+    d.set_symbol_nine_slice("S", Some(vectorcraft_doc::SymbolNineSlice::default()));
+    let map = d.symbol_slice_map("S", xf).unwrap();
+    let art = &d.symbols[0].art;
+    let (clipped, whole) = (map.most_placed(art, &d), map.most_placed_unclipped(art, &d));
+    assert!(clipped > whole, "{clipped} objects with clips, {whole} without");
+    for (clips, most) in [(true, clipped), (false, whole)] {
+        for (left, short) in [(most, false), (most - 1, true)] {
+            let scene = Scene::new(&d, d.artboards[0].rect, clips).with_symbol_nodes(vectorcraft_doc::MAX_SYMBOL_NODES - left);
+            let (_, warnings) = scene.run();
+            assert_eq!(warnings.iter().any(|w| w == SYMBOLS_LEFT_OUT), short, "room for {left} of {most}, clips {clips}: {warnings:?}");
+        }
+    }
+}
+
 /// Art in symbols nested past the writer's limit is left out, and a brush stroke at the limit is
 /// written plain: both are reported as visible differences. One level less is written whole.
 #[test]
@@ -1952,6 +2068,63 @@ fn a_live_effect_in_a_tile_is_written_as_it_draws() {
     plain.patterns[0].art = vec![Arc::new(drawn)];
     let emf = |d: &Document| export(d, area, Kind::Emf).unwrap().bytes;
     assert!(emf(&live) == emf(&plain), "the tiles hold the zigzag");
+}
+
+/// The live effect in the art of each kind of brush with art is written in EMF, WMF and PICT as what it
+/// draws in each copy the brush makes: as in the document that holds those copies as objects.
+#[test]
+fn a_live_effect_in_a_brush_is_written_as_it_draws() {
+    use vectorcraft_brush::{ArtBrush, Brush, BrushKind, Colorization, PatternBrush, Scatter};
+    let kinds = |effect: &str| {
+        let mut art = path(shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0)), red(), Paint::None, 0.0);
+        art.appearance.effects.push(vectorcraft_doc::Effect { id: effect.into(), params: Default::default(), visible: true });
+        let none = Colorization::None;
+        [
+            BrushKind::Scatter(Scatter { art: art.clone(), size: (60.0, 60.0), rotation: (30.0, 30.0), ..Default::default() }),
+            BrushKind::Art(ArtBrush { art: art.clone(), colorization: none, ..Default::default() }),
+            BrushKind::Pattern(PatternBrush { side: art, scale: 50.0, colorization: none, ..Default::default() }),
+        ]
+    };
+    let bez = craft_geom::BezPath::from_svg("M20 50H80").unwrap();
+    let mut line = path(craft_geom::PathData::from_bezpath(&bez), Paint::None, blue(), 1.0);
+    line.appearance.stroke_mut().unwrap().brush = Some("Zig".into());
+    let cases = ["distort.zigZag", "path.offsetPath"].into_iter().flat_map(|effect| kinds(effect).map(|kind| (effect, kind)));
+    for (effect, brush) in cases.map(|(effect, kind)| (effect, Brush { name: "Zig".into(), kind })) {
+        let label = format!("{effect} in a {}", brush.kind.label());
+        let pieces = vectorcraft_brush::stroke_pieces(&Document::new(100.0, 100.0), &brush, &bez, line.appearance.stroke().unwrap());
+        assert!(!pieces.is_empty(), "{label}");
+        let mut live = doc_with(100.0, 100.0, vec![line.clone()]);
+        vectorcraft_brush::store(&mut live, &[brush]);
+        let plain = doc_with(100.0, 100.0, pieces);
+        for kind in [Kind::Emf, Kind::Wmf, Kind::Pict] {
+            let bytes = |d: &Document| export(d, Rect::new(0.0, 0.0, 100.0, 100.0), kind).unwrap().bytes;
+            assert!(bytes(&live) == bytes(&plain), "{label} brush in {kind:?}");
+        }
+    }
+}
+
+/// Brush art that reaches the page only by its live effects is written, though its path and the art
+/// without them lie off the page.
+#[test]
+fn live_effects_bring_brush_art_onto_the_page() {
+    use vectorcraft_brush::{Brush, BrushKind, Scatter};
+    let mut art = path(shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0)), red(), Paint::None, 0.0);
+    let params = r#"{"offset": 70}"#.parse().unwrap();
+    art.appearance.effects.push(vectorcraft_doc::Effect { id: "path.offsetPath".into(), params, visible: true });
+    let brush = Brush { name: "Stamps".into(), kind: BrushKind::Scatter(Scatter { art, ..Default::default() }) };
+    let along = shapes::line(Point::new(-60.0, 20.0), Point::new(-60.0, 80.0));
+    let mut line = path(along.clone(), Paint::None, blue(), 1.0);
+    line.appearance.stroke_mut().unwrap().brush = Some("Stamps".into());
+    let none = Document::new(100.0, 100.0);
+    let pieces = vectorcraft_brush::stroke_pieces(&none, &brush, &along.to_bezpath(), line.appearance.stroke().unwrap());
+    let mut live = doc_with(100.0, 100.0, vec![line]);
+    vectorcraft_brush::store(&mut live, &[brush]);
+    let plain = doc_with(100.0, 100.0, pieces);
+    for kind in [Kind::Emf, Kind::Wmf, Kind::Pict] {
+        let bytes = |d: &Document| export(d, Rect::new(0.0, 0.0, 100.0, 100.0), kind).unwrap().bytes;
+        assert!(bytes(&live) == bytes(&plain), "{kind:?}");
+        assert!(bytes(&live) != bytes(&none), "{kind:?} holds the art");
+    }
 }
 
 /// `boards` 100 pt squares side by side, each holding `paths` rectangles with a live Zig Zag
@@ -2461,6 +2634,30 @@ fn dashes_cut_for_an_emf_count_toward_the_tiles_limit() {
     }
 }
 
+/// What the effects in brush art make in a pattern's tile counts toward the room for its tiles.
+#[test]
+fn the_effects_in_brush_art_count_toward_the_tiles_limit() {
+    use vectorcraft_brush::{Brush, BrushKind, Scatter};
+    let page = Rect::new(0.0, 0.0, 80.0, 80.0);
+    let warned = |copies: usize| {
+        let mut art = path(shapes::rectangle(Rect::new(0.0, 0.0, 3.0, 3.0)), red(), Paint::None, 0.0);
+        let params = format!(r#"{{"moveH": 0.1, "copies": {copies}}}"#).parse().unwrap();
+        art.appearance.effects = vec![vectorcraft_doc::Effect { id: "distort.transform".into(), params, visible: true }];
+        let mut line = path(shapes::line(Point::new(2.0, 5.0), Point::new(7.0, 5.0)), Paint::None, red(), 1.0);
+        line.appearance.stroke_mut().unwrap().brush = Some("Copies".into());
+        let xf = Affine::IDENTITY;
+        let mut d = doc_with(80.0, 80.0, vec![path(shapes::rectangle(page), Paint::Pattern { pattern: "tile".into(), xf }, Paint::None, 0.0)]);
+        vectorcraft_brush::store(&mut d, &[Brush { name: "Copies".into(), kind: BrushKind::Scatter(Scatter { art, ..Default::default() }) }]);
+        let def = PatternDef { tile: Rect::new(0.0, 0.0, 10.0, 10.0), ..PatternDef::new("tile", vec![Arc::new(line)]) };
+        // Room in each tile for a few squares of one object and four points, not for fifty.
+        let room = def.offsets_placed(xf, page).len() * 60;
+        d.patterns.push(def);
+        let (_, warnings) = crate::scene::Scene::new(&d, d.artboards[0].rect, true).with_tile_work(room).run();
+        warnings.iter().any(|w| w == vectorcraft_effects::TILES_TOO_DETAILED)
+    };
+    assert_eq!([0, 50].map(warned), [false, true]);
+}
+
 /// A 24 pt tile clipped to itself, red on its left half and white on its right: the striped
 /// pattern of #3911.
 fn stripes(name: &str, extra: Option<Node>) -> PatternDef {
@@ -2500,6 +2697,32 @@ fn fills(ops: &[crate::scene::Op]) -> Vec<(&craft_geom::BezPath, [u8; 3])> {
 
 fn clips(ops: &[crate::scene::Op]) -> usize {
     ops.iter().filter(|op| matches!(op, crate::scene::Op::Clip { .. })).count()
+}
+
+/// Brush art that leaves its tile, by its live effects or by its size, lies on the tiles written before it, so
+/// those tiles aren't merged. Brush art that stays in its tile is one shape for each part.
+#[test]
+fn pattern_tiles_with_brush_art_past_them_are_not_merged() {
+    use vectorcraft_brush::{Brush, BrushKind, Scatter};
+    for (size, moved, merged) in [(1.0, 0, true), (1.0, -10, false), (14.0, 0, false)] {
+        let mut art = path(shapes::rectangle(Rect::new(0.0, 0.0, size, size)), red(), Paint::None, 0.0);
+        if moved != 0 {
+            let params = format!(r#"{{"moveH": {moved}}}"#).parse().unwrap();
+            art.appearance.effects = vec![vectorcraft_doc::Effect { id: "distort.transform".into(), params, visible: true }];
+        }
+        // Long enough for a 14 pt stamp, whose middle lies 7 pt from the start.
+        let mut line = path(shapes::line(Point::new(1.0, 5.0), Point::new(9.0, 5.0)), Paint::None, red(), 1.0);
+        line.appearance.stroke_mut().unwrap().brush = Some("Stamps".into());
+        let over = path(shapes::rectangle(Rect::new(4.0, 4.0, 6.0, 6.0)), blue(), Paint::None, 0.0);
+        let page = Rect::new(0.0, 0.0, 40.0, 40.0);
+        let mut d = doc_with(40.0, 40.0, vec![path(shapes::rectangle(page), pattern("tile"), Paint::None, 0.0)]);
+        vectorcraft_brush::store(&mut d, &[Brush { name: "Stamps".into(), kind: BrushKind::Scatter(Scatter { art, ..Default::default() }) }]);
+        d.patterns.push(PatternDef { tile: Rect::new(0.0, 0.0, 10.0, 10.0), ..PatternDef::new("tile", vec![Arc::new(line), Arc::new(over)]) });
+        let (ops, warnings) = crate::scene::Scene::new(&d, d.artboards[0].rect, true).run();
+        let blues = fills(&ops).iter().filter(|(_, rgb)| *rgb == [0, 0, 255]).count();
+        assert_eq!(blues == 1, merged, "{size} pt stamps moved by {moved}: {blues} blue shapes, {warnings:?}");
+        assert!(fills(&ops).iter().any(|(_, rgb)| *rgb == [255, 0, 0]), "the stamps are drawn");
+    }
 }
 
 /// #3911: a pattern whose tiles stay apart is written as one shape for each part of its tile,
@@ -2872,6 +3095,57 @@ fn pattern_tiles_written_again_charge_their_gradients_once() {
     let (ops, warnings) = crate::scene::Scene::new(&d, d.artboards[0].rect, true).with_gradient_pixels(tiles * 64).run();
     assert_eq!(images(&ops), tiles, "{warnings:?}");
     assert!(!warnings.iter().any(|w| w.contains("64,000,000 pixels")), "{warnings:?}");
+}
+
+/// The objects of the symbol instances in the discarded pass go back to the limit too.
+#[test]
+fn pattern_tiles_written_again_charge_their_symbols_once() {
+    let grad = Paint::Gradient(Box::new(GradientPaint::new(Gradient::default())));
+    let placed = Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: "S0".into(), xf: Affine::translate((15.0, 15.0)) });
+    let tile = Rect::new(0.0, 0.0, 30.0, 30.0);
+    // Only tiles whose art stays inside them are tried as merged shapes first.
+    assert!(placed.visual_bounds().is_some_and(|b| tile.contains_rect(b)));
+    let mut def = PatternDef::new("symbols", vec![Arc::new(placed)]);
+    def.tile = tile;
+    let area = Rect::new(30.0, 30.0, 150.0, 150.0);
+    let mut d = doc_with(180.0, 180.0, vec![path(shapes::rectangle(area), pattern("symbols"), Paint::None, 0.0)]);
+    d.patterns.push(def);
+    let art = path(shapes::rectangle(Rect::new(-4.0, -4.0, 4.0, 4.0)), grad, Paint::None, 0.0);
+    d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "S0".into(), art: Arc::new(art) });
+    let tiles = d.pattern("symbols").unwrap().instances_in(Affine::IDENTITY, area).len();
+    assert!(tiles >= 16, "{tiles} tiles");
+    // Room for the one object of every tile's instance, once.
+    let used = vectorcraft_doc::MAX_SYMBOL_NODES - tiles as u64;
+    let (ops, warnings) = crate::scene::Scene::new(&d, d.artboards[0].rect, true).with_symbol_nodes(used).run();
+    assert_eq!(ops.iter().filter(|o| matches!(o, crate::scene::Op::Image { .. })).count(), tiles, "{warnings:?}");
+    assert!(!warnings.iter().any(|w| w == crate::scene::SYMBOLS_LEFT_OUT), "{warnings:?}");
+}
+
+/// Tiles tried as one shape include those whose art lies off the page. When their symbols take the room
+/// of a tile on the page, the tiles are written again without them, and every tile on the page has its art.
+#[test]
+fn symbols_off_the_page_take_no_room_from_the_tiles_on_it() {
+    use crate::scene::{Op, SYMBOLS_LEFT_OUT, Scene};
+    let placed = Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: "S0".into(), xf: Affine::translate((15.0, 15.0)) });
+    let mut def = PatternDef::new("symbols", vec![Arc::new(placed)]);
+    def.tile = Rect::new(0.0, 0.0, 30.0, 30.0);
+    // The tiles start at x -25, 5, 35 and 65. The art of the first ends 6 points left of the page.
+    let page = Rect::new(0.0, 0.0, 94.0, 29.0);
+    let xf = Affine::translate((-25.0, 0.0));
+    let paint = Paint::Pattern { pattern: "symbols".into(), xf };
+    let mut d = doc_with(94.0, 29.0, vec![path(shapes::rectangle(page), paint, Paint::None, 0.0)]);
+    assert_eq!(def.offsets_placed(xf, page).len(), 4);
+    d.patterns.push(def);
+    let art = path(shapes::rectangle(Rect::new(-4.0, -4.0, 4.0, 4.0)), red(), Paint::None, 0.0);
+    d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "S0".into(), art: Arc::new(art) });
+    // How many fills there are, and whether an instance was left out: one shape with room for all four.
+    for (left, fills, short) in [(4, 1, false), (3, 3, false), (2, 2, true)] {
+        let used = vectorcraft_doc::MAX_SYMBOL_NODES - left;
+        let (ops, warnings) = Scene::new(&d, d.artboards[0].rect, true).with_symbol_nodes(used).run();
+        let written = ops.iter().filter(|op| matches!(op, Op::Fill { rgb: [255, 0, 0], .. })).count();
+        let warned = warnings.iter().any(|w| w == SYMBOLS_LEFT_OUT);
+        assert_eq!((written, warned), (fills, short), "room for {left}: {warnings:?}");
+    }
 }
 
 /// The discarded pass also charges tiles whose art lies off the page. When the second pass leaves

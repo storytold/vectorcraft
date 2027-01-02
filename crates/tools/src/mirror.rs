@@ -36,7 +36,7 @@ impl MirrorAxis {
         if !angle.is_finite() || !finite(center) || !doc.is_editable(*id) {
             return None;
         }
-        let bounds = n.geometric_bounds_with(&doc.symbol_boxes())?;
+        let bounds = n.geometric_bounds_with(doc.node_boxes().of(n))?;
         let (sin, cos) = angle.to_radians().sin_cos();
         let direction = Vec2::new(cos, sin);
         let mut extent = 0.0_f64;
@@ -211,5 +211,35 @@ mod tests {
         let NodeKind::Repeat(spec) = &mut doc.node_mut(id).unwrap().kind else { panic!() };
         spec.kind = RepeatKind::Mirror { angle: f64::NAN, center: Point::ZERO };
         assert!(MirrorAxis::of(&doc, &selection, 1.0).is_none());
+    }
+
+    /// The controls of each kind of repeat of a symbol instance are placed a second time without
+    /// measuring the symbol's art again.
+    #[test]
+    fn repeat_controls_keep_the_measurements_of_symbol_art() {
+        use crate::{repeat_grid::GridHandles, repeat_radial::RadialHandles};
+        let _steady = (vectorcraft_text::test_fonts::steady_fonts(vectorcraft_text::FontDb::global()), vectorcraft_plugins::steady::steady_plugins());
+        let measured = |spec: fn(Vec<Arc<vectorcraft_doc::Node>>) -> RepeatSpec, placed: fn(&Document, &Selection) -> bool| {
+            let (mut doc, rect) = doc_with_rect();
+            let art = doc.remove(rect).unwrap();
+            doc.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Art".into(), art });
+            let kind = NodeKind::SymbolInstance { symbol: "Art".into(), xf: craft_geom::Affine::IDENTITY };
+            let source = vectorcraft_doc::Node::new(doc.alloc_id(), kind);
+            let id = doc.alloc_id();
+            let layer = doc.layers[0].id;
+            doc.insert(Some(layer), 0, vectorcraft_doc::Node::new(id, NodeKind::Repeat(spec(vec![Arc::new(source)])))).unwrap();
+            let mut selection = Selection::default();
+            selection.set([id]);
+            let count = || {
+                let before = vectorcraft_doc::art_boxes_measured();
+                assert!(placed(&doc, &selection), "the controls are shown");
+                vectorcraft_doc::art_boxes_measured() - before
+            };
+            (count() > 0, count())
+        };
+        let mirror = measured(|s| RepeatSpec::mirror(s, 90.0, 10.0), |d, s| MirrorAxis::of(d, s, 1.0).is_some());
+        let grid = measured(|s| RepeatSpec::grid(s, 20.0, 20.0), |d, s| GridHandles::of(d, s, None, 1.0).is_some());
+        let radial = measured(|s| RepeatSpec::radial(s, 8, Some(100.0)), |d, s| RadialHandles::of(d, s, None, 1.0).is_some());
+        assert_eq!([mirror, grid, radial], [(true, 0); 3], "measured the first time and kept for the second");
     }
 }

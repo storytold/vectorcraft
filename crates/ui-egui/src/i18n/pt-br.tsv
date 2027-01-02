@@ -517,7 +517,7 @@ antiAlias	Sharp	Nítido
 	Close All	Fechar tudo
 	Close Library	Fechar biblioteca
 	Close Path	Fechar caminho
-	Close paths when ends are within:	Fechar caminhos quando as extremidades estiverem a menos de:
+	Close paths when ends are within	Fechar caminhos quando as extremidades estiverem a menos de
 	Collapse Panels to Icons	Recolher painéis em ícones
 	Collapse to Icons	Recolher em ícones
 	Collate	Agrupar
@@ -995,7 +995,9 @@ page-box	Trim	Aparo
 	Edit PDF Preset	Editar predefinido de PDF
 	Edit Pattern	Editar padrão
 	Edit Print Preset	Editar predefinido de impressão
-	Edit selected paths within:	Editar caminhos selecionados a menos de:
+	Edit selected paths	Editar caminhos selecionados
+	Edit selected paths within	Editar caminhos selecionados a menos de
+	Within:	A menos de:
 	Edit Selection…	Editar seleção…
 	Edit Symbol	Editar símbolo
 	Exit Symbol Editing Mode	Sair do modo de edição de símbolo
@@ -5942,10 +5944,10 @@ variable-list-end	{0}, {1}	{0} e {1}
 	Installed plug-in {}	Plug-in {} instalado
 	Internal CSS	CSS interno
 	Justify all lines	Justificar todas as linhas
-	Align Top	Alinhar em cima
-	Align Center	Alinhar ao meio
-	Align Bottom	Alinhar em baixo
-	Justify Vertically	Justificar verticalmente
+	Align Text to Top	Alinhar em cima
+	Center Text Vertically	Alinhar ao meio
+	Align Text to Bottom	Alinhar em baixo
+	Justify Text Vertically	Justificar verticalmente
 	Justify with last line aligned center	Justificar com última linha centralizada
 	Justify with last line aligned left	Justificar com última linha à esquerda
 	Justify with last line aligned right	Justificar com última linha à direita

@@ -83,9 +83,11 @@ fn add_art_statuses(
 ) {
     let mut unknown = BTreeSet::new();
     let found = document_statuses(art, base, Some(scanned), &mut unknown);
-    let read_for_art = if unknown.is_empty() { BTreeSet::new() } else { unread_links(doc) };
+    let unread = if unknown.is_empty() { BTreeSet::new() } else { unread_links(doc) };
     for (id, status) in found {
-        if !unknown.contains(&id) || read_for_art.contains(&id) {
+        // The document shows its preview, and the art the file.
+        let read_for_art = !status.2 && statuses.get(&id).is_some_and(|own| own.2);
+        if !unknown.contains(&id) || unread.contains(&id) || read_for_art {
             statuses.insert(id, status);
             uncompared.remove(&id);
         } else if let Entry::Vacant(new) = statuses.entry(id) {

@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use serde_json::{Value, json};
-use vectorcraft_doc::{Node, NodeKind};
+use vectorcraft_doc::{Node, NodeId, NodeKind};
 
 use super::*;
 
@@ -898,6 +898,74 @@ fn a_legacy_ai_of_live_type_names_the_missing_fonts_of_the_type_it_outlines() {
         for live in [false, true] {
             assert_eq!(named(outlined, live), 1, "{outlined}, beside live type: {live}");
         }
+    }
+}
+
+/// When live copies outnumber the original type in a symbol, the expanded .ai art still needs
+/// to name the missing font of its warped type, including inside a nested transparency group.
+#[test]
+fn a_legacy_ai_names_the_missing_font_of_warped_type_beside_live_copies_in_one_symbol() {
+    use crate::cmd::fonts::{KeptType, export_font_warnings_of, legacy_ai_fonts};
+
+    let font = "No Such Ai Copied Symbol Family";
+    for (warped, nested, wrapped) in
+        [(true, false, false), (true, true, false), (false, false, false), (false, true, false), (true, true, true), (true, false, true)]
+    {
+        let mut s = session(400.0, 400.0, 1);
+        let mut create = |y| {
+            let p = json!({"x": 40, "y": y, "text": "Ab", "size": 40, "font": font});
+            s.execute("text.create", &p).unwrap()["id"].as_u64().unwrap()
+        };
+        let ids = [create(60), create(160)];
+        let transform = json!({"id": ids[0], "effect": "distort.transform", "params": {"moveH": 60, "copies": 2}, "item": null});
+        s.execute("effect.apply", &transform).unwrap();
+        if warped {
+            s.execute("effect.apply", &json!({"id": ids[1], "effect": "warp.arc", "item": null})).unwrap();
+        }
+        let inner = s.execute("symbol.new", &json!({"name": "Sign", "ids": ids})).unwrap()["id"].as_u64().unwrap();
+        if wrapped {
+            s.edit("Set nested opacity", |d, _| {
+                d.node_mut(NodeId(inner)).unwrap().opacity = 0.5;
+                let sign = d.symbols.iter_mut().find(|s| s.name == "Sign").unwrap();
+                Arc::make_mut(&mut sign.art).opacity = 0.75;
+                Ok(())
+            })
+            .unwrap();
+        }
+        let outer = nested.then(|| s.execute("symbol.new", &json!({"name": "Holder", "ids": [inner]})).unwrap()["id"].as_u64().unwrap());
+        let source = &*s.doc().unwrap().doc;
+        let mut written = source.clone();
+        let sign = source.symbol("Sign").unwrap();
+        let mut art = (*sign.art).clone();
+        // Prepare live copies before legacy Expand Appearance, which outlines type with effects.
+        let live = &mut art.children_mut().unwrap()[0];
+        let natural = source.symbol_natural_xf("Sign");
+        let mut at_size = (**live).clone();
+        at_size.transform(natural, false);
+        let mut copies = vectorcraft_render::effects::bake_art(&mut written, &at_size).unwrap();
+        copies.transform(natural.inverse(), false);
+        *live = Arc::new(copies);
+        written.symbols.iter_mut().find(|s| s.name == "Sign").unwrap().art = Arc::new(art);
+
+        let mut sources = std::collections::HashMap::new();
+        super::legacy_ai::expand_appearances_with_sources(&mut written, Default::default(), Some(&mut sources));
+        if wrapped {
+            let group = written.node(NodeId(outer.unwrap_or(inner))).unwrap();
+            let [art] = group.children().unwrap().as_slice() else { panic!("the inner instance wraps one art node") };
+            assert_eq!((group.opacity, art.opacity), (0.5, 0.75), "CONTROL: both opacities survive in separate groups");
+        }
+        let out = vectorcraft_eps::export_legacy_ai(&written, &Default::default()).unwrap();
+        let live = String::from_utf8(out.bytes).unwrap().matches("0 To\n").count();
+        assert!(live >= 3, "CONTROL: the copies stay live, {live}");
+        assert_eq!(sources.is_empty(), !warped, "CONTROL: the warp expands the symbol");
+        let art = || std::borrow::Cow::Borrowed(&written);
+        let kept = KeptType { written: &out.written_type, art: &art, sources: &sources };
+        let warnings = export_font_warnings_of(legacy_ai_fonts(source, &source.layers, None, Some(&kept)));
+        assert_eq!(
+            warnings.iter().filter(|w| w.contains(font)).count(),
+            usize::from(warped),
+            "warped {warped}, nested {nested}, wrapped {wrapped}: {warnings:?}"
+        );
     }
 }
 

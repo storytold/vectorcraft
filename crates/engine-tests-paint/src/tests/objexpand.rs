@@ -3495,8 +3495,34 @@ fn a_placed_image_keeps_its_marks_while_its_art_is_staged() {
     let marks = image.art.extras().image_marks.as_deref().unwrap();
     assert_eq!((marks.images, marks.draws), (1, 2));
     let mut doc = (*s.doc().unwrap().doc).clone();
-    let placed = image.placed(&mut doc, image.art.clone(), usize::MAX).unwrap();
+    let first = doc.peek_next_id();
+    let placed = image.placed(&mut doc, image.art.clone(), first, usize::MAX).unwrap();
     assert!(placed.extras().image_marks.is_none());
+}
+
+/// A symbol set that a command made of the art of an image has its Symbol Set Density in each place of the image.
+#[test]
+fn the_places_of_an_image_keep_the_density_of_a_set_made_for_it() {
+    use vectorcraft_render::effects::{PlacedImage, new_effect};
+    let copies = new_effect("distort.transform", &json!({"moveH": 50, "copies": 1})).unwrap();
+    let (s, id) = image_object(Painted::Gradient, &[], &[white_image(), copies]);
+    let image = PlacedImage::of(&node(&s, id)).unwrap();
+    let mut doc = (*s.doc().unwrap().doc).clone();
+    let first = doc.peek_next_id();
+    let mut set = Node::group(doc.alloc_id(), vec![std::sync::Arc::new(image.art.clone())]);
+    set.name = Some(vectorcraft_doc::SYMBOL_SET.into());
+    let key = vectorcraft_doc::Document::SYMBOL_SET_DENSITY_KEY;
+    doc.unknown.insert(key.into(), json!({ set.id.0.to_string(): 2.0 }));
+    let made = set.id;
+    let placed = image.placed(&mut doc, set, first, usize::MAX).unwrap();
+    let mut densities = vec![];
+    placed.walk(&mut |n| {
+        if vectorcraft_doc::is_symbol_set(n) {
+            assert_ne!(n.id, made);
+            densities.push(doc.unknown[key].get(n.id.0.to_string()).and_then(Value::as_f64));
+        }
+    });
+    assert_eq!(densities, [Some(2.0), Some(2.0)]);
 }
 
 /// Outline Stroke keeps the look of an image of copies that each carry a Drop Shadow, which a Transform

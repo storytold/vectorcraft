@@ -21,7 +21,7 @@ use serde_json::{Value, json};
 use vectorcraft_doc::{DataSet, DataValue, Document, NodeId, NodeKind, Selection, Variable, VariableKind, Variables};
 
 use super::edit::selected_roots;
-use super::fileio::{absolute_path, read_file_head, write_file};
+use super::fileio::{absolute_path, read_file_head, write_data_file};
 use super::textedit::set_story_text;
 use super::{
     CommandSpec, EngineError, Result, Session, bad, checked_ids_or_selection, checked_ids_param, cmd, has_doc, has_selection, links,

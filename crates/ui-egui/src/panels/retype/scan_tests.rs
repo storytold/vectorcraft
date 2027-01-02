@@ -79,6 +79,45 @@ fn installed_fonts_not_fully_compared_are_counted_until_a_complete_search() {
     assert!(!panel.shows(three), "a reset clears it with the list");
 }
 
+/// The panel counts the images its list leaves out: those of the selection, or those the marquee reaches.
+#[test]
+fn selected_images_not_read_are_counted_for_the_search_listed() {
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 600, "height": 400})).unwrap();
+    let mut panel = Panel::new(app, show);
+    panel.room(egui::vec2(400.0, 900.0));
+    let (one, two) = ("1 selected image was not read.", "2 selected images were not read.");
+    // After a search in Japanese no similar fonts are looked for, so the announcements are of this search alone.
+    let search = |panel: &mut Panel, area: Value, not_read: Value| {
+        let fonts = json!([{"family": "Inter", "style": "Regular", "matched": 2}]);
+        let groups = json!([{"areas": [[10, 10, 60, 40]], "shapes": 2, "members": [0, 1], "fonts": fonts}]);
+        let r = json!({"groups": groups, "shapes": 2, "imagesNotRead": not_read, "truncated": false, "installed": {"read": 0, "skipped": 0}});
+        super::found(&mut panel.app(), &json!({"script": "japanese", "area": area}), &r);
+        panel.frame();
+        list(&mut panel.app())["imagesNotRead"].clone()
+    };
+
+    assert_eq!(search(&mut panel, Value::Null, json!([7, 9])), json!([7, 9]));
+    assert!(panel.shows(two));
+    assert_eq!(panel.take_said(), ["Word area 1 of 1, Inter Regular", two], "assistive technology hears it when the search ends");
+    assert_eq!(search(&mut panel, json!([10, 10, 60, 40]), json!([9])), json!([9]));
+    assert!(panel.shows(one) && !panel.shows(two));
+    panel.take_said();
+
+    // A word picked after the marquee lists what the search of the selection found.
+    let picked = panel.app().run("retype.pick", json!({"at": [20, 20]})).unwrap();
+    panel.frame();
+    assert_eq!(picked["imagesNotRead"], json!([7, 9]));
+    assert!(panel.shows(two) && !panel.shows(one));
+    assert_eq!(panel.take_said().iter().filter(|text| *text == two).count(), 1);
+
+    let reset = panel.app().run("retype.reset", json!({})).unwrap();
+    panel.frame();
+    assert_eq!(reset["imagesNotRead"], json!([]));
+    assert!(!panel.shows(two), "a reset clears it with the list");
+}
+
 /// A marquee has a search of its own; a word picked after it lists what the search of the selection found.
 #[test]
 fn a_word_picked_after_a_marquee_has_the_count_of_the_first_search() {
@@ -141,6 +180,32 @@ fn the_mode_ends_when_its_words_or_its_tool_change() {
     app.select_tool("directSelection");
     app.poll_finished_work();
     assert!(runs_on_canvas(&app), "the next tool chosen need not be the one before the Hand");
+}
+
+/// Type beside the words that is laid out again in new fonts is no change of the words: the mode goes on with them. It ends
+/// when that type is selected too.
+#[test]
+fn the_mode_goes_on_after_type_beside_its_words_was_laid_out_again() {
+    for selected in [false, true] {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        select_words(&mut app);
+        let mut ids: Vec<u64> = app.session.doc().unwrap().selection.objects.iter().map(|id| id.0).collect();
+        let text = crate::testing::add_stand_in_type(&mut app, 400.0, 50.0);
+        if selected {
+            ids.push(text.0);
+        }
+        app.run("select.set", json!({"ids": ids})).unwrap();
+        find(&mut app);
+        let found = state(&mut app);
+        assert_eq!(found["scanning"], json!(true), "{found}");
+
+        crate::testing::lay_type_out_again(&mut app);
+        app.poll_finished_work();
+        assert_eq!(runs_on_canvas(&app), !selected);
+        let after = state(&mut app);
+        assert_eq!(after["scanning"], json!(!selected), "{after}");
+        assert!(selected || after == found, "the mode went on with other words: {after}");
+    }
 }
 
 /// A search can end while the Zoom tool is chosen: that tool goes on, and the next one is the one the mode replaces.

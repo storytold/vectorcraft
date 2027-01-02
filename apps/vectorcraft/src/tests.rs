@@ -1,5 +1,26 @@
 use super::*;
 
+/// Control requests of an app started without folders lose every file when the saved setting is turned off, and those of
+/// an app started with folders keep them whatever it says.
+#[test]
+fn control_without_folders_ends_with_the_saved_setting() {
+    use vectorcraft_ui_egui::agents::Agents;
+    let dir = tempfile::tempdir().unwrap();
+    agent_settings::write_files_outside_folders(dir.path(), true).unwrap();
+    let switch = craft::automation::agents::AgentSwitch::fixed(true, true);
+    let agents = Agents::new(None, "VectorCraft test".into(), switch, Default::default(), Box::new(|_, _| Ok(())));
+    let folder = dir.path().to_path_buf();
+    let agents = agents.with_files_outside_folders(true, Box::new(Ok), Box::new(|| None), move || agent_settings::files_outside_folders(&folder));
+    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), vectorcraft_ui_egui::Services::default());
+    app.set_agents(agents.launched_with_control(Some(1)));
+
+    let any = control_roots(&app, &SessionFiles::Any);
+    let own = SessionFiles::new(&[dir.path()], &[dir.path()], || true, str::to_owned).unwrap();
+    assert!(any.grants_any_file() && !control_roots(&app, &own).is_any_file());
+    agent_settings::write_files_outside_folders(dir.path(), false).unwrap();
+    assert!(any.is_any_file() && !any.grants_any_file());
+}
+
 #[test]
 fn windows_clipboard_shortcuts_read_text_only_for_an_editor() {
     use egui::{Event, Key, Modifiers};

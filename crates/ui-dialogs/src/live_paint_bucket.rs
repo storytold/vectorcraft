@@ -29,6 +29,7 @@ const KEYS: [&str; 6] = ["paintFills", "paintStrokes", "cursorSwatchPreview", "h
 pub(crate) static SPEC: OptionSpec = OptionSpec {
     key: KIND,
     title: || option_form::tool_title(TOOL),
+    tool: Some(TOOL),
     keys: &KEYS,
     colors: &["color"],
     preview: false,

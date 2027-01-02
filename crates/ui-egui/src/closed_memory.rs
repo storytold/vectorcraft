@@ -54,6 +54,7 @@ pub(crate) fn release(app: &mut VectorcraftApp, ctx: &egui::Context) {
         if released || waited {
             app.closed_memory.frames = 0;
             forget_dropped_art(ctx);
+            vectorcraft_ui_dialogs::graphics::bound_drawings(ctx);
             if released || app.closed_memory.images {
                 // Another render thread can still be drawing a closed document when one has released its caches.
                 let held = forget_images(app);
@@ -74,6 +75,7 @@ pub(crate) fn release(app: &mut VectorcraftApp, ctx: &egui::Context) {
     panels::graphic_styles::retain_open(ctx, open);
     forget_dropped_art(ctx);
     asset_export::forget_closed_thumbs(open);
+    vectorcraft_ui_dialogs::graphics::forget_drawings(ctx);
     // The render threads release what they keep later, so the images are looked at again after this.
     forget_images(app);
     app.closed_memory.images = true;

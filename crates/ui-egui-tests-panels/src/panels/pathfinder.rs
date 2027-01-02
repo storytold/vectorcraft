@@ -142,6 +142,30 @@ mod tests {
         assert_eq!(shape_mode_states(&mut p), [OFF, OFF, LIT, OFF]);
     }
 
+    /// #17104: clicking the already-active mode must explain the no-op without adding history.
+    #[test]
+    fn an_active_shape_mode_explains_the_no_op_without_editing() {
+        let mut app = two_squares();
+        let members = app.session.active().unwrap().selection.objects.iter().map(|id| id.0).collect::<Vec<_>>();
+        app.run("object.compoundShape.make", json!({"mode": "add"})).unwrap();
+        app.run("select.set", json!({"ids": members})).unwrap();
+        let mut panel = Panel::new(app, show);
+        let undo = panel.app().session.doc().unwrap().history.undo.len();
+        panel.app().status("Earlier status");
+        panel.click("Unite");
+        let app = panel.app();
+        assert!(
+            app.ui.status.contains("already")
+                && app.ui.status.contains("containing compound shape")
+                && app.ui.status.contains("Expand Compound Shape")
+                && app.ui.status.contains("Pathfinder panel"),
+            "no-op explanation: {}",
+            app.ui.status
+        );
+        assert_eq!(app.session.doc().unwrap().history.undo.len(), undo, "no undo step for the existing mode");
+        assert_eq!(vectorcraft_engine::cmd::selected_member_modes(&app.session), [ShapeMode::Add, ShapeMode::Add]);
+    }
+
     /// Members of two compound shapes are compared together: in different modes the buttons are
     /// mixed, and in one mode that mode's button is lit.
     #[test]

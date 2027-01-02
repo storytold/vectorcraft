@@ -55,6 +55,7 @@ mod symbol;
 mod text;
 mod type1;
 mod type42;
+mod typed;
 
 #[cfg(test)]
 mod testing;
@@ -91,6 +92,8 @@ mod tests_reads;
 #[cfg(test)]
 mod tests_strings;
 #[cfg(test)]
+mod tests_transfer;
+#[cfg(test)]
 mod tests_type1;
 #[cfg(test)]
 mod tests_type42;
@@ -107,7 +110,7 @@ use vectorcraft_doc::source::{Source, SourceError};
 use vectorcraft_doc::{ColorMode, Document, LayerColor, Node, NodeId};
 
 use crate::file::{EpsFile, Marks, Parts, ReadError};
-use graphics::{GState, Out};
+use graphics::{ColorCounts, GState, Out};
 use interp::{Fault, Interp};
 use lex::Lexer;
 use obj::PsError;
@@ -150,7 +153,7 @@ pub use ai::{
 };
 pub use ai::{GradientLook, GradientPlaces, GradientRow, gradient_rows_to_place, type_gradient_places};
 pub use ai::{HYPHENATION_LANGUAGES, MAX_LEGACY_SIZE, MAX_LEGACY_STORY_TABS, MAX_LEGACY_TAB_POSITION, MAX_LEGACY_TABS};
-pub use ai::{ImageLook, outlines_countable, save_work};
+pub use ai::{ImageLook, effects_countable, outlines_countable, save_work};
 pub use ai::{
     LINKED_PAGE_PICTURES, LINKED_PLACEHOLDERS, LINKED_PREVIEWS, NameEncoding, PLACED_COPIES_LEFT_OUT, STYLES_UNREAD, UNKNOWN_OPERATORS, UNKNOWN_PART,
     UNREAD_KINDS,
@@ -158,27 +161,27 @@ pub use ai::{
 #[cfg(any(test, feature = "work-count"))]
 pub use ai::{MAX_BRUSH_CHECKS, PAINTED_VISITS, use_test_draw_work, use_test_look_comparisons};
 pub use ai::{MAX_DASH_CHECKS, aligns_dashes, dashed_path_opens_live, dashed_type_opens_live};
-pub use ai::{MAX_FILE_LOOK_PAIRS, measure_with_strokes};
-#[cfg(any(test, feature = "work-count"))]
-pub use ai::{MAX_OUTLINE_LINES, OPEN_WORK_LIMIT, SAVE_WORK_LIMIT};
+pub use ai::{MAX_FILE_LOOK_PAIRS, MAX_OUTLINE_LINES, measure_with_strokes};
 pub use ai::{MAX_PAGE_COMPARISONS, compared_in_mask, compared_pages, page_comparisons, shown_in_masks};
+#[cfg(any(test, feature = "work-count"))]
+pub use ai::{OPEN_WORK_LIMIT, SAVE_WORK_LIMIT};
 pub use ai::{PathShares, bends_path, blurs_follow, image_checks, path_row_takes, stores_too_many, without_raster_effects};
 pub use ate::mojikumi as mojikumi_file;
 pub use ate::{
     MAX_AREA_LENGTH, MAX_BYTES as MAX_TEXT_DOCUMENT, MAX_FRAMES, MAX_KERN_RUNS, MAX_PARA_STYLE_TABS, MAX_SEGMENTS, MAX_SHEETS as MAX_TEXT_SHEETS,
     MAX_SPACING_NUMBER, MAX_STORY, MAX_STORY_TABS, MAX_STYLE_NAME_BYTES, MAX_TAB_POSITION, MAX_TABS, MAX_VALUES as MAX_TEXT_VALUES,
-    NORMAL_CHAR_STYLE, NORMAL_PARA_STYLE, OpenType, STRAIGHT_TURN, dictionary_language_code, held_features, held_leader, justification_percent,
-    length_fraction, linked_own_scales, record_version, spacing_share, turn_under,
+    NORMAL_CHAR_STYLE, NORMAL_PARA_STYLE, OpenType, STRAIGHT_TURN, dictionary_language_code, held_features, held_leader, holds_sized_type,
+    justification_percent, length_fraction, linked_own_scales, record_version, recover_ai_page_sizes, spacing_share, takes_line, turn_under,
 };
 pub use file_fonts::PageFonts;
 pub use native::{
     AiLayers, ai_alone, ai_alone_decoded, ai_alone_decoded_with_fonts, ai_alone_on_page, ai_alone_on_page_decoded, ai_alone_with, ai_layers_alone,
     ai_layers_alone_decoded, ai_layers_alone_decoded_with_fonts, ai_named_artboard, ai_opened_artboard, ai_opened_artboard_decoded,
-    decode_ai_private, is_loss, is_page_picture, layered_ai, layered_ai_from, layered_ai_with_mismatch, page_picture_key, put_back_on_layers,
+    ai_pdf_part_again, decode_ai_private, is_loss, is_page_picture, layered_ai, layered_ai_from, layered_ai_with_mismatch, page_picture_key,
 };
 pub use native::{MAX_TEXT, MAX_WRAP_WORK, scale_art, scale_blend_distances, scale_document};
 pub(crate) use native::{
-    data_effect_scaling, keep_steps_in_symbols, place_instances_by, place_instances_in, put_back_in_symbols, scale_read_symbols,
+    data_effect_scaling, keep_steps_in_symbols, place_instances_by, place_instances_in, put_back_in_symbols, scale_read_symbols, scale_symbol_art,
 };
 pub use predefined_cmap::{JAPANESE, composite_font, japanese_code, with_selectors};
 pub(crate) use text::document_font;
@@ -535,8 +538,7 @@ struct Art {
     file_glyphs: file_fonts::FileFontGlyphs,
     line_strokes: HashMap<NodeId, Arc<Node>>,
     spots: Vec<(String, Color)>,
-    cmyk: usize,
-    rgb: usize,
+    colors: ColorCounts,
     warnings: Vec<String>,
 }
 
@@ -549,8 +551,7 @@ impl From<Out> for Art {
             file_glyphs: out.file_glyphs,
             line_strokes: out.line_strokes,
             spots: out.spots,
-            cmyk: out.cmyk,
-            rgb: out.rgb,
+            colors: out.colors,
             warnings: out.warnings,
         }
     }
@@ -659,13 +660,13 @@ pub fn is_graphic_style_tile_loss(warning: &str) -> bool {
     warning.starts_with(GRAPHIC_STYLE_TILE_UNREAD) || warning.starts_with(GRAPHIC_STYLE_LOOK_UNREAD)
 }
 
-/// The document of `art`, as `layers`: the spot inks as spot swatches, in CMYK when most process
-/// colours were. An ink with the name of a default swatch takes that swatch's place, as
-/// a named color of an Illustrator file does, so it keeps its name and its plate. None and
+/// The document of `art`, as `layers`: the spot inks as spot swatches, in CMYK when most colors
+/// were ([`ColorCounts::mostly_cmyk`]). An ink with the name of a default swatch takes that swatch's
+/// place, as a named color of an Illustrator file does, so it keeps its name and its plate. None and
 /// Registration, which are reserved, keep theirs.
 fn finish_with(art: Art, layers: Vec<Arc<Node>>) -> Imported {
     let mut doc = art.doc;
-    if art.cmyk > art.rgb {
+    if art.colors.mostly_cmyk() {
         doc.color_mode = ColorMode::Cmyk;
         let (swatches, groups) = vectorcraft_color::default_swatches(ColorMode::Cmyk.model());
         (doc.swatches, doc.swatch_groups) = (swatches.into(), groups.into());

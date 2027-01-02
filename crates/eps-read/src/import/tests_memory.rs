@@ -48,6 +48,34 @@ fn the_circles_of_a_round_gradient_count_whole() {
     }
 }
 
+/// The outline of a fill under transfer functions is measured a piece at a time, up to the first one that paints. Each
+/// piece counts as an operation, so a fill with more of them than the program has operations left ends the program.
+#[test]
+fn a_fill_under_transfer_functions_is_measured_a_piece_at_a_time() {
+    // Each of these curves is about 2,000 straight lines at the precision that its bounds are measured with.
+    let ops = |paint: &str| {
+        let curve = "-1000000 0 moveto -1000000 1000000 1000000 1000000 1000000 0 curveto closepath";
+        spent(&format!("{{0 add}} settransfer 100 {{ {curve} }} repeat {paint} false"), false)
+    };
+    let (built, filled) = (ops("newpath"), ops("fill"));
+    assert!(filled < built + 1_000, "{built}, {filled}");
+
+    // Each of these outlines has five pieces. It goes around the corner of the clip and paints nothing inside.
+    let around = |paint: &str| {
+        let outline = "0 60 moveto 0 7 7 0 60 0 curveto 60 60 lineto closepath";
+        format!("{{0 add}} settransfer 0 0 10 10 rectclip 5000 {{ {outline} }} repeat {paint}")
+    };
+    let src = around("newpath");
+    let (it, end) = ran(&src);
+    assert_eq!(end, Ok(()));
+    // Enough to read the 20,000 elements of the path, but not for the 25,000 pieces too.
+    let limit = it.used().1 + 30_000;
+    let src = around("fill");
+    let (it, end) = with_ops_limit(limit - 64 * src.len() as u64, || ran(&src));
+    assert_eq!(end, Err(PsError::Limit("the program runs too long")));
+    assert_eq!(it.used().1, limit + 1, "the measure stops at the first operation past the limit");
+}
+
 /// Type drawn before the budget ends in the middle of its string stays in the document, so it warns
 /// that its characters may differ from the file's: characters placed one by one (`yshow`), and text
 /// objects too far apart for tracking (`xshow`).
@@ -119,7 +147,7 @@ fn fax_rows_and_the_search_for_their_end_are_charged() {
 }
 
 /// Paints in a gradient of 2,050 stops (about 160 KB), the most a stitched shading gives.
-const GRADIENT: &str = "/F << /FunctionType 2 /Domain [0 1] /C0 [0] /C1 [1] /N 1 >> def \
+pub(super) const GRADIENT: &str = "/F << /FunctionType 2 /Domain [0 1] /C0 [0] /C1 [1] /N 1 >> def \
     /S << /ShadingType 2 /ColorSpace /DeviceGray /Coords [0 0 100 0] /Function << /FunctionType 3 /Domain [0 1] \
     /Functions [ 1025 { F } repeat ] /Bounds [ 1 1 1024 { 1025 div } for ] >> >> def \
     << /PatternType 2 /Shading S >> matrix makepattern setpattern";

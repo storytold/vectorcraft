@@ -27,14 +27,16 @@ pub(super) struct Found {
     pub(super) hidden: HashSet<String>,
     /// Those of the `<g>`s that undisplayed nested `<svg>`s and `<switch>`es were put in ([`hidden_objects`]).
     pub(super) hidden_wraps: HashSet<String>,
-    /// Do style rules have to go in the elements' `style` attributes for the undisplayed objects shown, or the
-    /// links marked?
+    /// Do style rules have to go in the elements' `style` attributes for the undisplayed objects shown, the
+    /// links marked, or the lengths written in symbols?
     moves_rules: bool,
     /// The `<symbol>` id each `<use>` of a symbol shows, by the `<use>`'s id.
     pub(super) uses: HashMap<String, String>,
     /// Ids of the `<use>`s of an `<image>` our export put in the `<defs>` for several of them
     /// ([`SHARED_IMAGE`](crate::export::SHARED_IMAGE)).
     pub(super) shared_images: HashSet<String>,
+    /// Ids of the `<use>`s that show a text, which are no layers ([`text_uses`]).
+    pub(super) text_uses: HashSet<String>,
     /// The files `<image>` elements link to.
     pub(super) files: files::Files,
     /// Ids of the shapes whose strokes don't scale ([`vector_effect`]).
@@ -67,7 +69,8 @@ pub(super) struct Found {
     pub(super) unpainted: HashSet<String>,
     /// Ids of the clip paths of the groups our export marked as not isolated ([`mixing`]).
     pub(super) mixing: HashSet<String>,
-    /// The text importer reads styles from this SVG before tracking IDs are added.
+    /// The SVG that the text import reads styles from: without the tracking IDs, and without the lengths
+    /// written in symbols for usvg ([`symbol_units`]), so style sheets match the attributes of the file.
     pub(super) text_source: Option<String>,
     pub(super) warnings: Vec<String>,
 }
@@ -342,10 +345,12 @@ fn named_made_up_ids(xml: &roxmltree::Document) -> HashSet<usize> {
             rest.get(..digits)?.parse().ok()
         })
     }
+    // Most values are too short to name one, and a search costs more than its length.
+    let names = |s: &&str| s.len() > MADE_UP_ID.len();
     let mut taken = HashSet::new();
     for n in xml.descendants() {
-        taken.extend(n.attributes().flat_map(|a| numbers(a.value())));
-        taken.extend(n.text().filter(|_| n.is_text()).into_iter().flat_map(numbers));
+        taken.extend(n.attributes().map(|a| a.value()).filter(names).flat_map(numbers));
+        taken.extend(n.text().filter(|_| n.is_text()).filter(names).into_iter().flat_map(numbers));
     }
     taken
 }
@@ -355,6 +360,7 @@ fn named_made_up_ids(xml: &roxmltree::Document) -> HashSet<usize> {
 /// * every `<a href>` and every `<use>` of a `<symbol>` gets an id when it has none
 ///   ([`MADE_UP_ID`]…), recorded with its URL or symbol; an `<a href>` that a `<use>` shows gets a clip path or
 ///   a mask too, whose id is recorded with its URL ([`shown_links`]);
+/// * so does every `<use>` of a text that can stand beside layers ([`text_uses`]);
 /// * undisplayed objects (`display: none`, as Save writes hidden layers) are shown and recorded,
 ///   to come back hidden; one something links to (a `<use>` template) stays as it is; an undisplayed
 ///   nested `<svg>` or `<switch>` goes in a `<g>` recorded for it ([`hidden_objects`]), with up to
@@ -374,7 +380,9 @@ fn named_made_up_ids(xml: &roxmltree::Document) -> HashSet<usize> {
 ///   those of other art have ([`outlined`]);
 /// * linked files are read, and the data URLs of `<image>` and `<feImage>` elements are each
 ///   changed to a key that the resolver decodes once ([`files`]);
-/// * percentage lengths in a `<symbol>` with a `viewBox` become numbers ([`symbol_units`]);
+/// * the percentages that place and size art in a `<symbol>` with a `viewBox`, but not a text, become
+///   numbers, and missing or unreadable sides of an `<svg>` or `<use>` of another symbol take the
+///   sides of the `viewBox` ([`symbol_units`]);
 /// * a gradient or pattern that takes its transform over from the one it links to gets it as its own
 ///   ([`server_transform`]);
 /// * what style sheet rules with a `:not()` or a `:root` set goes in `style` attributes ([`not_rules`]);
@@ -489,6 +497,7 @@ pub(super) fn prepass<'s>(
     if markers.contains(crate::export::SHARED_IMAGE) {
         found.shared_images = shared_images(xml);
     }
+    found.text_uses = text_uses(svg, xml, &mut edits);
     let (display, non_scaling) = (markers.contains("display"), markers.contains(vector_effect::NON_SCALING));
     let mut hidden_depth = 0;
     let mut shown_elsewhere = vec![];
@@ -513,8 +522,10 @@ pub(super) fn prepass<'s>(
     };
     found.moves_rules |= zero_size.leave_out(svg, xml, room, &mut edits, &mut found.warnings);
     found.files = files::Files::read(svg, xml, opts, read, &mut edits, &mut found.warnings);
-    if !symbols.is_empty() && markers.contains('%') {
-        edits.list.extend(symbol_units::rewrites(xml));
+    let mut symbol_edits = Edits::default();
+    if !symbols.is_empty() {
+        symbol_units::rewrite(svg, xml, &symbols, &mut symbol_edits);
+        found.moves_rules |= !symbol_edits.list.is_empty() && attribute_selectors;
     }
     if server_transforms {
         server_transform::write_inherited(svg, xml, &mut edits);
@@ -524,6 +535,9 @@ pub(super) fn prepass<'s>(
     }
     let marked = rules_must_move(xml, attribute_selectors, &edits, &found);
     inline_styles(svg, xml, marked, &mut edits, &mut found)?;
+    edits.list.extend(symbol_edits.list);
+    edits.differs |= symbol_edits.differs;
+    edits.again += symbol_edits.again;
     warn_of_shared_text(xml, &edits, &shown_elsewhere, &mut found.warnings);
     Ok((edits.apply(svg), found))
 }
@@ -584,6 +598,22 @@ fn shared_images(xml: &roxmltree::Document) -> HashSet<String> {
         .collect();
     let shared = |u: &XNode| u.tag_name().name() == "use" && href(*u).and_then(|h| h.strip_prefix('#')).is_some_and(|h| images.contains(h));
     xml.descendants().filter(shared).filter_map(|u| u.attribute("id")).map(str::to_string).collect()
+}
+
+/// The ids of the `<use>` elements that show a text ([`uses_of_texts`](super::text::uses_of_texts)). One
+/// without an id gets one where import can find it beside layers: with nothing but unnamed groups,
+/// `<switch>`es and `<svg>`s around it.
+fn text_uses(svg: &str, xml: &roxmltree::Document, edits: &mut Edits) -> HashSet<String> {
+    let id_of = |n: XNode| n.attribute("id").filter(|id| !id.is_empty()).map(str::to_string);
+    let wraps = |n: XNode| matches!(n.tag_name().name(), "svg" | "switch") || n.tag_name().name() == "g" && id_of(n).is_none();
+    let uses = super::text::uses_of_texts(xml);
+    xml.descendants()
+        .filter(|n| uses.contains(&n.id()))
+        .filter_map(|u| {
+            let is_at_top = || u.ancestors().skip(1).filter(XNode::is_element).all(wraps);
+            id_of(u).or_else(|| is_at_top().then(|| edits.id(svg, u)))
+        })
+        .collect()
 }
 
 /// The marks our export left on the parts of knockout groups, by the id of the element or, in a
@@ -647,9 +677,10 @@ fn rules_reach_styles(xml: &roxmltree::Document) -> bool {
 /// The id of the clip path that says a group is marked as not isolated, and clips nothing: see [`mixing`].
 pub(super) const UNCLIPPED: &str = "vectorcraft-id-unclipped";
 
-/// The declarations of a clip path that marks a group, and of its shape. They win over the rules that match
-/// them: usvg leaves out a group whose clip path has nothing to show.
-const OWN_LOOK: &str = "display:inline;visibility:visible;transform:translate(0);clip-path:none";
+/// The declarations of a clip path or mask that marks a group, and of its shape. They win over the rules
+/// that match them: usvg leaves out a group whose clip path has nothing to show. One that depends on the
+/// size of the viewport, as a `transform-origin` can, gets another id in each viewport of another size.
+const OWN_LOOK: &str = "display:inline;visibility:visible;transform:translate(0);transform-origin:0 0;clip-path:none";
 
 /// Where the end tag of the root of `xml` (the text `svg`) starts, and the root's prefix ([`prefix_of`]).
 /// `None` for a root without an end tag.
@@ -668,7 +699,8 @@ fn prefix_of(svg: &str, n: XNode) -> String {
 /// The ids of the clip paths of the groups export marked as not isolated
 /// ([`MIXES`](crate::export::MIXES)). usvg drops the ids of the elements a `<use>` shows, such as a
 /// symbol's art, but keeps the clip path of each and its id. A marked group without one is given
-/// [`UNCLIPPED`]. (usvg renames one in units of the object's box where it is used again; export writes none.)
+/// [`UNCLIPPED`]. (usvg renames one in units of the object's box where it is used again, and one with
+/// percentages in another viewport; export writes neither.)
 fn mixing(svg: &str, xml: &roxmltree::Document, edits: &mut Edits) -> HashSet<String> {
     let is = |n: &XNode, name: &str| n.is_element() && n.tag_name().name() == name;
     let clip_paths: HashSet<&str> = xml.descendants().filter(|n| is(n, "clipPath")).filter_map(|n| n.attribute("id")).collect();
@@ -1147,7 +1179,7 @@ impl Wrap {
 }
 
 /// Do style rules have to go in the elements' `style` attributes ([`id_styles::preserve_matches`]), so
-/// that the ids and elements written here change nothing about what the selectors match?
+/// that the ids, lengths and elements written here change nothing about what the selectors match?
 fn rules_must_move(xml: &roxmltree::Document, attribute_selectors: bool, edits: &Edits, found: &Found) -> bool {
     found.moves_rules || attribute_selectors && !edits.ids.is_empty() || rules_reach_marks(xml, &found.mixing)
 }

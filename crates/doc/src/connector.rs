@@ -7,6 +7,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::{Document, LiveShape, Node, NodeId, NodeKind, SymbolBoxes};
 
+mod stored;
+
+pub use stored::{Before, MovedRoutes, Space, Targets, ends, same_path};
+
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Port {
@@ -48,6 +52,12 @@ impl Binding {
     /// Follow an existing link to envelope source art even outside Edit Contents.
     pub fn resolve_existing(self, doc: &Document, symbols: &SymbolBoxes) -> Option<(Point, Vec2)> {
         PortFrame::new(doc, doc.node(self.object)?, symbols, true)?.resolve(self.port)
+    }
+
+    /// The position and outward direction of the port on `target`, the bound object in art that is not on
+    /// the layers, in the coordinates of that art.
+    pub fn resolve_on(self, target: &Node, symbols: &SymbolBoxes) -> Option<(Point, Vec2)> {
+        PortFrame::of(target, symbols)?.resolve(self.port)
     }
 
     /// Resolve the ports on one object, measuring its frame once.

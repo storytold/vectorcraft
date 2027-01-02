@@ -186,11 +186,12 @@ pub struct NodeExtras {
     /// The object, with a painted fill or stroke that has geometry effects of its own, or the part of
     /// it that has its fills, is drawn or measured without its Crop Marks: its raster effects still run
     /// around all the copies that a Transform effect makes, as with the marks. Copies keep it.
-    /// Documents do not save it.
+    /// Documents save it, as the fills that an import makes objects of their own have no marks to tell it by.
     pub copies_together: bool,
     /// On the box that the Crop Marks of clipping type with inline graphics go around
     /// ([`Node::clip_paint`]): that type, to measure how far its graphics paint past the box in a
-    /// document. Copies keep it. Documents do not save it.
+    /// document. On clipping type without letters that is outlined without its fills and strokes: the type
+    /// with those that its Crop Marks go around. Copies keep it. Documents do not save it.
     pub marks_around: Option<std::sync::Arc<Node>>,
     /// On a group of a clipping path's pieces, or one in it, that keeps only some of its fills and
     /// strokes ([`Node::with_whole_pieces`]): that group with all of them, whose bounds the effects of
@@ -328,7 +329,8 @@ pub struct NodeExtras {
     pub hidden_text_paints: Vec<HiddenTextPaint>,
     /// An image drawn without smoothing: each pixel of the picture takes the color of the image
     /// pixel nearest to it (an envelope's distorted image with Envelope Options › Anti-Alias off,
-    /// a coarse image of an EPS). A colorized image drawn reduced is smoothed all the same.
+    /// a coarse image of an EPS or a PDF, [`crate::coarse_images`]). A colorized image drawn reduced is
+    /// smoothed all the same.
     pub pixelated: bool,
     /// Editable Shaper composition; the original art is retained in its source child.
     pub shaper: Option<Box<crate::shaper::ShaperSpec>>,
@@ -480,10 +482,10 @@ pub struct NodeExtras {
     /// art expanded with [`crate::live::Hooks::mark_repeater_copies`] has the mark; documents do not
     /// save it.
     pub repeater_copies: bool,
-    /// The group holds the art of a symbol instance that an envelope bends in a group or layer whose
-    /// own fills and strokes paint the shapes of its members: they paint nothing for it, as for the
-    /// instance. Only art that live evaluation makes for effects is marked; documents do not save the
-    /// mark.
+    /// The group holds the art of a symbol instance, and the own fills and strokes of the groups and
+    /// layers around it paint nothing for it, as for the instance. Live evaluation marks the art of an
+    /// instance that an envelope bends. Print marks the art that takes the place of an instance outside
+    /// an envelope. Documents do not save the mark.
     pub symbol_art: bool,
     /// The clip group is the copy of a raised member of an Intertwine, which is drawn but adds no
     /// shapes to a compound shape or a live Pathfinder effect around it. The effect takes from it where
@@ -529,11 +531,14 @@ pub struct NodeExtras {
     /// leaves in a template layer has it for the art that is hidden in the symbols the layer showed.
     /// Documents do not save it.
     pub slicing_box: Option<Rect>,
-    /// The box that a path stands for where a repeat measures its source to lay out its copies, when
-    /// it is not the box of the path. A repeat measures a symbol instance as a square, not by its art
-    /// ([`Node::geometric_bounds`]), so the guide path that stands for a template layer has the box
-    /// with those squares here. Documents do not save it.
-    pub layout_box: Option<Rect>,
+    /// The object that a Repeat measures in place of this one to lay out its copies, and whose name
+    /// matches it to an area of a Template. A Repeat measures a symbol instance as a square and type by
+    /// its layout box, not by the art they draw ([`Node::geometric_bounds`]). An object of a Repeat's
+    /// source in which art replaced type or symbol instances has the object with them here, and the guide
+    /// path that stands for a template layer has the layer. Transforms move it with this object, so
+    /// turned art has the box of the turned object. A clone keeps it, and the copies that the Repeat
+    /// expands to do not. Documents do not save it.
+    pub laid_out_as: Option<std::sync::Arc<Node>>,
     /// The box that the freeform gradients painting this path fit, when it is not the box of the
     /// path: a piece that a clipping path leaves of a shape has the box of the whole shape, by whose
     /// size the gradient's points spread. A 3D effect sets it on the pieces its meshes are built
@@ -653,7 +658,7 @@ pub(super) static NO_EXTRAS: NodeExtras = NodeExtras {
     placed_around: None,
     laid_out_in: None,
     slicing_box: None,
-    layout_box: None,
+    laid_out_as: None,
     gradient_box: None,
     gradient_art: None,
 };
@@ -694,12 +699,11 @@ impl Node {
         self.extras.get()
     }
 
-    /// The rarely set parts of this node, to change: when the change is done (the guard dropped),
-    /// extras that were set are allocated and extras left all unset are let go. Setting one to
-    /// `None` on a node without extras allocates nothing.
+    /// The rarely set parts of this node, to change: they are allocated when one is first written to,
+    /// and extras left all unset are let go when the change is done (the guard dropped).
     #[inline]
     pub fn extras_mut(&mut self) -> ExtrasMut<'_> {
-        ExtrasMut { slot: &mut self.extras.0, local: NodeExtras::default() }
+        ExtrasMut { slot: &mut self.extras.0 }
     }
 
     /// The rarely set parts of this node, if it has any: to change what is there in place.
@@ -1109,36 +1113,36 @@ fn wrap_fits(units: usize, from: usize) -> bool {
     units <= crate::text::MAX_TAKEN_WRAP || units <= from
 }
 
-/// [`Node::extras_mut`]: the node's extras while they change.
+/// [`Node::extras_mut`]: the node's extras while they change. It holds no [`NodeExtras`] itself: they take
+/// about 1 KB, which each function that changes them would keep on the stack, also one that calls itself for
+/// each level of objects.
 pub struct ExtrasMut<'a> {
     slot: &'a mut Option<Box<NodeExtras>>,
-    /// Stands for the extras of a node without any, boxed into it when dropped if one was set.
-    local: NodeExtras,
 }
 
 impl std::ops::Deref for ExtrasMut<'_> {
     type Target = NodeExtras;
     fn deref(&self) -> &NodeExtras {
-        self.slot.as_deref().unwrap_or(&self.local)
+        self.slot.as_deref().unwrap_or(&NO_EXTRAS)
     }
 }
 
 impl std::ops::DerefMut for ExtrasMut<'_> {
     fn deref_mut(&mut self) -> &mut NodeExtras {
-        match self.slot.as_deref_mut() {
-            Some(e) => e,
-            None => &mut self.local,
-        }
+        self.slot.get_or_insert_with(unset_extras)
     }
 }
 
 impl Drop for ExtrasMut<'_> {
     fn drop(&mut self) {
-        match self.slot.as_deref() {
-            Some(e) if *e == NO_EXTRAS => *self.slot = None,
-            Some(_) => {}
-            None if self.local != NO_EXTRAS => *self.slot = Some(Box::new(std::mem::take(&mut self.local))),
-            None => {}
+        if self.slot.as_deref().is_some_and(|e| *e == NO_EXTRAS) {
+            *self.slot = None;
         }
     }
+}
+
+/// Extras that are all unset. Not inlined, so that the caller keeps no room for them on the stack.
+#[inline(never)]
+fn unset_extras() -> Box<NodeExtras> {
+    Box::default()
 }

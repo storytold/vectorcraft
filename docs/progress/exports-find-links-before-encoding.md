@@ -1,0 +1,3 @@
+Export for Web and its saved color table leave a version of the document's file that another program wrote when automation asks for them, as the other exports do. The refusal comes before the question about replacing files, and no file of the export is written.
+
+An automated save or export looks for hard links and symbolic links to the document's file beside its path, and in the images folder of a web page, before it encodes the files. A file that another program puts in the place of such a link while the files are encoded stays, also under the name of an artboard's file, a linked image or a page's image. A link that the export writes after the document's file is compared with the version it led to.

@@ -17,6 +17,7 @@ use super::entries::{
     Content, Drawn, FxGeom, Inputs, Kept, KeptMode, Letters, LettersGrid, Made, PaintedWith, PlacedImages, PlacedReach, Reads, RowImages, Shadow,
     ShadowEntry, StackPart, StagePlaces, fx_raster_budget,
 };
+use super::painted::{art_room, centers_on_all, painted_box, without_idle};
 use super::pixels::{FilterReach, crop_budget, cuts_to_outline, pixel_content_budget};
 use super::predicates::{draws_type_rows, evaluates_live, is_container, rasterize_bounds, reads_outside, shifted, snaps_type_rows};
 use super::raster::{
@@ -1232,6 +1233,7 @@ impl Renderer {
             cache: Some(slot),
             reach,
             object: reach,
+            painted: &|| drawn,
             outline: Some(stroke.as_ref().map_or(area, |cut| (&*cut.outline, FillRule::NonZero))),
             letters: None,
             loose,
@@ -1505,9 +1507,14 @@ impl Renderer {
         // of those images.
         let group = placed.as_ref().is_some_and(|images| images.group);
         let measured = group.then(|| self.placed_reach(f, a, cache, clipped));
+        // The pixel filters go by the art without its members that paint nothing.
+        let filters = rfx.iter().any(|fx| matches!(fx, RasterFx::Pixel(_)));
+        let shown = filters.then(|| without_idle(f.symbols, art)).flatten();
+        let shown = shown.as_ref().unwrap_or(art);
+        let placing: &Node = if centers_on_all(&rfx) { art } else { shown };
         let (reach, outline) = match &measured {
             Some((reach, _, outline)) => (*reach, outline.clone()),
-            None => (cull_bounds(f.symbols, art), None),
+            None => (art_room(f.symbols, a, art, placing), None),
         };
         let GroupImages { image, inside, .. } = placed.unwrap_or_default();
         match reach {
@@ -1548,7 +1555,7 @@ impl Renderer {
                 let reach = match bounds {
                     Some(b) => reach.union(b),
                     None if measured.is_some() => reach,
-                    None => with_brush_art(f.symbols, art, reach),
+                    None => with_brush_art(f.symbols, placing, reach),
                 };
                 let repeats = self.symbol_repeats(f.symbols, a, &rfx);
                 let seen = std::cell::Cell::new(None);
@@ -1559,6 +1566,7 @@ impl Renderer {
                     cache,
                     reach,
                     object: reach,
+                    painted: &|| if measured.is_some() { None } else { painted_box(f.symbols, shown) },
                     outline: region.as_deref().map(|r| (&r.0, r.1)),
                     letters: (!group).then_some(Letters { art: letters_art(a, art), grid: None, seen: &seen }),
                     loose: false,
@@ -2489,6 +2497,7 @@ impl Renderer {
                     cache: None,
                     reach: content.reach,
                     object: content.object,
+                    painted: content.painted,
                     outline: content.outline,
                     letters: content.letters,
                     loose: content.loose,
@@ -2511,6 +2520,7 @@ impl Renderer {
                     cache: content.cache.filter(|_| !over),
                     reach,
                     object: content.object,
+                    painted: content.painted,
                     outline,
                     letters: content.letters.filter(|_| image.is_none()).map(|l| Letters { grid: l.grid.or(grid), ..l }),
                     loose: content.loose && image.is_none(),

@@ -174,25 +174,30 @@ pub(super) fn with_file(place: &Value, path: Option<&str>, name: &str, bytes: &[
     p
 }
 
-/// `doc`'s first artboard rendered for a preview picture, its longer side [`PREVIEW_PX`] points; `None` for a
-/// document without an artboard.
+/// `doc`'s first artboard rendered on white for a preview picture, its longer side [`PREVIEW_PX`] points, with pure
+/// CMYK black as the canvas shows it; `None` for a document without an artboard.
 pub(super) fn render_preview(
     app: &mut VectorcraftApp,
     ctx: &egui::Context,
     doc: &vectorcraft_engine::doc::Document,
 ) -> Option<Arc<egui::ColorImage>> {
-    render_page_preview(&mut app.canvas.renderer, ctx.pixels_per_point(), doc, true)
+    render_page_preview(&mut app.canvas.renderer, ctx.pixels_per_point(), doc, &page_look())
+}
+
+/// How the preview of a page asked for now is drawn.
+fn page_look() -> vectorcraft_render::RenderOptions {
+    vectorcraft_render::RenderOptions::for_region_preview(true)
 }
 
 fn render_page_preview(
     renderer: &mut vectorcraft_render::Renderer,
     pixels_per_point: f32,
     doc: &vectorcraft_engine::doc::Document,
-    white: bool,
+    look: &vectorcraft_render::RenderOptions,
 ) -> Option<Arc<egui::ColorImage>> {
     let region = doc.artboards.first()?.rect;
     let scale = preview_scale(region, pixels_per_point);
-    let img = renderer.render_region_words(doc, region, scale, white);
+    let img = renderer.render_region_with_words(doc, region, scale, look);
     Some(Arc::new(crate::canvas::color_image_owned(img)))
 }
 
@@ -483,9 +488,11 @@ impl State {
         self.ai_preference && self.place.is_some() && self.chosen_text_as().is_none()
     }
 
-    /// The revision of the preview of what is shown: the page, its crop and text, and the password it is read with.
+    /// The revision of the preview of what is shown: the page, its crop and text, the password it is read with, and
+    /// what pictures show besides the document ([`crate::panels::picture_key`]).
     fn preview_revision(&self) -> Revision {
-        Revision::of(&(self.page(), self.crop.id(), self.preview_text_as().id(), self.preview_uses_default(), &self.password))
+        let read = (self.page(), self.crop.id(), self.preview_text_as().id(), self.preview_uses_default(), &self.password);
+        Revision::of(&(read, crate::panels::picture_key()))
     }
 
     fn to_json(&self) -> Value {
@@ -1464,9 +1471,15 @@ fn confirm(app: &mut VectorcraftApp, s: &State) -> Result<(), String> {
     r
 }
 
-/// The preview of the page and boxes `s` shows, or why the page can't be read. The links of a file to place are
-/// resolved from the path it was read from, also after `path` names another file.
-fn preview_image(renderer: &mut vectorcraft_render::Renderer, pixels_per_point: f32, s: &State) -> PagePreview {
+/// The preview of the page and boxes `s` shows, drawn with `look` ([`page_look`]), or why the page can't be read. The
+/// links of a file to place are resolved from the path it was read from, also after `path` names another file. A
+/// placed `.ai` or `.ait` file shows no white behind its art.
+fn preview_image(
+    renderer: &mut vectorcraft_render::Renderer,
+    pixels_per_point: f32,
+    look: &vectorcraft_render::RenderOptions,
+    s: &State,
+) -> PagePreview {
     let use_default = s.preview_uses_default();
     let text_as = s.preview_text_as();
     let opts = fileio::LoadOptions {
@@ -1486,7 +1499,9 @@ fn preview_image(renderer: &mut vectorcraft_render::Renderer, pixels_per_point: 
     }
     .map_err(|e| e.to_string())?;
     let illustrator_place = s.place.is_some() && fileio::detect(&s.name, &bytes).is_some_and(|format| matches!(format.id, "ai" | "ait"));
-    render_page_preview(renderer, pixels_per_point, &doc, !illustrator_place).ok_or_else(|| "the document has no artboards".into())
+    let background = if illustrator_place { None } else { look.background };
+    let look = vectorcraft_render::RenderOptions { background, ..look.clone() };
+    render_page_preview(renderer, pixels_per_point, &doc, &look).ok_or_else(|| "the document has no artboards".into())
 }
 
 /// Goes on to the pages of a PDF whose OK was accepted for unlocking it ([`Next::Pages`]). Called once the accepted OK is
@@ -1539,8 +1554,8 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
         Some((dialog.wanted_preview()?, dialog.s.clone()))
     });
     let Some((revision, state)) = wanted else { return };
-    let pixels_per_point = ctx.pixels_per_point();
     let scope = state.shown_scope(app);
+    let draw = preview_job(state, scope, ctx.pixels_per_point());
     if crate::opening::available() {
         let (sender, pending) = mpsc::channel();
         dialogs.with(|host| {
@@ -1549,13 +1564,19 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
             }
         });
         let reply = JobReply::new(sender, Some(ctx.clone()));
-        app.jobs().spawn(
-            "vectorcraft-pdf-preview",
-            Box::new(move || reply.send(scope.run(|| guarded_preview(&state, |renderer| preview_image(renderer, pixels_per_point, &state))))),
-        );
+        app.jobs().spawn("vectorcraft-pdf-preview", Box::new(move || reply.send(draw())));
     } else {
-        let preview = scope.run(|| guarded_preview(&state, |renderer| preview_image(renderer, pixels_per_point, &state)));
-        show_preview(app, ctx, revision, preview);
+        show_preview(app, ctx, revision, draw());
+    }
+}
+
+/// The job that draws the preview of the page and boxes `state` shows, in `scope`, with the pure black and the color
+/// settings in force now.
+fn preview_job(state: State, scope: ScopeHandle, pixels_per_point: f32) -> impl FnOnce() -> PagePreview + Send + 'static {
+    let (look, cms) = (page_look(), vectorcraft_color::cms::active());
+    move || {
+        let preview = |renderer: &mut vectorcraft_render::Renderer| preview_image(renderer, pixels_per_point, &look, &state);
+        scope.run(|| vectorcraft_color::cms::with_active(cms, || guarded_preview(&state, preview)))
     }
 }
 
@@ -1641,6 +1662,33 @@ pub(super) mod tests {
         dialog.pending_preview = Some((second, pending));
         drop(sender);
         assert_eq!(dialog.take_arrived_preview(), Some((second, Err(WORKER_STOPPED.to_string()))));
+    }
+
+    /// The preview of a page shows pure CMYK black as the canvas does, and its colors as in the color settings in force
+    /// when it was asked for.
+    #[test]
+    fn the_preview_follows_the_black_on_screen() {
+        use craft::ui::primitives::textures::{LoadFailure, LoadedPicture, ThumbRender};
+        use vectorcraft_testkit::pdf::{PdfPage, pdf};
+
+        use crate::testing::black_on_screen;
+
+        if !crate::testing::in_own_process("dialogs::import_pdf::tests::the_preview_follows_the_black_on_screen") {
+            return;
+        }
+        let page = |name: &str, content: &str| {
+            let bytes = pdf(&[PdfPage::new(100.0, 100.0, content)], None);
+            let file = DialogFile::new(Held::Bytes(Arc::new(bytes)), ReadOrigin::default());
+            State { name: name.into(), file, page_count: 1, ..Default::default() }
+        };
+        let ask = |state: &State| {
+            let draw = preview_job(state.clone(), ScopeHandle::capture(), 1.0);
+            ThumbRender::Later(Box::new(move |_| draw().map(|image| LoadedPicture::Image(Arc::unwrap_or_clone(image))).map_err(LoadFailure::Message)))
+        };
+        let black = page("black.pdf", "0 0 0 1 k 0 0 100 100 re f");
+        black_on_screen::assert_followed(|| (black.preview_revision(), ask(&black)));
+        let cyan = page("cyan.pdf", "1 0 0 0 k 0 0 100 100 re f");
+        black_on_screen::assert_colors_kept(|_| ask(&cyan));
     }
 
     /// A password set after the preview failed asks for the page again.
@@ -2011,7 +2059,7 @@ pub(super) mod tests {
             };
             for page in [1, 2] {
                 state.page = page;
-                let preview = preview_image(&mut renderer, 1.0, &state).expect("the artboard has a preview");
+                let preview = preview_image(&mut renderer, 1.0, &page_look(), &state).expect("the artboard has a preview");
                 let [width, height] = preview.size;
                 let color = preview.pixels[(height / 2) * width + width / 2];
                 let (major, minor) = if page == 1 { (color.r(), color.b()) } else { (color.b(), color.r()) };
@@ -2025,11 +2073,11 @@ pub(super) mod tests {
             }
             if compatible {
                 state.place = None;
-                let preview = preview_image(&mut renderer, 1.0, &state).expect("the compatible artboard has an Open preview");
+                let preview = preview_image(&mut renderer, 1.0, &page_look(), &state).expect("the compatible artboard has an Open preview");
                 assert_eq!(preview.pixels[5 * preview.size[0] + 5].a(), 255, "Open keeps the opaque preview backdrop");
             } else {
                 state.crop = CropTo::Bounding;
-                let preview = preview_image(&mut renderer, 1.0, &state).expect("the art bounds have a preview");
+                let preview = preview_image(&mut renderer, 1.0, &page_look(), &state).expect("the art bounds have a preview");
                 let [width, height] = preview.size;
                 assert!(width > height, "the preview uses the drawing's wide bounds, including its overhang: {width} by {height}");
             }
@@ -2066,14 +2114,14 @@ pub(super) mod tests {
         let mut renderer = vectorcraft_render::Renderer::new();
         for path in [read, other.clone()] {
             state.path = Some(path);
-            let preview = preview_image(&mut renderer, 1.0, &state).expect("the art has a preview");
+            let preview = preview_image(&mut renderer, 1.0, &page_look(), &state).expect("the art has a preview");
             let [width, height] = preview.size;
             let color = preview.pixels[(height / 2) * width + width / 2];
             assert!(color.r() > 180 && color.g() < 50 && color.b() < 50, "path {:?}: {color:?}", state.path);
         }
         state.read_path = None;
         state.path = Some(other);
-        let preview = preview_image(&mut renderer, 1.0, &state).expect("the art has a preview without a read path");
+        let preview = preview_image(&mut renderer, 1.0, &page_look(), &state).expect("the art has a preview without a read path");
         assert!(
             !preview.pixels.iter().any(|color| color.r() < 50 && color.g() < 50 && color.b() > 180),
             "the preview must not use the blue picture beside the other path"

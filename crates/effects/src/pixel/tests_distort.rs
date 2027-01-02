@@ -16,6 +16,7 @@ fn space(w: usize, h: usize) -> PixelSpace {
         px: 1.0,
         center: (0.5 * size).to_point(),
         size,
+        painted: None,
         channels: Channels::Rgb,
         line: 1.0,
         extent: 0.5 * size.hypot(),
