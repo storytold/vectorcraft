@@ -68,6 +68,7 @@ use vectorcraft_doc::{
     SymbolBoxes,
 };
 
+use crate::addons::halftone::{Halftone, drawn_reach, has_halftone, with_dot_reach};
 use crate::brush_box::{brush_art_box_grown, shown_brush_art_box};
 use crate::geometry::Budget;
 use crate::group::has_own_paint;
@@ -75,13 +76,13 @@ use crate::raster::drawn_rasterize;
 use crate::reshape::{art_cost, geometry_effects, leaf_geometry};
 use crate::stroke;
 use crate::{
-    GeomContext, PixelFx, RasterFx, addons::halftone::has_halftone, addons::halftone::with_dot_reach, apply_geometry_carrying, apply_geometry_with,
-    art_stage_maps, container_outer_effects, copies_carry_raster, crop_marks_art, cuts_to_stroke, drawn_container, draws, evaluate_container,
-    expanded_live_group, expanded_live_group_charged, finish_solids, has_adjustment, has_container_appearance, has_copied_row_raster, has_crop_marks,
-    has_geometry, has_instance_row_raster, has_item_geometry, has_outer_crop_marks, has_pathfinder, has_revolve, has_solid, has_transform_art,
-    has_type_row_raster, images_copies, images_transform_art, is_pathfinder, item_effects_in, needs_bake, needs_outline, outer_effects, outline_art,
-    paints, placed_image_group, places_art_images, raster_effects, raster_effects_of, rasterize_stage, reshape, revolve_art_in, solid_art_in,
-    solids_may_carry_raster, stage_maps, staged, without_carried_marks, without_clipped_raster, without_outer_crop_marks,
+    GeomContext, PixelFx, RasterFx, apply_geometry_carrying, apply_geometry_with, art_stage_maps, container_outer_effects, copies_carry_raster,
+    crop_marks_art, cuts_to_stroke, drawn_container, draws, evaluate_container, expanded_live_group, expanded_live_group_charged, finish_solids,
+    has_adjustment, has_container_appearance, has_copied_row_raster, has_crop_marks, has_geometry, has_instance_row_raster, has_item_geometry,
+    has_outer_crop_marks, has_pathfinder, has_revolve, has_solid, has_transform_art, has_type_row_raster, images_copies, images_transform_art,
+    is_pathfinder, item_effects_in, needs_bake, needs_outline, outer_effects, outline_art, paints, placed_image_group, places_art_images,
+    raster_effects, raster_effects_of, rasterize_stage, reshape, revolve_art_in, solid_art_in, solids_may_carry_raster, stage_maps, staged,
+    without_carried_marks, without_clipped_raster, without_outer_crop_marks,
 };
 
 /// Most symbol instances in one object whose art [`Drawn`] measures with geometry or 3D effects
@@ -547,8 +548,8 @@ fn shown_box_in(drawn: &Drawn, shown: &Node, a: Affine, m: Measure) -> Option<Re
 pub struct ArtAndPainted {
     /// The box of its art without what raster effects paint past it, as [`visual_bounds`] gives.
     pub art: Option<Rect>,
-    /// The box with its brush art, its crop marks and the room that the renderer leaves for its raster
-    /// effects ([`BlurReach::Room`]), which decides which tiles of a pattern the canvas draws.
+    /// The box with its brush art, crop marks and room for raster effects and unclipped halftone
+    /// dots ([`BlurReach::Room`]). It decides which tiles of a pattern the canvas draws.
     pub painted: Option<Rect>,
 }
 
@@ -2307,9 +2308,24 @@ impl<'s, 'd> Drawn<'s, 'd> {
         self.paint_around(n, a, &own.object, content, on_page)
     }
 
-    /// `content`, what `n` paints in the frame `a` before its own raster stack `fx`, with what that
-    /// stack paints around it. `on_page` gives the box of the content on the document's grid.
+    /// What `n` paints with its raster stack and, in Room mode, its halftone dots.
     fn paint_around(&self, n: &Node, a: Affine, fx: &[RasterFx], content: Painted, on_page: impl FnOnce() -> Option<Rect>) -> Painted {
+        let mut paint = self.paint_raster_stack(n, a, fx, content, on_page);
+        let Some(b) = paint.bounds.filter(|_| self.measures_dot_room(n)) else { return paint };
+        let in_doc = if a == Affine::IDENTITY { b } else { a.inverse().transform_rect_bbox(b) };
+        if Halftone::of(n).is_some_and(|h| h.plan(in_doc).is_some()) {
+            let reach = drawn_reach(self.symbols.document(), n);
+            if reach > 0.0 {
+                paint.bounds = Some(grown_square_in(b, reach, a));
+                paint.raster = true;
+            }
+        }
+        paint
+    }
+
+    /// `content` in frame `a` with what `fx` paints around it. `on_page` gives the box of the
+    /// content on the document's grid.
+    fn paint_raster_stack(&self, n: &Node, a: Affine, fx: &[RasterFx], content: Painted, on_page: impl FnOnce() -> Option<Rect>) -> Painted {
         if fx.is_empty() {
             return content;
         }
@@ -3995,6 +4011,11 @@ impl<'s, 'd> Drawn<'s, 'd> {
         n.visible && n.opacity > 0.0 && self.reaches_within(n, true)
     }
 
+    /// Whether the measurement includes the room for `n`'s halftone dots.
+    fn measures_dot_room(&self, n: &Node) -> bool {
+        matches!(self.blurs, BlurReach::Room) && has_halftone(n)
+    }
+
     /// [`Self::has_raster_reach`] of the visible objects in `n`, or of hidden ones and those at 0%
     /// opacity too unless `shown`. The steps of a blend can show the effects of a key that is hidden
     /// or at 0% opacity. A clipped Repeater's boundary holds what the effects in it paint.
@@ -4003,8 +4024,9 @@ impl<'s, 'd> Drawn<'s, 'd> {
             return false;
         }
         // An instance's fill or stroke without paint passes its effects on too.
-        let own = || own_raster(n).iter().any(reaches) || has_instance_row_raster(n);
-        let in_frame = || n.type_path_shape().is_some_and(|frame| own_raster(&frame).iter().any(reaches));
+        let own_reaches = |n: &Node| self.measures_dot_room(n) || own_raster(n).iter().any(reaches);
+        let own = || own_reaches(n) || has_instance_row_raster(n);
+        let in_frame = || n.type_path_shape().is_some_and(|frame| own_reaches(&frame));
         let in_art = || matches!(&n.kind, NodeKind::SymbolInstance { symbol, .. } if self.art_has_raster_reach(n, symbol));
         own() || in_frame() || in_art() || self.members_reach_past(n, shown)
     }
@@ -4699,14 +4721,15 @@ mod tests {
     }
 
     /// Of the two boxes measured together, a Transform effect moves both, and only the painted one takes
-    /// in the room of a drop shadow, a blur and a rasterized image, which is the same on all sides.
+    /// in the room of raster effects and free halftone dots, which is the same on all sides.
     #[test]
     fn the_painted_box_takes_in_the_room_of_raster_effects() {
-        let doc = Document::new(400.0, 300.0);
-        let (symbols, brushes) = (doc.symbol_boxes(), BrushBoxes::default());
+        let mut doc = Document::new(400.0, 300.0);
         let moved = ("distort.transform", serde_json::json!({"moveH": 90}));
         let shadow = ("stylize.dropShadow", serde_json::json!({"x": 30, "y": 0, "blur": 0}));
         let blur = ("blur.gaussian", serde_json::json!({"radius": 20}));
+        let halftone = crate::addons::halftone::HALFTONE;
+        let free_dots = (halftone, serde_json::json!({"frequency": 24, "clip": false}));
         // At 72 pixels per inch the image ends on whole points.
         let image = serde_json::json!({"useDocumentResolution": false, "resolution": 72, "clippingMask": true, "addAround": 30});
         let clipped = ("rasterize", image);
@@ -4714,24 +4737,32 @@ mod tests {
         let doubled = ("distort.transform", serde_json::json!({"scaleH": 200, "scaleV": 200}));
         let square = Rect::new(0.0, 0.0, 10.0, 10.0);
         let beside = Rect::new(90.0, 0.0, 100.0, 10.0);
+        let make_effect = |(id, params): (&str, serde_json::Value)| Effect { id: id.into(), params, visible: true };
         let with_effects = |effects: Vec<(&str, serde_json::Value)>| {
             let black = Appearance::basic(Paint::solid(vectorcraft_doc::color::Color::BLACK), Paint::None, 0.0);
             let mut n = Node::path(NodeId(900), craft_geom::shapes::rectangle(square), black);
-            n.appearance.effects = effects.into_iter().map(|(id, params)| Effect { id: id.into(), params, visible: true }).collect();
+            n.appearance.effects = effects.into_iter().map(make_effect).collect();
             n
         };
-        for (effects, art, room) in [
+        doc.symbols.push(vectorcraft_doc::Symbol { name: "Dots".into(), art: Arc::new(with_effects(vec![free_dots.clone()])), dynamic: false });
+        let (symbols, brushes) = (doc.symbol_boxes(), BrushBoxes::default());
+        let mut instance = Node::new(NodeId(902), NodeKind::SymbolInstance { symbol: "Dots".into(), xf: Affine::IDENTITY });
+        instance.appearance.effects = [imaged.clone(), doubled.clone()].into_iter().map(make_effect).collect();
+        let rows = [
             (vec![], square, 0.0),
             (vec![moved.clone()], beside, 0.0),
             (vec![shadow.clone()], square, 30.0),
             (vec![blur.clone()], square, 30.0),
+            (vec![free_dots], square, 6.0),
+            (vec![(halftone, serde_json::json!({"frequency": 24, "clip": true}))], square, 0.0),
             (vec![clipped.clone()], square, 30.0),
             (vec![moved, shadow], beside, 30.0),
             // The Transform effect enlarges the image with the room in it.
             (vec![blur, imaged, doubled.clone()], square.inflate(5.0, 5.0), 60.0),
             (vec![clipped, doubled], square.inflate(5.0, 5.0), 60.0),
-        ] {
-            let n = with_effects(effects);
+        ];
+        let paths = rows.into_iter().map(|(effects, art, room)| (with_effects(effects), art, room));
+        for (n, art, room) in paths.chain([(instance, square.inflate(5.0, 5.0), 12.0)]) {
             for n in [n.clone(), Node::group(NodeId(901), vec![Arc::new(n)])] {
                 let boxes = art_and_painted_bounds(&symbols, &brushes, &n);
                 for (found, expected) in [(boxes.art, art), (boxes.painted, art.inflate(room, room))] {

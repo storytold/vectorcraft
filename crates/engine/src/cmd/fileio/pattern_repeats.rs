@@ -5,6 +5,7 @@
 
 use craft_geom::Rect;
 use vectorcraft_doc::{Document, Node, NodeKind, PatternDef};
+use vectorcraft_render::effects::drawn_patterns;
 
 use super::HiddenArtwork;
 use crate::cmd::fonts::{SharedArt, exported_art};
@@ -17,6 +18,7 @@ pub(crate) const PATTERN_REPEATS_LEFT_OUT: &str = "a pattern fill is drawn witho
 /// to tell.
 pub(crate) fn repeats_left_out_warning(doc: &Document, areas: Option<&[Rect]>) -> Option<&'static str> {
     let doc = doc.without_edit_modes();
+    let doc = doc.without_template_sublayers();
     let doc = doc.with_open_fills_hidden();
     let _reads = doc.nest_placed_reads();
     let brushed = vectorcraft_brush::with_placed_brushes(&doc);
@@ -26,14 +28,15 @@ pub(crate) fn repeats_left_out_warning(doc: &Document, areas: Option<&[Rect]>) -
     if suspects.is_empty() {
         return None;
     }
-    // Only the patterns that show are measured.
+    // Measure patterns that show and are drawn as tiles.
+    let tiled = drawn_patterns(&mounted, true);
     let unshown = exported_art(&mounted, areas, HiddenArtwork::Omitted, false, false, &|_| false).objects.unshown;
     let symbols = mounted.symbol_boxes();
     let leaves_out = |def: &&PatternDef| {
         let shown: Vec<&Node> = def.art.iter().map(|a| &**a).filter(|a| a.visible).collect();
         def.leaves_out_painted(&vectorcraft_render::painted_art_boxes(&symbols, &shown))
     };
-    let mut shown = suspects.iter().copied().filter(|def| !unshown.contains(&SharedArt::Pattern(def.name.clone())));
+    let mut shown = suspects.iter().copied().filter(|def| tiled.contains(&def.name) && !unshown.contains(&SharedArt::Pattern(def.name.clone())));
     shown.find(leaves_out).map(|_| PATTERN_REPEATS_LEFT_OUT)
 }
 
@@ -77,7 +80,8 @@ mod tests {
 
     use craft_geom::Affine;
     use serde_json::json;
-    use vectorcraft_doc::{AppearanceItem, NodeId, Symbol};
+    use vectorcraft_doc::pattern::{MAX_TILE_DEPTH, pattern_paint};
+    use vectorcraft_doc::{AppearanceItem, LayerColor, NodeId, Symbol};
 
     use super::*;
 
@@ -89,12 +93,48 @@ mod tests {
     fn a_fill_warns_where_it_shows_and_lacks_repeats() {
         type Change<'a> = &'a dyn Fn(&mut Document, NodeId);
         let layer = |d: &mut Document, change: fn(&mut Node)| change(Arc::make_mut(&mut d.layers[0]));
+        let nest = |d: &mut Document, id: NodeId, depth: u32| {
+            let mut name = d.patterns[0].name.clone();
+            let mut art = Node::clone(&d.patterns[0].art[0]);
+            art.appearance.effects.clear();
+            for level in 0..depth {
+                art.id = d.alloc_id();
+                art.appearance.set_fill(pattern_paint(&name));
+                name = format!("Outer {level}");
+                d.patterns.push(PatternDef::new(&name, vec![Arc::new(art.clone())]));
+            }
+            d.node_mut(id).unwrap().appearance.set_fill(pattern_paint(&name));
+        };
         let rows: [(&str, f64, Change<'_>, bool); _] = [
             ("a far shadow", FAR, &|_, _| (), true),
+            ("a far shadow at the stand-in depth", FAR, &|d, id| nest(d, id, MAX_TILE_DEPTH), false),
+            ("a far shadow in the deepest drawn tile", FAR, &|d, id| nest(d, id, MAX_TILE_DEPTH - 1), true),
             ("a near shadow", 2.0, &|_, _| (), false),
             ("no shadow", FAR, &|d, _| Arc::make_mut(&mut d.patterns[0].art[0]).appearance.effects.clear(), false),
             ("a shadow that is switched off", FAR, &|d, _| Arc::make_mut(&mut d.patterns[0].art[0]).appearance.effects[0].visible = false, false),
             ("hidden art in the tile", FAR, &|d, _| Arc::make_mut(&mut d.patterns[0].art[0]).visible = false, false),
+            (
+                "a far shadow on a template sublayer in the tile",
+                FAR,
+                &|d, _| {
+                    let shadowed = d.patterns[0].art[0].clone();
+                    let mut plain = Node::clone(&shadowed);
+                    plain.id = NodeId(1);
+                    plain.appearance.effects.clear();
+                    let mut shadow = shadowed.appearance.effects[0].clone();
+                    shadow.params = json!({"x": 2, "y": 2, "blur": 0});
+                    let mut sublayer = Node::layer(NodeId(2), "Template", LayerColor::Preset(0));
+                    if let NodeKind::Layer { template, children, .. } = &mut sublayer.kind {
+                        *template = true;
+                        children.push(shadowed);
+                    }
+                    let mut art = Node::layer(NodeId(3), "Tile", LayerColor::Preset(0));
+                    art.children_mut().unwrap().extend([Arc::new(plain), Arc::new(sublayer)]);
+                    art.appearance.effects.push(shadow);
+                    d.patterns[0].art = vec![Arc::new(art)];
+                },
+                false,
+            ),
             (
                 "a far shadow in a symbol in the tile",
                 FAR,
