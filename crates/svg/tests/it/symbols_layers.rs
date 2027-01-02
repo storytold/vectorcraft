@@ -2692,7 +2692,8 @@ fn art_an_entity_hides_in_one_place_only_stays_visible_in_the_other() {
 }
 
 /// A pattern that a drawn one takes its content from counts as drawn by its `xml:id` as by its `id`, also when a
-/// style sheet names the drawn one. A `<use>` shows nothing by an `xml:id`.
+/// style sheet names the drawn one. A `<use>` shows nothing by an `xml:id`, and a link draws nothing of an element
+/// of another namespace or of a pattern whose id a later one has too.
 #[test]
 fn art_an_entity_shows_through_an_xml_id_counts_as_shown() {
     let shared = "hidden art was left out: an XML entity shows it elsewhere too";
@@ -2700,7 +2701,11 @@ fn art_an_entity_shows_through_an_xml_id_counts_as_shown() {
     let by_attribute = format!(r#"{patterns}<rect width="50" height="50" fill="url(#outer)"/>"#);
     let by_rule = format!(r#"<style>.p{{fill:url(#outer)}}</style>{patterns}<rect class="p" width="50" height="50"/>"#);
     let by_use = r##"<symbol id="mark">&u;</symbol><use href="#mark"/>"##.to_string();
-    for (shown, by_id, by_xml_id) in [(by_attribute, true, true), (by_rule, true, true), (by_use, true, false)] {
+    let foreign = r#"<defs><x:set xmlns:x="urn:x" id="mark">&u;</x:set></defs><rect width="50" height="50" fill="url(#mark)"/>"#.to_string();
+    let twice = by_attribute.replace("<rect", r#"<pattern id="inner" width="9" height="9"><circle r="4"/></pattern><rect"#);
+    for (shown, by_id, by_xml_id) in
+        [(by_attribute, true, true), (by_rule, true, true), (by_use, true, false), (foreign, false, false), (twice, false, false)]
+    {
         for (shown, want) in [(shown.replace(" id=", " xml:id="), by_xml_id), (shown, by_id)] {
             let body = beside_art(&format!("<style>g g{{display:none}}</style><g>&u;</g>{shown}"));
             let svg = format!(r#"<!DOCTYPE svg [<!ENTITY u "<g><rect width='9' height='9'/></g>">]>{body}"#);

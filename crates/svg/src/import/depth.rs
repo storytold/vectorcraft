@@ -108,7 +108,7 @@ fn kept<'a, 'i>(xml: &'a roxmltree::Document<'i>) -> impl Iterator<Item = XNode<
 
 /// The id usvg keeps for element `n`: the first of an `id` and an `xml:id`, and none in a namespace
 /// it doesn't read.
-pub(super) fn kept_id<'a>(n: XNode<'a, '_>) -> Option<&'a str> {
+fn kept_id<'a>(n: XNode<'a, '_>) -> Option<&'a str> {
     let read = |ns: Option<&str>| matches!(ns, None | Some(SVG_NS | XLINK_NS | roxmltree::NS_XML_URI));
     n.attributes().find(|a| a.name() == "id" && read(a.namespace())).map(|a| a.value())
 }

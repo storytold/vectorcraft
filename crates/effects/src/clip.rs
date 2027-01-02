@@ -2480,14 +2480,16 @@ fn unite(shapes: &[(BezPath, FillRule)]) -> BezPath {
 /// `shapes` as the subpaths of one path to fill non-zero, all wound the same way, so that where two shapes overlap
 /// they don't cancel out. A shape that can wind both ways around what it covers ([`direction`]), such as one that
 /// crosses itself, is resolved first. When it can't be resolved, all the shapes stay as they are. An even-odd shape
-/// of several subpaths is resolved too, and is filled non-zero as it is when it can't be.
+/// of several subpaths is resolved too, and is filled non-zero as it is when it can't be. Subpaths that cover nothing
+/// ([`is_flat`]) are left out.
 fn side_by_side(shapes: &[(BezPath, FillRule)]) -> BezPath {
     let mut checks = CHECKS;
     let wound = |(bp, rule): &(BezPath, FillRule)| {
-        if craft_geom::Shape::bounding_box(bp).area() <= 0.0 {
-            return Some(bp.clone());
+        let drawn = PathData::from_bezpath(bp);
+        let mut path = PathData::new(drawn.subpaths.iter().filter(|s| !is_flat(s)).map(craft_geom::SubPath::closed_for_fill).collect());
+        if path.subpaths.is_empty() {
+            return Some(BezPath::new());
         }
-        let mut path = PathData::new(PathData::from_bezpath(bp).subpaths.iter().map(craft_geom::SubPath::closed_for_fill).collect());
         let mut forward = direction(path.to_bezpath().elements(), &mut checks);
         if (forward.is_none() || (*rule == FillRule::EvenOdd && path.subpaths.len() > 1))
             && spend_union_work(&[&path])
@@ -2506,6 +2508,15 @@ fn side_by_side(shapes: &[(BezPath, FillRule)]) -> BezPath {
         Some(wound) => wound.into_iter().flatten().collect(),
         None => shapes.iter().flat_map(|(bp, _)| bp.elements().iter().copied()).collect(),
     }
+}
+
+/// Do all the points and handles of `subpath` lie on one line, so that it covers nothing?
+fn is_flat(subpath: &craft_geom::SubPath) -> bool {
+    let Some(from) = subpath.anchors.first().map(|a| a.p) else { return true };
+    let segments = (0..subpath.segment_count()).map(|i| subpath.segment(i));
+    let steps: Vec<craft_geom::Vec2> = segments.flat_map(|c| [c.p1, c.p2, c.p3]).map(|p| p - from).collect();
+    let farthest = steps.iter().copied().max_by(|a, b| a.hypot2().total_cmp(&b.hypot2())).unwrap_or_default();
+    steps.iter().all(|step| farthest.cross(*step).abs() <= farthest.hypot2() * 1e-9)
 }
 
 /// What every one of `regions` covers, each under its own fill rule, as a path and the rule it is
@@ -2641,8 +2652,10 @@ mod tests {
         assert_eq!(covers(&[frame, beside_back], at, 0), [true; 4]);
 
         // A line covers nothing, and the two squares beside it run opposite ways.
-        let (line, square) = (("M0 90 H40", FillRule::NonZero), ("M0 0 H40 V40 H0 Z", FillRule::NonZero));
-        assert_eq!(covers(&[line, square, beside_back], at, 0), [true; 4]);
+        let square = ("M0 0 H40 V40 H0 Z", FillRule::NonZero);
+        for line in ["M0 90 H40", "M0 50 L40 90", "M0 50 L40 90 L20 70 Z"] {
+            assert_eq!(covers(&[(line, FillRule::NonZero), square, beside_back], at, 0), [true; 4], "{line}");
+        }
     }
 
     /// 1,100 bars `across` or down: 4,840,000 pairs of the edges of both cross.

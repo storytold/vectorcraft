@@ -1,3 +1,4 @@
+use super::budget::first_ids;
 use super::convert::{MADE_UP_ID, href};
 use super::layers::{GUIDE_LAYER, INKSCAPE, marked_layer};
 use super::{
@@ -836,41 +837,30 @@ fn only_defines(n: XNode) -> bool {
 
 /// The elements that what may be drawn links to: those with `sheet_ids`, the ids that the style sheets name, and those
 /// that an element names which is in no definition or in one that such a link leads to. An `<a>` draws nothing of its
-/// target. As usvg reads links, a `<use>` or `<tref>` finds an element by its `id` alone, and any other link also by
-/// its `xml:id` ([`depth::kept_id`]).
+/// target. As usvg reads links, a `<use>` or `<tref>` finds the first element with the `id` ([`first_ids`]), and any
+/// other link the last one that usvg keeps, also by its `xml:id` ([`depth::by_id`]).
 fn linked_elements(xml: &roxmltree::Document, sheet_ids: &[String]) -> HashSet<roxmltree::NodeId> {
-    let root = xml.root_element();
-    // Each id is taken out when the first link to it is followed.
-    let (mut kept, mut copied): (HashMap<&str, Vec<XNode>>, HashMap<&str, Vec<XNode>>) = Default::default();
-    for n in root.descendants() {
-        if let Some(id) = depth::kept_id(n) {
-            kept.entry(id).or_default().push(n);
-        }
-        if let Some(id) = n.attribute("id") {
-            copied.entry(id).or_default().push(n);
-        }
-    }
-    let (mut linked, mut seen, mut todo) = (HashSet::new(), HashSet::new(), vec![root]);
-    for n in sheet_ids.iter().filter_map(|id| kept.remove(id.as_str())).flatten() {
-        linked.insert(n.id());
-        todo.push(n);
-    }
+    let (kept, copied) = (depth::by_id(xml), first_ids(xml));
+    let mut todo: Vec<XNode> = sheet_ids.iter().filter_map(|id| kept.get(id.as_str()).copied()).collect();
+    let mut linked: HashSet<_> = todo.iter().map(XNode::id).collect();
+    let mut seen = HashSet::new();
+    todo.push(xml.root_element());
     while let Some(n) = todo.pop() {
         if !seen.insert(n.id()) {
             continue;
         }
         todo.extend(n.children().filter(|c| c.is_element() && !only_defines(*c)));
-        let mut targets: Vec<XNode> = n.attributes().flat_map(|a| depth::urls(a.value())).filter_map(|id| kept.remove(id)).flatten().collect();
-        if let Some(id) = href(n).and_then(|h| h.trim().strip_prefix('#')) {
-            let found = match n.tag_name().name() {
-                "a" => None,
-                "use" | "tref" => copied.remove(id),
-                _ => kept.remove(id),
-            };
-            targets.extend(found.into_iter().flatten());
+        let link = href(n).and_then(|h| h.trim().strip_prefix('#'));
+        let shown = link.and_then(|id| match n.tag_name().name() {
+            "a" => None,
+            "use" | "tref" => copied.get(id),
+            _ => kept.get(id),
+        });
+        let named = n.attributes().flat_map(|a| depth::urls(a.value())).filter_map(|id| kept.get(id));
+        for target in named.chain(shown) {
+            linked.insert(target.id());
+            todo.push(*target);
         }
-        linked.extend(targets.iter().map(XNode::id));
-        todo.extend(targets);
     }
     linked
 }
