@@ -104,7 +104,7 @@ pub(crate) fn uses_font_service() -> bool {
 /// the change check compares them, also when the font service is off ([`Catalog::with_registry`]).
 /// On macOS, font lists leave out the fonts in the font folders that the lister leaves out
 /// ([`lister_hides_unlisted`]). The scan keeps its list of fonts in the folder of
-/// [`set_saved_font_list_dir`].
+/// [`set_saved_font_list_dir`]; a test program without one uses a folder in `VECTORCRAFT_TEST_FONT_LISTS`.
 pub(super) fn system_catalog() -> Catalog {
     // Read once, so the font service and the lister's kind agree.
     let service = uses_font_service();
@@ -113,7 +113,10 @@ pub(super) fn system_catalog() -> Catalog {
     #[cfg(not(target_arch = "wasm32"))]
     {
         USER_FONT_DIRS.read().unwrap_or_else(std::sync::PoisonError::into_inner).get().apply(&catalog);
-        catalog.set_saved_list_dir(SAVED_FONT_LIST_DIR.get().cloned());
+        let dir = SAVED_FONT_LIST_DIR.get().cloned();
+        #[cfg(any(test, feature = "test-fonts"))]
+        let dir = list_dir_in_tests(dir, std::env::var_os(TEST_FONT_LISTS_VAR), std::env::current_exe().ok());
+        catalog.set_saved_list_dir(dir);
     }
     catalog
 }
@@ -560,6 +563,23 @@ pub fn set_saved_font_list_dir(dir: PathBuf) {
     let _ = dir;
 }
 
+/// The environment variable with the folder for the saved font lists of test programs, an absolute path. Only
+/// builds with the `test-fonts` feature and this crate's unit tests read it.
+#[cfg(all(any(test, feature = "test-fonts"), not(target_arch = "wasm32")))]
+const TEST_FONT_LISTS_VAR: &str = "VECTORCRAFT_TEST_FONT_LISTS";
+
+/// The folder of the saved font list in a build for tests: `set`, the folder the program chose
+/// ([`set_saved_font_list_dir`]), otherwise a folder in `lists` ([`TEST_FONT_LISTS_VAR`]) with the name of the
+/// file `program`, because a list made by another program file is not used. None without either, or when
+/// `lists` is not an absolute path.
+#[cfg(all(any(test, feature = "test-fonts"), not(target_arch = "wasm32")))]
+fn list_dir_in_tests(set: Option<PathBuf>, lists: Option<std::ffi::OsString>, program: Option<PathBuf>) -> Option<PathBuf> {
+    set.or_else(|| {
+        let lists = lists.map(PathBuf::from).filter(|lists| lists.is_absolute())?;
+        Some(lists.join(program?.file_name()?))
+    })
+}
+
 /// The folder [`set_app_font_dir`] set: none before that, and none on wasm.
 pub fn app_font_dir() -> Option<&'static Path> {
     #[cfg(not(target_arch = "wasm32"))]
@@ -587,3 +607,7 @@ pub fn system_font_dirs() -> Vec<PathBuf> {
 #[cfg(unix)]
 #[path = "confined_tests.rs"]
 mod confined_tests;
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "saved_list_tests.rs"]
+mod saved_list_tests;

@@ -37,6 +37,9 @@ fn laid_out_in(s: &Session, id: u64) -> Vec<String> {
 
 #[test]
 fn type_in_a_removed_font_falls_back_after_a_rescan() {
+    // A new folder has no saved font list, so the scan reads every installed font.
+    let list = vectorcraft_testkit::TempDir::new("removed-font-list");
+    vectorcraft_text::set_saved_font_list_dir(list.clone());
     let root = vectorcraft_testkit::TempDir::new("removed-font");
     vectorcraft_text::set_user_font_dirs(vec![root.clone()]);
     let file = root.join("Gonefont.otf");

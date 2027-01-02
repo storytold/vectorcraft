@@ -1338,6 +1338,20 @@ action_sets = [{ name = "Mine", actions = [{ name = 7, steps = [["client.secret"
         std::thread::scope(|s| std::thread::Builder::new().stack_size(WINDOW_STACK).spawn_scoped(s, window).unwrap().join().unwrap());
     }
 
+    /// The font menus and the first file opened need the installed fonts, so the scan starts before the first frame.
+    #[test]
+    fn the_window_starts_the_font_scan_before_its_first_frame() {
+        use vectorcraft_text::{FontDb, test_fonts::first_scan_started};
+
+        // The font database is the whole process's, and other tests start its scan.
+        if !vectorcraft_ui_egui::testing::in_own_process("prefs::tests::the_window_starts_the_font_scan_before_its_first_frame") {
+            return;
+        }
+        assert!(!first_scan_started(FontDb::global()));
+        let _app = start_app(Session::new(), Services::default(), None);
+        assert!(first_scan_started(FontDb::global()));
+    }
+
     /// Another program damages the file while the app runs: the save that finds it tells the name it is kept under.
     /// The message waits for background work, whose line stays, and File › Exit's "quit" stays too.
     #[test]

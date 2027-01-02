@@ -16,6 +16,9 @@ use vectorcraft_text::{FontDb, system_font_dirs};
 
 #[test]
 fn a_fresh_session_resolves_pdf_fonts_to_installed_families() {
+    // A new folder has no saved font list, so the scan reads every installed font.
+    let list = vectorcraft_testkit::TempDir::new("embedded-system-fonts-list");
+    vectorcraft_text::set_saved_font_list_dir(list.clone());
     let bundled = FontDb::with_font_dirs(vec![]).families();
     let probe = FontDb::with_font_dirs(system_font_dirs());
     probe.load_system_fonts();
