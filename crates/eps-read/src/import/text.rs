@@ -1191,7 +1191,6 @@ impl Interp<'_> {
         let codes: &[(u32, usize)] = if typed.is_turned() { &[] } else { typed.codes };
         let codes = codes.iter().flat_map(|&(code, n)| std::iter::repeat_n(code, n)).chain(std::iter::repeat(0));
         let form = |c: char, code: u32| match (c, code) {
-            ('™', 0xD4) => '\u{F6DB}',
             ('®', 0xE2) => '\u{F8E8}',
             ('©', 0xE3) => '\u{F8E9}',
             ('™', 0xE4) => '\u{F8EA}',

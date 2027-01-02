@@ -7,7 +7,7 @@ use kurbo::Point;
 use vectorcraft_doc::{CharStyle, TextRun};
 
 use crate::test_fonts::{
-    JOINING_ALTERNATES_FAMILY, JOINING_LETTERS, SYMBOL_CODES, joining_alternates_font, limited_font, source_sans_gid, symbol_map_font,
+    JOINING_ALTERNATES_FAMILY, JOINING_LETTERS, SYMBOL_CODES, joining_alternates_font, remapped_source_sans, source_sans_gid, symbol_map_font,
 };
 use crate::*;
 
@@ -72,7 +72,8 @@ fn a_symbol_font_has_the_glyph_of_a_sign_at_its_own_code() {
     }
     let few = symbol_map_font("Symbol Few", "Symbol,Few", &[(0xB5, 'p'), (0x31, '1')]).expect("the test font builds");
     assert_eq!(db.add_font(few), 1);
-    let unicode = limited_font("Symbol Unicode", "Symbol,Unicode", "µm").expect("the test font builds");
+    let characters = [('µ', 'µ'), ('m', 'm'), ('®', 'R'), ('\u{F8E8}', 'S')];
+    let unicode = remapped_source_sans("Symbol Unicode", "Symbol,Unicode", &characters).expect("the test font builds");
     assert_eq!(db.add_font(unicode), 1);
 
     let signs = [('¬', 's', 'N'), ('®', 't', 'R'), ('©', 'u', 'C'), ('µ', 'p', 'M'), ('×', 'q', 'X'), ('÷', 'r', 'D')];
@@ -90,6 +91,7 @@ fn a_symbol_font_has_the_glyph_of_a_sign_at_its_own_code() {
         }
         // The serif and sans serif forms of a sign have glyphs of their own.
         for (form, sign, own) in [
+            ('™', '™', 'T'),
             ('\u{F6DA}', '®', 'R'),
             ('\u{F6D9}', '©', 'C'),
             ('\u{F6DB}', '™', 'T'),
@@ -116,6 +118,10 @@ fn a_symbol_font_has_the_glyph_of_a_sign_at_its_own_code() {
         assert_ne!(face.glyph_for('µ'), 0, "{family}");
         assert_eq!(face.symbol_sign('µ'), None, "{family}");
     }
+    // A Unicode map can have a form of a sign as well.
+    let face = db.face("Symbol Unicode", "Regular").expect("the font is there");
+    let choice = |c| face.symbol_sign(c).map(|choice| (choice.ch, choice.gid));
+    assert_eq!([choice('®'), choice('\u{F8E8}'), choice('\u{F8E9}')], [None, Some(('®', g('S'))), None]);
 }
 
 /// Without a feature the word is beh initial, teh medial, noon final.

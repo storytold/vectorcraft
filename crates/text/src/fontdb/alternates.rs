@@ -19,8 +19,8 @@ pub struct GlyphAlternate {
     pub feature: [u8; 4],
 }
 
-/// The Latin 1 characters that the Symbol font's own encoding has at another code than Latin 1 does, and
-/// the characters for private use that the Adobe Glyph List gives the serif and then the sans serif
+/// The Latin 1 characters that the Symbol font's own encoding has at another code than Latin 1 does, the
+/// trademark sign, and the characters for private use that the Adobe Glyph List gives the serif and then the sans serif
 /// registered, copyright and trademark signs of that font. Each has the sign it is and its code
 /// (PostScript Language Reference, 3rd edition, appendix E.12 "Symbol Encoding Vector"). The degree and
 /// plus-minus signs have the same code in both encodings.
@@ -29,6 +29,7 @@ const SYMBOL_SIGNS: &[(char, char, u32)] = &[
     ('¬', '¬', 0xD8),
     ('®', '®', 0xD2),
     ('©', '©', 0xD3),
+    ('™', '™', 0xD4),
     ('µ', 'µ', 0x6D),
     ('×', '×', 0xB4),
     ('÷', '÷', 0xB8),
@@ -151,22 +152,20 @@ impl FontFace {
     }
 
     /// The glyph of `c` in a Symbol font whose character map is by the font's own codes and draws another
-    /// sign for `c`. Such a map (platform 3, encoding 0) has the code `n` at U+F000 plus `n`, and a
-    /// character up to U+00FF selects the glyph of the code with its number: `µ` (U+00B5) the glyph of
+    /// sign for `c`, or none. Such a map (platform 3, encoding 0) has the code `n` at U+F000 plus `n`, and
+    /// a character up to U+00FF selects the glyph of the code with its number: `µ` (U+00B5) the glyph of
     /// code B5, which is the proportional sign, while the font's own micro sign has the code 6D. For a
     /// serif or sans serif form of a sign, the choice is that form's glyph for the sign
-    /// ([`symbol_sign_of`]). `None` for every other font, for a character that shows its own sign
-    /// already, and for a sign the font has no glyph for.
+    /// ([`symbol_sign_of`]), also in a Symbol font with a Unicode map that has the form. `None` for every
+    /// other font, for a character that shows its own sign already, and for a sign the font has no glyph
+    /// for.
     pub fn symbol_sign(&self, c: char) -> Option<GlyphChoice> {
         let &(_, sign, code) = SYMBOL_SIGNS.iter().find(|&&(given, ..)| given == c)?;
         if !is_symbol_font_name(&self.postscript_name()) {
             return None;
         }
         let map = self.character_map()?;
-        if !map.is_symbol() {
-            return None;
-        }
-        let gid = map.map(code)?;
+        let gid = if map.is_symbol() { map.map(code) } else { map.map(c) }?;
         (map.map(sign) != Some(gid)).then(|| self.choice(sign, gid.to_u32()))
     }
 }
