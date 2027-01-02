@@ -84,7 +84,7 @@ impl Fold {
         let mut copies = vec![];
         let mut total = 0usize;
         // The canvas draws the period from the same tiles, in the same order.
-        let offsets = def.offsets_covering(Rect::from_origin_size(Point::ORIGIN, cell.size()));
+        let offsets = canvas_offsets(def, doc, Rect::from_origin_size(Point::ORIGIN, cell.size()));
         if offsets.len().saturating_mul(def.art.len()) > MAX_COPIES {
             return None;
         }
@@ -113,6 +113,14 @@ impl Fold {
         let each: Vec<usize> = def.art.iter().map(|n| copies::anchors_held(n)).collect();
         Some(self.copies.iter().filter_map(|(_, i)| each.get(*i)).fold(0, |all, n| all.saturating_add(*n)))
     }
+}
+
+/// The offsets of the tiles of `def`, a pattern of `doc`, that the canvas draws in `region` (pattern
+/// space), in paint order: those whose art, with its effects, symbols and brush art, reaches into it
+/// ([`PatternDef::offsets_reaching`]).
+pub(super) fn canvas_offsets(def: &PatternDef, doc: &Document, region: Rect) -> Vec<Vec2> {
+    let art: Vec<&Node> = def.art.iter().filter(|a| a.visible).map(|a| &**a).collect();
+    def.offsets_reaching(region, &vectorcraft_render::painted_art_boxes(&doc.symbol_boxes().quick(), &art))
 }
 
 /// Where an object of a pattern's art draws.

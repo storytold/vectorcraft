@@ -7138,6 +7138,25 @@ fn a_pattern_with_an_instance_is_defined_by_its_tile_only_when_the_symbols_art_f
     }
 }
 
+/// A pattern fill written as its tiles shows the symbol art that reaches into the filled shape from a
+/// tile beside it, as the canvas does.
+#[test]
+fn the_tiles_of_a_fill_take_in_symbol_art_from_a_tile_beside_the_shape() {
+    let mut doc = Document::new(200.0, 100.0);
+    let leaf = square(&mut doc, Rect::new(-10.0, -10.0, 40.0, 10.0), Color::rgb(1.0, 0.0, 0.0));
+    doc.symbols.push(Symbol { name: "Leaf".into(), art: Arc::new(leaf), dynamic: true });
+    let placed = instance(&mut doc, "Leaf", Affine::translate((15.0, 15.0)));
+    let mut tile = vectorcraft_doc::PatternDef::new("Leaves", vec![Arc::new(placed)]);
+    tile.tile = Rect::new(0.0, 0.0, 40.0, 40.0);
+    doc.patterns.push(tile);
+    // The leaf of the tile left of the shape ends at 15, five points into it.
+    filled_with(&mut doc, "Leaves", Rect::new(10.0, 10.0, 180.0, 90.0));
+    let (out, back) = as_tiles(|| (export_ai_editing(&doc, &opts()).unwrap(), read_back(&doc)));
+    assert!(out.warnings.iter().any(|w| w == writer::PATTERNS), "{:?}", out.warnings);
+    assert_eq!(vectorcraft_testkit::raster::render_artboard(&back).pixel(12, 15), [255, 0, 0, 255], "the leaf of the tile on the left");
+    assert_eq!(drawn_apart(&doc, &back), 0);
+}
+
 /// A brushed stroke in a pattern's tile, drawn there or in a symbol's art, is measured by its
 /// brush's art: the pattern is defined by its tile when that art is within the tile, and by one
 /// repeat of its tiling when it reaches past it, even when the brushed stroke is a hidden group

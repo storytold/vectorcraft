@@ -1838,7 +1838,11 @@ impl Renderer {
         match (self.in_warp_run, n.extras().warp_piece) {
             (true, _) => plain_image(image, im, None).then_some(Cow::Borrowed(region)),
             (false, true) => plain_image(image, im, Some(&region.0)).then_some(Cow::Borrowed(region)),
-            (false, false) => image_clip_area(image, im, region, f.view),
+            (false, false) => {
+                let member = std::ptr::from_ref(n) as usize;
+                let around = self.member_clip.as_ref().filter(|(drawn, _)| *drawn == member).map(|(_, clip)| &**clip);
+                image_clip_area(image, im, region, around, f.view)
+            }
         }
     }
 
@@ -1958,7 +1962,9 @@ impl Renderer {
                             r.draw_clip_part(c, fr, fill, &mut shared, source.as_ref().and_then(|p| p.fill.as_ref()));
                         }
                         r.piece_clip = piece.then(|| region.0.clone());
+                        let outer_clip = std::mem::replace(&mut r.members_clip, (!knockout).then(|| region.clone()));
                         r.draw_children(c, fr, &rest, knockout);
+                        r.members_clip = outer_clip;
                         r.piece_clip = None;
                     });
                     self.in_warp_piece = outer_piece;
@@ -2468,7 +2474,11 @@ impl Renderer {
     /// Draw member `c` of a container. With `strip`, it is a thin strip beside another ([`Self::strips_beside`]).
     fn draw_member(&mut self, ctx: &mut RenderContext, f: &Frame, c: &Arc<Node>, strip: bool) {
         let outer = std::mem::replace(&mut self.beside_strip, strip.then_some(c.id));
+        let clip = self.members_clip.take();
+        let outer_clip = std::mem::replace(&mut self.member_clip, clip.clone().map(|clip| (Arc::as_ptr(c) as usize, clip)));
         self.draw_arc(ctx, f, c);
+        self.member_clip = outer_clip;
+        self.members_clip = clip;
         self.beside_strip = outer;
     }
 
