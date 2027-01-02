@@ -55,9 +55,9 @@ pub struct OffsetRun {
     _room: Arc<effects::OffsetRoom>,
 }
 
-/// What the thread that prepared a run had in effect, which its threads work with too.
+/// What a thread has in effect that the threads working for it need too.
 #[derive(Clone)]
-struct Around {
+pub(crate) struct Around {
     /// The file access scope.
     files: ScopeHandle,
     /// The font loading policy.
@@ -68,12 +68,12 @@ struct Around {
 
 impl Around {
     /// Captures the settings of the current thread.
-    fn current() -> Self {
+    pub(crate) fn current() -> Self {
         Self { files: ScopeHandle::capture(), fonts: FontWait::current(), trim: trims_inner_lobes() }
     }
 
     /// Runs `f` with the captured settings on this thread.
-    fn run(self, f: impl FnOnce()) {
+    pub(crate) fn run(self, f: impl FnOnce()) {
         let Self { files, fonts, trim } = self;
         files.run(|| fonts.run(|| with_trim_inner_lobes(trim, f)));
     }

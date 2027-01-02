@@ -42,9 +42,11 @@ use super::{
     number_in, switch_or, text_param,
 };
 
+mod ahead;
 mod operands;
 mod trap;
 
+use ahead::Ahead;
 #[cfg(test)]
 pub(crate) use operands::shape_count;
 use operands::{Graphics, Operands};
@@ -3342,13 +3344,8 @@ fn outline_roots(s: &mut Session, roots: &[NodeId], stays: StaysStroked, left: &
         let (keeps, stroked) = paint_before_outlining(d, roots, stays)?;
         *left = stroked;
         let brushes = vectorcraft_brush::library(d);
-        let mut new_sel = vec![];
-        let mut changed = 0;
-        for root in roots {
-            let (id, n) = outline_strokes_under(d, &brushes, *root, &mut |d, l| keeps.get(&l.id).copied().unwrap_or_else(|| stays(d, l)))?;
-            new_sel.push(id);
-            changed += n;
-        }
+        let mut stays = |d: &Document, l: &Node| keeps.get(&l.id).copied().unwrap_or_else(|| stays(d, l));
+        let (new_sel, changed) = Ahead::new(d, &brushes, roots, &keeps).outline(d, roots, &mut stays)?;
         super::dimension::put_back(d, lifted);
         // A dimension whose source was outlined stays where it was, no longer linked.
         super::dimension::restore_unchanged(&before, d, ended);
