@@ -973,18 +973,19 @@ impl Interp {
     }
 
     /// Removes `v` from its parent, so a node is never in two lists of children. Returns the
-    /// position in `x` to use after the removal. The caller has taken [`Self::place_fuel`].
+    /// position in `x` to use after the removal. The search starts at the last child. The caller has
+    /// taken [`Self::place_fuel`].
     fn detach(&mut self, x: ObjId, v: ObjId, at: usize) -> JsResult<usize> {
         let Some(parent) = self.xml_node(v)?.parent else { return Ok(at) };
-        let Some(q) = self.xml_node(parent)?.children.iter().position(|&c| c == v) else { return Ok(at) };
+        let Some(q) = self.xml_node(parent)?.children.iter().rposition(|&c| c == v) else { return Ok(at) };
         self.remove_child(parent, q)?;
         Ok(if parent == x && q < at { at - 1 } else { at })
     }
 
-    /// Takes the fuel to put `v` among `len` children: the insertion and, when `v` has a parent,
-    /// the scan and removal that take it out.
-    fn place_fuel(&mut self, len: usize, v: ObjId) -> JsResult<()> {
-        self.xml_text_fuel(len + 1)?;
+    /// Takes the fuel to put `v` in front of `after` children: the insertion, which moves them, and,
+    /// when `v` has a parent, the scan and removal that take it out.
+    fn place_fuel(&mut self, after: usize, v: ObjId) -> JsResult<()> {
+        self.xml_text_fuel(after + 1)?;
         if let Some(parent) = self.xml_node(v)?.parent {
             let old = self.children_len(parent)?;
             self.xml_text_fuel(old)?;
@@ -1012,8 +1013,8 @@ impl Interp {
     /// Takes the fuel and heap for the insertion first, so a limit leaves `v` where it was.
     fn insert_node(&mut self, x: ObjId, at: usize, v: ObjId) -> JsResult<usize> {
         self.xml_charge_child(x, v)?;
-        let len = self.children_len(x)?;
-        self.place_fuel(len, v)?;
+        let after = self.children_len(x)?.saturating_sub(at);
+        self.place_fuel(after, v)?;
         self.place_child(x, at, v)
     }
 
@@ -1029,10 +1030,10 @@ impl Interp {
         Ok(t)
     }
 
-    /// Takes the fuel and heap to put every item of `l` under `x` and returns the nodes to place,
-    /// from [`Self::child_for_item`], with the hold on the list of them, which the caller keeps
-    /// until they are placed. The tree does not change here, so a limit leaves it as it was.
-    fn reserve_list_insert(&mut self, x: ObjId, l: ObjId) -> JsResult<(Vec<ObjId>, HeldBytes)> {
+    /// Takes the fuel and heap to put every item of `l` at `at` of `x` and returns the nodes to
+    /// place, from [`Self::child_for_item`], with the hold on the list of them, which the caller
+    /// keeps until they are placed. The tree does not change here, so a limit leaves it as it was.
+    fn reserve_list_insert(&mut self, x: ObjId, at: usize, l: ObjId) -> JsResult<(Vec<ObjId>, HeldBytes)> {
         let count = self.list_len(l)?;
         let roots = [Value::Object(x), Value::Object(l)];
         let mut held = HeldBytes::new(self);
@@ -1040,10 +1041,12 @@ impl Interp {
         let mut items = self.xml_list(l)?.items.clone();
         let bytes = XML_REF_BYTES.saturating_mul(items.len());
         self.rooted(&roots, |i| i.xml_charge(bytes))?;
-        let len = self.children_len(x)?;
+        let after = self.children_len(x)?.saturating_sub(at);
         for (j, item) in items.iter_mut().enumerate() {
             *item = self.child_for_item(*item, &roots)?;
-            self.place_fuel(len + j, *item)?;
+            // An item that is in the list twice is taken out again from among the `j` items before
+            // this one and the `after` children behind them.
+            self.place_fuel(after + j, *item)?;
         }
         Ok((items, held))
     }
@@ -1084,11 +1087,50 @@ impl Interp {
                 self.insert_node(x, at, *v)?;
             }
             Content::List(l) => {
-                let (items, _held) = self.reserve_list_insert(x, *l)?;
+                let (items, _held) = self.reserve_list_insert(x, at, *l)?;
                 self.place_children(x, at, &items)?;
             }
         }
         Ok(())
+    }
+
+    /// Puts `v` after the last child of the element `x`. A value that is not a node or a list, a
+    /// text node and an attribute give their text. The caller holds `x` and `v` as roots and drops
+    /// the roots added here.
+    pub(crate) fn xml_append(&mut self, x: ObjId, v: &Value) -> JsResult<()> {
+        let xv = self.classify(v);
+        if let Xv::Node(n) = xv
+            && !matches!(self.xml_kind(n)?, XmlKind::Text | XmlKind::Attribute)
+        {
+            let at = self.children_len(x)?;
+            return self.xml_insert(x, at, &Content::Node(n));
+        }
+        let text = self.new_text_node(Str::from(""), None)?;
+        self.xml_keep(text);
+        self.check_attach_node(x, text)?;
+        let at = self.children_len(x)?;
+        if let Xv::List(l) = xv {
+            return self.xml_insert(x, at, &Content::List(l));
+        }
+        self.insert_node(x, at, text)?;
+        // The conversion can run a script that changes the tree, so the empty text node holds the
+        // place of the text.
+        let put = self.to_str(v).and_then(|s| self.replace_with_text(text, s));
+        if put.is_err() {
+            self.take_out(text)?;
+        }
+        put
+    }
+
+    /// Puts a new text node holding `s` in the place of `old`, when `old` has a parent.
+    fn replace_with_text(&mut self, old: ObjId, s: Str) -> JsResult<()> {
+        let Some(parent) = self.xml_node(old)?.parent else { return Ok(()) };
+        let children = &self.xml_node(parent)?.children;
+        let at = if children.last() == Some(&old) { Some(children.len() - 1) } else { self.index_in_parent(parent, old)? };
+        match at {
+            Some(at) => self.xml_replace(parent, at, &Content::Text(s)),
+            None => Ok(()),
+        }
     }
 
     /// Charges for a [`Self::set_child`] of `v` at `at` that adds a child.
@@ -1136,7 +1178,7 @@ impl Interp {
             }
             Content::List(l) => {
                 self.check_attach(x, c)?;
-                let (items, _held) = self.reserve_list_insert(x, *l)?;
+                let (items, _held) = self.reserve_list_insert(x, at, *l)?;
                 let len = self.children_len(x)?;
                 self.xml_text_fuel(len)?;
                 if at < len {
@@ -1561,13 +1603,23 @@ impl Interp {
     /// Takes `y` out of its parent and of `x` after an assignment that added it stopped. It takes
     /// no fuel or heap, so it runs after a limit.
     fn undo_list_append(&mut self, x: ObjId, y: ObjId) -> JsResult<()> {
+        self.take_out(y)?;
+        self.xml_list_mut(x)?.items.retain(|&item| item != y);
+        Ok(())
+    }
+
+    /// Takes `y` out of its parent. It takes no fuel or heap, so it runs after a limit.
+    fn take_out(&mut self, y: ObjId) -> JsResult<()> {
         if let Some(parent) = self.xml_node(y)?.parent {
             let node = self.xml_node_mut(parent)?;
-            node.children.retain(|&c| c != y);
-            node.attrs.retain(|&a| a != y);
+            if node.children.last() == Some(&y) {
+                node.children.pop();
+            } else {
+                node.children.retain(|&c| c != y);
+                node.attrs.retain(|&a| a != y);
+            }
             self.xml_node_mut(y)?.parent = None;
         }
-        self.xml_list_mut(x)?.items.retain(|&item| item != y);
         Ok(())
     }
 

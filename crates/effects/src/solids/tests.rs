@@ -300,65 +300,55 @@ fn facet_contains(f: &Facet, p: Point) -> bool {
     winding != 0
 }
 
-/// The points of a 1 pt grid over `faces` (drawn in that order, each with whether it is a stroke's)
-/// where the face drawn on top is the fill's while a face of the stroke turned toward the viewer is
-/// nearer the viewer there by more than 0.5 pt, or the other way round. Points within 0.3 pt of an
-/// edge are left out.
-fn wrong_on_top(faces: &[(Facet, bool)]) -> Vec<Point> {
-    let polygons: Vec<&Facet> = faces.iter().map(|(f, _)| f).collect();
-    let extent =
-        polygons.iter().flat_map(|f| f.contours.iter().flatten()).fold(Rect::new(f64::MAX, f64::MAX, f64::MIN, f64::MIN), |r, p| r.union_pt(*p));
-    let mut wrong = vec![];
-    let mut y = extent.y0.floor() + 0.5;
-    #[allow(clippy::while_float, reason = "1 pt steps across the small solids of these tests")]
-    while y < extent.y1 {
-        let mut x = extent.x0.floor() + 0.5;
-        while x < extent.x1 {
-            let p = Point::new(x, y);
-            let well_inside = |f: &Facet| {
-                [(-0.3, -0.3), (0.3, -0.3), (-0.3, 0.3), (0.3, 0.3), (0.0, 0.0)].iter().all(|(dx, dy)| facet_contains(f, Point::new(x + dx, y + dy)))
-            };
-            let top = faces.iter().rposition(|(f, _)| facet_contains(f, p));
-            if let Some((f, stroke)) = top.and_then(|k| faces.get(k)).filter(|(f, _)| !f.away && well_inside(f)) {
-                let nearest = |of_stroke: bool| {
-                    faces.iter().filter(|(g, s)| *s == of_stroke && !g.away && well_inside(g)).filter_map(|(g, _)| g.depth_at(p)).reduce(f64::max)
-                };
-                if let (Some(ds), Some(df)) = (nearest(true), nearest(false))
-                    && (ds - df).abs() > 0.5
-                    && (ds > df) != *stroke
-                    && f.depth_at(p).is_some()
-                {
-                    wrong.push(p);
-                }
-            }
-            x += 1.0;
-        }
-        y += 1.0;
-    }
-    wrong
+/// The points [`misdrawn`] finds.
+#[derive(Default)]
+struct Misdrawn {
+    /// Where the face drawn on top is the fill's while a face of the stroke turned toward the viewer
+    /// is nearer the viewer by more than 0.5 pt than the fill's faces, or the other way round.
+    other_paint: Vec<Point>,
+    /// Where the face drawn on top is farther from the viewer than another face turned toward the
+    /// viewer, of any part, by more than 0.5 pt.
+    any: Vec<Point>,
 }
 
-/// The points of a 1 pt grid over `faces` (drawn in that order) where the face drawn on top is
-/// farther from the viewer than another face turned toward the viewer, of any part, by more than
-/// 0.5 pt. Points within 0.3 pt of an edge, and faces without a plane, are left out.
-fn misdrawn(faces: &[(Facet, usize, bool)]) -> Vec<Point> {
-    let extent =
-        faces.iter().flat_map(|(f, ..)| f.contours.iter().flatten()).fold(Rect::new(f64::MAX, f64::MAX, f64::MIN, f64::MIN), |r, p| r.union_pt(*p));
-    let mut wrong = vec![];
+/// The points of a 1 pt grid over `faces` (drawn in that order, each with its part and whether it is
+/// a stroke's) where a face farther from the viewer is drawn over a nearer one. Points within 0.3 pt
+/// of an edge, and faces without a plane, are left out. Each point is compared only with the faces
+/// whose bounds hold it.
+fn misdrawn(faces: &[(Facet, usize, bool)]) -> Misdrawn {
+    let nothing = Rect::new(f64::MAX, f64::MAX, f64::MIN, f64::MIN);
+    let bounds: Vec<Rect> = faces.iter().map(|(f, ..)| f.contours.iter().flatten().fold(nothing, |r, p| r.union_pt(*p))).collect();
+    let extent = bounds.iter().fold(nothing, |r, b| r.union(*b));
+    let mut wrong = Misdrawn::default();
     let mut y = extent.y0.floor() + 0.5;
     #[allow(clippy::while_float, reason = "1 pt steps across the small solids of these tests")]
     while y < extent.y1 {
+        let row: Vec<(&Facet, bool, Rect)> =
+            faces.iter().zip(&bounds).filter(|(_, b)| (b.y0..=b.y1).contains(&y)).map(|((f, _, stroke), b)| (f, *stroke, *b)).collect();
         let mut x = extent.x0.floor() + 0.5;
         while x < extent.x1 {
             let p = Point::new(x, y);
-            let well_inside = |f: &Facet| {
-                [(-0.3, -0.3), (0.3, -0.3), (-0.3, 0.3), (0.3, 0.3), (0.0, 0.0)].iter().all(|(dx, dy)| facet_contains(f, Point::new(x + dx, y + dy)))
+            let held: Vec<(&Facet, bool)> =
+                row.iter().filter(|(f, _, b)| (b.x0..=b.x1).contains(&x) && facet_contains(f, p)).map(|(f, stroke, _)| (*f, *stroke)).collect();
+            // The depth at `p` of a face that holds it, turned toward the viewer and well inside.
+            let depth = |f: &Facet| {
+                let well_inside = !f.away
+                    && [(-0.3, -0.3), (0.3, -0.3), (-0.3, 0.3), (0.3, 0.3)].iter().all(|(dx, dy)| facet_contains(f, Point::new(x + dx, y + dy)));
+                if well_inside { f.depth_at(p) } else { None }
             };
-            let top = faces.iter().rposition(|(f, ..)| facet_contains(f, p)).and_then(|k| faces.get(k)).filter(|(f, ..)| !f.away && well_inside(f));
-            if let Some(on_top) = top.and_then(|(f, ..)| f.depth_at(p)) {
-                let nearest = faces.iter().filter(|(g, ..)| !g.away && well_inside(g)).filter_map(|(g, ..)| g.depth_at(p)).reduce(f64::max);
-                if nearest.is_some_and(|d| d - on_top > 0.5) {
-                    wrong.push(p);
+            if let Some((top, stroke_on_top)) = held.last()
+                && let Some(on_top) = depth(top)
+            {
+                let nearest = |of_stroke: bool| held.iter().filter(|(_, s)| *s == of_stroke).filter_map(|(f, _)| depth(f)).reduce(f64::max);
+                let (stroke, fill) = (nearest(true), nearest(false));
+                if stroke.into_iter().chain(fill).any(|d| d - on_top > 0.5) {
+                    wrong.any.push(p);
+                }
+                if let (Some(stroke), Some(fill)) = (stroke, fill)
+                    && (stroke - fill).abs() > 0.5
+                    && (stroke > fill) != *stroke_on_top
+                {
+                    wrong.other_paint.push(p);
                 }
             }
             x += 1.0;
@@ -418,14 +408,13 @@ fn fill_walls_and_strokes_that_leave_gaps_draw_in_the_order_of_their_depths_wher
                 let mut n = stroked(&letter_c());
                 set(&mut n);
                 let parts = drawn_parts(&n, id, &params);
-                let faces: Vec<(Facet, bool)> = parts.iter().map(|(f, _, s)| (f.clone(), *s)).collect();
-                assert!(faces.iter().any(|(_, s)| *s) && faces.iter().any(|(_, s)| !*s), "{id} {view} {style}: faces of both");
+                assert!(parts.iter().any(|(_, _, s)| *s) && parts.iter().any(|(_, _, s)| !*s), "{id} {view} {style}: faces of both");
                 // Inflate's curved puffs cross each other along curves its flat facets only follow
                 // roughly: a few points next to those crossings may still show the farther face.
                 let allowed = if id == INFLATE { 5 } else { 0 };
-                let wrong = wrong_on_top(&faces);
+                let Misdrawn { other_paint: wrong, any } = misdrawn(&parts);
                 assert!(wrong.len() <= allowed, "{id} {view} {style}: {} points drawn in the wrong paint, first {:?}", wrong.len(), wrong.first());
-                let wrong = misdrawn(&parts);
+                let wrong = any;
                 assert!(wrong.len() <= allowed, "{id} {view} {style}: {} points show a farther face, first {:?}", wrong.len(), wrong.first());
             }
         }
@@ -631,7 +620,7 @@ fn colored_solid_fills_and_strokes_share_face_depth_order() {
         json!({"rotationX": -20, "rotationY": -40, "rotationZ": 0}),
         json!({"rotationX": -30, "rotationY": 20, "rotationZ": 5, "perspectiveAngle": 40}),
     ];
-    let mut whole_misdrawn = 0;
+    let (mut whole_misdrawn, mut whole_in_other_paint) = (0, 0);
     for id in [INFLATE, EXTRUDE] {
         for view in &views {
             for (style, set) in &styles {
@@ -660,12 +649,14 @@ fn colored_solid_fills_and_strokes_share_face_depth_order() {
                     assert!(close, "{what}: face {k} drawn out of the order of the depths");
                 }
                 let allowed = if id == INFLATE { 5 } else { 0 };
-                let wrong = misdrawn(&parts);
+                let wrong = misdrawn(&parts).any;
                 assert!(wrong.len() <= allowed, "{what}: {} points show a farther face, first {:?}", wrong.len(), wrong.first());
                 // The same faces drawn as two whole surfaces, the fill's then the stroke's.
                 let mut whole = parts.clone();
                 whole.sort_by_key(|(_, part, _)| *part);
-                whole_misdrawn += misdrawn(&whole).len();
+                let wrong = misdrawn(&whole);
+                whole_misdrawn += wrong.any.len();
+                whole_in_other_paint += wrong.other_paint.len();
                 // In a group, under the member's opacity mask, the faces keep the same order.
                 if id == INFLATE && *style == "plain" {
                     let cover = Node::path(
@@ -698,6 +689,7 @@ fn colored_solid_fills_and_strokes_share_face_depth_order() {
         }
     }
     assert!(whole_misdrawn > 0, "whole surfaces show farther faces");
+    assert!(whole_in_other_paint > 0, "whole surfaces show the fill's or the stroke's faces in place of nearer ones of the other");
 }
 
 /// Under a colored light, the faces of an Inflate in gradients, in one order, lie over underlays
