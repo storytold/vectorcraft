@@ -112,7 +112,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Copy to User Defined",
             ["Window", "Swatch Libraries"],
             None,
-            "{library: id or name of a loaded library (category \"loaded\", swatch.library.load)} copy it, unless its file changed since it was loaded, into the user library folder of the desktop app, whose libraries VectorCraft lists as User Defined every time it starts (a loaded library is listed until the app quits): a library file as it is, the swatches of a document or a library loaded from data as a .vcswatches file (a library with pattern swatches is refused). A name the folder already has gets a number (\"Brand 2.ase\") and no file is replaced; when the folder already holds the same file, that file is used. The library is then listed as User Defined only, and until the app quits commands given its loaded id use the copy; a User Defined library comes back as it is → {library: its User Defined id, name, count, path (left out when it is outside the read roots), copied: false when nothing was written}",
+            "{library: id or name of a loaded library (category \"loaded\", swatch.library.load)} copy it, unless its file changed since it was loaded, into the user library folder of the desktop app, whose libraries VectorCraft lists as User Defined every time it starts (a loaded library is listed until the app quits): a library file as it is, the swatches of a document or a library loaded from data as a .vcswatches file (a library with pattern swatches is refused). A name the folder already has gets a number (\"Brand 2.ase\") and no file is replaced; when the folder already holds the same file, that file is used. The library is then listed as User Defined only, and until the app quits commands given its loaded id use the copy; a User Defined library comes back as it is. A name that several libraries have is an error, which lists their ids → {library: its User Defined id, name, count, path (left out when it is outside the read roots), copied: false when nothing was written}",
             has_user_folder,
             copy_to_user
         ),
@@ -398,6 +398,7 @@ impl<L: LibraryFile> Libraries<L> {
 
     /// The User Defined or loaded library `id`. The id of a loaded library copied into the user
     /// library folder finds the User Defined copy, and the former id of a renamed library finds it.
+    /// An id under which a library is listed itself finds that library.
     pub fn get(&self, id: &str) -> Option<(LibraryInfo, Arc<L>)> {
         let find = |id: &str| self.extra.iter().find(|e| e.info.id == id).map(|e| (e.info.clone(), e.lib.clone()));
         find(id).or_else(|| self.copied.iter().chain(&self.renamed).find(|(former, _)| former == id).and_then(|(_, now)| find(now)))
@@ -1199,7 +1200,7 @@ fn has_user_folder(s: &Session) -> std::result::Result<(), String> {
 
 fn copy_to_user(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "swatch.library.copyToUser";
-    let (info, lib) = library_param(s, p, C)?;
+    let (info, lib) = USER.library(s, p, C)?;
     let (info, lib, copied) = match info.category {
         "loaded" if lib.iter().any(|w| matches!(w.paint, Paint::Pattern { .. })) => {
             return Err(bad(C, format!("`{}` has pattern swatches, which a .vcswatches file can't hold", info.name)));

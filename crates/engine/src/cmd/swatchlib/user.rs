@@ -114,16 +114,18 @@ pub(crate) struct Commands<L: 'static> {
 impl<L: LibraryFile + 'static> Commands<L> {
     /// The library that `p`'s `library` names. A name that several libraries have is an error, which
     /// lists their ids.
-    fn library(&self, s: &Session, p: &Value, cmd: &str) -> Result<(LibraryInfo, Arc<L>)> {
+    pub(super) fn library(&self, s: &Session, p: &Value, cmd: &str) -> Result<(LibraryInfo, Arc<L>)> {
         let key = text_param(p, "library", cmd)?.ok_or_else(|| bad(cmd, format!("missing `library` (see {})", self.list)))?;
-        let all = (self.all)(s);
-        if !all.iter().any(|l| l.id == key) {
-            let named: Vec<String> = all.iter().filter(|l| l.name.eq_ignore_ascii_case(key)).map(|l| shown_library_id(s, &l.id)).collect();
+        let found = (self.find)(s, key).ok_or_else(|| bad(cmd, format!("no {} `{key}` (see {})", self.noun, self.list)))?;
+        let has_name = |l: &LibraryInfo| l.name.eq_ignore_ascii_case(key);
+        // A library that an id finds, a former one included, is the one meant, whatever others are named.
+        if found.0.id != key && has_name(&found.0) {
+            let named: Vec<String> = (self.all)(s).iter().filter(|l| has_name(l)).map(|l| shown_library_id(s, &l.id)).collect();
             if named.len() > 1 {
                 return Err(bad(cmd, format!("more than one {} is named `{key}`. Give the id of one: {}", self.noun, named.join(", "))));
             }
         }
-        (self.find)(s, key).ok_or_else(|| bad(cmd, format!("no {} `{key}` (see {})", self.noun, self.list)))
+        Ok(found)
     }
 
     /// The User Defined library that `p`'s `library` names. For any other library, the error says what

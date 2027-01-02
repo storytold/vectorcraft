@@ -108,6 +108,66 @@ fn each_kind_renames_and_deletes_a_user_defined_library() {
     }
 }
 
+/// The former id of a renamed library finds the library that takes the id, and nothing once that
+/// library is deleted.
+#[test]
+fn a_library_that_takes_a_former_id_is_the_one_it_finds() {
+    for c in &KINDS {
+        let (kind, ext) = (&c.kind, c.kind.ext);
+        let (one, two) = (format!("user/One.{ext}"), format!("Two.{ext}"));
+        let brand = format!("Brand.{ext}");
+        // A library saved under the former name, and another one renamed to it.
+        let rows = [
+            (kind.save, json!({"user": true, "name": "One"}), vec![brand.clone(), two]),
+            (c.rename, json!({"library": "Two", "name": "One"}), vec![brand.clone()]),
+        ];
+        for (command, params, left) in rows {
+            let (mut s, base, dir) = one_and_two(c, "former");
+            run(&mut s, c.rename, json!({"library": one, "name": "Brand"}));
+            assert_eq!(run(&mut s, kind.get, json!({"library": one}))["id"], json!(format!("user/{brand}")), "{command}");
+
+            assert_eq!(run(&mut s, command, params)["library"], json!(one), "{command}");
+            assert_eq!(run(&mut s, kind.get, json!({"library": one}))["id"], json!(one), "{command}");
+            let reply = run(&mut s, c.delete, json!({"library": one}));
+            assert_eq!(reply, json!({"library": one, "name": "One", "deleted": true}), "{command}");
+            assert_eq!(files(&dir), left, "{command}");
+            let error = refused(&mut s, kind.get, json!({"library": one}));
+            assert!(error.contains(&format!("`{one}`")), "{command}: {error}");
+            let _ = std::fs::remove_dir_all(base);
+        }
+    }
+}
+
+#[test]
+fn a_copy_by_a_name_that_several_libraries_have_needs_an_id() {
+    for c in &KINDS {
+        let (mut s, base, dir) = one_and_two(c, "ambiguous");
+        let (kind, before) = (&c.kind, files(&dir));
+        let [first, second] = [("in", "Second"), ("out", "Third")].map(|(sub, item)| {
+            let file = text(&base.join(sub).join(format!("Kit.{}", kind.ext)));
+            (kind.add)(&mut s, item);
+            run(&mut s, kind.save, json!({"path": file, "name": "Kit"}));
+            run(&mut s, kind.load, json!({"path": file}))["library"].as_str().unwrap().to_string()
+        });
+        assert_ne!(first, second);
+        let error = refused(&mut s, c.copy, json!({"library": "kit"}));
+        assert!(error.contains(&first) && error.contains(&second), "{}: {error}", kind.name);
+        assert_eq!(files(&dir), before, "{}", kind.name);
+
+        // An id is never ambiguous. A User Defined library and a loaded one can share the name too.
+        let copied = format!("user/Kit.{}", kind.ext);
+        let reply = run(&mut s, c.copy, json!({"library": first}));
+        assert_eq!((&reply["library"], &reply["copied"]), (&json!(copied), &json!(true)), "{reply}");
+        let after = files(&dir);
+        let error = refused(&mut s, c.copy, json!({"library": "Kit"}));
+        assert!(error.contains(&copied) && error.contains(&second), "{}: {error}", kind.name);
+        assert_eq!(files(&dir), after, "{}", kind.name);
+        assert_eq!(run(&mut s, c.copy, json!({"library": second}))["copied"], json!(true), "{}", kind.name);
+        assert_eq!(files(&dir).len(), before.len() + 2, "{}", kind.name);
+        let _ = std::fs::remove_dir_all(base);
+    }
+}
+
 #[test]
 fn a_rename_takes_only_a_name_that_is_free_and_fits() {
     for c in &KINDS {
@@ -327,6 +387,29 @@ fn built_in_and_loaded_libraries_are_neither_renamed_nor_deleted() {
         }
         let _ = std::fs::remove_dir_all(base);
     }
+}
+
+/// A former id finds its library also when several other libraries have that text as their name.
+#[test]
+fn a_former_id_comes_before_libraries_named_like_it() {
+    let (mut s, base, dir) = one_and_two(&KINDS[0], "named-like-an-id");
+    let former = "user/One.vcswatches";
+    run(&mut s, "swatch.library.rename", json!({"library": former, "name": "Brand"}));
+    for file in ["A.gpl", "B.gpl"] {
+        let data = format!("GIMP Palette\nName: {former}\n1 2 3\tInk\n");
+        let reply = run(&mut s, "swatch.library.load", json!({"data": data, "name": file}));
+        assert_eq!((&reply["library"], &reply["name"]), (&json!(format!("loaded/{file}")), &json!(former)));
+    }
+    let reply = run(&mut s, "swatch.library.copyToUser", json!({"library": former}));
+    assert_eq!((&reply["library"], &reply["copied"]), (&json!("user/Brand.vcswatches"), &json!(false)), "{reply}");
+    let reply = run(&mut s, "swatch.library.rename", json!({"library": former, "name": "Inks"}));
+    assert_eq!(reply["library"], "user/Inks.vcswatches");
+    assert_eq!(run(&mut s, "swatch.library.delete", json!({"library": former}))["library"], "user/Inks.vcswatches");
+    assert_eq!(files(&dir), ["Two.vcswatches"]);
+    // The id finds no library now, so the text is a name that two libraries have.
+    let error = refused(&mut s, "swatch.library.copyToUser", json!({"library": former}));
+    assert!(error.contains("loaded/A.gpl, loaded/B.gpl"), "{error}");
+    let _ = std::fs::remove_dir_all(base);
 }
 
 /// The name in a file changes, and every other byte stays: line ends, comments, unknown keys and the
