@@ -269,13 +269,15 @@ fn symbols_from_layers(s: &mut Session, p: &Value) -> Result<Value> {
             skipped.push(json!({ "layer": layer.id.0, "name": name, "reason": "locked" }));
             continue;
         }
-        // The symbols get a copy of an opacity mask for each object that shares it.
-        copies.add_shared(&children)?;
         let art = match children.as_slice() {
             [] => None,
             [one] => Some(without_layers(one)),
             many => Some(without_layers(&Node::group(NodeId(0), many.to_vec()))),
         };
+        // A symbol gets a copy of an opacity mask for each object that shares it. Art without bounds makes no symbol.
+        if art.as_ref().is_some_and(|art| art.geometric_bounds().is_some()) {
+            copies.add_shared(&children)?;
+        }
         let ready = art.and_then(|mut art| {
             crate::cmd::threads::keep_shown_text(d, &mut art);
             normalize(d, art).ok()

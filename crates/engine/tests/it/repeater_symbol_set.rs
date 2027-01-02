@@ -325,7 +325,7 @@ fn a_shape_without_bounds_is_left_out() {
 }
 
 /// The new symbols get a copy of an opacity mask for each object that shares it. Too many of them are an error, and the
-/// Repeater stays.
+/// Repeater stays. A shape without bounds makes no symbol, so its masks do not count.
 #[test]
 fn a_shape_whose_paths_share_a_large_opacity_mask_is_refused() {
     for (tiles, refused) in [(252, true), (2, false)] {
@@ -334,9 +334,14 @@ fn a_shape_whose_paths_share_a_large_opacity_mask_is_refused() {
         s.edit("Shared Mask", |d, _| {
             let members = (0..999).map(|_| Arc::new(Node::group(d.alloc_id(), vec![]))).collect();
             let mask = vectorcraft_doc::OpacityMask::new(Node::group(d.alloc_id(), members), true);
-            let tile = d.node(shape).unwrap().clone().with_mask(Some(Box::new(mask)));
+            let tile = d.node(shape).unwrap().clone().with_mask(Some(Box::new(mask.clone())));
             let children = (0..tiles).map(|_| Arc::new(Node { id: d.alloc_id(), ..tile.clone() })).collect();
             *d.node_mut(shape).unwrap() = Node::group(shape, children);
+            let empty = Node::group(NodeId(0), vec![]).with_mask(Some(Box::new(mask)));
+            let members = (0..252).map(|_| Arc::new(Node { id: d.alloc_id(), ..empty.clone() })).collect();
+            let without_bounds = Arc::new(Node::group(d.alloc_id(), members));
+            let NodeKind::Repeat(spec) = &mut d.node_mut(id).unwrap().kind else { panic!("a Repeater") };
+            spec.source.insert(0, without_bounds);
             Ok(())
         })
         .unwrap();

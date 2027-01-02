@@ -333,7 +333,8 @@ fn replace_puts_an_instance_where_the_layers_art_was() {
 }
 
 /// The symbols get a copy of an opacity mask for each object that shares it. Two layers that are each within the limit
-/// on these copies are over it together. With `replace`, a locked layer does not count.
+/// on these copies are over it together. With `replace`, a locked layer does not count, and neither does one whose art has
+/// no bounds.
 #[test]
 fn layers_that_share_a_large_opacity_mask_make_no_symbols() {
     let mut s = layered();
@@ -348,6 +349,10 @@ fn layers_that_share_a_large_opacity_mask_make_no_symbols() {
                 let path = Node { id: d.alloc_id(), ..square.clone() }.with_mask(Some(Box::new(mask.clone())));
                 d.insert(Some(layer), usize::MAX, path)?;
             }
+        }
+        for _ in 0..252 {
+            let empty = Node::group(d.alloc_id(), vec![]).with_mask(Some(Box::new(mask.clone())));
+            d.insert(Some(NodeId(layers[1])), usize::MAX, empty)?;
         }
         Ok(())
     })

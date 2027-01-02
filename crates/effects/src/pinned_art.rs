@@ -24,8 +24,8 @@ use crate::placement::{finite_placement, gradient, missing_placement};
 /// the shapes of equal fills, it is pinned there too when an equal one is. A gradient also stays fitted where the
 /// pieces of its fill or stroke show it at different places, where nothing is drawn with it, and in an object whose
 /// effects are drawn with a 3D effect or a plug-in effect. So does the paint of type, symbol instances, blends,
-/// envelopes and repeats, and all paint of an object with effects in which objects share opacity masks with too many
-/// objects ([`MAX_REPEATED_MASK_OBJECTS`]).
+/// envelopes and repeats, and all paint of an object with effects in which shared opacity masks add more than 250,000
+/// objects.
 ///
 /// The effects of an object in `art` are not drawn again while the object stays the same one.
 pub fn pinned_as_drawn(doc: &Document, art: &Node) -> Option<Node> {

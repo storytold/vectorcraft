@@ -52,12 +52,14 @@ fn convert(s: &mut Session, p: &Value) -> Result<Value> {
     if ids.iter().any(|id| super::super::flatten::in_clipping_path(doc, *id)) {
         return Err(bad(CONVERT, "a clipping path can't become a symbol set: select the clip group, or release its mask"));
     }
-    // The symbols get a copy of an opacity mask for each object that shares it.
+    // A symbol gets a copy of an opacity mask for each object that shares it. An instance and a shape without bounds
+    // make no symbol.
     let shapes = ids.iter().filter_map(|id| match &doc.node(*id)?.kind {
         NodeKind::Repeat(spec) => Some(spec.repeated()),
         _ => None,
     });
-    check_shared_masks(shapes.flatten().map(|shape| &**shape).filter(|shape| !is_instance(shape)))?;
+    let become_symbols = |shape: &&Node| !is_instance(shape) && shape.geometric_bounds().is_some();
+    check_shared_masks(shapes.flatten().map(|shape| &**shape).filter(become_symbols))?;
     let (sets, symbols) = s.edit_with_placed_backdrops(LABEL, |d, sel, placed| {
         let threaded = threads::frames(d);
         let mut work = RepeatExpansion::new(placed);
