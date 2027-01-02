@@ -157,7 +157,7 @@ pub struct CharStyle {
     /// Character Direction (Character panel menu, Middle Eastern options): these characters are
     /// set left to right or right to left inside their paragraph, each stretch of them a Unicode
     /// bidi embedding (UAX #9 LRE or RLE); None = Default, the direction the bidi algorithm gives
-    /// them.
+    /// them. It has no effect in a paragraph with a Standard [`crate::Composer`].
     #[serde(default, rename = "charDirection", skip_serializing_if = "Option::is_none")]
     pub char_direction: Option<ParaDirection>,
     /// Character panel menu › Kashidas: whether these characters may receive a kashida when

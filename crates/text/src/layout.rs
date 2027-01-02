@@ -37,7 +37,8 @@ mod shaped;
 mod vertical;
 mod warichu;
 
-pub use bidi::MirroredBytes;
+pub use bidi::{MirroredBytes, can_set_rtl, has_rtl_letter, reader_sets_rtl, typed_order_can_change};
+use bidi::{ParaOrder, para_bidi_with};
 pub(crate) use bidi::{is_rtl, para_bidi, starts_bidi};
 pub(crate) use breaking::is_hanging_punctuation;
 use breaking::tab_advance;
@@ -294,6 +295,20 @@ fn char_directions(runs: &[(Range<usize>, &CharStyle)], r: &Range<usize>) -> Vec
     out
 }
 
+impl<'a> Ctx<'a> {
+    /// The order of the characters of paragraph `r` (its attributes `para`), whose base direction is
+    /// `direction` or, without one, that of its first strong character.
+    fn para_order(&self, r: &Range<usize>, para: &ParaStyle, direction: Option<ParaDirection>) -> ParaOrder<'a> {
+        let text = self.text.get(r.clone()).unwrap_or_default();
+        if self.is_standard(para) {
+            return ParaOrder { bidi: None, rtl: false, para_rtl: crate::paragraph_is_rtl(text, direction) };
+        }
+        let bidi = para_bidi_with(text, direction, &self.char_directions(r));
+        let rtl = is_rtl(bidi.as_ref(), direction);
+        ParaOrder { bidi, rtl, para_rtl: rtl }
+    }
+}
+
 impl Ctx<'_> {
     /// The index of the run whose style [`Self::style_at`] gives for byte `b`; `None` without runs.
     fn run_at(&self, b: usize) -> Option<usize> {
@@ -367,14 +382,19 @@ impl Ctx<'_> {
         polytonic(&stretch)
     }
 
-    /// Shape paragraph `r` (its bidi resolution `bidi`, its attributes `para`). A Standard composer
-    /// sets a complex script glyph by glyph ([`OtFeatures::unshaped_complex`]).
+    /// Whether a Standard composer sets paragraph `para`: its lines in typed order from left to right
+    /// ([`Self::para_order`]), and a complex script glyph by glyph ([`OtFeatures::unshaped_complex`]).
+    fn is_standard(&self, para: &ParaStyle) -> bool {
+        !self.opts.composer.unwrap_or(para.composer).shapes_complex_scripts()
+    }
+
+    /// Shape paragraph `r` (its bidi resolution `bidi`, its attributes `para`).
     fn shape_para(&self, r: Range<usize>, bidi: Option<&BidiInfo<'_>>, para: &ParaStyle) -> Vec<SGlyph> {
         let mut v = Vec::with_capacity(r.len());
         let levels = bidi.map_or(&[][..], |b| &b.levels);
-        let standard = !self.opts.composer.unwrap_or(para.composer).shapes_complex_scripts();
         let separate = self.opts.features.separate || self.source_spacing.is_some_and(|s| s.separate);
-        let feats = OtFeatures { unshaped_complex: standard, separate, warichu_in_line: self.on_path, ..self.opts.features };
+        let unshaped_complex = self.is_standard(para);
+        let feats = OtFeatures { unshaped_complex, separate, warichu_in_line: self.on_path, ..self.opts.features };
         shape_runs(self.db, self.text, r, &self.runs, &self.inlines, &self.faces, &feats, self.source_spacing, levels, &mut v);
         self.finish_shaping(&mut v, |g| self.style_at(g.byte));
         v

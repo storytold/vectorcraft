@@ -3435,11 +3435,16 @@ fn conversions_keep_paragraphs_with_different_alignments_in_place() {
     assert!(lines[0].x0.abs() < 1e-6 && lines[2].x1.abs() < 1e-6, "the paragraphs start and end at the origin");
     assert_conversions_keep_lines(&mut s, id, "Auto, two directions");
 
-    // A right-to-left list, whose number is wider than its hanging indent, has its indents mirrored.
-    let id = text(&mut s, "Wave\nשלום");
-    let list = json!({"id": id.0, "start": 5, "end": 13, "list": "number", "leftIndent": 6, "firstLineIndent": -6});
-    s.execute("text.setFormat", &list).unwrap();
-    assert_conversions_keep_lines(&mut s, id, "a right-to-left list");
+    // A right-to-left list, whose number is wider than its hanging indent, has its indents mirrored,
+    // and none of them with a Standard composer, which sets its lines from left to right.
+    for (composer, right_to_left) in [("everyLine", true), ("standardEveryLine", false)] {
+        let id = text(&mut s, "Wave\nשלום");
+        let list = json!({"id": id.0, "start": 5, "end": 13, "composer": composer, "list": "number", "leftIndent": 6, "firstLineIndent": -6});
+        s.execute("text.setFormat", &list).unwrap();
+        let line = laid(&obj(&s, id)).lines[1].clone();
+        assert_eq!((line.rtl, line.para_rtl), (right_to_left, true), "{composer}");
+        assert_conversions_keep_lines(&mut s, id, &format!("a right-to-left list, {composer}"));
+    }
 
     // Negative indents set both lines outside the room they take.
     let id = text(&mut s, "Hi\nYo");

@@ -25044,7 +25044,9 @@ opens it in inches (2000 and later) or millimeters (R12 to R14)); `scaleLineweig
 `256` indexed colours, or `true` (default; true colour with the nearest index, DXF 2004 and later). `preserve:
 "appearance"` (default) writes type as glyph outlines and the strokes a CAD line can't draw (inside or outside,
 width profiles, arrowheads, dashes offset into their pattern) as filled outlines; `"editability"` keeps type as text
-and every stroke a line. `alterPaths` writes as filled outlines those strokes (with `"editability"` too), strokes
+and every stroke a line. Type on a path is written as outlines there too, without a warning about its order. Other type
+in a Standard composer whose characters an app that opens the file would put in another order is written as outlines, with
+a warning unless `outlineText` already asks for outlines. `alterPaths` writes as filled outlines those strokes (with `"editability"` too), strokes
 wider than the widest lineweight (2.11 mm), and every stroke in R13 and R14, which have no lineweights; it keeps other
 strokes as lines. With stroke trimming on, a stroke written as a line adds a note to `warnings` when the line paints an
 inner lobe that trimming leaves out. The check uses the stroke width for polylines before 2000 and the lineweight from
@@ -30403,7 +30405,7 @@ An unknown value is an error and changes nothing. A paragraph that joins a list 
 indents gets a left indent of 18 pt and a first-line indent of -18 pt unless the call supplies either indent.
 A paragraph that leaves its list with exactly those two indents gets 0 for both before the call applies any
 supplied `leftIndent` or `firstLineIndent` to its corresponding field. Other indents stay as they are unless the
-call sets them, also when a list changes between bullets and numbers. In a horizontal right-to-left list paragraph the indents are mirrored: the left and first-line
+call sets them, also when a list changes between bullets and numbers. In a horizontal right-to-left list paragraph the indents are mirrored, unless the paragraph has a Standard composer: the left and first-line
 indents are measured from the right edge, and the right indent from the left edge. Its marker starts the first line at
 the right, and the lines it wraps to start at the right where the first line's text starts after the marker. A
 right-to-left paragraph without a list keeps its left and first-line indents at the left, and vertical type keeps its
@@ -30750,8 +30752,10 @@ or RLE stood before it and a PDF after it: `leftToRight` keeps a date written wi
 order inside a right-to-left paragraph, and `rightToLeft` sets a Hebrew or Arabic word and the punctuation after it right
 to left inside a left-to-right paragraph. Characters keep their own strong direction inside an embedding: Latin letters
 set Right to Left still read left to right. `default` leaves the characters to the bidi algorithm. The paragraph's own
-direction is unchanged. Live SVG text writes `direction` (`ltr` or `rtl`) and `unicode-bidi="embed"` on each run with a
-direction, and `direction="rtl"` on the `<text>` of right-to-left type. SVG export writes bidirectional type as outlines,
+direction is unchanged. Character Direction has no effect in a paragraph with a Standard composer, which sets its characters
+in typed order ([Paragraph composer](#paragraph-composer)). Live SVG text writes `direction` (`ltr` or `rtl`) and
+`unicode-bidi="embed"` on each run with a direction, except runs set only by Standard composers. It writes
+`direction="rtl"` on the `<text>` of right-to-left type. SVG export writes bidirectional type as outlines,
 with a warning, when it is on a path, justified, holds a tab, an inline graphic, a list marker, a repeat mark drawn as the
 character it repeats, or Japanese letters or punctuation, has letter spacing or manual kerning on right-to-left characters,
 has Character Rotation, Tsume, Insert Aki or a run with `kerningBefore`, has different Horizontal and
@@ -30789,6 +30793,8 @@ digits (#4942): `devanagari` ०–९ (U+0966–U+096F), `bengali` ০–৯ (U
 (U+0AE6), `odia` ୦–୯ (U+0B66), `tamil` ௦–௯ (U+0BE6), `telugu` ౦–౯ (U+0C66), `kannada` ೦–೯ (U+0CE6) and `malayalam` ൦–൯
 (U+0D66); `default` leaves each digit as typed. Any other value is refused. The text keeps the digits that were typed (`text.getRange`, search,
 the caret and selection are unchanged); only the glyphs change, as with All Caps, and SVG export writes the digits as drawn.
+An SVG export that keeps type as text writes type as outlines, with a warning, when a viewer would put two of its numbers in
+another order, as it does with `12 / 34` in Arabic-Indic digits.
 A digit the font lacks comes from a fallback font. Default and saved only when set. One undo step.
 
 ```json
@@ -33979,8 +33985,17 @@ Balanced; stored in the paragraph attributes as `para.composer`, saved only when
 and what all type used before the other composers existed). `singleLine`, `everyLine` and `balanced` shape Indic, Arabic and
 Hebrew type with the font's layout tables, as all type is set; the Standard ones break lines by the same rules but set such type
 glyph by glyph as the font maps its characters (no conjuncts, reordering, mark placement or joining forms), for legacy
-fonts that keep a script on Latin character codes. Each composer measures the glyphs it sets, so lines in these scripts can
-break at different points under a Standard composer than under its shaping counterpart. The scripts a Standard composer leaves unshaped are Indic, Arabic and the
+fonts that keep a script on Latin character codes. A Standard composer also sets each line in typed order from left to
+right, whatever its characters are, and draws each bracket as it is typed, in horizontal and vertical type and on a path:
+right-to-left text that is stored in the order it is drawn reads right with it. The caret, the selection and the arrow keys
+follow that order. The paragraph direction, set or taken from the first strong character, only picks the side that Auto
+aligns the paragraph to (vertical type on a path starts at the start bracket with Auto, whatever its direction and its
+composer are). Character Direction and the direction controls typed in the text do not change the order there, and a list has
+its marker and its indents at the left. Where an app that opens an SVG, DXF or DWG file would put the characters of such a
+paragraph in another order, as it does with Hebrew and Arabic letters, an export that would keep the type as text writes it
+as outlines, with a warning. An SVG export does the same with type on a path whose first paragraph runs right to left when
+the type overflows the path or has a paragraph break with text after it.
+Each composer measures the glyphs it sets, so lines in these scripts can break at different points under a Standard composer than under its shaping counterpart. The scripts a Standard composer leaves unshaped are Indic, Arabic and the
 other joining scripts (Syriac, N'Ko, Mongolian, Adlam…) and Hebrew; Latin, Greek, Cyrillic, CJK, Thai and the rest keep their
 kerning and ligatures under every composer. Letters left unshaped do not join, so Insert Kashidas adds no tatweel between them. An older VectorCraft cannot open a file that uses a composer it doesn't know (a Standard or Balanced one). `.ai`, EPS and PDF files carry no composer.
 Every-line, the default, picks the breaks of the whole paragraph together in area type:

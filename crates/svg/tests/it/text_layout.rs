@@ -663,27 +663,50 @@ fn letter_spaced_type_writes_the_ligatures_it_is_drawn_with() {
     assert_eq!(svg.matches("liga").count(), 1, "{svg}");
 }
 
-/// Live text preserves separate letters from the source layout.
+/// Live text preserves separate letters from the source layout, also where a Character Direction that a Standard
+/// composer doesn't use is left out of it.
 #[test]
 fn source_layout_keeps_letters_apart_in_live_text() {
-    let st = CharStyle { features: vec!["liga".into(), "dlig".into()], ..tracked("Source Serif 4", 0.0) };
-    let mut t = TextObject::point(Point::new(20.0, 50.0), "fi", st);
-    let db = vectorcraft_text::FontDb::global();
-    assert_eq!(vectorcraft_text::layout(db, &t).glyphs.len(), 1);
-    t.keep_source_spacing(None, true);
+    use vectorcraft_doc::{Composer, ParaDirection};
+    for (composer, direction) in [(Composer::default(), None), (Composer::StandardEveryLine, Some(ParaDirection::RightToLeft))] {
+        let st = CharStyle { features: vec!["liga".into(), "dlig".into()], char_direction: direction, ..tracked("Source Serif 4", 0.0) };
+        let mut t = TextObject::point(Point::new(20.0, 50.0), "fi", st);
+        t.para.composer = composer;
+        let db = vectorcraft_text::FontDb::global();
+        assert_eq!(vectorcraft_text::layout(db, &t).glyphs.len(), 1, "{composer:?}");
+        t.keep_source_spacing(None, true);
 
-    let mut doc = Document::new(300.0, 200.0);
-    let node = Node::new(doc.alloc_id(), NodeKind::Text(Box::new(t)));
-    doc.insert(Some(doc.layers[0].id), 0, node).unwrap();
-    let svg = export(&doc, &ExportOptions::default());
-    assert!(svg.contains("<text"), "{svg}");
-    for tag in ["liga", "clig", "dlig"] {
-        assert!(svg.contains(&format!("&quot;{tag}&quot; 0")), "{svg}");
-        assert!(!svg.contains(&format!("&quot;{tag}&quot; 1")), "{svg}");
+        let mut doc = Document::new(300.0, 200.0);
+        let node = Node::new(doc.alloc_id(), NodeKind::Text(Box::new(t)));
+        doc.insert(Some(doc.layers[0].id), 0, node).unwrap();
+        let svg = export(&doc, &ExportOptions::default());
+        assert!(svg.contains("<text"), "{composer:?}: {svg}");
+        for tag in ["liga", "clig", "dlig"] {
+            assert!(svg.contains(&format!("&quot;{tag}&quot; 0")), "{composer:?}: {svg}");
+            assert!(!svg.contains(&format!("&quot;{tag}&quot; 1")), "{composer:?}: {svg}");
+        }
+        let opened = the_text(&vectorcraft_svg::import(&svg).unwrap());
+        assert_eq!(opened.plain_text(), "fi", "{composer:?}");
+        assert_eq!(vectorcraft_text::layout(db, &opened).glyphs.len(), 2, "{composer:?}: {svg}");
     }
-    let opened = the_text(&vectorcraft_svg::import(&svg).unwrap());
-    assert_eq!(opened.plain_text(), "fi");
-    assert_eq!(vectorcraft_text::layout(db, &opened).glyphs.len(), 2, "{svg}");
+}
+
+/// Source spacing that a Character Direction put out of use stays unused in live text, where a Standard composer
+/// leaves that direction out: the letters that the layout joins stay joined.
+#[test]
+fn source_layout_out_of_use_keeps_no_letters_apart_in_live_text() {
+    let glyphs = |t: &TextObject| vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t).glyphs.len();
+    let st = CharStyle { features: vec!["liga".into(), "dlig".into()], ..tracked("Source Serif 4", 0.0) };
+    let doc = with_type(area_doc(vec![run("fi", st)], 280.0, Justify::Left), |t| {
+        t.para.composer = vectorcraft_doc::Composer::StandardEveryLine;
+        t.keep_source_spacing(None, true);
+        assert_eq!(glyphs(t), 2);
+        t.runs[0].style.char_direction = Some(vectorcraft_doc::ParaDirection::RightToLeft);
+        assert_eq!(glyphs(t), 1, "the spacing is out of use");
+    });
+    let svg = export(&doc, &ExportOptions::default());
+    assert!(svg.contains("<text") && !svg.contains("&quot;liga&quot; 0"), "{svg}");
+    assert_eq!(glyphs(&the_text(&vectorcraft_svg::import(&svg).unwrap())), 1, "{svg}");
 }
 
 /// Type in a font with contextual ligatures (`clig`) and no standard ones opens with the ligatures it
@@ -1263,6 +1286,209 @@ fn bidirectional_type_readers_draw_differently_is_outlined() {
         outlined("on a path", bidi_doc(text, |t| t.kind = TextKind::OnPath { path, start: 0.0, end: None }));
     }
     outlined("composer", bidi_doc(hebrew, |t| t.para.composer = vectorcraft_doc::Composer::StandardEveryLine));
+}
+
+/// Right-to-left characters that a Standard composer sets in typed order are written as outlines, with
+/// a warning, whatever their paragraph's direction is: a reader puts live text in reading order. Type
+/// without such a character stays live, without the Character Direction that the composer doesn't use,
+/// and where its paragraph is set right to left, Auto anchors it at its right end, on a path at the end
+/// of the path.
+#[test]
+fn type_in_typed_order_is_outlined_where_a_reader_reorders_it() {
+    use vectorcraft_doc::{Composer, ParaDirection};
+    let path = TextKind::OnPath { path: PathData::from_bezpath(&level_path()), start: 0.0, end: None };
+    let area = TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 60.0)) };
+    // Where the live type is anchored: at `x`, or that far along its path.
+    for (case, kind, end, offset) in [("point", TextKind::Point, 0.0, None), ("area", area, 100.0, None), ("path", path, 0.0, Some("100%"))] {
+        for direction in [None, Some(ParaDirection::LeftToRight), Some(ParaDirection::RightToLeft)] {
+            let written = |text: &str| {
+                let d = bidi_doc(text, |t| {
+                    t.kind = kind.clone();
+                    (t.para.composer, t.para.direction, t.para.justify) = (Composer::StandardEveryLine, direction, Justify::Auto);
+                    t.runs[0].style.char_direction = Some(ParaDirection::RightToLeft);
+                });
+                vectorcraft_svg::export_full(&d, &ExportOptions::default(), None)
+            };
+            // A left-to-right override keeps the order of the Arabic letters, which a reader joins.
+            for text in ["(\u{5D0}\u{5D1}) 1", "\u{202D}\u{633}\u{644}\u{202C}"] {
+                let out = written(text);
+                let warned = out.warnings.iter().any(|w| w.contains("bidirectional"));
+                assert!(!out.svg.contains("<text") && warned, "{text:?}, {case}, {direction:?}: {:?}: {}", out.warnings, out.svg);
+            }
+            let latin = written("(ab) 1");
+            let tag = text_tag(&latin.svg);
+            let right_to_left = direction == Some(ParaDirection::RightToLeft);
+            assert!(latin.warnings.is_empty(), "{case}, {direction:?}: {:?}", latin.warnings);
+            assert!(!latin.svg.contains("unicode-bidi"), "{case}, {direction:?}: {}", latin.svg);
+            assert_eq!(tag.contains("text-anchor=\"end\""), right_to_left, "{case}, {direction:?}: {tag}");
+            if let Some(offset) = offset {
+                let at = if right_to_left { offset } else { "0%" };
+                assert!(latin.svg.contains(&format!("startOffset=\"{at}\"")), "{direction:?}: {}", latin.svg);
+            } else {
+                let x = if right_to_left { end } else { 0.0 };
+                assert!(attr(tag, "x").is_some_and(|at| (at - x).abs() < 0.01), "{case}, {direction:?}: {tag}");
+            }
+        }
+    }
+}
+
+/// Type in a Standard composer that fits its path is live and anchored at the side Auto aligns it to.
+/// Type of a right-to-left paragraph that overflows its path is written as outlines with any alignment.
+/// Live type holds the characters that don't fit too, so type with a right-to-left one among them is
+/// written as outlines.
+#[test]
+fn type_in_typed_order_that_overflows_its_path_is_outlined() {
+    use ParaDirection::{LeftToRight, RightToLeft};
+    use vectorcraft_doc::{Composer, ParaDirection};
+    let long = "one two ".repeat(20);
+    let hebrew = format!("{long}\u{5D0}");
+    for (text, direction, justify, live) in [
+        ("one", RightToLeft, Justify::Auto, Ok(("startOffset=\"100%\"", true))),
+        (long.as_str(), LeftToRight, Justify::Auto, Ok(("startOffset=\"25%\"", false))),
+        (long.as_str(), RightToLeft, Justify::Auto, Err("overflows its path")),
+        (long.as_str(), RightToLeft, Justify::Left, Err("overflows its path")),
+        (hebrew.as_str(), LeftToRight, Justify::Auto, Err("bidirectional")),
+    ] {
+        let mut overflow = false;
+        let d = bidi_doc(text, |t| {
+            t.kind = TextKind::OnPath { path: PathData::from_bezpath(&level_path()), start: 0.25, end: None };
+            (t.para.composer, t.para.direction, t.para.justify) = (Composer::StandardEveryLine, Some(direction), justify);
+            overflow = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t).overflow;
+        });
+        let case = format!("{text}, {direction:?}, {justify:?}");
+        assert_eq!(overflow, text != "one", "{case}");
+        let out = vectorcraft_svg::export_full(&d, &ExportOptions::default(), None);
+        match live {
+            Ok((offset, at_end)) => {
+                assert!(out.svg.contains(offset), "{case}: {}", out.svg);
+                assert_eq!(text_tag(&out.svg).contains("text-anchor=\"end\""), at_end, "{case}: {}", out.svg);
+            }
+            Err(why) => {
+                assert!(!out.svg.contains("<text"), "{case}: {}", out.svg);
+                assert!(out.warnings.iter().any(|w| w.contains(why)), "{case}: {:?}", out.warnings);
+            }
+        }
+    }
+}
+
+/// Area type in a Standard composer stays live where the paragraph with its right-to-left letters has no
+/// room in the frame, as live type holds only the lines with room. Where that paragraph has room, the type
+/// is written as outlines.
+#[test]
+fn right_to_left_letters_without_room_in_their_frame_leave_type_live() {
+    for (height, overflow) in [(20.0, true), (60.0, false)] {
+        let mut laid = false;
+        let d = bidi_doc("Hello\n\u{5D0}\u{5D1}", |t| {
+            t.kind = TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 100.0, height)) };
+            t.para.composer = vectorcraft_doc::Composer::StandardEveryLine;
+            laid = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t).overflow;
+        });
+        assert_eq!(laid, overflow, "{height}");
+        let out = vectorcraft_svg::export_full(&d, &ExportOptions::default(), None);
+        let warned = out.warnings.iter().any(|w| w.contains("bidirectional"));
+        assert_eq!((out.svg.contains("Hello</"), warned), (overflow, !overflow), "{height}: {:?}: {}", out.warnings, out.svg);
+    }
+}
+
+/// A paragraph break that ends type on an open path takes no room, so a line anchored at its middle or
+/// its end is written without a space for it, also where Auto aligns the line to the path's end.
+#[test]
+fn a_break_that_ends_type_on_a_path_does_not_move_an_anchored_line() {
+    use vectorcraft_doc::{Composer, ParaDirection};
+    for (justify, anchor) in [(Justify::Auto, "end"), (Justify::Right, "end"), (Justify::Center, "middle")] {
+        let d = bidi_doc("To\n", |t| {
+            t.kind = TextKind::OnPath { path: PathData::from_bezpath(&level_path()), start: 0.25, end: None };
+            (t.para.composer, t.para.direction, t.para.justify) = (Composer::StandardEveryLine, Some(ParaDirection::RightToLeft), justify);
+            t.runs = vec![run("To", style(12.0)), run("\n", style(14.0))];
+        });
+        let svg = export(&d, &ExportOptions::default());
+        assert!(text_tag(&svg).contains(&format!("text-anchor=\"{anchor}\"")), "{justify:?}: {svg}");
+        let xml = usvg::roxmltree::Document::parse(&svg).unwrap();
+        let path = xml.descendants().find(|n| n.has_tag_name("textPath")).unwrap();
+        let text: String = path.descendants().filter(|n| n.is_text()).filter_map(|n| n.text()).collect();
+        assert_eq!(text, "To", "{justify:?}: {svg}");
+    }
+}
+
+/// A paragraph break between characters takes no room on a path, and live type has a space for it, so
+/// right-to-left type with one in a Standard composer is written as outlines on an open path.
+#[test]
+fn right_to_left_type_on_an_open_path_with_a_paragraph_break_is_outlined() {
+    use vectorcraft_doc::{Composer, ParaDirection};
+    for (text, live) in [("A\nB", false), ("A B", true), ("AB\n", true)] {
+        let d = bidi_doc(text, |t| {
+            t.kind = TextKind::OnPath { path: PathData::from_bezpath(&level_path()), start: 0.0, end: None };
+            (t.para.composer, t.para.direction, t.para.justify) = (Composer::StandardEveryLine, Some(ParaDirection::RightToLeft), Justify::Auto);
+        });
+        let out = vectorcraft_svg::export_full(&d, &ExportOptions::default(), None);
+        let warned = out.warnings.iter().any(|w| w.contains("paragraph break"));
+        assert_eq!((out.svg.contains("<text"), warned), (live, !live), "{text:?}: {:?}: {}", out.warnings, out.svg);
+    }
+}
+
+/// A Character Direction is left out of the file where Standard composers, which don't use it, set all of
+/// its run, also beside a paragraph with another composer. Type with a Standard paragraph is written as
+/// outlines where another composer uses a Character Direction that sets a run right to left.
+#[test]
+fn a_character_direction_that_no_composer_uses_leaves_type_live() {
+    use vectorcraft_doc::Composer::{EveryLine, StandardEveryLine};
+    let directed = CharStyle { char_direction: Some(vectorcraft_doc::ParaDirection::RightToLeft), ..style(12.0) };
+    let apart = [run("one\n", directed.clone()), run("two", style(12.0))];
+    for (case, runs, composers, live) in [
+        ("a run in the Standard paragraph", apart.to_vec(), [StandardEveryLine, EveryLine], true),
+        ("a run in the other paragraph", apart.to_vec(), [EveryLine, StandardEveryLine], false),
+        ("a run in both paragraphs", vec![run("one\ntwo", directed.clone())], [StandardEveryLine, EveryLine], false),
+        (
+            "an empty run in the other paragraph",
+            vec![run("one\n", style(12.0)), run("", directed), run("two", style(12.0))],
+            [StandardEveryLine, EveryLine],
+            true,
+        ),
+    ] {
+        let d = bidi_doc("one\ntwo", |t| {
+            t.runs = runs;
+            let styles = composers.map(|composer| vectorcraft_doc::ParaStyle { composer, ..t.para.clone() });
+            t.set_paragraph_styles(styles.into());
+        });
+        let out = vectorcraft_svg::export_full(&d, &ExportOptions::default(), None);
+        let warned = out.warnings.iter().any(|w| w.contains("bidirectional"));
+        let written = (out.svg.contains("<text"), out.svg.contains("unicode-bidi"), warned);
+        assert_eq!(written, (live, false, !live), "{case}: {}", out.svg);
+    }
+}
+
+/// Numbers written in Arabic-Indic digits trade places in a reader when only spaces and signs are
+/// between them, on a path too, so type with such numbers is written as outlines, whether the digits are
+/// typed or the style's numeral system draws them. Type whose numbers a reader leaves in place is live.
+#[test]
+fn arabic_indic_numbers_that_a_reader_reorders_are_outlined() {
+    use vectorcraft_doc::{Composer, Digits};
+    for (text, digits, composer, live) in [
+        ("12 / 34", Digits::Hindi, Composer::EveryLine, false),
+        ("12\r34", Digits::Hindi, Composer::EveryLine, false),
+        ("12 / 34", Digits::Hindi, Composer::StandardEveryLine, false),
+        ("12\u{001e} / 34", Digits::Hindi, Composer::StandardEveryLine, false),
+        ("\u{661}\u{662} / \u{663}\u{664}", Digits::Default, Composer::StandardEveryLine, false),
+        ("12 / 34", Digits::Farsi, Composer::EveryLine, true),
+        ("12/34", Digits::Hindi, Composer::EveryLine, true),
+        ("12 and 34", Digits::Hindi, Composer::StandardEveryLine, true),
+        ("12\n34", Digits::Hindi, Composer::EveryLine, true),
+        ("12 \n/ 34", Digits::Hindi, Composer::EveryLine, false),
+    ] {
+        for on_path in [false, true] {
+            let d = bidi_doc(text, |t| {
+                (t.para.composer, t.runs[0].style.digits) = (composer, digits);
+                if on_path {
+                    t.kind = TextKind::OnPath { path: PathData::from_bezpath(&level_path()), start: 0.0, end: None };
+                }
+            });
+            // A path's one line has a space for the paragraph break.
+            let live = live && !(on_path && text.contains('\n'));
+            let out = vectorcraft_svg::export_full(&d, &ExportOptions::default(), None);
+            let warned = out.warnings.iter().any(|w| w.contains("bidirectional"));
+            assert_eq!((out.svg.contains("<text"), warned), (live, !live), "{text}, {digits:?}, on a path {on_path}: {}", out.svg);
+        }
+    }
 }
 
 /// A word wider than its area frame wraps between two letters. Arabic letters keep the joined forms

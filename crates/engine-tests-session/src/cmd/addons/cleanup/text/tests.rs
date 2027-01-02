@@ -549,6 +549,26 @@ fn split_keeps_the_later_lines_of_a_wrapped_piece() {
     assert_same_places(&was, &glyphs(&s, &pieces));
 }
 
+/// A right-to-left paragraph is aligned right, whichever composer sets its lines: a piece of several
+/// lines starts where its first character was drawn, also in a line that a tab spreads over the frame.
+#[test]
+fn split_keeps_the_start_of_a_piece_of_a_right_aligned_line_with_a_tab() {
+    for composer in ["everyLine", "standardEveryLine"] {
+        let mut s = session();
+        let wrapped = "First words\tthen a long run of text that wraps in the frame";
+        let id = text(&mut s, json!({"x": 40, "y": 40, "text": wrapped, "size": 14, "area": {"width": 160, "height": 200}}));
+        s.execute("text.setFormat", &json!({"ids": [id.0], "composer": composer, "direction": "rightToLeft"})).unwrap();
+        let was = glyphs(&s, &[id]);
+        select(&mut s, &[id]);
+        edit_text(&mut s, id, 6, 6);
+        let pieces = ids(&s.execute("addon.cleanup.splitText", &json!({})).unwrap());
+        assert_eq!(pieces.len(), 2, "{composer}");
+        let now = glyphs(&s, &[pieces[1]]);
+        assert_eq!((now[0].0, was[5].0), ('w', 'w'), "{composer}");
+        assert!((now[0].1 - was[5].1).hypot() < 0.02, "{composer}: {:?} moved to {:?}", was[5], now[0]);
+    }
+}
+
 /// Fill every character of `id` with pattern tiles and stroke it with a placed linear gradient, and
 /// scale the object by `scale`.
 fn give_placed_paints(s: &mut Session, id: NodeId, scale: f64) {

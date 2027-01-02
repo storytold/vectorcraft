@@ -2267,6 +2267,71 @@ fn type_is_text_or_outlines() {
     }
 }
 
+/// Type that a reader would reorder is outlined with one warning when a Standard composer sets it
+/// in typed order and the export options ask for text entities. Each run (`|` starts one here) of each
+/// line is an entity of its own, which a reader orders without the characters around it: a
+/// left-to-right override holds letters in typed order on its own line alone. Outlines requested by the
+/// options need no warning.
+#[test]
+fn type_in_typed_order_is_outlined() {
+    use Composer::{EveryLine, StandardEveryLine};
+    use vectorcraft_doc::{Composer, ParaStyle, TextRun};
+    let hebrew = "(\u{5D0}\u{5D1}) 1";
+    for (text, composers, reordered) in [
+        (hebrew, [StandardEveryLine, EveryLine], true),
+        (hebrew, [EveryLine, StandardEveryLine], false),
+        ("(ab) 1", [StandardEveryLine, EveryLine], false),
+        ("ab\n\u{5D0}", [EveryLine, StandardEveryLine], true),
+        ("ab\n\u{5D0}", [StandardEveryLine, EveryLine], false),
+        ("\u{661}\u{662}", [StandardEveryLine, EveryLine], false),
+        ("\u{661}\u{662} / \u{663}\u{664}", [StandardEveryLine, EveryLine], true),
+        ("\u{661}\u{662} / |\u{663}\u{664}", [StandardEveryLine, EveryLine], false),
+        ("\u{202D}ab\u{2028}\u{5D0}\u{5D1}\u{202C}", [StandardEveryLine, EveryLine], true),
+        // An app can take the direction of the entity from its first letter.
+        ("\u{202D}\u{5D0}\u{5D1}\u{202C} 1", [StandardEveryLine, EveryLine], true),
+        // The entity is written without the control character, which ends a paragraph for a reader.
+        ("\u{661}\u{1E} / \u{662}", [StandardEveryLine, EveryLine], true),
+    ] {
+        let d = doc_with(|d| {
+            let mut typed = |y: f64| {
+                let style = |size: f64| CharStyle { size, fill: Paint::solid(Color::BLACK), ..CharStyle::default() };
+                let mut t = TextObject::point(Point::new(10.0, y), "", style(20.0));
+                t.runs = [20.0, 22.0].into_iter().zip(text.split('|')).map(|(size, run)| TextRun::new(run, style(size))).collect();
+                let paragraphs = composers.into_iter().take(t.paragraph_count());
+                t.set_paragraph_styles(paragraphs.map(|composer| ParaStyle { composer, ..ParaStyle::default() }).collect());
+                Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)))
+            };
+            vec![typed(30.0), typed(70.0)]
+        });
+        let editable = DxfOptions { preserve: Preserve::Editability, ..opts(&d) };
+        for (o, keeps) in [(editable.clone(), true), (DxfOptions { outline_text: true, ..editable }, false), (opts(&d), false)] {
+            let out = export(&d, &o).unwrap();
+            let k = kinds(&out);
+            let has = |kind: &str| k.iter().any(|k| k == kind);
+            let warned = art_warnings(&out).iter().filter(|w| **w == crate::scene::TYPED_ORDER).count();
+            let case = format!("{text:?}, {composers:?}, kept as text: {keeps}: {k:?}");
+            assert_eq!((has("TEXT"), has("HATCH")), (keeps && !reordered, !keeps || reordered), "{case}");
+            assert_eq!(warned, usize::from(keeps && reordered), "{case}");
+        }
+    }
+    let d = doc_with(|d| {
+        let style = CharStyle { size: 20.0, fill: Paint::solid(Color::BLACK), ..CharStyle::default() };
+        let mut t = TextObject::point(Point::ZERO, hebrew, style);
+        t.para.composer = StandardEveryLine;
+        t.para.direction = Some(vectorcraft_doc::ParaDirection::RightToLeft);
+        let mut path = craft_geom::BezPath::new();
+        path.move_to((10.0, 50.0));
+        path.line_to((190.0, 50.0));
+        t.kind = vectorcraft_doc::TextKind::OnPath { path: PathData::from_bezpath(&path), start: 0.0, end: None };
+        vec![Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)))]
+    });
+    let out = export(&d, &DxfOptions { preserve: Preserve::Editability, outline_text: false, ..opts(&d) }).unwrap();
+    let k = kinds(&out);
+    assert!(!k.iter().any(|k| k == "TEXT"), "{k:?}");
+    assert!(k.iter().any(|k| k == "HATCH"), "{k:?}");
+    assert!(!art_warnings(&out).contains(&crate::scene::TYPED_ORDER));
+}
+
 /// 100 pt type of an `H` whose crossbar ends inside its stems, crossed by a bar that runs against it,
 /// with `fill` and a 1 pt stroke.
 fn crossed_type_doc(fill: Paint) -> Document {
@@ -3032,7 +3097,7 @@ fn crop_keeps_area_type_whose_brush_art_reaches_the_region() {
 /// Area type right of the region with an inline graphic wider than the region: where a left indent
 /// sets only the graphic on the region, no text entity is written, since text entities leave it out,
 /// also with characters on both sides of the region. Characters on the region are written, and
-/// outlined type is, as it has the graphic's art.
+/// outlined type is, as it has the graphic's art, also type that is outlined to keep its typed order.
 #[test]
 fn crop_leaves_out_text_entities_whose_inline_graphic_alone_reaches_the_region() {
     use vectorcraft_doc::{InlineArt, TextRun};
@@ -3067,6 +3132,39 @@ fn crop_leaves_out_text_entities_whose_inline_graphic_alone_reaches_the_region()
                 let out = export(&d, &DxfOptions { preserve, crop: true, ..opts(&d) }).unwrap();
                 assert_eq!(!entities(&out).is_empty(), written, "{preserve:?}, from {start}, {cached:?}");
             }
+        }
+        let mut typed = d.clone();
+        if let Some(NodeKind::Text(t)) = typed.node_mut(id).map(|n| &mut n.kind) {
+            (t.para.composer, t.para.direction) = (vectorcraft_doc::Composer::StandardEveryLine, Some(vectorcraft_doc::ParaDirection::LeftToRight));
+            t.runs.iter_mut().filter(|r| r.inline.is_none()).for_each(|r| r.text = "\u{5D0}".into());
+            t.cached_bounds = None;
+        }
+        let out = export(&typed, &DxfOptions { preserve: Preserve::Editability, crop: true, ..opts(&typed) }).unwrap();
+        assert!(!entities(&out).is_empty(), "in typed order, from {start}");
+    }
+}
+
+/// Area type whose glyphs are outside the region and whose character stroke reaches it is written when it
+/// is outlined to keep its typed order, also where the box saved with it is off the region. A text entity
+/// has no stroke, so type that stays text is left out.
+#[test]
+fn crop_keeps_type_in_typed_order_whose_stroke_reaches_the_region() {
+    use vectorcraft_doc::Composer::{EveryLine, StandardEveryLine};
+    let mut d = text_doc("\u{5D0}", 20.0);
+    let id = d.layers[0].children().unwrap()[0].id;
+    for (composer, written) in [(StandardEveryLine, true), (EveryLine, false)] {
+        for saved in [false, true] {
+            let Some(NodeKind::Text(t)) = d.node_mut(id).map(|n| &mut n.kind) else { panic!("the type") };
+            t.xf = Affine::IDENTITY;
+            t.kind = vectorcraft_doc::TextKind::Area { frame: shapes::rectangle(Rect::new(260.0, 10.0, 350.0, 60.0)) };
+            (t.para.composer, t.para.direction, t.para.left_indent) = (composer, Some(vectorcraft_doc::ParaDirection::LeftToRight), -50.0);
+            (t.runs[0].style.stroke, t.runs[0].style.stroke_width) = (Paint::solid(Color::rgb(1.0, 0.0, 0.0)), 40.0);
+            t.cached_bounds = None;
+            let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
+            assert!(layout.bounds.x0 > 200.0 && layout.bounds.x0 < 220.0, "right of the region: {:?}", layout.bounds);
+            t.cached_bounds = saved.then_some(layout.bounds);
+            let out = export(&d, &DxfOptions { preserve: Preserve::Editability, crop: true, ..opts(&d) }).unwrap();
+            assert_eq!(!entities(&out).is_empty(), written, "{composer:?}, saved box: {saved}");
         }
     }
 }

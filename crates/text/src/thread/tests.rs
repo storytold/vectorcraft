@@ -726,30 +726,35 @@ fn a_frame_taken_out_of_a_numbered_list_keeps_its_numbers() {
 }
 
 /// Each frame sets its part of a list paragraph without a direction of its own by the text it holds. Neighboring
-/// frames that set their parts in two directions show them from the same sides outside the story.
+/// frames that set their parts in two directions show them from the same sides outside the story. A Standard
+/// composer sets both parts from left to right, so their indents are on the same sides.
 #[test]
 fn a_list_paragraph_set_in_two_directions_keeps_its_look_in_frames_taken_out_of_their_story() {
+    use vectorcraft_doc::Composer;
     use vectorcraft_doc::text::{Bullet, ParaList};
     let db = FontDb::global();
-    let listed = ParaStyle {
-        left_indent: 18.0,
-        first_line_indent: -18.0,
-        right_indent: 6.0,
-        list: Some(ParaList::bulleted(Bullet::Dot)),
-        ..Default::default()
-    };
-    let held = ["שלום עולם ", "Hello world"].map(|text| {
-        let mut t = frame(0.0);
-        t.runs = vec![TextRun { text: text.into(), style: CharStyle::default(), inline: None }];
-        t.set_paragraph_styles(vec![listed.clone()]);
-        t.first_para_continues = true;
-        t
-    });
-    let own = apart(db, &held.iter().collect::<Vec<_>>());
-    let indents = |t: &TextObject| (t.para_at(0).left_indent, t.para_at(0).right_indent);
-    assert_eq!(own.iter().flatten().map(indents).collect::<Vec<_>>(), [(6.0, 18.0), (18.0, 6.0)]);
-    for (was, own) in held.iter().zip(own.iter().flatten()) {
-        assert_same_look(db, was, own, &was.plain_text());
+    for (composer, sides) in [(Composer::EveryLine, [(6.0, 18.0), (18.0, 6.0)]), (Composer::StandardEveryLine, [(18.0, 6.0), (18.0, 6.0)])] {
+        let listed = ParaStyle {
+            composer,
+            left_indent: 18.0,
+            first_line_indent: -18.0,
+            right_indent: 6.0,
+            list: Some(ParaList::bulleted(Bullet::Dot)),
+            ..Default::default()
+        };
+        let held = ["שלום עולם ", "Hello world"].map(|text| {
+            let mut t = frame(0.0);
+            t.runs = vec![TextRun { text: text.into(), style: CharStyle::default(), inline: None }];
+            t.set_paragraph_styles(vec![listed.clone()]);
+            t.first_para_continues = true;
+            t
+        });
+        let own = apart(db, &held.iter().collect::<Vec<_>>());
+        let indents = |t: &TextObject| (t.para_at(0).left_indent, t.para_at(0).right_indent);
+        assert_eq!(own.iter().flatten().map(indents).collect::<Vec<_>>(), sides, "{composer:?}");
+        for (was, own) in held.iter().zip(own.iter().flatten()) {
+            assert_same_look(db, was, own, &format!("{}, {composer:?}", was.plain_text()));
+        }
     }
 }
 
