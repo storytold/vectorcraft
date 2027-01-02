@@ -10,7 +10,7 @@ use vectorcraft_doc::{Appearance, Document, Node, NodeId};
 
 use super::graphics::{GState, NO_MEMORY_FOR_ART, Out, TOO_MUCH};
 use super::interp::{Interp, NO_MEMORY, max_ops, with_live_limit, with_ops_limit};
-use super::obj::{Obj, PsError, Res, live_bytes};
+use super::obj::{Obj, Op, PsError, Res, live_bytes};
 use super::text::KernAppearances;
 
 /// An interpreter that ran `src`, and how that ended.
@@ -473,6 +473,43 @@ fn what_a_file_draws_is_limited_for_each_chunk_of_it() {
         let drawn = with_free(free, None, || out.push(node(), &[])).is_some();
         assert_eq!((drawn, out.warnings), (note.is_none(), note.map(String::from).into_iter().collect()), "{chunks} chunks, {free:?} bytes free");
     }
+}
+
+/// A group fits up to the last object that the file may draw.
+#[test]
+fn a_group_fits_up_to_what_a_file_may_draw() {
+    let page = Rect::new(0.0, 0.0, 100.0, 100.0);
+    for (elements, fits) in [((1 << 24) - 1, true), (1 << 24, false), (usize::MAX, false)] {
+        let mut out = Out::new(Document::new(100.0, 100.0), Affine::IDENTITY, page);
+        out.elements = elements;
+        assert_eq!(out.group_fits(&[]), fits, "{elements} drawn");
+        assert_eq!((out.elements, out.warnings.len()), (elements, 0), "the check draws nothing");
+    }
+}
+
+/// The glyphs of a string stay as they were drawn where the group around them is past what the file may draw.
+#[test]
+fn glyphs_at_the_limit_of_what_a_file_draws_stay_without_a_group() {
+    let font = "8 dict begin /FontName /Boxes def /FontType 3 def /FontMatrix [0.001 0 0 0.001 0 0] def /FontBBox [0 0 1000 1000] def\n\
+                /Encoding 256 array def 0 1 255 { Encoding exch /box put } for\n\
+                /BuildChar { pop pop 600 0 setcharwidth 0 0 500 700 rectfill } def\n\
+                FontName currentdict end definefont 50 scalefont setfont 10 20 moveto (ab)";
+    let drawn = |left: Option<usize>| {
+        let (mut it, end) = ran(font);
+        assert_eq!(end, Ok(()));
+        if let Some(left) = left {
+            it.out.elements = (1 << 24) - left;
+        }
+        let before = it.out.elements;
+        assert_eq!(it.op(Op::Show), Ok(()));
+        let objects: Vec<usize> = it.out.drawn.iter().map(|(_, n)| n.children().map_or(0, Vec::len)).collect();
+        (objects, it.out.elements - before)
+    };
+    // One group of two, which takes one more than its glyphs do.
+    let (grouped, needed) = drawn(None);
+    assert_eq!(grouped, [2]);
+    assert_eq!(drawn(Some(needed)).0, [2]);
+    assert_eq!(drawn(Some(needed - 1)).0, [0, 0]);
 }
 
 /// An outline can cross the first chunk's limit. A line drawn at its mean weight warns why its outline was left out.

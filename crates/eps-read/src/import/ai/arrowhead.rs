@@ -96,7 +96,7 @@ fn with_effects_applied(art: &Node) -> Option<Cow<'_, Node>> {
     }
     // The art names nothing that a document defines but the patterns and brushes of its paints.
     let mut doc = Document::new(1.0, 1.0);
-    let shown = without_hidden_effects(art, !art.visible);
+    let shown = without_hidden_effects(art, !art.visible, false);
     let bake = || vectorcraft_effects::with_copied_anchor_limit(MAX_ART_ANCHORS, || vectorcraft_effects::bake_art(&mut doc, &shown));
     let (baked, copies) = vectorcraft_effects::try_whole_effects(bake).ok()?;
     if copies.left_out {
@@ -105,9 +105,10 @@ fn with_effects_applied(art: &Node) -> Option<Cow<'_, Node>> {
     Some(Cow::Owned(baked.unwrap_or(shown)))
 }
 
-/// `n` with effects removed from hidden art, hidden rows, and guides. A clipping path keeps its
-/// geometry effects even when hidden. Transparent art can still supply geometry to Pathfinder.
-fn without_hidden_effects(n: &Node, hidden: bool) -> Node {
+/// `n` with effects removed from hidden and fully transparent art, hidden rows, and guides. A clipping
+/// path keeps its geometry effects even when it doesn't show. Transparent art keeps its own where a
+/// group around it has effects (`supplies`): Pathfinder reads its geometry, and others its bounds.
+fn without_hidden_effects(n: &Node, hidden: bool, supplies: bool) -> Node {
     let mut out = n.clone();
     let clear_all = hidden || matches!(n.kind, NodeKind::Path { guide: true, .. });
     if clear_all {
@@ -118,12 +119,13 @@ fn without_hidden_effects(n: &Node, hidden: bool) -> Node {
             item.effects_mut().clear();
         }
     }
+    let supplies = supplies || has_effect(&out.appearance.effects) || out.appearance.items.iter().any(|item| has_effect(item.effects()));
     if let NodeKind::Group { children, clip } = &mut out.kind {
         let clipping = if *clip { vectorcraft_doc::clipping_path_in(children) } else { None };
         for (i, c) in children.iter_mut().enumerate() {
             let is_clip = clipping == Some(i);
-            let hidden = hidden || (!c.visible && !is_clip);
-            *c = Arc::new(without_hidden_effects(c, hidden));
+            let unseen = !c.visible || (c.opacity <= 0.0 && !supplies);
+            *c = Arc::new(without_hidden_effects(c, hidden || (unseen && !is_clip), supplies));
         }
     }
     out
@@ -302,10 +304,14 @@ impl Parts {
         craft_pathops::try_unite_all(&refs).ok()
     }
 
-    /// Whether a fill or stroke with `paint` and blending mode `blend` can be read here: any in the
-    /// head's art, and a white one in an opacity mask's.
+    /// Whether a fill or stroke with `paint` and blending mode `blend` can be read here: any without a
+    /// partly transparent gradient in the head's art, and a white one in an opacity mask's.
     fn reads_paint(&self, paint: &Paint, blend: BlendMode) -> bool {
-        !self.in_mask || (blend == BlendMode::Normal && matches!(paint, Paint::Solid { color, .. } if white(color)))
+        if self.in_mask {
+            return blend == BlendMode::Normal && matches!(paint, Paint::Solid { color, .. } if white(color));
+        }
+        let Paint::Gradient(g) = paint else { return true };
+        g.gradient.stops.iter().all(|s| s.opacity >= 1.0) && g.freeform.as_ref().is_none_or(|f| f.points.iter().all(|p| p.opacity >= 1.0))
     }
 
     /// Read the fills and strokes of path or compound path `n`, its outline `path` filled under
@@ -454,7 +460,7 @@ mod tests {
 
     use craft_geom::{FillRule, PathData, Point, SubPath};
     use serde_json::{Value, json};
-    use vectorcraft_color::{BlendMode, Color, Paint};
+    use vectorcraft_color::{BlendMode, Color, Gradient, GradientKind, GradientPaint, GradientStop, Paint};
     use vectorcraft_doc::{Appearance, Effect, Knockout, Node, NodeId, NodeKind, OpacityMask, WidthProfile};
 
     use super::{MAX_ART_ANCHORS, MAX_DEPTH, head, paints, with_effects_applied};
@@ -774,6 +780,7 @@ mod tests {
         let beside = |n: Node| Arc::new(art(vec![wedge(), Arc::new(n)]));
         assert!(head_box(beside((*dense).clone())).is_none(), "too many anchors in its copies");
         assert_box("hidden", beside(Node { visible: false, ..(*dense).clone() }), whole);
+        assert_box("fully transparent", beside(Node { opacity: 0.0, ..(*dense).clone() }), whole);
         assert_box("a transparent block", beside(Node { opacity: 0.0, ..block(3, (8.5, -4.0), Color::BLACK) }), whole);
         // A mask with no art hides what it is on, a shadow too.
         let shadowed = with_effect(&wedge(), effect("stylize.dropShadow", json!({})));
@@ -845,9 +852,20 @@ mod tests {
             f.opacity = 0.5;
         }
         faint_fill.appearance = ap.into();
+        // A gradient that fades out at its end, and the same one opaque.
+        let fading = |opacity: f32| {
+            let mut stops = vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::BLACK)];
+            stops[1].opacity = opacity;
+            let fill = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, stops))));
+            let mut n = (*wedge()).clone();
+            n.appearance = Appearance::basic(fill, Paint::None, 1.0).into();
+            Arc::new(n)
+        };
+        assert!(head("W", &art(vec![sample(), fading(1.0)])).is_some(), "an opaque gradient");
         let mut masked = (*wedge()).clone();
         masked.extras_mut().mask = Some(Box::new(OpacityMask { art: sample(), clip: true, invert: false, disabled: false, linked: true }));
         let cases = [
+            ("a gradient that fades out", art(vec![sample(), fading(0.0)])),
             ("a head at half opacity", art(vec![sample(), half(wedge())])),
             ("a fill at half opacity", art(vec![sample(), Arc::new(faint_fill)])),
             ("a group at half opacity", art(vec![sample(), half(Arc::new(art(vec![wedge()])))])),

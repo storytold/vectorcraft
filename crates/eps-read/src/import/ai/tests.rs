@@ -1593,6 +1593,23 @@ fn a_gradient_stop_naming_a_type_color_and_a_meshs_process_color_has_the_type_co
     }
 }
 
+/// A palette's color that isn't global keeps its name from a type color, so a gradient stop at a tint of the name is a tint
+/// of the CMYK color that the swatch and a mesh have.
+#[test]
+fn a_gradient_stop_naming_a_local_swatch_and_a_meshs_process_color_has_its_cmyk_tint() {
+    let gradient =
+        format!("%AI5_BeginGradient: (Fade)\n(Fade) 0 2 Bd\n[\n%_1 0 1 6 50 100 Bs\n%_{RGB_INK} 0.5 1 4 1 6 50 0 Bs\nBD\n%AI5_EndGradient\n");
+    let filled = format!("Bb\n1 (Fade) 0 0 0 10 1 0 0 1 0 0 Bg\n{}f\n0 BB\n", rect_path(0.0, 0.0, 10.0, 10.0));
+    let mesh = mesh_in("[0.18 1 1 0.1 /DeviceCMYK (Ink Red) /Process]", "0.5");
+    let palette = "%AI5_BeginPalette\n0 0 Pb\n0.18 1 1 0.1 k\n(Ink Red)\nPc\nPB\n%AI5_EndPalette\n";
+    for (what, palette, color) in [("no palette", "", INK_RGB), ("a local swatch", palette, INK_CMYK)] {
+        let doc = read_ok(&format!("{CMYK_MODEL}{gradient}{palette}{}{}", type_ink_style(RGB_INK), layer(&(filled.clone() + &mesh)))).doc;
+        let Paint::Gradient(g) = fill(&art(&doc)[0]) else { panic!("{what}: {:?}", fill(&art(&doc)[0])) };
+        let stop = g.gradient.stops.iter().min_by(|a, b| a.offset.total_cmp(&b.offset)).expect("the ink's stop");
+        assert_eq!((stop.color, stop.tint_source().is_some()), (color.tinted(0.5), palette.is_empty()), "{what}");
+    }
+}
+
 /// An RGB tint that comes before a global process color of its name makes a spot swatch in that color's
 /// CMYK values, whose new tints are mixed from the RGB color.
 #[test]
@@ -9218,7 +9235,12 @@ fn legacy_font_names_are_read_up_to_256_bytes() {
     // The `_` that starts a re-encoded font's name is not part of the font's.
     let unlisted = legacy_texts(&point_type("", "A").replace("_Helvetica", &format!("_{old}")));
     assert_eq!(unlisted[0].runs[0].style.font_family, "x".repeat(255));
-    for (original, family) in [(old.as_str(), "x".repeat(256)), ("Courier", "Courier".to_string())] {
+    // An installed face whose name has a long suffix of a re-encoded copy after it is found all the same.
+    let installed = vectorcraft_text::test_fonts::named_copy(false, ("Longcode Sans", "Regular", "1.0", "LongcodeSans-Regular")).unwrap();
+    assert_eq!(vectorcraft_text::FontDb::global().add_font(installed), 1);
+    let found = format!("LongcodeSans-Regular*{}", "1".repeat(300));
+    let cases = [(old.as_str(), "x".repeat(256)), ("Courier", "Courier".to_string()), (found.as_str(), "Longcode Sans".to_string())];
+    for (original, family) in cases {
         for comment in [format!("%AI3_BeginEncoding: {new} {original}"), "%AI3_BeginEncoding:".to_string()] {
             let setup = format!("{comment}\n[ 65/eacute\n/{new}/{original} 0 0 1 TZ\n%AI3_EndEncoding AdobeType\n");
             let data = type_stream7(&point_type("", "A").replace("_Helvetica", &new))
@@ -9429,6 +9451,16 @@ fn legacy_type_in_a_cmap_that_cannot_be_read_is_left_out_with_a_warning() {
     assert_eq!(legacy_read(&on_hidden_lines(&shown)).warnings, Vec::<String>::new());
     let invisible = point_type("3 Tr", "AB").replace("/_Helvetica", "/_Test-W3-GBT-H");
     assert_eq!(legacy_read(&invisible).warnings, Vec::<String>::new());
+    // A hidden object doesn't show either. One that clips, or in a compound path, shapes what shows.
+    for (art, noted) in [
+        (format!("1 Xw\n{shown}"), false),
+        (format!("0 Xw\n{shown}"), true),
+        (format!("q\n1 Xw\n{}Q\n", typed("GBT-EUC-H", "A\\326\\320").replace("/_Test", "7 Tr\n/_Test")), true),
+        (format!("*u\n1 Xw\n{shown}*U\n"), true),
+    ] {
+        let warnings = legacy_read(&art).warnings;
+        assert_eq!(warnings.iter().any(|w| w == UNREAD_CMAP), noted, "{art}: {warnings:?}");
+    }
     assert_eq!(legacy_read(&(shown + &typed("H", "F|"))).warnings, [UNREAD_CMAP]);
 }
 
@@ -10739,6 +10771,8 @@ fn legacy_tab_definitions_skipped_capped_and_left_open() {
     for (art, warned) in [
         (point_type(&format!("(A\\r) Tx\n{over}\n(\\r) TX\n{small}"), "B"), true),
         (point_type(&format!("(A\\r) Tx\n{over}\n{small}\n(\\r) TX"), "B"), false),
+        // Characters added to a paragraph that started before the definition don't use it.
+        (point_type("", "A").replace("TO\n", &format!("{over}\n(B) Tx\n{small}\nTO\n")), false),
         (ending(&over), true),
         (ending(&format!("{over}\n(\\r) TX\n{small}")), true),
         (ending(&format!("{over}\n{small}")), false),
@@ -13399,7 +13433,9 @@ fn masks_lost_in_the_art_of_a_disabled_mask_are_not_noted() {
     let compound = format!("*u\n{green}*u\n{green}*U\n{inner}*U\n");
     let clips = format!("{}{}", filled_clip("0 0 1", 5.0), filled_clip("0 1 0", 25.0)).replace("W\nf\n", "W\nB\n");
     let group = format!("q\n*u\nu\n*u\n0 0 0 XA\n1 w\n{clips}*U\nU\n{inner}*U\n{square}Q\n");
-    for (art, note) in [(compound, NESTED_MASK_LEFT_OUT), (group, PATHS_MASK_LEFT_OUT)] {
+    // Filled clipping paths of one group in a compound path, which share no area.
+    let stack = format!("q\n*u\nq\n{}Q\n*U\n{square}Q\n", clips.replace("W\nB\n", "W\nf\n"));
+    for (art, note) in [(compound, NESTED_MASK_LEFT_OUT), (group, PATHS_MASK_LEFT_OUT), (stack, read::GROUP_FILLS_CUT)] {
         let warnings = [0, 1].map(|disabled| legacy_read(&format!("{square}{}", on_hidden_lines(&mask(disabled, &art)))).warnings);
         assert_eq!(warnings, [vec![note.to_owned()], vec![]]);
     }
@@ -32214,6 +32250,19 @@ fn a_version_8_brush_fallback_keeps_the_paths_state() {
     assert_eq!(tags(group), (String::new(), vec![("Source".into(), "original".into())]));
     let [drawn] = group.children().unwrap().as_slice() else { panic!("{a:#?}") };
     assert!(drawn.visible && !drawn.locked, "{a:#?}");
+}
+
+/// What a brush drew on commented lines, kept in the place of its path, is noted once the object around it opens live.
+#[test]
+fn a_version_8_brush_fallback_in_a_live_object_is_noted() {
+    let styles = styles_and_list(&[shadow_style("Shadow")], &["Shadow"]);
+    let look = format!("{RED}{}f\n", rect_path(20.0, 18.0, 100.0, 62.0));
+    let object = hidden_once(&format!("0 Ae\nu\n{}U\n", version_8_brushed(CALLIGRAPHIC, &look, &[])));
+    let r = read_ok(&format!("{styles}{}", layer(&format!("0 Ae\nu\n{look}U\n{object}1 (Shadow) XW\n"))));
+    let a = art(&r.doc);
+    let [live] = a.as_slice() else { panic!("{a:#?}") };
+    assert_eq!(live.appearance.effects.len(), 1, "{live:#?}");
+    assert!(r.warnings.iter().any(|w| w.contains("drawn look (1)")), "{:?}", r.warnings);
 }
 
 /// The settings a version 8 file's path gives its brush are the stroke's own where they differ from the

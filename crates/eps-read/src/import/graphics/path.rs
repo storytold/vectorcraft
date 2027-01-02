@@ -716,6 +716,8 @@ impl Interp<'_> {
                 self.out.unsure_clip(&c, unsure);
                 self.g.clips.push(c);
             }
+            // On the null device no art is drawn in the clip.
+            _ if self.g.null => {}
             // A clip that isn't kept warns here, as the art drawn in it can't.
             Some(_) => {
                 self.out.warn(&deep_clips());

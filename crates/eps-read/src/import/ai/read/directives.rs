@@ -1500,7 +1500,7 @@ impl<'a> Reader<'a> {
     /// groups whose own paint goes over live blends, envelopes or masked objects, listing the type
     /// beside type that lost its look, reading the styles of its objects (only a kept definition commits what
     /// they hold), finding the areas that compound paths with type clip to, keeping placed PDFs in symbols, cutting type into horizontal blocks, the styles of its runs, its
-    /// characters, the swatch names of gradient mesh points and what geometry effects make for the comparisons with
+    /// characters, the points that effects on single paths of compound paths make, the swatch names of gradient mesh points and what geometry effects make for the comparisons with
     /// drawn looks ([`Reader::take_back_budgets`] takes back what is left; only a kept definition
     /// commits its mesh link bytes), with the scale to compare the outlines at and the patterns and spot
     /// inks kept from placed PDFs, the room for objects, whether VectorCraft wrote the file's type, and
@@ -1518,6 +1518,7 @@ impl<'a> Reader<'a> {
         sub.envelope_spent = std::mem::take(&mut self.envelope_spent);
         sub.dash_checks = self.dash_checks;
         sub.move_checks = self.move_checks;
+        sub.reshaped_points = self.reshaped_points;
         sub.look_pairs = self.look_pairs;
         sub.outlines.left = self.outlines.left;
         sub.outlines.scale = if self.pattern.is_some() || self.symbol.is_some() {
@@ -1594,6 +1595,7 @@ impl<'a> Reader<'a> {
         self.envelope_spent = std::mem::take(&mut sub.envelope_spent);
         self.dash_checks = sub.dash_checks;
         self.move_checks = sub.move_checks;
+        self.reshaped_points = sub.reshaped_points;
         self.look_pairs = sub.look_pairs;
         self.outlines.left = sub.outlines.left;
         self.copy_checks = sub.copy_checks;
@@ -2799,17 +2801,22 @@ mod tests {
         use vectorcraft_effects::EffectWork;
         let mut reader = Reader::new(b"");
         reader.envelope_spent.work = EffectWork::new(100, 200);
+        // The points that effects on single paths of compound paths make are shared in the same way.
+        reader.reshaped_points = 100;
         let mut outer = Reader::new(b"");
         reader.lend_budgets(&mut outer);
         assert!(outer.envelope_spent.work.take(EffectWork::new(30, 30)));
+        outer.reshaped_points -= 30;
         let mut inner = Reader::new(b"");
         outer.lend_budgets(&mut inner);
         assert!(inner.envelope_spent.work.take(EffectWork::new(50, 50)));
+        inner.reshaped_points -= 50;
         outer.take_back_budgets(&mut inner);
         reader.take_back_budgets(&mut outer);
-        assert_eq!(reader.envelope_spent.work, EffectWork::new(20, 120));
+        assert_eq!((reader.envelope_spent.work, reader.reshaped_points), (EffectWork::new(20, 120), 20));
         let mut next = Reader::new(b"");
         reader.lend_budgets(&mut next);
+        assert_eq!(next.reshaped_points, 20);
         assert!(!next.envelope_spent.work.take(EffectWork::new(21, 21)), "an anchor more than is left");
         assert!(next.envelope_spent.work.take(EffectWork::new(20, 21)));
     }
