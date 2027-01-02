@@ -809,6 +809,51 @@ fn an_export_does_not_warn_of_the_color_of_pictures_it_leaves_out() {
     assert_eq!(notes(&mut s, "off.png", json!({})), 0, "off the artboard");
 }
 
+/// Two pictures show one file, which only the second can't take its color from. The export tells of it when it
+/// shows the second one.
+#[test]
+fn an_export_warns_of_color_for_the_picture_that_loses_it() {
+    let dir = vectorcraft_testkit::TempDir::new("freehand-export-one-colored");
+    let red = vectorcraft_color::Paint::solid(vectorcraft_color::Color::rgb8(255, 0, 0));
+    let mut s = open_colored(&dir, &red, false);
+    let ids: Vec<_> = linked_ids(&s).into_iter().map(vectorcraft_doc::NodeId).collect();
+    write_gray_with_alpha(&dir.join("logo.png"));
+    for colored_shows in [true, false] {
+        s.edit("Hide", |d, _| {
+            d.node_mut(ids[0]).unwrap().extras_mut().colorize = None;
+            d.node_mut(ids[0]).unwrap().visible = !colored_shows;
+            d.node_mut(ids[1]).unwrap().visible = colored_shows;
+            Ok(())
+        })
+        .unwrap();
+        let r = s.execute("document.export", &json!({"path": dir.join("out.png")})).unwrap();
+        assert_eq!(notes_of(&r, "logo.png"), usize::from(colored_shows), "{r}");
+    }
+}
+
+/// A WMF holds a picture outside its clipping path, which the other formats leave out.
+#[test]
+fn an_export_warns_of_color_outside_a_clipping_path_when_it_writes_the_picture() {
+    let dir = vectorcraft_testkit::TempDir::new("freehand-export-clipped");
+    let red = vectorcraft_color::Paint::solid(vectorcraft_color::Color::rgb8(255, 0, 0));
+    let mut s = open_colored(&dir, &red, false);
+    let ids = linked_ids(&s);
+    s.edit("Hide", |d, _| {
+        d.node_mut(vectorcraft_doc::NodeId(ids[1])).unwrap().visible = false;
+        Ok(())
+    })
+    .unwrap();
+    s.execute("shape.rectangle", &json!({"x": 180, "y": 5, "width": 15, "height": 10})).unwrap();
+    let path = s.doc().unwrap().selection.objects[0].0;
+    s.execute("select.set", &json!({"ids": [ids[0], path]})).unwrap();
+    s.execute("object.clippingMask.make", &json!({})).unwrap();
+    write_gray_with_alpha(&dir.join("logo.png"));
+    for (file, count) in [("out.png", 0), ("out.wmf", 1)] {
+        let r = s.execute("document.export", &json!({"path": dir.join(file)})).unwrap();
+        assert_eq!(notes_of(&r, "logo.png"), count, "{file}: {r}");
+    }
+}
+
 #[test]
 fn printing_warns_once_of_a_color_that_a_picture_found_later_does_not_take() {
     use vectorcraft_color::{Color, Paint};

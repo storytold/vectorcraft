@@ -745,7 +745,8 @@ pub(super) struct PrintedFallbacks {
     /// Whether the art draws a placed document whose file is not mounted in the document: one past the
     /// limit of [`Document::with_bitmap_placed_art`], when that mounted only part of them.
     pub uninspected: bool,
-    /// Where the bytes of the files of all the images that the art draws are in memory.
+    /// Where the bytes of the files of the images that the art draws are in memory, without the images that no
+    /// warning is about ([`Document::is_image_unaffected`]).
     pub image_files: BTreeSet<usize>,
 }
 
@@ -1674,9 +1675,11 @@ impl<'a> Printed<'a> {
 
     /// Sets the walk to the art of a file that holds `held`. The opacity masks and pattern tiles that the
     /// file leaves out, and the layers that do not print, count only in the objects that `samples` picks,
-    /// which the file draws into images and halftones.
+    /// which the file draws into images and halftones. Clipping paths cut nothing in a file that they do not
+    /// clip.
     fn leave_out_unheld(&mut self, held: HeldArt, samples: &'a dyn Fn(&Node) -> bool) {
         self.hidden = held.hidden;
+        self.unclipped |= held.unclipped;
         self.omit_non_printing = !held.non_printing;
         self.omit_masks = !held.masks;
         self.omit_pattern_tiles = !held.tiles;
@@ -2662,7 +2665,9 @@ impl<'a> Printed<'a> {
             && let Some(fallbacks) = &mut self.fallbacks
         {
             // With a color mask, `im` shows other pixels than those of the image's file.
+            // An object of the document that no warning is about can share its file with one that has a warning.
             if let NodeKind::Image(own) = &n.kind
+                && !(self.own && self.d.is_image_unaffected(n.id))
                 && let Some(file) = self.d.images.get(&own.key)
             {
                 fallbacks.image_files.insert(Arc::as_ptr(&file.bytes) as usize);

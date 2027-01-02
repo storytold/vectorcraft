@@ -142,6 +142,7 @@ impl Document {
             placed_preview_read_limit: _,
             image_preview_read_limit: _,
             image_notes: _,
+            unaffected_images: _,
             placed_reads: _,
             brush_plate,
             dimension_measurement,
@@ -457,6 +458,7 @@ impl Document {
             placed_preview_read_limit: Default::default(),
             image_preview_read_limit: Default::default(),
             image_notes: Default::default(),
+            unaffected_images: Default::default(),
             placed_reads: Default::default(),
             brush_plate: None,
         };

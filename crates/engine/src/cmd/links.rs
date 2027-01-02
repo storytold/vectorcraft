@@ -1816,7 +1816,9 @@ pub(super) fn output_linked_images_with_cache<'a>(
         warnings = notes.warnings();
         let images = notes.images_by_warning();
         if !images.is_empty() {
-            out.to_mut().keep_image_notes(&images);
+            let out = out.to_mut();
+            out.keep_image_notes(&images);
+            out.mark_unaffected_images(notes.unaffected);
         }
     }
     if search != OutputSearch::Primary && !keys.is_empty() {
@@ -1899,10 +1901,16 @@ struct RecoveredImage {
 }
 
 impl RecoveredImage {
-    fn report_color(&self, notes: &mut ProfileNotes, included: bool, loss: Option<&str>) {
-        if included && let Some(note) = joined_image_notes(self.color_note.as_deref(), loss) {
+    /// Adds to `notes` what image object `id`, which shows this file, loses of its color, when it is `included`.
+    fn report_color(&self, notes: &mut ProfileNotes, id: NodeId, included: &BTreeSet<NodeId>, loss: Option<&str>) {
+        if !included.contains(&id) {
+            return;
+        }
+        if let Some(note) = joined_image_notes(self.color_note.as_deref(), loss) {
             notes.add(&self.link.path, note);
             notes.add_image(&self.link.path, &self.image.blob.bytes);
+        } else {
+            notes.unaffected.insert(id);
         }
     }
 }
@@ -2101,14 +2109,14 @@ fn use_raster_sources(
         im.key.clone_from(&source.image.key);
         // Only a source never read has its colors here.
         let Some(colors) = colors.get(&key) else {
-            source.report_color(refused, included.contains(&n.id), None);
+            source.report_color(refused, n.id, included, None);
             return (out, ClipTo::Keep);
         };
         let img = &source.image;
         // A hidden image takes the pixels too, but its color is not missing from a print.
         let mut settle = |out: &mut Node| {
             let loss = colors.settle(out, awaits_file_color(n));
-            source.report_color(refused, included.contains(&n.id), loss);
+            source.report_color(refused, n.id, included, loss);
         };
         if n.is_distorted_image() {
             let link = im.link.clone();
@@ -3672,8 +3680,10 @@ pub(crate) struct ProfileNotes {
     notes: Vec<(String, String)>,
     files: fileio::KnownFiles,
     /// The bytes of the images that the notes are about, each with the place of its note, or `None` for a
-    /// file noted under another path.
+    /// file noted under another path that can't be told.
     images: Vec<(Option<usize>, Arc<Vec<u8>>)>,
+    /// The image objects whose files were read without a note.
+    unaffected: BTreeSet<NodeId>,
 }
 
 impl ProfileNotes {
@@ -3686,16 +3696,18 @@ impl ProfileNotes {
         }
     }
 
-    /// Remember that the note of the file at `path`, added before, is about images that show `bytes`.
+    /// Remember that the note of the file at `path`, added before, maybe under another name of the file, is
+    /// about images that show `bytes`.
     fn add_image(&mut self, path: &str, bytes: &Arc<Vec<u8>>) {
-        let note = self.notes.iter().position(|(known, _)| known == path);
+        let noted = |same: &dyn Fn(&str) -> bool| self.notes.iter().position(|(known, _)| same(known));
+        let note = noted(&|known| known == path).or_else(|| noted(&|known| fileio::same_file(known, path)));
         if !self.images.iter().any(|(at, known)| *at == note && Arc::ptr_eq(known, bytes)) {
             self.images.push((note, bytes.clone()));
         }
     }
 
-    /// The bytes of the images that each of [`Self::warnings`] is about. Those of a file noted under another
-    /// path count for every warning.
+    /// The bytes of the images that each of [`Self::warnings`] is about. Those of a file whose note can't be
+    /// told count for every warning.
     fn images_by_warning(&self) -> vectorcraft_doc::placed_document::ImageNotes {
         let mut images_of = vectorcraft_doc::placed_document::ImageNotes::new();
         for (note, warning) in self.warnings().into_iter().enumerate() {

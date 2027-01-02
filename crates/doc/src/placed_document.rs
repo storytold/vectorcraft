@@ -947,6 +947,17 @@ impl Document {
     pub fn image_notes(&self) -> &ImageNotes {
         &self.image_notes
     }
+
+    /// Remember the image objects `ids` of this document, read for output without a warning.
+    pub fn mark_unaffected_images(&mut self, ids: impl IntoIterator<Item = crate::NodeId>) {
+        self.unaffected_images.extend(ids);
+    }
+
+    /// Was image object `id` of this document read for output without a warning
+    /// ([`Self::mark_unaffected_images`])?
+    pub fn is_image_unaffected(&self, id: crate::NodeId) -> bool {
+        self.unaffected_images.contains(&id)
+    }
 }
 
 /// Warnings, each with the bytes of the image files it is about. The images of a document that show such a

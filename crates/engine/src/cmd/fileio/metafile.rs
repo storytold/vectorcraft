@@ -109,7 +109,7 @@ pub(super) fn encode_flattening(
         lost.omit_pattern_tiles();
     }
     lost.note_resolution_over(doc, flattened.as_ref().unwrap_or(doc), Some(&rects), hidden, true, &mut enc.warnings);
-    enc.held = super::HeldArt { hidden, masks: false, tiles: kind == Kind::Emf, non_printing: true };
+    enc.held = super::HeldArt { hidden, masks: false, tiles: kind == Kind::Emf, non_printing: true, unclipped: kind != Kind::Emf };
     let held = (enc.held, crate::cmd::fonts::EffectImages::RasterEffects);
     // Only an EMF clips the art to its artboard; a WMF or PICT writes it whole, past the edge too.
     if kind == Kind::Emf {

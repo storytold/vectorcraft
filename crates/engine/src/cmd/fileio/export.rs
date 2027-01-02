@@ -1037,6 +1037,8 @@ pub(crate) struct HeldArt {
     pub(crate) tiles: bool,
     /// Layers that do not print.
     pub(crate) non_printing: bool,
+    /// The art in clip groups whole, also outside their clipping paths.
+    pub(crate) unclipped: bool,
 }
 
 impl Default for HeldArt {
@@ -1046,9 +1048,10 @@ impl Default for HeldArt {
 }
 
 impl HeldArt {
-    /// Opacity masks, pattern tiles, non-printing layers and the objects that `hidden` says.
+    /// Opacity masks, pattern tiles, non-printing layers and the objects that `hidden` says, each cut by the
+    /// clipping paths around it.
     pub(crate) fn with_hidden(hidden: HiddenArtwork) -> Self {
-        Self { hidden, masks: true, tiles: true, non_printing: true }
+        Self { hidden, masks: true, tiles: true, non_printing: true, unclipped: false }
     }
 
     /// The art to bake for a file that holds this.

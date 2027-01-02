@@ -764,6 +764,10 @@ pub struct Document {
     /// ([`Document::keep_image_notes`]), never saved.
     #[serde(skip)]
     image_notes: placed_document::ImageNotes,
+    /// The linked images read for output that no warning is about ([`Document::mark_unaffected_images`]),
+    /// never saved.
+    #[serde(skip)]
+    unaffected_images: BTreeSet<NodeId>,
     /// Placement reads retained by a prepared document while its mounted resources are in use.
     #[serde(skip)]
     placed_reads: placed_document::PlacedReads,
