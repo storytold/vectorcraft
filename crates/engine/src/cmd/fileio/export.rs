@@ -401,6 +401,12 @@ pub(crate) enum HiddenArtwork {
 /// Only the ordinary groups and layers whose artwork can appear in the file supply resource
 /// references. Other containers keep their construction inputs, including a clip or trace source.
 fn resource_reference_art(node: &Arc<Node>, hidden: HiddenArtwork) -> Option<Arc<Node>> {
+    reference_art(node, hidden, false)
+}
+
+/// [`resource_reference_art`]. With `places`, an empty hidden group takes the place of each object left out
+/// of `node`, so the objects after it keep their places, which the changes of a symbol instance name.
+fn reference_art(node: &Arc<Node>, hidden: HiddenArtwork, places: bool) -> Option<Arc<Node>> {
     let layer = matches!(node.kind, NodeKind::Layer { .. });
     if !node.visible && hidden != HiddenArtwork::Included && !(layer && matches!(hidden, HiddenArtwork::PdfLayers | HiddenArtwork::Layers)) {
         return None;
@@ -414,7 +420,12 @@ fn resource_reference_art(node: &Arc<Node>, hidden: HiddenArtwork) -> Option<Arc
     let kept: Vec<_> = children
         .iter()
         .enumerate()
-        .filter_map(|(i, child)| if clip == Some(i) || (source && i == 0) { Some(child.clone()) } else { resource_reference_art(child, hidden) })
+        .filter_map(|(i, child)| {
+            if clip == Some(i) || (source && i == 0) {
+                return Some(child.clone());
+            }
+            reference_art(child, hidden, places).or_else(|| places.then(|| Arc::new(empty_hidden(child))))
+        })
         .collect();
     if kept.len() == children.len() && kept.iter().zip(children).all(|(a, b)| Arc::ptr_eq(a, b)) {
         return Some(node.clone());
@@ -422,6 +433,13 @@ fn resource_reference_art(node: &Arc<Node>, hidden: HiddenArtwork) -> Option<Arc
     let mut copy = Node::clone(node);
     *copy.children_mut()? = kept;
     Some(Arc::new(copy))
+}
+
+/// An empty hidden group with the id of `n`, to take its place.
+fn empty_hidden(n: &Node) -> Node {
+    let mut empty = Node::group(n.id, vec![]);
+    empty.visible = false;
+    empty
 }
 
 /// `node` with an empty hidden group in place of each hidden clipping path in its ordinary groups and
@@ -433,13 +451,7 @@ fn without_hidden_clips(node: &Node) -> Option<Node> {
     let clip = node.clipping_path().filter(|clip| !clip.visible).and(node.clipping_path_index());
     let mut out: Option<Node> = None;
     for (i, child) in node.children()?.iter().enumerate() {
-        let changed = if clip == Some(i) {
-            let mut empty = Node::group(child.id, vec![]);
-            empty.visible = false;
-            Some(empty)
-        } else {
-            without_hidden_clips(child)
-        };
+        let changed = if clip == Some(i) { Some(empty_hidden(child)) } else { without_hidden_clips(child) };
         if let Some(changed) = changed
             && let Some(slot) = out.get_or_insert_with(|| node.clone()).children_mut().and_then(|children| children.get_mut(i))
         {
@@ -449,10 +461,15 @@ fn without_hidden_clips(node: &Node) -> Option<Node> {
     out
 }
 
-/// [`resource_reference_art`] without the disabled opacity masks and the hidden clipping paths in it,
+/// [`resource_reference_art`] as [`shown_reference`] leaves it.
+fn shown_node(node: &Arc<Node>, hidden: HiddenArtwork) -> Option<Arc<Node>> {
+    Some(shown_reference(resource_reference_art(node, hidden)?, hidden))
+}
+
+/// `shown`, made by [`reference_art`], without the disabled opacity masks and the hidden clipping paths in it,
 /// and without the hidden objects in the art of the other masks. The root of a mask's art shows also
 /// when it is hidden.
-fn shown_node(node: &Arc<Node>, hidden: HiddenArtwork) -> Option<Arc<Node>> {
+fn shown_reference(mut shown: Arc<Node>, hidden: HiddenArtwork) -> Arc<Node> {
     fn has_mask(n: &Node) -> bool {
         n.extras().mask.is_some() || n.children().is_some_and(|ch| ch.iter().any(|c| has_mask(c)))
     }
@@ -472,14 +489,13 @@ fn shown_node(node: &Arc<Node>, hidden: HiddenArtwork) -> Option<Arc<Node>> {
         }
         n.children_mut().into_iter().flatten().for_each(show_masks);
     }
-    let mut shown = resource_reference_art(node, hidden)?;
     if hidden != HiddenArtwork::Included
         && let Some(changed) = without_hidden_clips(&shown)
     {
         shown = Arc::new(changed);
     }
     show_masks(&mut shown);
-    Some(shown)
+    shown
 }
 
 /// `doc` with the art over `regions` that `hidden` lets the file hold. An empty region list includes
@@ -490,9 +506,11 @@ pub(crate) fn shown_art(doc: &Document, regions: &[craft_geom::Rect], hidden: Hi
     let mut out =
         if regions.is_empty() { doc.clone() } else { art_over_regions(doc, regions, &mut vectorcraft_render::Renderer::new(), ArtboardCrop::Shown) };
     out.layers = shown(&out.layers);
+    // Type that shows a symbol is laid out with the box of the symbol's whole art.
+    out.keep_inline_sizes_of(doc);
     for symbol in &mut out.symbols {
-        if let Some(art) = shown_node(&vectorcraft_doc::symbol_overrides::root_shown(&symbol.art), hidden) {
-            symbol.art = art;
+        if let Some(art) = reference_art(&vectorcraft_doc::symbol_overrides::root_shown(&symbol.art), hidden, true) {
+            symbol.art = shown_reference(art, hidden);
         }
     }
     for pattern in &mut out.patterns {
@@ -537,6 +555,91 @@ pub(crate) fn drawn_ids(doc: &Document) -> HashSet<NodeId> {
     ids
 }
 
+/// The objects that do not draw in the art of the symbols (`false`) and patterns (`true`) of one document, by
+/// definition. Each definition is looked through once, and the whole document once.
+#[derive(Default)]
+pub(crate) struct UndrawnInDefinitions {
+    known: RefCell<HashMap<(bool, String), HashSet<NodeId>>>,
+    shows_clear: OnceCell<ClearArt>,
+}
+
+/// What can show objects at 0% opacity in a document.
+#[derive(Default)]
+struct ClearArt {
+    /// Whether there is a knockout group or page, where such an object can cut its shape out of those under it.
+    knockout: bool,
+    /// The names of the symbols with an instance that changes the opacity of a part of the symbol.
+    changed: HashSet<String>,
+}
+
+impl UndrawnInDefinitions {
+    /// Whether object `id` can draw in the art that `art` has for `definition`. One that this art does not
+    /// hold counts as drawn, and so does every object of a definition whose objects at 0% opacity `art` can
+    /// show ([`ClearArt`]).
+    pub(crate) fn draws(&self, art: &Document, definition: &(bool, String), id: NodeId) -> bool {
+        let held = {
+            let mut known = self.known.borrow_mut();
+            if let Some(undrawn) = known.get(definition) {
+                undrawn.contains(&id)
+            } else {
+                let undrawn = Self::undrawn(art, definition);
+                let held = undrawn.contains(&id);
+                known.insert(definition.clone(), undrawn);
+                held
+            }
+        };
+        if !held {
+            return true;
+        }
+        let clear = self.shows_clear.get_or_init(|| Self::shows_clear_art(art));
+        clear.knockout || (!definition.0 && clear.changed.contains(&definition.1))
+    }
+
+    /// What can show objects at 0% opacity in `art` and in the files placed there.
+    fn shows_clear_art(art: &Document) -> ClearArt {
+        use vectorcraft_doc::swatches::walk_with_masks;
+
+        let mut clear = ClearArt { knockout: art.layers.iter().any(|layer| art.in_knockout_page(layer.id)), ..Default::default() };
+        let mut look = |n: &Node| {
+            clear.knockout |= n.knockout == vectorcraft_doc::Knockout::On;
+            if let NodeKind::SymbolInstance { symbol, .. } = &n.kind
+                && n.extras().symbol_overrides.iter().any(|o| o.opacity.is_some())
+            {
+                clear.changed.insert(symbol.clone());
+            }
+        };
+        for root in art.art_roots() {
+            walk_with_masks(root, &mut look);
+        }
+        // This art names the symbols as `art` does.
+        for root in art.placed_files_where(|_| true).iter().filter_map(|key| art.placed_file_art(key)) {
+            walk_with_masks(&root, &mut look);
+        }
+        clear
+    }
+
+    /// The objects in the art that `art` has for `definition` that are at 0% opacity or in such an object.
+    fn undrawn(art: &Document, (pattern, name): &(bool, String)) -> HashSet<NodeId> {
+        let roots = if *pattern {
+            art.patterns.iter().find(|p| p.name == *name).map_or(&[][..], |p| &p.art[..])
+        } else {
+            art.symbols.iter().find(|s| s.name == *name).map_or(&[][..], |s| std::slice::from_ref(&s.art))
+        };
+        let (mut held, mut drawn) = (HashSet::new(), HashSet::new());
+        for root in roots {
+            vectorcraft_doc::swatches::walk_with_masks(root, &mut |n| {
+                held.insert(n.id);
+            });
+            // An instance draws a hidden root of its symbol, at the opacity that the root has.
+            walk_drawn(root, false, false, &mut |n, _| {
+                drawn.insert(n.id);
+            });
+        }
+        held.retain(|id| !drawn.contains(id));
+        held
+    }
+}
+
 /// Visit objects that can draw, including blend members and the roots of enabled masks.
 fn walk_drawn(n: &Node, root: bool, in_blend: bool, visit: &mut impl FnMut(&Node, bool)) {
     if n.is_ruler_guide() || (!root && !in_blend && n.opacity <= 0.0) {
@@ -554,7 +657,7 @@ fn walk_drawn(n: &Node, root: bool, in_blend: bool, visit: &mut impl FnMut(&Node
 
 /// Symbols made of the art that each symbol instance with appearance changes of its own draws, for
 /// [`drawn_definitions`] to look at in place of the art of the instance's symbol.
-struct OverriddenArt {
+pub(crate) struct OverriddenArt {
     /// The art of the document's symbols by name, and how many objects it holds.
     symbols: HashMap<String, (Arc<Node>, usize)>,
     /// The symbols ready to add to the drawing.
@@ -658,7 +761,7 @@ impl OverriddenArt {
     }
 
     /// `used` with the document's symbols in place of the ones made of them.
-    fn names(&self, used: HashSet<(bool, String)>) -> HashSet<(bool, String)> {
+    pub(crate) fn names(&self, used: HashSet<(bool, String)>) -> HashSet<(bool, String)> {
         used.into_iter()
             .map(|(pattern, name)| match self.original_names.get(&name) {
                 Some(original) if !pattern => (false, original.clone()),
@@ -666,6 +769,33 @@ impl OverriddenArt {
             })
             .collect()
     }
+}
+
+/// `art`, a document with its placed files mounted, where each drawn instance that changes its symbol's art
+/// is an instance of a symbol made of the changed art. [`OverriddenArt::names`] gives the document's names of
+/// the symbols made. The symbols, patterns and placed files that `art` does not draw stay as they are.
+pub(crate) fn with_changed_instances_apart(art: &Document) -> (Document, OverriddenArt) {
+    let mut overridden = OverriddenArt::new(art);
+    let (mut found, files) = drawn_definitions(art);
+    let mut out = art.clone();
+    overridden.all_apart(&mut out.layers, false);
+    for key in files {
+        if let Some(changed) = out.placed_file_art(&key).and_then(|root| overridden.apart(&root, false, false)) {
+            out.bake_placed_art(&key, changed);
+        }
+    }
+    // The art of a symbol made can hold changed instances, which take a round each. A symbol inside its own
+    // art ends at the depth where drawing ends.
+    for _ in 0..vectorcraft_doc::depth::MAX_DRAWN_DEPTH {
+        let made = overridden.take_made();
+        found.extend(made.iter().map(|symbol| (false, symbol.name.clone())));
+        out.symbols.extend(made);
+        if !overridden.found_apart(&mut out, &found) {
+            break;
+        }
+    }
+    out.symbols.extend(overridden.take_made());
+    (out, overridden)
 }
 
 /// The symbols (`false`) and patterns (`true`), by name, that the layers of `art` draw
@@ -3005,6 +3135,53 @@ mod tests {
             let used = without_unused_resources(&doc, HiddenArtwork::Omitted).unwrap();
             assert_eq!(used.symbols.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), expected, "disabled: {disabled}");
             assert_eq!(used.layers, doc.layers, "the artwork stays");
+        }
+    }
+
+    /// An object at 0% opacity in a symbol does not draw, unless a knockout group or page lets it cut out what
+    /// is under it, or an instance changes the opacity of a part of the symbol. The object beside it draws,
+    /// but not when the whole art of the symbol is at 0%.
+    #[test]
+    fn a_clear_object_in_a_symbol_draws_only_with_knockout_or_changed_parts() {
+        use vectorcraft_doc::{Knockout, SymbolOverride};
+
+        for (case, expected) in [
+            ("plain", [true, false]),
+            ("clear art", [false, false]),
+            ("knockout group", [true, true]),
+            ("knockout page", [true, true]),
+            ("changed opacity", [true, true]),
+            ("changed opacity of another symbol", [true, false]),
+            ("changed blending mode", [true, false]),
+        ] {
+            let mut doc = Document::new(100.0, 100.0);
+            let [shown, mut clear] = [(); 2].map(|()| Node::group(doc.alloc_id(), vec![]));
+            clear.opacity = 0.0;
+            let ids = [shown.id, clear.id];
+            let mut art = Node::group(doc.alloc_id(), vec![Arc::new(shown), Arc::new(clear)]);
+            if case == "knockout group" {
+                art.knockout = Knockout::On;
+            }
+            if case == "clear art" {
+                art.opacity = 0.0;
+            }
+            doc.page_knockout = case == "knockout page";
+            doc.symbols.push(Symbol { name: "S".into(), art: Arc::new(art), dynamic: false });
+            let symbol = if case == "changed opacity of another symbol" { "T" } else { "S" };
+            let mut instance = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: symbol.into(), xf: craft_geom::Affine::IDENTITY });
+            let changed = match case {
+                "changed opacity" | "changed opacity of another symbol" => {
+                    vec![SymbolOverride { path: vec![1], opacity: Some(1.0), ..Default::default() }]
+                }
+                "changed blending mode" => vec![SymbolOverride { path: vec![0], blend: Some(Default::default()), ..Default::default() }],
+                _ => vec![],
+            };
+            instance.extras_mut().symbol_overrides = changed;
+            doc.insert(Some(doc.layers[0].id), 0, instance).unwrap();
+
+            let undrawn = UndrawnInDefinitions::default();
+            let draws = ids.map(|id| undrawn.draws(&doc, &(false, "S".into()), id));
+            assert_eq!(draws, expected, "{case}");
         }
     }
 

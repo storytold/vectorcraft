@@ -84,7 +84,8 @@ impl Members<'_> {
         let looks = if clip.visible {
             // The path paints its fill behind the members and its stroke over them.
             let paint = clip.clip_paint();
-            let opaque = |fill: &Node| fill.opacity >= 1.0 && !masked(fill) && fill.appearance.items.iter().any(covers);
+            let hard_edged = |fill: &Node| !soft_edges(&effects::raster_effects(&fill.appearance.effects));
+            let opaque = |fill: &Node| fill.opacity >= 1.0 && !masked(fill) && hard_edged(fill) && fill.appearance.items.iter().any(covers);
             let looks = Looks { glow: looks.glow && !paint.fill.as_ref().is_some_and(opaque), ..looks };
             let over = Looks { glow: false, ..looks };
             for (part, looks) in [(paint.background, looks), (paint.fill, looks), (paint.stroke, over)] {
@@ -110,7 +111,9 @@ impl Members<'_> {
             return looks.glow && !covered;
         }
         let Some(read) = p.art_read(Some(self.doc)).0 else { return false };
-        let covered = background(&read.doc, read.shown_art(), read.frame);
+        // Art that replaces the file's has its images in the document that mounted the file.
+        let images: &Document = if read.replaced_art().is_some() { self.doc } else { &read.doc };
+        let covered = background(images, read.shown_art(), read.frame);
         self.files.insert(p.key.clone(), covered);
         !covered && (looks.glow || p.art_in(n, Some(self.doc)).iter().any(|art| self.inside(art, looks)))
     }
@@ -157,12 +160,21 @@ impl Members<'_> {
 }
 
 /// The runs of `t` that draw something. Spaces, tabs and line breaks draw only their underline or
-/// strikethrough, and a tab the leader of its tab stop in the paint of its run. When any tab stop of
-/// `t` has a leader, all its tabs count.
+/// strikethrough, and a tab the leader of the tab stop it goes to in the paint of its run. The sizes of inline
+/// graphics, which only the document knows, can decide that stop, so in type with some of them all tabs count
+/// when any tab stop has a leader.
 pub(super) fn drawn_runs(t: &TextObject) -> impl Iterator<Item = &TextRun> {
+    let marked = |r: &TextRun| r.style.underline || r.style.strikethrough || r.text.chars().any(|c| !c.is_whitespace() && !c.is_control());
     let leaders = t.para_styles().any(|p| p.tabs.iter().any(|s| !s.leader.is_empty()));
-    let marks = move |c: char| (leaders && c == '\t') || (!c.is_whitespace() && !c.is_control());
-    t.runs.iter().filter(move |r| r.style.underline || r.style.strikethrough || r.text.chars().any(marks))
+    let tabbed = move |r: &TextRun| leaders && r.text.contains('\t');
+    let sized = t.runs.iter().all(|r| r.inline.is_none());
+    // The outline of a tab is its leader.
+    let laid_out: Option<HashSet<usize>> = (sized && t.runs.iter().any(|r| tabbed(r) && !marked(r))).then(|| {
+        let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
+        layout.glyphs.iter().filter(|g| !g.outline.elements().is_empty()).map(|g| g.run).collect()
+    });
+    let led = move |at: usize| laid_out.as_ref().is_none_or(|drawn| drawn.contains(&at));
+    t.runs.iter().enumerate().filter(move |(at, r)| marked(r) || (tabbed(r) && led(*at))).map(|(_, r)| r)
 }
 
 /// Do the characters of `run` have a stroke and no fill? The paint of a run does not apply to an inline
