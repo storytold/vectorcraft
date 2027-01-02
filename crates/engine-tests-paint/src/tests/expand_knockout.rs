@@ -49,7 +49,7 @@ fn child_ids(n: &Node) -> Vec<NodeId> {
 }
 
 /// Expand Appearance of object `id`, selected, or of layer `id`, targeted.
-fn expand(s: &mut Session, id: NodeId) -> Value {
+pub(super) fn expand(s: &mut Session, id: NodeId) -> Value {
     if node(s, id).is_layer() {
         run(s, "layer.target", json!({"id": id.0}));
     } else {
