@@ -7,16 +7,19 @@
 use craft_geom::kurbo::ParamCurveDeriv;
 use craft_geom::{BezPath, ParamCurve, PathData, Point, Rect, Shape, SubPath, Vec2};
 use craft_pathops::DEFAULT_PRECISION;
-use craft_pathops::addons::pathtools::crossings;
+use craft_pathops::addons::pathtools::{Place, crossings};
+
+mod sweep;
 
 /// The most segments whose crossings [`winds_both_ways`] looks for.
 const MAX_CROSSED: usize = 3000;
 
-/// The most places that [`winds_both_ways`] looks at, about, on a path whose crossings it does not know.
+/// The most places that [`winds_both_ways`] looks at, about, on a path that it cannot look at as a whole.
 const PLACES: usize = 128;
 
-/// The most work that [`winding_at`] does for one path: one for each outline whose box it compares, and
-/// [`ELEMENT_WORK`] for each element of an outline around the point.
+/// The most work that [`winds_both_ways`] does for one path after the search for crossings. [`winding_at`] takes
+/// one for each outline whose box it compares, and [`ELEMENT_WORK`] for each element of an outline around the
+/// point. [`sweep::winds_both_ways`] can take half of the work, [`sweep::EDGE_WORK`] for each edge at a height.
 const MAX_WORK: usize = 1 << 25;
 const ELEMENT_WORK: usize = 16;
 
@@ -27,16 +30,26 @@ const SAME_POINT: f64 = 1e-6;
 /// more than zero and around others to less? They do in a subpath that crosses itself like a figure eight, and
 /// where a hole leaves the shape around it or is in it twice. The turns only change across the path, and along
 /// it only where it crosses itself, so one place between each two crossings tells for both sides of that
-/// stretch. Open subpaths are closed by a line. A part as thin as the error of path operations can be missed,
-/// and so can any part of a path with more than [`MAX_CROSSED`] segments, whose crossings are not looked for. The
-/// answer for a path that takes more than [`MAX_WORK`] is whether its subpaths wind unlike ([`wind_unlike`]).
+/// stretch. Open subpaths are closed by a line. A part about as thin as the error of path operations can be missed.
+///
+/// A path with more than [`MAX_CROSSED`] segments, or with crossings that are too tangled, is looked at from top to
+/// bottom instead ([`sweep::winds_both_ways`]). That finds its parts of every size down to the same error. When it
+/// takes more than half of [`MAX_WORK`], because very many edges lie side by side, about [`PLACES`] places on the
+/// path are looked at, and a part between them can be missed. When these take more than the rest of the work, the
+/// answer is whether the subpaths wind unlike ([`wind_unlike`]).
 pub(crate) fn winds_both_ways(path: &PathData) -> bool {
-    let closed = PathData::new(path.subpaths.iter().map(SubPath::closed_for_fill).filter(|sp| sp.segment_count() > 0).collect());
-    let outlines: Vec<Outline> = closed.subpaths.iter().map(Outline::of).collect();
-    let Some(all) = outlines.iter().map(|o| o.bounds).reduce(|a, b| a.union(b)) else { return false };
-    let aside = DEFAULT_PRECISION.min(1e-3 * all.width().max(all.height()));
-    let mut cuts = cuts(&closed);
-    let (mut left, mut with, mut against) = (MAX_WORK, false, false);
+    let (closed, outlines) = closed_outlines(path);
+    let Some(aside) = precision(&outlines) else { return false };
+    let count: usize = closed.subpaths.iter().map(SubPath::segment_count).sum();
+    let crossed = (count <= MAX_CROSSED).then(|| crossings(&[&closed], true)).flatten();
+    let mut half = MAX_WORK / 2;
+    if crossed.is_none()
+        && let Some(both) = sweep::winds_both_ways(&outlines, aside, &mut half)
+    {
+        return both;
+    }
+    let mut cuts = cuts(&closed, count, crossed);
+    let (mut left, mut with, mut against) = (MAX_WORK / 2 + half, false, false);
     for (sp, cuts) in closed.subpaths.iter().zip(&mut cuts) {
         for (place, normal) in places(sp, cuts) {
             for side in [place + normal * aside, place - normal * aside] {
@@ -50,6 +63,20 @@ pub(crate) fn winds_both_ways(path: &PathData) -> bool {
         }
     }
     false
+}
+
+/// The subpaths of `path` that have segments, closed, and the outline of each.
+fn closed_outlines(path: &PathData) -> (PathData, Vec<Outline>) {
+    let closed = PathData::new(path.subpaths.iter().map(SubPath::closed_for_fill).filter(|sp| sp.segment_count() > 0).collect());
+    let outlines = closed.subpaths.iter().map(Outline::of).collect();
+    (closed, outlines)
+}
+
+/// How far from `outlines` a place beside them is: the error of path operations, or less when they are small.
+/// `None` without outlines.
+fn precision(outlines: &[Outline]) -> Option<f64> {
+    let all = outlines.iter().map(|o| o.bounds).reduce(|a, b| a.union(b))?;
+    Some(DEFAULT_PRECISION.min(1e-3 * all.width().max(all.height())))
 }
 
 /// A subpath as a path of its own.
@@ -92,12 +119,11 @@ fn winding_at(outlines: &[Outline], p: Point, left: &mut usize) -> Option<i32> {
 }
 
 /// Where each subpath of `path` crosses itself or another one, as the number of the segment plus the place on
-/// it, in order. Without the crossings of a path ([`MAX_CROSSED`]), the starts of about [`PLACES`] segments.
-fn cuts(path: &PathData) -> Vec<Vec<f64>> {
+/// it, in order. Without the crossings of a path (`crossed`), the starts of about [`PLACES`] of its `count`
+/// segments.
+fn cuts(path: &PathData, count: usize, crossed: Option<Vec<Vec<Place>>>) -> Vec<Vec<f64>> {
     let mut cuts = vec![vec![]; path.subpaths.len()];
-    let count: usize = path.subpaths.iter().map(SubPath::segment_count).sum();
-    let crossed = (count <= MAX_CROSSED).then(|| crossings(&[path], true)).flatten();
-    let found: Vec<(usize, usize, f64)> = if let Some(paths) = crossed {
+    let found: Vec<Place> = if let Some(paths) = crossed {
         paths.into_iter().flatten().collect()
     } else {
         let starts = path.subpaths.iter().enumerate().flat_map(|(at, sp)| (0..sp.segment_count()).map(move |segment| (at, segment, 0.0)));
@@ -161,8 +187,8 @@ pub(crate) fn turn_every_other(path: &mut PathData, each: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tests::svg_path as path;
-    use craft_geom::shapes;
+    use crate::tests::{square_with_small_loop, svg_path as path};
+    use craft_geom::{Affine, shapes};
 
     /// A square twice and a hole in it three times.
     const HOLES: &str = "M0 0h40v40h-40zM0 0h40v40h-40zM5 5v10h10v-10zM5 5v10h10v-10zM5 5v10h10v-10z";
@@ -172,6 +198,17 @@ mod tests {
         let mut out = path.clone();
         out.subpaths.iter_mut().for_each(SubPath::reverse);
         out
+    }
+
+    /// What [`sweep::winds_both_ways`] finds in `path`.
+    fn swept(path: &PathData) -> Option<bool> {
+        let (_, outlines) = closed_outlines(path);
+        sweep::winds_both_ways(&outlines, precision(&outlines)?, &mut (MAX_WORK / 2))
+    }
+
+    /// What it finds in `path`, in the path turned around and in the path on a slant.
+    fn swept_each_way(path: &PathData) -> [Option<bool>; 3] {
+        [swept(path), swept(&turned(path)), swept(&path.transformed(Affine::new([1.0, 0.3, 0.2, 1.0, 0.0, 0.0])))]
     }
 
     #[test]
@@ -203,6 +240,7 @@ mod tests {
             let path = path(d);
             assert!(!winds_both_ways(&path), "{what}");
             assert!(!winds_both_ways(&turned(&path)), "{what}, turned around");
+            assert_eq!(swept_each_way(&path), [Some(false); 3], "{what}, from top to bottom");
         }
         assert!(!winds_both_ways(&PathData::default()), "a path without subpaths");
     }
@@ -227,6 +265,7 @@ mod tests {
             let path = path(d);
             assert!(winds_both_ways(&path), "{what}");
             assert!(winds_both_ways(&turned(&path)), "{what}, turned around");
+            assert_eq!(swept_each_way(&path), [Some(true); 3], "{what}, from top to bottom");
         }
     }
 
@@ -243,21 +282,39 @@ mod tests {
             let path = PathData::single(SubPath::polyline(&points, true));
             assert!(path.subpaths[0].segment_count() > MAX_CROSSED);
             assert_eq!(winds_both_ways(&path), both, "{corners:?}");
+            assert_eq!(swept_each_way(&path), [Some(both); 3], "{corners:?}");
+        }
+    }
+
+    /// The square has a thousand short lines on each side, and the loop has four.
+    #[test]
+    fn a_small_loop_on_a_path_of_many_segments_tells_which_way_it_winds() {
+        for against in [true, false] {
+            let path = square_with_small_loop(against);
+            assert_eq!(path.subpaths[0].segment_count(), 4004);
+            assert_eq!([winds_both_ways(&path), winds_both_ways(&turned(&path))], [against; 2], "the loop winds against the square: {against}");
+            assert_eq!(swept_each_way(&path), [Some(against); 3], "the loop winds against the square: {against}");
         }
     }
 
     /// Looking at a place of each of these squares takes more than the limit of work. The last square decides.
+    /// Each square that stands a little lower than the one before it also adds two heights to the search from
+    /// top to bottom, which is then over its limit too.
     #[test]
     fn many_separate_squares_tell_whether_one_winds_the_other_way() {
-        let square = |k: u32| {
-            let (x, y) = (f64::from(k % 100) * 10.0, f64::from(k / 100) * 10.0);
-            shapes::rectangle(Rect::new(x, y, x + 5.0, y + 5.0)).subpaths
-        };
-        let mut squares = PathData::new((0..5001).flat_map(square).collect());
-        assert!(2 * squares.subpaths.len().pow(2) > MAX_WORK);
-        assert!(!winds_both_ways(&squares), "all wind one way");
-        squares.subpaths.last_mut().unwrap().reverse();
-        assert!(winds_both_ways(&squares), "the last one winds the other way");
+        for (lower, one_way, both_ways) in [(0.0, Some(false), Some(true)), (0.04, None, None)] {
+            let square = |k: u32| {
+                let (x, y) = (f64::from(k % 100) * 10.0, f64::from(k / 100) * 10.0 + f64::from(k % 100) * lower);
+                shapes::rectangle(Rect::new(x, y, x + 5.0, y + 5.0)).subpaths
+            };
+            let mut squares = PathData::new((0..5001).flat_map(square).collect());
+            assert!(2 * squares.subpaths.len().pow(2) > MAX_WORK);
+            assert!(!winds_both_ways(&squares), "all wind one way, each {lower} lower");
+            assert_eq!(swept(&squares), one_way, "all wind one way, each {lower} lower");
+            squares.subpaths.last_mut().unwrap().reverse();
+            assert!(winds_both_ways(&squares), "the last one winds the other way, each {lower} lower");
+            assert_eq!(swept(&squares), both_ways, "the last one winds the other way, each {lower} lower");
+        }
     }
 
     #[test]

@@ -93,6 +93,21 @@ pub(crate) fn svg_path(d: &str) -> PathData {
     PathData::from_bezpath(&craft_geom::BezPath::from_svg(d).unwrap())
 }
 
+/// A square with 1000 pt sides and an anchor at every point along them, and above its top side at x = 10 a loop
+/// with 0.5 pt sides, which is part of the same outline. The loop winds `against` the square or as it does.
+pub(crate) fn square_with_small_loop(against: bool) -> PathData {
+    let along = || (0..1000).map(f64::from);
+    let sides = along().map(|k| (k, 0.0)).chain(along().map(|k| (1000.0, k)));
+    let sides = sides.chain(along().map(|k| (1000.0 - k, 1000.0))).chain(along().map(|k| (0.0, 1000.0 - k)));
+    let mut points: Vec<Point> = sides.map(Point::from).collect();
+    let mut around = [(10.0, -0.5), (9.5, -0.5), (9.5, 0.0)];
+    if !against {
+        around.reverse();
+    }
+    points.splice(11..11, around.into_iter().chain([(10.0, 0.0)]).map(Point::from));
+    PathData::single(SubPath::polyline(&points, true))
+}
+
 /// A solid black fill.
 pub(crate) fn black_fill() -> vectorcraft_doc::AppearanceItem {
     vectorcraft_doc::AppearanceItem::Fill(vectorcraft_doc::FillLayer::new(vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK)))

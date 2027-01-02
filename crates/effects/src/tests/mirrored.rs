@@ -5,7 +5,7 @@ use serde_json::json;
 use vectorcraft_color::{Color, Gradient, GradientKind, GradientPaint, GradientStop, Paint};
 use vectorcraft_doc::{Appearance, AppearanceItem, Arrowhead, Dash, Effect, Node, NodeId, NodeKind, StrokeAlign, StrokeLayer, WidthProfile};
 
-use super::{black_fill as fill, fx, paths_in as paths, svg_path as path};
+use super::{black_fill as fill, fx, paths_in as paths, square_with_small_loop, svg_path as path};
 use crate::{GeomContext, apply_geometry_with, expand_outlined, has_transform_art};
 
 const SQUARE: &str = "M0 0h20v20h-20z";
@@ -76,6 +76,18 @@ fn mirrored_copies_leave_no_hole_where_they_overlap() {
             assert!(!plain.contains(&(10, 8)), "{what}: the first hole is above every copy");
             assert_eq!(covered(true), plain, "{what}, {copies} copies, on the fill or stroke: {on_item}");
         }
+    }
+}
+
+/// The mirrored copy of the square lies over the small loop of the first one, which winds against its square.
+/// Both wind the same way there, so neither takes the other away.
+#[test]
+fn a_mirrored_copy_covers_a_small_loop_on_a_path_of_many_segments() {
+    let n = Node::path(NodeId(1), square_with_small_loop(true), Appearance { items: vec![fill()], ..Appearance::default() });
+    for on_item in [false, true] {
+        let out = made(&n, fx("distort.transform", json!({"moveV": -0.25, "reflectX": true, "copies": 1})), on_item);
+        let turns = |x: f64, y: f64| out.to_bezpath().winding(Point::new(x, y)).abs();
+        assert_eq!([turns(9.75, -0.125), turns(9.75, -0.375), turns(20.0, -0.125)], [2, 1, 1], "on the fill: {on_item}");
     }
 }
 
