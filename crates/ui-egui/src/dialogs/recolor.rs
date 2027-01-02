@@ -1456,6 +1456,41 @@ impl Steps {
         self.settled = base;
     }
 
+    /// Makes `change` in the fields of every step, those that Undo Changes and Redo Changes go to
+    /// included. A step that changes nothing any more is dropped.
+    fn change(&mut self, change: impl Fn(&mut Snapshot)) {
+        let walk = |step| {
+            let (mut history, mut now) = (self.history.clone(), self.settled.clone());
+            let mut states = vec![];
+            while history.step(&mut now, step) {
+                states.push(now.clone());
+            }
+            states
+        };
+        let (mut before, mut after) = (walk(Step::Undo), walk(Step::Redo));
+        before.reverse();
+        change(&mut self.settled);
+        before.iter_mut().chain(&mut after).for_each(change);
+        let mut now = before.first().unwrap_or(&self.settled).clone();
+        let mut history = EditHistory::new(&now).with_budget(MAX_STEP_BYTES, snapshot_size);
+        let mut record = |next: &Snapshot| {
+            let before = std::mem::replace(&mut now, next.clone());
+            let changes = before != *next;
+            if changes {
+                history.record(&EditEvent::set(Mixed::Same(before), next.clone(), Arc::from(TITLE), None));
+            }
+            changes
+        };
+        for state in before.iter().skip(1).chain([&self.settled]) {
+            record(state);
+        }
+        let redo = after.iter().filter(|state| record(state)).count();
+        for _ in 0..redo {
+            history.step(&mut now, Step::Undo);
+        }
+        self.history = history;
+    }
+
     /// Takes `d`'s mark from [`restart_history`]: the steps start again from its fields.
     fn take_restart(&mut self, d: &mut Fields) {
         if d.fields.remove(RESTART).is_some() {
@@ -1601,7 +1636,7 @@ impl Work {
     /// Reads the art for fields set since the last frame, as the next frame would; the first time,
     /// the steps start ([`seed`]).
     fn begin(&mut self, app: &mut VectorcraftApp) {
-        // A step taken back can name a library by the id it had before it was renamed or deleted.
+        // A value set for the dialog can name a library by the id it had before it was renamed or deleted.
         if let Some(limit) = crate::panels::library_panel::manage::limit_now(app, &self.fields.str("limitTo")) {
             self.fields.fields.insert("limitTo".into(), limit.into());
         }
@@ -1726,19 +1761,23 @@ pub(super) fn limit_to(dialogs: &craft::ui::shell::WindowDialogs, parent: Dialog
 /// deleted (empty, for none). A rename is no step of the dialog's history and leaves the rows as they are.
 pub(crate) fn follow_limit(app: &VectorcraftApp, id: &str, now: &str) {
     let Some(dialogs) = app.dialogs() else { return };
-    let follow = |limit: Option<&mut Value>| {
+    let follow_in = |limit: Option<&mut Value>| {
         if let Some(limit) = limit.filter(|limit| limit.as_str() == Some(id)) {
             *limit = now.into();
         }
     };
+    let follow = |fields: &mut Snapshot| {
+        follow_in(fields.get_mut("limitTo"));
+        // Without a limit the art's colors are reduced again.
+        if !now.is_empty() {
+            follow_in(fields.get_mut(REDUCED).and_then(|reduced| reduced.get_mut("limitTo")));
+        }
+    };
     dialogs.with(|host| {
-        let Some(d) = host.get_mut_by_id::<RecolorDialog>(dialog_id(KIND)) else { return };
-        for fields in [&mut d.fields.fields, &mut d.steps.settled].into_iter().chain(&mut d.steps.opened) {
-            follow(fields.get_mut("limitTo"));
-            // Without a limit the art's colors are reduced again.
-            if !now.is_empty() {
-                follow(fields.get_mut(REDUCED).and_then(|reduced| reduced.get_mut("limitTo")));
-            }
+        if let Some(d) = host.get_mut_by_id::<RecolorDialog>(dialog_id(KIND)) {
+            follow(&mut d.fields.fields);
+            d.steps.opened.iter_mut().for_each(follow);
+            d.steps.change(follow);
         }
     });
 }
@@ -4192,6 +4231,7 @@ mod tests {
         rc.set("preview", json!(false)).unwrap();
         rc.settled();
         assert_eq!(rc.fields().str("limitTo"), "user/One.vcswatches");
+        let original = rc.rows();
         rc.set("rows", json!([{"from": ["rgb 255 0 0"], "to": "rgb 0 255 0"}])).unwrap();
         rc.settled();
         let (rows, steps) = (rc.rows(), internal_history(&rc).0);
@@ -4205,7 +4245,18 @@ mod tests {
         rc.app().run("command.batch", json!({"commands": commands})).unwrap();
         rc.settled();
         assert_eq!(rc.fields().str("limitTo"), "user/Two.vcswatches");
-        assert_eq!((rc.rows(), internal_history(&rc).0), (rows, steps));
+        assert_eq!((rc.rows(), internal_history(&rc).0), (rows.clone(), steps));
+        // The steps back and forward name the library by its new id too, also when they are changed while undone.
+        for (command, shown) in [("ui.recolorUndo", &original), ("ui.recolorRedo", &rows)] {
+            assert_eq!(rc.app().run(command, json!({})).unwrap()["changed"], true);
+            rc.settled();
+            assert_eq!((&rc.rows(), rc.fields().str("limitTo").as_str()), (shown, "user/Two.vcswatches"), "{command}");
+        }
+        rc.app().run("ui.recolorUndo", json!({})).unwrap();
+        rc.app().run("swatch.library.rename", json!({"library": "user/Two.vcswatches", "name": "Brand"})).unwrap();
+        rc.app().run("ui.recolorRedo", json!({})).unwrap();
+        assert_eq!((rc.rows(), rc.fields().str("limitTo").as_str()), (rows, "user/Brand.vcswatches"));
+        rc.app().run("swatch.library.rename", json!({"library": "user/Brand.vcswatches", "name": "Two"})).unwrap();
 
         rc.app().run("swatch.library.delete", json!({"library": "user/Two.vcswatches"})).unwrap();
         assert_eq!(rc.fields().str("limitTo"), "");

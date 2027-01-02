@@ -299,10 +299,18 @@ fn follow_rename(app: &mut VectorcraftApp, k: Kind, from: &str, to: &str) {
         }
     }
     let (from, to) = (panel_id(k.kind, from), panel_id(k.kind, to));
+    // A panel that shows the new id as missing gives way to this one.
+    if is_open(&app.ui, &from) && is_open(&app.ui, &to) {
+        close(app, &to);
+    }
+    let ui = &mut app.ui;
     ui.library_selection.remove(&from);
-    // The popover, the flyout of an icon column and the groups hidden together name panels too.
-    let shown = [&mut ui.transient_panel, &mut ui.open_panel].into_iter().flatten();
-    for panel in shown.chain(ui.docking_hidden_groups.iter_mut().flatten()).filter(|panel| **panel == from) {
+    // The popover, the flyout of an icon column and the groups hidden together name panels too, here and in the
+    // workspaces.
+    let records = ui.workspaces.records.values_mut().chain(ui.workspaces.edited.values_mut());
+    let kept = records.flat_map(|w| shown_panels(&mut w.open_panel, &mut w.docking_hidden_groups));
+    let shown = ui.transient_panel.iter_mut().chain(shown_panels(&mut ui.open_panel, &mut ui.docking_hidden_groups));
+    for panel in shown.chain(kept).filter(|panel| **panel == from) {
         panel.clone_from(&to);
     }
     if knows(&ui.dock_workspace, &from) {
@@ -310,12 +318,20 @@ fn follow_rename(app: &mut VectorcraftApp, k: Kind, from: &str, to: &str) {
     }
     let set = &mut ui.workspaces.set;
     for layout in set.saved.iter_mut().map(|w| &mut w.layout).chain(set.edited.values_mut()).filter(|layout| knows(layout, &from)) {
+        if layout.layout().contains(&from) && layout.layout().contains(&to) {
+            forget(layout, &to);
+        }
         rename_strip(layout, &from, &to);
     }
-    // A panel that showed the new id as missing stands in for this one.
+    // A layout that can't be changed keeps the former id, which no library has.
     if is_open(&app.ui, &from) {
         close(app, &from);
     }
+}
+
+/// The panels that the open flyout `flyout` and the groups `groups` of panels hidden together name.
+fn shown_panels<'a>(flyout: &'a mut Option<String>, groups: &'a mut [Vec<String>]) -> impl Iterator<Item = &'a mut String> {
+    flyout.iter_mut().chain(groups.iter_mut().flatten())
 }
 
 /// Does `layout` have `panel`, open or as a place it goes back to?

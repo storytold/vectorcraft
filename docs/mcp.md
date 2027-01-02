@@ -14951,9 +14951,10 @@ Rename, Show in Folder, Import… and Delete. They are off where there is no use
 `ui.libraryPanel.rename {panel}`, `ui.libraryPanel.delete {panel}` and `ui.libraryPanel.reveal {panel}` are Rename
 Library…, Delete Library… and Show in Folder in the menu of a panel that shows a User Defined library. The first two open
 a dialog, and its OK runs the rename or delete command of the library's kind. For any other library they are an error.
-After a rename, the library's open panel, its settings, the saved workspaces and the Color Guide's limit name the library
-by its new id. After a deletion, its panel closes, its settings are removed, also those of a persistent panel, and a
-limit to it is cleared.
+After a rename, the library's open panel, its settings, the saved workspaces and the limits of the Color Guide and of an
+open Recolor Artwork name the library by its new id. After a deletion, its panel closes, its settings are removed, also
+those of a persistent panel, and a limit to it is cleared. The renames and deletions of a `command.batch` are followed in
+their order when the batch ends, so each panel and limit stays with its library when another library takes its former id.
 
 ```json
 {"name":"invoke_menu","arguments":{"command":"window.swatchLibrary","params":{"library":"pastels"}}}

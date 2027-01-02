@@ -169,12 +169,37 @@ fn an_open_flyout_and_a_hidden_group_follow_a_rename() {
     assert_eq!(app.ui.docking_hidden_groups, [[second]]);
     // Opening the second panel put the flyout away.
     app.ui.open_panel = Some(first.clone());
+    app.run("window.workspace.new", json!({"name": "Icons"})).unwrap();
 
     app.run("swatch.library.rename", json!({"library": "One", "name": "Brand"})).unwrap();
     app.run("swatch.library.rename", json!({"library": "Two", "name": "Kit"})).unwrap();
     let [brand, kit] = ["Brand", "Kit"].map(|name| panel_id("swatches", &format!("user/{name}.vcswatches")));
     assert!(crate::panel_docking::showing(&app.ui, &brand), "the flyout is {:?}", app.ui.open_panel);
-    assert_eq!(app.ui.docking_hidden_groups, [[kit]]);
+    assert_eq!(app.ui.docking_hidden_groups, [[kit.clone()]]);
+    let saved: Vec<_> = app.ui.workspaces.records.values().map(|w| (w.open_panel.clone(), w.docking_hidden_groups.clone())).collect();
+    assert_eq!(saved, [(Some(brand), vec![vec![kit]])], "the saved workspace opens them again");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A library renamed to the name of a missing one keeps its panel where it is, and the panel that showed the missing
+/// library goes.
+#[test]
+fn a_renamed_librarys_panel_replaces_the_panel_of_a_missing_library() {
+    let (mut app, dir) = one_and_two(&ROWS[0], "missing");
+    let first = open_panel(&mut app, "swatches", "user/One.vcswatches");
+    app.run("window.panel.dock", json!({"panel": first, "anchor": "layers"})).unwrap();
+    let second = open_panel(&mut app, "swatches", "user/Two.vcswatches");
+    app.run("ui.libraryPanel", json!({"panel": second, "persistent": true})).unwrap();
+    std::fs::remove_file(dir.join("Two.vcswatches")).unwrap();
+    app.run("swatch.library.list", json!({})).unwrap();
+    super::super::tidy(&mut app);
+    let floats = |app: &VectorcraftApp, panel: &str| crate::panel_docking::floating_window(app.ui.dock_workspace.layout(), panel).is_some();
+    assert!(is_open(&app.ui, &first) && !floats(&app, &first));
+    assert!(is_open(&app.ui, &second) && floats(&app, &second), "the persistent panel shows its library as missing");
+
+    app.run("swatch.library.rename", json!({"library": "One", "name": "Two"})).unwrap();
+    assert!(!is_open(&app.ui, &first));
+    assert!(is_open(&app.ui, &second) && !floats(&app, &second), "the library's panel stays docked");
     let _ = std::fs::remove_dir_all(dir);
 }
 
