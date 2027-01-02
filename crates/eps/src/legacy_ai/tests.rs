@@ -8589,8 +8589,9 @@ fn data_in_a_hidden_clipping_group_gives_a_warning_where_it_shapes_the_clip() {
     }
 }
 
-/// A clipping group or layer whose clipping path has no outline hides the objects it clips, so data on them gives
-/// no warning. The frame of its type is still painted, so data on the type does.
+/// A clipping group or layer whose clipping path has no outline hides the objects it clips, so the file does not
+/// have them and data on them gives no warning. The frame of its type is still painted, so data on the type does.
+/// Where the outline comes from strokes that a symbol instance scales, each instance counts with its own scale.
 #[test]
 fn data_of_objects_that_a_clip_without_an_outline_hides_gives_no_warning() {
     for layer in [false, true] {
@@ -8614,7 +8615,7 @@ fn data_of_objects_that_a_clip_without_an_outline_hides_gives_no_warning() {
                 *is_guide = guide;
             }
             clip.set_clipping_path(true);
-            assert_eq!(vectorcraft_effects::clip_outline(&clip).is_some(), what == "a path", "{what}");
+            assert_eq!(super::hides_clipped(&clip), what != "a path", "{what}");
             let mut art = shape(&mut doc, shapes::rectangle(Rect::new(5.0, 5.0, 50.0, 50.0)), red(), Paint::None);
             (if noted == "art" { &mut art } else { &mut clip }).edit_attrs(|a| a.note = "Cut twice".into());
             let children = vec![Arc::new(clip), Arc::new(art)];
@@ -8633,6 +8634,75 @@ fn data_of_objects_that_a_clip_without_an_outline_hides_gives_no_warning() {
                 "{what}, a layer: {layer}, the {noted} has a note: {:?}",
                 out.warnings
             );
+            // The square that is clipped reaches past the frame.
+            let image = vectorcraft_testkit::raster::render_region(&crate::import(&out.bytes).unwrap().document, doc.artboards[0].rect, 1.0);
+            let red_at = |x, y| vectorcraft_testkit::raster::channel_diff(image.pixel(x, y), [255, 0, 0, 255]) < 24;
+            assert_eq!((red_at(20, 20), red_at(40, 40)), (!guide, false), "{what}, a layer: {layer}");
+        }
+    }
+    // Two bars that their outlined strokes widen overlap at four times the stroke width.
+    for changed in [false, true] {
+        for (scales, warned) in [(vec![1.0], false), (vec![4.0], true), (vec![1.0, 4.0], true), (vec![4.0, 1.0], true)] {
+            let mut doc = Document::new(100.0, 100.0);
+            let bars = [10.0, 40.0].map(|x| {
+                let mut bar = shape(&mut doc, shapes::rectangle(Rect::new(x, 10.0, x + 10.0, 50.0)), Paint::None, red());
+                bar.appearance.stroke_mut().unwrap().width = 10.0;
+                bar.appearance.effects.push(effect("path.outlineStroke", serde_json::json!({})));
+                Arc::new(bar)
+            });
+            let mut clip = Node::group(doc.alloc_id(), bars.to_vec());
+            clip.extras_mut().clip_intersect = true;
+            let mut art = shape(&mut doc, shapes::rectangle(Rect::new(5.0, 5.0, 90.0, 90.0)), red(), Paint::None);
+            art.edit_attrs(|a| a.note = "Cut twice".into());
+            let group = Node::new(doc.alloc_id(), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(art)], clip: true });
+            let art = Arc::new(Node::group(doc.alloc_id(), vec![Arc::new(group)]));
+            doc.symbols.push(vectorcraft_doc::Symbol { name: "Bars".into(), art, dynamic: true });
+            for &scale in &scales {
+                let mut n = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Bars".into(), xf: Affine::IDENTITY });
+                n.scale_art_strokes(scale);
+                let change = changed.then(|| vectorcraft_doc::SymbolOverride { path: vec![0, 1], opacity: Some(0.5), ..Default::default() });
+                n.extras_mut().symbol_overrides.extend(change);
+                doc.insert(doc.default_layer(), 0, n).unwrap();
+            }
+            let out = export_legacy_ai(&doc, &LegacyAiOptions::default()).unwrap();
+            let found = out.warnings.iter().any(|w| w == NOT_IN_LEGACY_FILES);
+            assert_eq!(found, warned, "strokes scaled by {scales:?}, changed: {changed}: {:?}", out.warnings);
+        }
+    }
+}
+
+/// A Pathfinder effect takes in the outlines of objects at 0% opacity, so data on one gives a warning there,
+/// also when a symbol instance makes the object clear. The paint of such an object does not show, so data in its
+/// pattern gives none, and neither does data on a clear object without such an effect.
+#[test]
+fn data_of_a_clear_object_gives_a_warning_where_a_pathfinder_effect_takes_it_in() {
+    for holder in ["none", "an instance that makes it clear", "a clear instance"] {
+        for (merged, tiled) in [(true, false), (true, true), (false, false)] {
+            let mut doc = noted_resources();
+            let back = shape(&mut doc, shapes::rectangle(Rect::new(0.0, 0.0, 60.0, 60.0)), red(), Paint::None);
+            let fill = if tiled { vectorcraft_doc::pattern::pattern_paint("Dots") } else { red() };
+            let mut front = shape(&mut doc, shapes::rectangle(Rect::new(20.0, 20.0, 40.0, 40.0)), fill, Paint::None);
+            if !tiled {
+                front.edit_attrs(|a| a.note = "Cut twice".into());
+            }
+            if holder == "none" {
+                front.opacity = 0.0;
+            } else {
+                let art = Arc::new(Node::group(doc.alloc_id(), vec![Arc::new(front)]));
+                doc.symbols.push(Symbol { name: "Front".into(), art, dynamic: true });
+                front = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Front".into(), xf: Affine::IDENTITY });
+                if holder == "a clear instance" {
+                    front.opacity = 0.0;
+                } else {
+                    let clear = vectorcraft_doc::SymbolOverride { path: vec![0], opacity: Some(0.0), ..Default::default() };
+                    front.extras_mut().symbol_overrides.push(clear);
+                }
+            }
+            let mut group = Node::group(doc.alloc_id(), vec![Arc::new(back), Arc::new(front)]);
+            if merged {
+                group.appearance.effects.push(effect("pathfinder.subtract", serde_json::json!({})));
+            }
+            assert_eq!(data_warned(doc, group), merged && !tiled, "holder: {holder}, merged: {merged}, tiled: {tiled}");
         }
     }
 }

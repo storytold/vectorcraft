@@ -1523,6 +1523,7 @@ impl Writer<'_> {
 
     /// Returns the fill, stroke, and paint order properties for a single SVG element. The lower of the two
     /// takes its room for pattern tiles first, as it does when a filter is chosen by them ([`Writer::draws`]).
+    /// One that is written at 0% opacity takes the room that the other one leaves.
     fn simple_shape_props(&mut self, items: &[(&AppearanceItem, &AppearanceItem)], fills: usize, rule: FillRule, bounds: Option<Rect>) -> Props {
         let mut p = Props::new();
         let stroke = items.iter().find_map(|(i, _)| if let AppearanceItem::Stroke(s) = i { Some(s) } else { None });
@@ -1534,7 +1535,8 @@ impl Writer<'_> {
             p
         };
         let stroke_first = matches!(items.first(), Some((AppearanceItem::Stroke(_), _))) && fills == 1;
-        let lower = stroke_first.then(|| stroke_props(self));
+        let clear = |fill: bool| items.iter().any(|(i, _)| i.is_fill() == fill && super::glow::written_opacity(i.opacity()) <= 0.0);
+        let ahead = (!clear(false) && (stroke_first || clear(true))).then(|| stroke_props(self));
         match items.iter().find_map(|(i, _)| if let AppearanceItem::Fill(f) = i { Some(f) } else { None }) {
             Some(f) => self.fill_props(f, rule, bounds, &mut p),
             None => {
@@ -1544,7 +1546,7 @@ impl Writer<'_> {
                 }
             }
         }
-        p.extend(lower.unwrap_or_else(|| stroke_props(self)));
+        p.extend(ahead.unwrap_or_else(|| stroke_props(self)));
         if stroke_first {
             p.push(("paint-order", "stroke".into()));
         }

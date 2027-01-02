@@ -1419,7 +1419,8 @@ fn stretched_capitals_of_one_character_keep_their_width_and_their_kerning() {
     let d = area_doc(vec![run("\u{df}n", wide)], 280.0, Justify::Left);
     let t = the_text(&d);
     let lay = vectorcraft_text::layout(db, &t);
-    let [first, second] = [0, 1].map(|i| (t.xf * lay.glyphs[i].origin).x);
+    // In the space of the type, which the `<text>` element places.
+    let [first, second] = [0, 1].map(|i| lay.glyphs[i].origin.x);
     assert!(second - first < own - 1.0, "setup: the font moves the second capital nearer: {first}, {second}, {own}");
     for fewer_tspans in [false, true] {
         let svg = export(&d, &ExportOptions { fewer_tspans, ..Default::default() });

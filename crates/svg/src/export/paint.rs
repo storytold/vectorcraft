@@ -2789,14 +2789,15 @@ mod period_room_tests {
     }
 
     /// Where the file has room for the pattern of only one of a path's two paints, the lower one has it, which
-    /// the filters around the path are chosen by first. The other one is written as one color.
+    /// the filters around the path are chosen by first. The other one is written as one color. A paint that is
+    /// written at 0% opacity leaves the room to the other one, whichever is lower.
     #[test]
     fn the_lower_paint_of_a_path_takes_the_room_for_its_pattern_first() {
         use vectorcraft_doc::{Appearance, Document, Effect, NodeId};
         let fx = |id: &str| Effect { id: id.into(), params: serde_json::json!({"radius": 1.0}), visible: true };
         let square = |size: f64| craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, size, size));
         let pattern = |name: &str| Paint::Pattern { pattern: name.into(), xf: Affine::IDENTITY };
-        let written = |fill: Paint, limit: usize| {
+        let written = |fill: Paint, limit: usize, change: fn(&mut [AppearanceItem])| {
             let mut d = Document::new(100.0, 100.0);
             for name in ["Above", "Below"] {
                 let mut art = Node::path(d.alloc_id(), square(65.0), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
@@ -2805,6 +2806,7 @@ mod period_room_tests {
             }
             let mut look = Appearance::basic(fill, pattern("Below"), 4.0);
             look.items.sort_by_key(|i| matches!(i, AppearanceItem::Fill(_)));
+            change(&mut look.items);
             look.effects.push(fx("stylize.feather"));
             let n = Node { appearance: look.into(), ..Node::path(NodeId(900), square(80.0), Appearance::default()) };
             d.insert(Some(d.layers[0].id), 0, n).unwrap();
@@ -2814,11 +2816,30 @@ mod period_room_tests {
             svg
         };
         // Less than twice what one of them needs.
-        let limit = (0..24).map(|k| 1 << k).find(|&limit| written(Paint::None, limit).contains("<pattern")).unwrap();
-        let svg = written(pattern("Above"), limit);
-        assert!(svg.contains("paint-order=\"stroke\""), "{svg}");
-        assert!(svg.contains(" stroke=\"url(#") && !svg.contains(" fill=\"url(#"), "{svg}");
-        assert_eq!(svg.matches("<pattern").count(), 1, "{svg}");
+        let limit = (0..24).map(|k| 1 << k).find(|&limit| written(Paint::None, limit, |_| {}).contains("<pattern")).unwrap();
+        // Each puts the items in order, the lower one first. An opacity of 0.0004 is written as 0.
+        let cases: [(&str, bool, bool, fn(&mut [AppearanceItem])); _] = [
+            ("the stroke below", true, true, |_| {}),
+            ("a clear stroke below", true, false, |items| {
+                if let AppearanceItem::Stroke(s) = &mut items[0] {
+                    s.opacity = 0.0004;
+                }
+            }),
+            ("the fill below", false, false, |items| items.reverse()),
+            ("a clear fill below", false, true, |items| {
+                items.reverse();
+                if let AppearanceItem::Fill(f) = &mut items[0] {
+                    f.opacity = 0.0004;
+                }
+            }),
+        ];
+        for (what, stroke_below, stroke_tiled, change) in cases {
+            let svg = written(pattern("Above"), limit, change);
+            assert_eq!(svg.contains("paint-order=\"stroke\""), stroke_below, "{what}: {svg}");
+            let tiled = (svg.contains(" stroke=\"url(#"), svg.contains(" fill=\"url(#"));
+            assert_eq!(tiled, (stroke_tiled, !stroke_tiled), "{what}: {svg}");
+            assert_eq!(svg.matches("<pattern").count(), 1, "{what}: {svg}");
+        }
     }
 
     /// Room kept for a def is taken once. A def that finds none gets what is kept for others, and leaves

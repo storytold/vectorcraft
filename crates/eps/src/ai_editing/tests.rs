@@ -32924,7 +32924,16 @@ fn a_mask_written_whole_without_its_images_shadow_gives_no_warning_about_the_obj
     let photo = image_node(&mut doc, ImageBlob::png(seeded_png(3, (64, 64))), (64, 64), Affine::new([2.0, 0.0, 0.0, 2.0, 20.0, 10.0]), None);
     let art = group(&mut doc, vec![gradient, photo], false);
     put(&mut doc, with_mask(n, art));
-    let all = crate::import::objects_read(&export_ai_editing(&doc, &opts()).unwrap().program).unwrap();
+    let whole = export_ai_editing(&doc, &opts()).unwrap().program;
+    // The reader counts a mesh as one object, the writer the gradient's as its patches.
+    let mut patches = 0;
+    crate::ai_alone(&whole).unwrap().0.layers[0].children().unwrap()[0].extras().mask.as_ref().unwrap().art.walk(&mut |n| {
+        if let NodeKind::Mesh(m) = &n.kind {
+            patches += (m.rows * m.cols) as usize;
+        }
+    });
+    assert!(patches > 1, "{patches} patches");
+    let all = crate::import::objects_read(&whole).unwrap() - 1 + patches;
     let was = writer::IMAGE_DATA_LIMIT.with(|l| l.replace(3 * (SPECKLED_WHOLE - 2) - 1));
     // The shadow takes two objects, and the image in the mask one.
     let out = export_within(&doc, &opts(), all - 2);

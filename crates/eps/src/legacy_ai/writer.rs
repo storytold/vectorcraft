@@ -902,6 +902,13 @@ impl<'a> Writer<'a> {
         }
         // Nothing to clip by hides the clipped art.
         let Some((outline, rule)) = vectorcraft_effects::clip_outline(clip) else { return };
+        // So does an outline without points, as that of type without characters.
+        if outline.elements().is_empty() {
+            if let Some(stroke) = &paint.stroke {
+                self.node(stroke, locked);
+            }
+            return;
+        }
         self.lock(locked);
         self.line("q");
         let path = PathData::from_bezpath(&outline);
