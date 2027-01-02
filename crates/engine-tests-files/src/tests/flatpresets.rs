@@ -144,6 +144,14 @@ fn an_import_names_the_options_that_no_preset_has() {
     // A file with known options alone gives no warnings.
     let r = run(&mut s, "flattener.presets.import", file(json!([{"name": "Plain", "options": {"balance": 10}}, {"name": "Bare"}])));
     assert_eq!(r, json!({"imported": ["Plain", "Bare"]}));
+    // A warning names the preset as it is saved: numbered where its name is in use, or replaced.
+    let again = json!({"format": "vcflattener", "presets": [{"name": "PLAIN", "options": {"other": 1}}]}).to_string();
+    for (replace, name) in [(false, "PLAIN 2"), (true, "Plain")] {
+        let r = run(&mut s, "flattener.presets.import", json!({"data": again, "replace": replace}));
+        assert_eq!(r["imported"], json!([name]));
+        let warning = r["warnings"][0].as_str().unwrap();
+        assert!(warning.contains(&format!("`{name}`")), "{warning}");
+    }
     // A bad value refuses the file, with an unknown option too.
     let saved = s.prefs.flattener_presets.clone();
     let bad = file(json!([{"name": "Bad", "options": {"balance": "high", "other": 1}}]));

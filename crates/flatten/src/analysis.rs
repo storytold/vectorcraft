@@ -3931,15 +3931,20 @@ pub(super) fn effects_bounds(symbols: &vectorcraft_doc::SymbolBoxes, n: &Node, b
 /// `shown`. `bounds` is where `n` paints without its effects, and `whole` what its own effects run
 /// on ([`effects_bounds`]). A shadow is also cast by the effects before it in the list, and the
 /// effects of `n` apply to what its fills and strokes paint with theirs. An effect whose pixels
-/// anything in the object can decide reads all of it. `n` is drawn on `grid`.
+/// anything in the object can decide reads all of it when it paints on `shown`. `n` is drawn on `grid`.
 pub(super) fn effects_source(n: &Node, shown: Rect, (bounds, whole): (Rect, Rect), grid: effects::PixelGrid) -> Rect {
     let own = effects_grid(&effects::raster_effects_of(&n.appearance.effects, n.id.0), whole, grid);
     let before = |shown: Rect, fx: &[Effect], bounds: Rect, grid: effects::PixelGrid| {
         let fx = effects::raster_effects_of(fx, n.id.0);
         let reads = effects_reads(&fx, bounds, grid);
+        // The edge of what an effect paints can color a pixel in part.
+        let edge = effects_grid(&fx, bounds, grid).px.max(1.0);
         fx.iter().zip(reads).enumerate().rev().fold(shown, |shown, (i, (one, reads))| {
             shown.union(match one {
-                _ if one.reads_whole_object(grid.line) => effects_spread(&fx[..i], bounds),
+                _ if one.reads_whole_object(grid.line) => {
+                    let on_shown = touch(&shown, &effects_spread(&fx[..=i], bounds).inflate(edge, edge));
+                    if on_shown { effects_spread(&fx[..i], bounds) } else { shown }
+                }
                 effects::RasterFx::DropShadow { dx, dy, .. } => {
                     let reach = reads - dx.abs().max(dy.abs());
                     (shown - craft_geom::Vec2::new(*dx, *dy)).inflate(reach, reach)
@@ -4860,15 +4865,20 @@ mod tests {
         let object = Rect::new(-50.0, -20.0, 900.0, 300.0);
         let grid = effects::PixelGrid { px: 1.0, line: 1.0 };
         let effect = |id: &str, params: serde_json::Value| Effect { id: id.into(), params, visible: true };
-        let source = |list: Vec<Effect>| {
+        let source_in = |object: Rect, list: Vec<Effect>| {
             let mut n = Node::group(vectorcraft_doc::NodeId(1), vec![]);
             n.appearance.effects = list;
             effects_source(&n, page, (object, object), grid)
         };
+        let source = |list: Vec<Effect>| source_in(object, list);
         for id in ["brushStrokes.darkStrokes", "brushStrokes.sumiE", "artistic.cutout", "artistic.fresco", "artistic.smudgeStick", "sketch.chrome"] {
             let filter = effect(id, serde_json::json!({}));
             assert_eq!(source(vec![filter.clone()]), object, "{id}");
             let blur = effect("blur.gaussian", serde_json::json!({"radius": 10}));
+            // An object beside the page paints nothing on it, unless a blur after the filter spreads it there.
+            let beside = Rect::new(20.0, 0.0, 90.0, 10.0);
+            assert_eq!(source_in(beside, vec![filter.clone()]), page, "{id} beside the page");
+            assert_eq!(source_in(beside, vec![filter.clone(), blur.clone()]).x1, beside.x1, "{id} beside the page before a blur");
             assert_eq!(source(vec![filter, blur.clone()]), object.union(page.inflate(15.0, 15.0)), "{id} before a blur");
             let filter = effect(id, serde_json::json!({}));
             assert_eq!(source(vec![blur, filter]), object.inflate(30.0, 30.0), "{id} after a blur");

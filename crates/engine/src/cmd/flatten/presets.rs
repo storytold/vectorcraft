@@ -50,23 +50,23 @@ fn shown_name(name: &str) -> String {
     }
 }
 
-/// The warnings about the options in a presets file that no preset has: one for each of the first
-/// presets with some, in the file's order, and one for the number of the others.
-fn unknown_option_warnings(presets: &[ImportedPreset]) -> Vec<String> {
+/// The warnings about the options in a presets file that no preset has, for the imported presets with
+/// some, each with the name it is saved under: one for each of the first ones, in the file's order, and
+/// one for the number of the others.
+fn unknown_option_warnings(presets: &[(String, BTreeMap<String, IgnoredAny>)]) -> Vec<String> {
     let mut warnings = vec![];
     let mut others = 0;
-    for preset in presets.iter().filter(|p| !p.options.unknown.is_empty()) {
+    for (preset, unknown) in presets {
         if warnings.len() == MAX_NAMED_UNKNOWN {
             others += 1;
             continue;
         }
-        let unknown = &preset.options.unknown;
         let names = unknown.keys().take(MAX_NAMED_UNKNOWN).map(|k| shown_name(k)).collect::<Vec<_>>().join(", ");
         let rest = match unknown.len().saturating_sub(MAX_NAMED_UNKNOWN) {
             0 => String::new(),
             n => format!(" and {n} more"),
         };
-        warnings.push(format!("Flattener preset {} was imported without its unknown options: {names}{rest}", shown_name(&preset.name)));
+        warnings.push(format!("Flattener preset {} was imported without its unknown options: {names}{rest}", shown_name(preset)));
     }
     if others > 0 {
         warnings.push(format!("More flattener presets with unknown options: {others}"));
@@ -213,7 +213,6 @@ pub(super) fn presets_import(s: &mut Session, p: &Value) -> Result<Value> {
         FlattenOptions::from_params(&json!({ "options": q.options.options })).map_err(|m| bad(C, format!("`{}`: {m}", q.name)))?;
     }
     let replace = switch_or(p, "replace", false, C)?;
-    let warnings = unknown_option_warnings(&file.presets);
     // Where each saved preset is, by its name, and the number that the next of a repeated name gets.
     let mut places: HashMap<String, usize> = HashMap::new();
     for (i, q) in s.prefs.flattener_presets.iter().enumerate() {
@@ -221,32 +220,40 @@ pub(super) fn presets_import(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let mut next = HashMap::new();
     let mut imported = vec![];
+    let mut with_unknown = vec![];
     // Compared one preset at a time: a file can name a preset twice and leave it as it was.
     let mut changed = false;
-    for ImportedPreset { name, options } in file.presets {
-        let mut preset = FlattenerPreset { name, options: options.options };
+    for ImportedPreset { name, options: ImportedOptions { options, unknown } } in file.presets {
+        let mut preset = FlattenerPreset { name, options };
         let base = Some(preset.name.trim()).filter(|n| !n.is_empty()).unwrap_or("Flattener Preset").to_string();
-        match places.get(&base.to_ascii_lowercase()).copied() {
+        let saved_as = match places.get(&base.to_ascii_lowercase()).copied() {
             Some(i) if replace => {
-                preset.name = s.prefs.flattener_presets[i].name.clone();
-                imported.push(preset.name.clone());
+                let name = s.prefs.flattener_presets[i].name.clone();
+                preset.name.clone_from(&name);
                 changed |= s.prefs.flattener_presets[i] != preset;
                 s.prefs.flattener_presets[i] = preset;
+                name
             }
             _ => {
                 let taken = |n: &str| FlattenOptions::preset(n).is_some() || places.contains_key(&n.to_ascii_lowercase());
-                preset.name = unique_name_from(&base, &mut next, str::to_ascii_lowercase, taken);
-                places.insert(preset.name.to_ascii_lowercase(), s.prefs.flattener_presets.len());
-                imported.push(preset.name.clone());
+                let name = unique_name_from(&base, &mut next, str::to_ascii_lowercase, taken);
+                preset.name.clone_from(&name);
+                places.insert(name.to_ascii_lowercase(), s.prefs.flattener_presets.len());
                 s.prefs.flattener_presets.push(preset);
                 changed = true;
+                name
             }
+        };
+        if !unknown.is_empty() {
+            with_unknown.push((saved_as.clone(), unknown));
         }
+        imported.push(saved_as);
     }
     if changed {
         s.export_presets_changed();
     }
     let mut answer = json!({ "imported": imported });
+    let warnings = unknown_option_warnings(&with_unknown);
     if !warnings.is_empty() {
         answer["warnings"] = json!(warnings);
     }

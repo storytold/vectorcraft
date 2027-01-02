@@ -134,7 +134,7 @@ pub(crate) fn import_presets(app: &mut VectorcraftApp, import: &str, what: &str,
     let texts = |key: &str| r[key].as_array().into_iter().flatten().filter_map(Value::as_str).collect::<Vec<_>>();
     let names = texts("imported").join(", ");
     let imported = if names.is_empty() { format!("No new {what}") } else { format!("Imported {what}: {names}") };
-    app.status([vec![imported.as_str()], texts("warnings")].concat().join("; "));
+    app.status_with_command_warnings(&[vec![imported.as_str()], texts("warnings")].concat());
     Ok(r)
 }
 
