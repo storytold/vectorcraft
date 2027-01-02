@@ -79,7 +79,9 @@ impl Editor {
         if self.current.key.is_some_and(|(owner, _)| owner == uid) {
             return;
         }
-        let restored = self.parked.remove(&uid).unwrap_or_default();
+        let mut restored = self.parked.remove(&uid).unwrap_or_default();
+        // Returning to a parked draft announces its notes again.
+        restored.announced.clear();
         let leaving = std::mem::replace(&mut self.current, restored);
         // A clean projection can be regenerated. Keep typed text for open documents, also when its
         // apply changed nothing and it no longer counts as unsaved.
@@ -353,6 +355,56 @@ mod tests {
         panel.click("Refresh");
         panel.frame();
         assert_eq!((noted(&panel), told(&panel)), (true, 0), "the same note is not announced again");
+    }
+
+    #[test]
+    fn returning_to_a_parked_draft_announces_its_notes_again() {
+        const SOURCE: &str = "SVG Source";
+        const INPUT: Role = Role::MULTILINE_TEXT_INPUT;
+        const NOTE: &str = "Repeated data attribute keys were written only once in SVG";
+        let mut session = Session::new();
+        session.add_document(vectorcraft_doc::Document::new(100.0, 100.0), None);
+        session.add_document(vectorcraft_doc::Document::new(100.0, 100.0), None);
+        assert!(session.set_active(0));
+        let mut app = VectorcraftApp::new(session, Default::default());
+        let uid = app.session.active().unwrap().uid;
+        let made = app.run("path.create", json!({"d":"M10 10 L50 10"})).unwrap();
+        let id = vectorcraft_doc::NodeId(made["id"].as_u64().unwrap());
+        app.run("object.setPixelAligned", json!({"id": id.0, "on": true})).unwrap();
+        let add_data = |app: &mut VectorcraftApp, value: &str| {
+            app.session
+                .edit("Add data", |doc, _| {
+                    doc.node_mut(id).unwrap().edit_attrs(|attrs| attrs.data.push(("note".into(), value.into())));
+                    Ok(())
+                })
+                .unwrap();
+        };
+        add_data(&mut app, "first");
+        // Pixel alignment puts the edited path back where it was.
+        stage_draft_for_test(&mut app, |source| source.replace("M10 10.5 L50 10.5", "M10 10.7 L50 10.7"));
+        let typed = app.ui.svg_source_editor.current.draft.clone();
+        add_data(&mut app, "second");
+        prepare_for_save(&mut app, |_| Ok(())).unwrap();
+        let editor = &app.ui.svg_source_editor;
+        assert!(!editor.pending_for(uid));
+        assert_ne!(editor.current.draft, editor.current.source);
+
+        let told = |panel: &Panel| panel.statuses().iter().filter(|status| status.contains(NOTE)).count();
+        let mut panel = Panel::new(app, show);
+        panel.room(egui::vec2(400.0, 360.0)).frame();
+        assert_eq!(told(&panel), 1);
+        assert_eq!(panel.value_role(SOURCE, INPUT).as_deref(), Some(typed.as_str()));
+
+        assert!(panel.app().session.set_active(1));
+        panel.frame();
+        panel.advance(0.4);
+        panel.frame();
+        assert_eq!(told(&panel), 0);
+
+        assert!(panel.app().session.set_active(0));
+        panel.frame();
+        assert_eq!(told(&panel), 1);
+        assert_eq!(panel.value_role(SOURCE, INPUT).as_deref(), Some(typed.as_str()));
     }
 
     #[test]

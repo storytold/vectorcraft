@@ -2297,6 +2297,32 @@ fn a_blend_mode_that_stays_in_a_member_is_not_reported_for_the_shadow_of_its_gro
     }
 }
 
+#[test]
+fn an_empty_path_does_not_blend_with_its_shadow_or_its_groups_shadow() {
+    let mut object_doc = Document::new(40.0, 40.0);
+    let mut object = rect(&mut object_doc, Rect::new(5.0, 5.0, 25.0, 25.0), [0, 255, 255]);
+    let object_id = object.id;
+    multiply_fills(&mut object);
+    object.appearance.effects.push(drop_shadow());
+    add(&mut object_doc, object);
+
+    let group_doc = group_with_effects("isolated", "Multiply fill", &[drop_shadow()]);
+    let group = group_doc.layers[0].children().unwrap().last().unwrap();
+    let member_id = group.children().unwrap().last().unwrap().id;
+    let opts = ExportOptions::default();
+    for (case, mut doc, id) in [("object", object_doc, object_id), ("group member", group_doc, member_id)] {
+        let NodeKind::Path { path, .. } = &mut doc.node_mut(id).unwrap().kind else { panic!("expected a path") };
+        let shape = std::mem::take(path);
+        let (warnings, svg) = all_lost_blends(&doc, &opts);
+        assert_eq!(warnings.iter().filter(|w| *w == LOST_ON_SHADOW).count(), 0, "empty {case}: {warnings:?}\n{svg}");
+
+        let NodeKind::Path { path, .. } = &mut doc.node_mut(id).unwrap().kind else { panic!("expected a path") };
+        *path = shape;
+        let (warnings, svg) = all_lost_blends(&doc, &opts);
+        assert_eq!(warnings.iter().filter(|w| *w == LOST_ON_SHADOW).count(), 1, "restored {case}: {warnings:?}\n{svg}");
+    }
+}
+
 /// The loss is reported once for two such groups and for a symbol that holds one. It is not reported for a
 /// hidden group that the options keep in the file, or for SVG Tiny, which has no blend modes at all.
 #[test]

@@ -957,9 +957,9 @@ const SHADOW_BLENDS: &str = "blend modes inside some objects with a shadow or gl
 pub(super) struct BlendsInside {
     /// Whether there are any ([`Node::blends_through_in`]).
     any: bool,
-    /// Whether the canvas blends some art in the object with what is below the object. Art that a raster
-    /// effect in the object makes a picture of, and a fully transparent member, don't count. Never set
-    /// without `any`.
+    /// Whether art in the object blends with what is below it on the canvas. Empty paths, empty type,
+    /// fully transparent members, and art flattened by a raster effect do not count. This is true only
+    /// when `any` is true.
     on_canvas: bool,
     /// Whether the file has any, those on paths that paint nothing too: import looks for blend modes
     /// in the file, painted or not. `any` is never set without it.
@@ -2151,7 +2151,7 @@ impl Writer<'_> {
             let (own, own_written) = (blends(item_shows), blends(item_paints));
             let shown = self.blends_shown(n);
             let sole = if own && !shown.written { self.sole_blend(n) } else { None };
-            let on_canvas = own || shown.on_canvas;
+            let on_canvas = (own || shown.on_canvas) && !shapeless(n) && !is_empty_type(n);
             return BlendsInside { any: own || shown.any, on_canvas, written: own_written || shown.written, sole, ..shown };
         };
         let live = !matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. });
@@ -2193,8 +2193,10 @@ impl Writer<'_> {
         if !found.any {
             return found;
         }
-        let opaque: Vec<Arc<Node>> = members.iter().filter(|c| live || c.opacity > 0.0).cloned().collect();
-        found.on_canvas = Node::children_blend(&opaque, &mut |c| {
+        // The blend mode of a member itself counts only if it draws on the canvas. Live objects can
+        // make art from members that do not draw on their own.
+        let shown: Vec<Arc<Node>> = members.iter().filter(|c| live || (c.opacity > 0.0 && !shapeless(c) && !is_empty_type(c))).cloned().collect();
+        found.on_canvas = Node::children_blend(&shown, &mut |c| {
             let inner = self.blends_of(c);
             !makes_picture(&c.appearance.effects) && if live { inner.written } else { inner.on_canvas }
         });
