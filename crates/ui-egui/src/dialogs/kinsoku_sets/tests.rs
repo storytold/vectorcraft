@@ -172,7 +172,7 @@ fn the_open_set_list_renames_and_deletes_sets() {
 }
 
 /// The name prompt renames the set it was opened for after the open list renames that set and gives its old name to
-/// another one, and no set once the list deletes it.
+/// another one. It closes once the list deletes that set.
 #[test]
 fn the_set_name_prompt_keeps_its_set_while_the_open_list_renames() {
     use crate::tests::panel_harness::Panel;
@@ -196,10 +196,12 @@ fn the_set_name_prompt_keeps_its_set_while_the_open_list_renames() {
 
     panel.prompt_preset_name(LIST);
     panel.delete_preset_row(LIST, "Kept");
+    assert!(!panel.shows("Name"), "the prompt closes with its set");
     panel.rename_preset_row(LIST, "Alpha", "Kept");
     panel.close_preset_list("Kept");
-    panel.type_into("Name", "Lost");
-    assert_eq!(listed(&panel), ("Kept".into(), Some("no such Kinsoku set".into())), "the set of the prompt is gone");
+    panel.frame();
+    assert!(!panel.shows("Name"), "a set that takes the name opens no prompt");
+    assert_eq!(listed(&panel), ("Kept".into(), None), "the set of the prompt is gone");
 }
 
 /// While two sets have one name, which the `name` field takes and OK refuses, each row of the Kinsoku Set list still

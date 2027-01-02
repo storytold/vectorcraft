@@ -3593,12 +3593,17 @@ mod tests {
         let undo = app.session.active().unwrap().history.undo.len();
         let bare = CommandRef::from(ColorPanelMode::GrayscaleSlider.command());
         app.run(&bare.id, json!({})).unwrap();
-        assert_eq!(fills(&app), before, "the real Color panel keeps its mixed-proxy semantics");
+        assert_eq!(fills(&app), before, "a mode picked in the Color panel edits nothing");
         let mut panel = gradient_panel(app);
         panel.room(egui::vec2(1280.0, 1100.0));
         open_popover(&mut panel.app());
-        panel.click("CMYK Sliders");
+        // The Color panel names the selected stop of the differing gradients too, so the popover opens in its mode.
         panel.click("Grayscale Slider");
+        panel.click_menu_item("CMYK Sliders");
+        assert_eq!(panel.app().ui.color_panel.mode, ColorPanelMode::CmykSliders);
+        assert_eq!(fills(&panel.app()), before);
+        panel.click("CMYK Sliders");
+        panel.click_menu_item("Grayscale Slider");
         let mut app = panel.app();
         let context = ctx(&app);
         host::pump(&mut app, &context);

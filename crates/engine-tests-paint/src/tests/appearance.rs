@@ -2202,6 +2202,77 @@ fn a_replaced_appearance_does_not_keep_the_copies_together() {
     }
 }
 
+/// An equal appearance put in the place of an object's own ends the watch of its effect. Undo ends the next watch
+/// only when the replacement was part of the undone step: an older step, which only moved the object, leaves it.
+#[test]
+fn undo_of_an_older_step_keeps_the_watch_of_an_effect_replaced_by_an_equal_one() {
+    let results = ["alone", "previewed", "in an empty group", "in a batch", "in a group", "previewed in a group"].map(|way| {
+        let mut s = session();
+        let source = rect(&mut s, 250.0);
+        run(&mut s, "effect.apply", json!({"effect": "threeD.rotate", "item": null}));
+        let target = rect(&mut s, 100.0);
+        let equal = json!({"source": source.0, "target": target.0, "copy": true});
+        run(&mut s, "appearance.transfer", equal.clone());
+        let slot = (s.doc().unwrap().uid, target.0, None, 0);
+        assert!(effect_at(&s.doc().unwrap().doc, &slot).is_some(), "{way}");
+        let first = s.watch_effect(slot);
+        let steps = history(&s).0;
+        let moved = json!({"dx": 10, "dy": 0});
+        let preview = |s: &mut Session| {
+            s.begin_interaction("Copy Appearance").unwrap();
+            s.preview("appearance.transfer", &equal).unwrap();
+            s.commit_interaction().unwrap();
+        };
+        match way {
+            "in a batch" => {
+                let commands = json!([
+                    {"command": "object.move", "params": moved},
+                    {"command": "appearance.transfer", "params": equal},
+                ]);
+                run(&mut s, "command.batch", json!({ "commands": commands }));
+            }
+            "in a group" | "previewed in a group" => {
+                run(&mut s, "edit.undoGroup.begin", json!({}));
+                run(&mut s, "object.move", moved);
+                if way == "in a group" {
+                    run(&mut s, "appearance.transfer", equal.clone());
+                } else {
+                    preview(&mut s);
+                }
+                run(&mut s, "edit.undoGroup.end", json!({}));
+            }
+            _ => {
+                run(&mut s, "object.move", moved);
+                assert_eq!(s.effect_watch(&slot), Some(first), "{way}: a move replaces no effect");
+                match way {
+                    "alone" => drop(run(&mut s, "appearance.transfer", equal.clone())),
+                    "previewed" => preview(&mut s),
+                    _ => {
+                        run(&mut s, "edit.undoGroup.begin", json!({}));
+                        run(&mut s, "appearance.transfer", equal.clone());
+                        run(&mut s, "edit.undoGroup.end", json!({}));
+                    }
+                }
+            }
+        }
+        assert_eq!(history(&s).0, steps + 1, "{way}: the move is the only step");
+        assert_eq!(s.effect_watch(&slot), None, "{way}");
+        let second = s.watch_effect(slot);
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(history(&s).0, steps, "{way}");
+        (way, s.effect_watch(&slot) == Some(second))
+    });
+    let expected = [
+        ("alone", true),
+        ("previewed", true),
+        ("in an empty group", true),
+        ("in a batch", false),
+        ("in a group", false),
+        ("previewed in a group", false),
+    ];
+    assert_eq!(results, expected);
+}
+
 #[test]
 fn an_active_row_of_the_other_kind_leaves_edits_on_the_painted_leaves() {
     let mut s = session();

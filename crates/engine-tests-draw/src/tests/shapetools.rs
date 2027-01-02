@@ -1093,10 +1093,14 @@ fn action_studio_links_a_batch_by_what_picks_of_anchors_and_segments_leave_selec
         Parts(&'static str, &'static str, Of, bool),
         /// Anchors in mode set, with none named.
         NoAnchors(Of),
+        /// Anchors in mode add, with none named.
+        AddNone(Of),
         /// The first anchor, in the replace mode of `select.anchorsMany`.
         First(Of),
         /// Moves the object by its id, which selects it alone.
         Move(Of),
+        /// Fills the object by its id, which leaves the selection as it is.
+        Paint(Of),
         /// Adds an anchor to the path, which leaves the selection as it is when the path is selected.
         Insert(Of),
     }
@@ -1110,7 +1114,7 @@ fn action_studio_links_a_batch_by_what_picks_of_anchors_and_segments_leave_selec
         Seed,
     }
     use Of::{Group, Seed, Sibling, Stroke};
-    use Pick::{Add, First, Insert, Move, NoAnchors, Parts, Set};
+    use Pick::{Add, AddNone, First, Insert, Move, NoAnchors, Paint, Parts, Set};
     const ANCHORS: &str = "select.anchors";
     const SEGMENTS: &str = "select.segments";
     // What is picked before the batch, the steps that pick, whether a move after them links, and whether a merge does.
@@ -1155,6 +1159,14 @@ fn action_studio_links_a_batch_by_what_picks_of_anchors_and_segments_leave_selec
         // A move of another object by its id leaves that object selected in place of the stroke and its anchors.
         (&[], &[Set(&[Stroke]), Move(Seed)], false, false),
         (&[], &[Set(&[Seed]), Parts(ANCHORS, "add", Stroke, false), Move(Sibling), Parts(ANCHORS, "toggle", Stroke, false)], true, false),
+        (&[Set(&[Stroke])], &[Move(Seed), AddNone(Stroke)], false, false),
+        // An addition to a path that is selected alone starts from all its anchors, also after an edit of another object
+        // and when it names none. A group has no anchors of its own, so it is no longer selected.
+        (&[Set(&[Stroke])], &[Paint(Seed), AddNone(Stroke)], true, true),
+        (&[Set(&[Stroke])], &[Paint(Seed), Parts(ANCHORS, "add", Stroke, false), Parts(ANCHORS, "toggle", Stroke, false)], true, true),
+        (&[Set(&[Group])], &[Paint(Seed), AddNone(Group), Add(Seed)], false, false),
+        // Beside another object, a path starts from none of its anchors.
+        (&[Set(&[Stroke, Seed])], &[Paint(Seed), AddNone(Stroke)], false, false),
     ];
     for &(before, picks, moves, merges) in cases {
         for (step, linked) in [
@@ -1190,8 +1202,10 @@ fn action_studio_links_a_batch_by_what_picks_of_anchors_and_segments_leave_selec
                     (command, json!({"id": id(of), key: refs, "mode": mode}))
                 }
                 NoAnchors(of) => (ANCHORS, json!({"id": id(of), "anchors": []})),
+                AddNone(of) => (ANCHORS, json!({"id": id(of), "anchors": [], "mode": "add"})),
                 First(of) => ("select.anchorsMany", json!({"items": [{"id": id(of), "anchors": [[0, 0]]}], "mode": "replace"})),
                 Move(of) => ("object.move", json!({"ids": [id(of)], "dx": 0, "dy": 50})),
+                Paint(of) => ("paint.setFill", json!({"id": id(of), "color": "#ff0000"})),
                 Insert(of) => ("path.insertAnchor", json!({"id": id(of), "subpath": 0, "segment": 0, "t": 0.5})),
             };
             for (command, params) in before.iter().map(command) {
@@ -1286,6 +1300,35 @@ fn action_studio_links_a_batch_by_the_anchors_it_selects() {
         assert_eq!(live.nodes.len(), 2, "{steps}");
         let link = live.find_entry(live.nodes[1].id()).unwrap().ran_on_stroke;
         assert_eq!(link, linked.then(|| live.nodes[0].id()), "{steps}");
+    }
+}
+
+/// After `select.all`, also one that a saved selection brings back, and after a step that selects the shape it makes, an
+/// addition of no anchors takes the stroke out of a selection that has other objects, so a move of those does not run
+/// on the stroke.
+#[test]
+fn action_studio_does_not_link_a_batch_that_leaves_only_other_objects_selected() {
+    let all = json!({"command": "select.all", "params": {}});
+    let save = json!({"command": "select.save", "params": {"name": "Everything"}});
+    let recall = json!({"command": "select.recall", "params": {"name": "Everything"}});
+    let none = json!({"command": "select.none", "params": {}});
+    let shape = json!({"command": "shape.rectangle", "params": {"x": 300, "y": 300, "width": 40, "height": 30}});
+    for mut steps in [vec![all.clone()], vec![all, save, recall], vec![none, shape]] {
+        let (mut s, _) = seeded(true);
+        s.execute("actionStudio.setRecording", &json!({"paused": false})).unwrap();
+        stroke_with(&mut s, "blobBrush", false, 100.0);
+        let stroke = newest(&s);
+        steps.extend([
+            json!({"command": "select.add", "params": {"ids": [stroke.0]}}),
+            json!({"command": "select.anchors", "params": {"id": stroke.0, "anchors": [], "mode": "add"}}),
+            json!({"command": "object.move", "params": {"dx": 40, "dy": 60}}),
+        ]);
+        s.execute("command.batch", &json!({"commands": steps})).unwrap();
+        let selection = &s.doc().unwrap().selection;
+        assert_eq!((selection.contains(stroke), selection.objects.is_empty()), (false, false), "{steps:?}");
+        let live = &s.doc().unwrap().action_studio;
+        assert_eq!(live.nodes.len(), 2, "{steps:?}");
+        assert_eq!(live.find_entry(live.nodes[1].id()).unwrap().ran_on_stroke, None, "{steps:?}");
     }
 }
 

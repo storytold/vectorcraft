@@ -303,8 +303,8 @@ impl KinsokuDialog {
         self.keys.list(list.iter().map(|s| name_of(s)));
     }
 
-    /// The index of the set `key` of the Kinsoku Set row, refused once the set is gone: the name prompt can still name a
-    /// set that the open list has deleted.
+    /// The index of the set `key` of the Kinsoku Set row, refused once the set is gone. The name prompt
+    /// closes with its set.
     fn set_at(&mut self, key: u64) -> Result<usize, String> {
         self.list_keys();
         self.keys.position(key).ok_or_else(|| "no such Kinsoku set".into())

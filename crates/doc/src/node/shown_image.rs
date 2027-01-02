@@ -223,13 +223,14 @@ fn drawn_reach(n: &Node, place: Option<Place<'_>>) -> Option<Rect> {
 
 /// Can a live object that `n` is or holds draw past the box of `n` and past its [`drawn_reach`]? In another
 /// live object or in a clip group, an envelope that [`draws_past_surface`] can, and so can a blend that moves
-/// its steps along a spine ([`crate::blend::moves_keys`]). Without `place`, each such envelope can. Hidden
-/// members count only in a clipping path. `inside` tells whether `n` itself is in a live object or a clip
-/// group, and `in_path` whether it is a clipping path or in one.
+/// its steps along a spine ([`crate::blend::moves_keys`]) or whose steps outgrow its keys, as those between
+/// images that are turned differently do ([`crate::blend::steps_outgrow_keys`]). Without `place`, each such
+/// envelope can. Hidden members count only in a clipping path. `inside` tells whether `n` itself is in a live
+/// object or a clip group, and `in_path` whether it is a clipping path or in one.
 fn draws_past_its_box(n: &Node, place: Option<Place<'_>>, inside: bool, in_path: bool) -> bool {
     let past = match &n.kind {
         NodeKind::Envelope { .. } => (inside || place.is_none()) && draws_past_surface(n),
-        NodeKind::Blend { spec, .. } => inside && crate::blend::moves_keys(spec),
+        NodeKind::Blend { children, spec } => inside && (crate::blend::moves_keys(spec) || crate::blend::steps_outgrow_keys(children)),
         _ => false,
     };
     let path = n.clipping_path_index();

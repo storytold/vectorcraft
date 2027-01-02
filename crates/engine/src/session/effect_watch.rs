@@ -148,10 +148,15 @@ impl Session {
         self.watched_effects.retain(|_, watch| keep(*watch));
     }
 
-    /// Stops watching the effects at `slots`, which the newest undo step of their document replaced.
-    pub(crate) fn unwatch_effects(&mut self, slots: &[EffectSlot]) {
+    /// Stops watching the effects at `slots`, which an edit that began with the newest undo steps `steps` replaced.
+    /// The edit's own undo step keeps the places ([`Session::made_step`]). An edit that made none leaves the older
+    /// steps as they are.
+    pub(crate) fn unwatch_effects(&mut self, slots: &[EffectSlot], steps: &[(u64, Option<u64>)]) {
         self.end_effect_watches(slots);
         for slot in slots {
+            if !self.made_step(slot.0, steps) {
+                continue;
+            }
             let step = self.docs.iter_mut().find(|st| st.uid == slot.0).and_then(|st| st.history.undo.last_mut());
             if let Some(step) = step {
                 step.replaced_effects.push(*slot);
@@ -235,13 +240,11 @@ impl Session {
         if self.previewing || self.depth > 0 {
             return;
         }
-        let mut replaced = std::mem::take(&mut self.replaced_effects);
+        let replaced = std::mem::take(&mut self.replaced_effects);
         if let Some(it) = self.active_mut().and_then(|st| st.interaction.as_mut()) {
             it.replaced_effects.extend(replaced);
         } else {
-            // A batch whose steps put everything back makes no undo step.
-            replaced.retain(|slot| self.watched_effects.contains_key(slot) || self.made_step(slot.0, &watch.steps));
-            self.unwatch_effects(&replaced);
+            self.unwatch_effects(&replaced, &watch.steps);
         }
     }
 }

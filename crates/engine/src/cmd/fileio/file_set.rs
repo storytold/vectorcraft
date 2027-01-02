@@ -221,6 +221,13 @@ fn takes_new_file(_: &str) -> Result<()> {
     Ok(())
 }
 
+/// The error of a new file in the folder of the file at `path`, when that folder takes none. The folder stays as it is.
+pub(super) fn takes_file_beside(path: &str) -> Result<()> {
+    let beside = |n: u32| Path::new(path).with_file_name(format!("new-{n}.png")).to_str().map(str::to_string);
+    let free = (0..).filter_map(beside).find(|name| stamp(name).is_none());
+    free.map_or(Ok(()), |name| takes_new_file(&name))
+}
+
 /// The files that a command has ready, each with its path, its bytes and what else the command needs to write it. They
 /// are in the order in which they are written: first the new files, then those that replace a file.
 pub(crate) struct ReadyFiles<'a, T>(Vec<(&'a str, &'a [u8], T)>);
@@ -298,6 +305,17 @@ mod tests {
             std::fs::write(dir.join(name), "before").unwrap();
         }
         names.map(|name| dir.join(name).to_string_lossy().into_owned())
+    }
+
+    /// The name of the file can be nearly as long as the system allows.
+    #[test]
+    fn a_folder_that_takes_a_file_beside_a_long_name_stays_as_it_is() {
+        let dir = TempDir::new("file-set-beside");
+        let long = format!("{}.dxf", "a".repeat(246));
+        let [path, _] = paths(&dir, [&long, "new-0.png"], &[&long, "new-0.png"]);
+        takes_file_beside(&path).unwrap();
+        assert_eq!(names(&dir), [long.as_str(), "new-0.png"]);
+        assert_eq!(std::fs::read(dir.join("new-0.png")).unwrap(), b"before");
     }
 
     /// Another program changes one of the new files, puts a file of its own into the new folder, and writes the same file
