@@ -93,7 +93,7 @@ pub(super) fn specs() -> Vec<CommandSpec> {
             "Apply Material",
             [],
             None,
-            "{name, builtIn?: false, ids?|id?} apply a copy of a library surface to each selected or targeted modern 3D effect, adding Extrude & Bevel if it has none, as one undo step. Surfaces with a base color, a texture or emission and unlit ones use Rendered mode. An object that can be drawn neither as an image nor with its shaded faces is refused → {ids, warning?: why an object shows its shaded faces, in the material's color, in place of the image}",
+            "{name, builtIn?: false, ids?|id?} apply a copy of a library surface to each selected or targeted modern 3D effect, adding Extrude & Bevel if it has none, as one undo step. Surfaces with a base color, a texture or emission and unlit ones use Rendered mode. An object that can be drawn neither as an image nor with its shaded faces is refused → {ids, warning?: why an object shows its shaded faces, in the material's color, in place of the image; a gradient or pattern stays as it is when the material has no base color}",
             has_doc,
             apply
         ),
@@ -102,7 +102,7 @@ pub(super) fn specs() -> Vec<CommandSpec> {
             "Clear Material",
             [],
             None,
-            "{ids?|id?} remove the applied library surface and restore default Roughness and Metallic for the selected or targeted 3D effects → {ids, warning?: why an object shows its shaded faces in place of the image}",
+            "{ids?|id?} remove the applied library surface and restore default Roughness and Metallic for the selected or targeted 3D effects. An object that is drawn now and could not be drawn with its own paints is refused → {ids, warning?: why an object shows its shaded faces in place of the image}",
             has_doc,
             clear
         ),
@@ -439,6 +439,21 @@ fn clear(s: &mut Session, p: &Value) -> Result<Value> {
     apply_surface(s, p, None)
 }
 
+/// An error when `n`, which a material has just put in Rendered mode, can be drawn neither as an image nor with its
+/// shaded faces. The shaded faces show the material too, and a message about a texture is here one about the material
+/// of another fill or stroke. A solid that can't be built is an error, and so are shaded faces that can't be drawn in
+/// place of the image.
+fn check_rendered(within: &Document, n: &Node) -> Result<()> {
+    let Some(warning) = effects::own_rendered_warning(within, n) else { return Ok(()) };
+    if !effects::rendered::shows_shaded_faces(&warning) {
+        return Err(bad(C, warning));
+    }
+    if !super::effectcmd::draws_solids(within, n) {
+        return Err(bad(C, vectorcraft_three_d::TOO_COMPLEX_SOLID));
+    }
+    Ok(())
+}
+
 fn apply_surface(s: &mut Session, p: &Value, surface: Option<SurfaceMaterial>) -> Result<Value> {
     let ids = super::appearance::edit_targets(s, p, C)?;
     if ids.is_empty() {
@@ -488,16 +503,11 @@ fn apply_surface(s: &mut Session, p: &Value, surface: Option<SurfaceMaterial>) -
         } else {
             stack.push(effect.clone());
         }
-        // The shaded faces show the material too, and a message about a texture is here one about the material of
-        // another fill or stroke. A solid that can't be built stops the edit, and so do shaded faces that can't be
-        // drawn in place of the image.
-        if rendered && let Some(warning) = effects::own_rendered_warning(&within, &candidate) {
-            if !effects::rendered::shows_shaded_faces(&warning) {
-                return Err(bad(C, warning));
-            }
-            if !super::effectcmd::draws_solids(&within, &candidate) {
-                return Err(bad(C, vectorcraft_three_d::TOO_COMPLEX_SOLID));
-            }
+        if rendered {
+            check_rendered(&within, &candidate)?;
+        } else if replace && !super::effectcmd::draws_solids(&within, &candidate) && super::effectcmd::draws_solids(&within, node) {
+            // The object keeps its render mode, and its faces get its own paints back, which can take too much memory.
+            return Err(bad(C, vectorcraft_three_d::TOO_COMPLEX_SOLID));
         }
         if found.is_some_and(|(_, _, old)| old == &effect) {
             continue;
