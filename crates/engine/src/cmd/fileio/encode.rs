@@ -1030,7 +1030,7 @@ pub(super) fn free_separator(doc: &Document) -> String {
 }
 
 /// Give symbol `to` of `d` the 9-slice guides and the natural size that symbol `from` has.
-pub(super) fn copy_placement(d: &mut Document, from: &str, to: &str) {
+fn copy_placement(d: &mut Document, from: &str, to: &str) {
     if let Some(guides) = d.symbol_nine_slice(from) {
         d.set_symbol_nine_slice(to, Some(guides));
     }

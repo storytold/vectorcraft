@@ -22,7 +22,7 @@ use super::super::object::can_draw_brush_art;
 use super::super::place::document::{PlacedLinks, placed_links, with_placed_files};
 use super::super::{Result, Session, bad, check_switches, edit, is_reading_saved_step, number_or, str_param, switch_or, text_param};
 use super::crop::{crop_of, unclipped_crop_of};
-use super::encode::{copy_placement, encode_native_to, free_separator, with_single_artboard, writes_native};
+use super::encode::{encode_native_to, free_separator, with_single_artboard, writes_native};
 use super::export_names::{check_encoded_reply, check_reply};
 use super::unseen_faces::without_unseen_faces;
 use super::{
@@ -1678,8 +1678,8 @@ struct SymbolsTurnedOff {
 }
 
 impl SymbolsTurnedOff {
-    /// Adds the copies to `doc`. Each has the 9-slice guides and the natural size of its symbol, so an instance of it
-    /// measures the same. `doc` stays as it is when no symbol draws such a thing.
+    /// Adds the copies to `doc`. Each has the 9-slice guides, the natural size and the size inline in type of its symbol,
+    /// so what shows it measures the same. `doc` stays as it is when no symbol draws such a thing.
     fn add_to(doc: &mut Cow<'_, Document>) -> Self {
         // The first of a name is the one drawn.
         let mut names = HashSet::new();
@@ -1706,9 +1706,12 @@ impl SymbolsTurnedOff {
                 Some((s.name.clone(), Symbol { name, art: Arc::new(symbols.turned_off(&s.art)), dynamic: s.dynamic }))
             })
             .collect();
+        let source = doc.clone().into_owned();
         let doc = doc.to_mut();
+        doc.keep_inline_sizes_of(&source);
+        let source = doc.clone();
         for (from, copy) in made {
-            copy_placement(doc, &from, &copy.name);
+            doc.copy_symbol_placement(&source, &from, &copy.name);
             doc.symbols.push(copy);
         }
         symbols
@@ -3980,7 +3983,7 @@ mod placement_tests {
         let instance = |symbol: &str| Node::new(NodeId(5), NodeKind::SymbolInstance { symbol: symbol.into(), xf: Affine::scale(2.0) });
         let mut art = Node::path(NodeId(900), shapes::rectangle(Rect::new(3.0, 4.0, 13.0, 9.0)), Appearance::default());
         let plain = art.clone();
-        art.appearance.effects = vec![Effect { id: "stylize.feather".into(), params: serde_json::json!({}), visible: true }];
+        art.appearance.effects = vec![Effect { id: "stylize.dropShadow".into(), params: serde_json::json!({}), visible: true }];
         let mut doc = Document::new(100.0, 100.0);
         let outer = Node::group(NodeId(901), vec![Arc::new(instance("Marked"))]);
         for (name, art) in [("Marked", art.clone()), ("Outer", outer), ("Plain", plain), ("Plain", art)] {
@@ -3993,6 +3996,9 @@ mod placement_tests {
         assert_eq!(with_copies.symbols.len(), 6, "no copy of the symbol without effects");
         assert_eq!(marked.art.appearance.effects.iter().map(|fx| fx.visible).collect::<Vec<_>>(), [false]);
         assert_eq!(with_copies.symbol_nine_slice(&marked.name), Some(SymbolNineSlice::default()));
+        let inline = doc.inline_art_bounds("Marked");
+        assert!(inline.is_some(), "the symbol has a size in type");
+        assert_eq!(with_copies.inline_art_bounds(&marked.name), inline);
         let shown = |n: &Node| match &n.kind {
             NodeKind::SymbolInstance { symbol, .. } => symbol.clone(),
             NodeKind::Text(t) => t.runs[0].inline.as_ref().unwrap().symbol.clone(),
