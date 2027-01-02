@@ -7407,7 +7407,7 @@ mod tests {
         };
         let painted = |children: Vec<Node>, paint: Paint| {
             let mut group = Node::group(NodeId(3), children.into_iter().map(Arc::new).collect());
-            group.appearance = Appearance::basic(Paint::None, paint, 2.0);
+            group.appearance = Appearance::basic(Paint::None, paint, 2.0).into();
             group
         };
         let nested = |opacity, inner| Node { opacity, ..Node::group(NodeId(4), vec![Arc::new(member(inner))]) };
@@ -7418,7 +7418,7 @@ mod tests {
         let shows = Node::path(NodeId(6), shapes::rectangle(drawn), Appearance::basic(black(), Paint::None, 0.0));
         let far = Node { opacity: 0.0, ..Node::path(NodeId(7), shapes::rectangle(drawn + Vec2::new(0.0, 300.0)), Appearance::default()) };
         let mut weightless = painted(vec![shows, far], black());
-        weightless.appearance = Appearance::basic(Paint::None, black(), 0.0);
+        weightless.appearance = Appearance::basic(Paint::None, black(), 0.0).into();
         for (what, look, fits) in [
             ("a member at 0%", painted(vec![member(0.0)], black()), true),
             ("a member of a group at 0%", painted(vec![nested(0.0, 1.0)], black()), true),
