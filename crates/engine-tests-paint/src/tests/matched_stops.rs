@@ -1222,6 +1222,7 @@ fn a_sample_recolors_freeform_art_as_its_params_say() {
     two.edit(json!({"kind": "freeform"}));
     two.select(None);
     let points = colored_points(&two.gradients(true)[0]);
+    assert_eq!(points.len(), 8, "more points than the other gradient has stops");
     let sample = |stop: Value, freeform: Value| json!({"color": "#aa0000", "stop": stop, "recolorFreeform": freeform, "stroke": false});
     let mut counted = sample(json!(0), json!(true));
     counted["countIn"] = json!(0);
@@ -1230,7 +1231,7 @@ fn a_sample_recolors_freeform_art_as_its_params_say() {
         (sample(json!(0), Value::Null), "recolorFreeform"),
         (sample(json!(0), json!(1)), "recolorFreeform"),
         (counted, "recolorFreeform"),
-        (sample(json!(4), json!(true)), "no stop 4 "),
+        (sample(json!(8), json!(true)), "no stop 8 "),
         (sample(json!(4), json!(false)), "no stop 4 "),
     ];
     let (doc, steps) = (two.s.doc().unwrap().doc.clone(), two.steps());
@@ -1246,6 +1247,9 @@ fn a_sample_recolors_freeform_art_as_its_params_say() {
         assert_eq!(colored_points(&two.gradients(true)[0])[1].1, point, "recolorFreeform: {freeform}");
         run(&mut two.s, "edit.undo", json!({}));
     }
+    run(&mut two.s, "paint.sampleColor", sample(json!(4), json!(true)));
+    assert_eq!(two.stops_of("#aa0000"), [Vec::<usize>::new()], "the gradient without the stop");
+    assert_eq!(colored_points(&two.gradients(true)[0])[4].1, "#aa0000", "the freeform gradient, which has it");
 }
 
 /// A saved sample without `countIn` counts in the first gradient that it changes, also when the Gradient tool shows the next

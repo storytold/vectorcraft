@@ -38,7 +38,7 @@ use serde_json::{Value, json};
 use vectorcraft_color::cms;
 use vectorcraft_color::recolor::ColorKey;
 use vectorcraft_color::{Color, GradientKind, GradientStop, Paint};
-use vectorcraft_doc::{ColorMode, ColorProfiles, Document, NodeId};
+use vectorcraft_doc::{ColorMode, ColorProfiles, Document, NodeId, NodeKind};
 use vectorcraft_engine::cmd::color_value;
 use vectorcraft_engine::cmd::swatchlib;
 use vectorcraft_engine::script::DialogAnswer;
@@ -91,6 +91,8 @@ pub(crate) enum Target {
         index: usize,
         /// The stops of each gradient when the picker opened, per object and run. Empty for runs without stops.
         stops: RunSnapshots<StopLook>,
+        /// Where the runs of the type objects in `stops` started then ([`starts_without_preview`]).
+        starts: BTreeMap<NodeId, Vec<usize>>,
     },
     /// The active point of the freeform gradient in the fill or stroke proxy (`characters`: as for a stop).
     FreeformPoint {
@@ -186,8 +188,9 @@ impl Target {
         };
         let on_characters = characters.is_some();
         let replaced = match self {
-            Self::GradientStop { index, stops, .. } => {
-                stop_runs_replaced(stops, &stops_at(app, stroke, owner, !type_paths.is_empty(), on_characters, defaults_only, *index))
+            Self::GradientStop { index, stops, starts, .. } => {
+                let now = stops_at(app, stroke, owner, !type_paths.is_empty(), on_characters, defaults_only, *index);
+                stop_runs_replaced(stops, &now, *starts == starts_without_preview(app, stops))
             }
             Self::FreeformPoint { index, points, added, .. } => {
                 let tag = added.as_ref().map(|(tag, _)| *tag);
@@ -598,8 +601,9 @@ fn proxy_target(app: &VectorcraftApp, stroke: bool, paint: Option<Paint>) -> (Ta
             let color = g.gradient.stops[index].color;
             let stops = stops_at(app, stroke, owner, !type_paths.is_empty(), characters.is_some(), defaults_only, index);
             let objects = selected_objects(app);
+            let starts = starts_without_preview(app, &stops);
             (
-                Target::GradientStop { document, reverts, stroke, owner, objects, type_paths, characters, defaults_only, index, stops },
+                Target::GradientStop { document, reverts, stroke, owner, objects, type_paths, characters, defaults_only, index, stops, starts },
                 color,
                 Unchanged::Keep(color),
             )
@@ -1969,10 +1973,24 @@ fn run_at<T>(runs: &RunSnapshots<T>, (id, byte): (NodeId, usize)) -> &[T] {
     runs.range((id, 0)..=(id, byte)).next_back().map(|(_, values)| values.as_slice()).unwrap_or_default()
 }
 
-/// Whether [`stop_replaced`] finds another stop in a run of `now`, except in a run that [`merged_by_color`].
-fn stop_runs_replaced(then: &RunSnapshots<StopLook>, now: &RunSnapshots<StopLook>) -> bool {
+/// Where the runs of each type object in `runs` start in the document without the preview on show.
+fn starts_without_preview(app: &VectorcraftApp, runs: &RunSnapshots<StopLook>) -> BTreeMap<NodeId, Vec<usize>> {
+    let Some(st) = app.session.active() else { return BTreeMap::new() };
+    let doc = st.history_document();
+    let starts = |id| -> Option<Vec<usize>> {
+        let NodeKind::Text(text) = &doc.node(id)?.kind else { return None };
+        Some(text.runs.iter().scan(0, |end, run| Some(std::mem::replace(end, *end + run.text.len()))).collect())
+    };
+    let ids: BTreeSet<NodeId> = runs.keys().map(|(id, _)| *id).collect();
+    ids.into_iter().filter_map(|id| Some((id, starts(id)?))).collect()
+}
+
+/// Whether [`stop_replaced`] finds another stop in a run of `now`, except in a run that [`merged_by_color`]. `previewed`: the
+/// runs start where they did in the document without the preview. Each preview and the OK run on that document, so a run
+/// then still has the picker's stop that it had in `then`.
+fn stop_runs_replaced(then: &RunSnapshots<StopLook>, now: &RunSnapshots<StopLook>, previewed: bool) -> bool {
     let opened;
-    let now = if then.keys().eq(now.keys()) {
+    let now = if !previewed || then.keys().eq(now.keys()) {
         now
     } else {
         opened = with_flags_of(then, now);

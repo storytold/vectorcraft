@@ -1522,8 +1522,9 @@ fn a_gradient_stop_is_told_from_another_at_its_index() {
     );
 }
 
-/// Two runs that merge are matched anew. Each other run keeps the picker's stop that it had when the picker opened, or none,
-/// unless that stop was moved or removed.
+/// Two runs that merge in a preview are matched anew. Each other run keeps the picker's stop that it had when the picker
+/// opened, or none, unless that stop was moved or removed. After an edit beside the picker that merges runs, the color goes to
+/// the stops of the new match, so another stop counts then.
 #[test]
 fn runs_that_merge_leave_the_picked_stop_of_the_others_as_it_was() {
     let look = |offset, hex: &str| StopLook { offset, paint: (Color::from_hex(hex).unwrap(), 1.0, None, 1.0, None), recolors: false };
@@ -1531,11 +1532,17 @@ fn runs_that_merge_leave_the_picked_stop_of_the_others_as_it_was() {
     let pair = |hex: &str| flag_stop(&[white.clone(), look(0.5, hex)], 1);
     let run = |start| (NodeId(7), start);
     let third = [white.clone(), look(0.25, "#00ff00"), look(0.75, "#808080"), look(1.0, "#000000")];
-    let merges = |opened: &[StopLook], now: &[StopLook]| {
+    let replaced = |opened: &[StopLook], now: &[StopLook], previewed| {
         let then = BTreeMap::from([(run(0), pair("#ff0000")), (run(2), pair("#0000ff")), (run(4), opened.to_vec())]);
-        stop_runs_replaced(&then, &BTreeMap::from([(run(0), pair("#00ffff")), (run(4), now.to_vec())]))
+        stop_runs_replaced(&then, &BTreeMap::from([(run(0), pair("#00ffff")), (run(4), now.to_vec())]), previewed)
     };
+    let merges = |opened: &[StopLook], now: &[StopLook]| replaced(opened, now, true);
     let at = |index| flag_stop(&third, index);
+    assert!(!replaced(&at(1), &at(1), false), "the same stop after another edit");
+    assert!(!replaced(&third, &third, false), "no stop after another edit");
+    for (opened, now) in [(third.to_vec(), at(3)), (at(1), at(2)), (at(1), third.to_vec())] {
+        assert!(replaced(&opened, &now, false), "another edit changes which stop takes the color: {opened:?}, {now:?}");
+    }
     assert!(!merges(&third, &at(3)), "a stop goes with the picker's only now");
     assert!(!merges(&at(1), &at(1)), "the same stop");
     assert!(!merges(&at(1), &at(2)), "another stop goes with the picker's now");
@@ -1799,7 +1806,8 @@ fn a_gradient_picker_merges_runs_whose_stops_have_different_indices() {
 }
 
 /// The third selected run lost the picker's stop before the picker opened. A color merges the two other runs, and the third one
-/// stays as it is: the next color shows too, and OK keeps it in one undo step.
+/// stays as it is: the next color shows too, and OK keeps it in one undo step. An edit beside the picker that splits the first
+/// run stops the picker, since a stop of the third run then goes with the picker's, and the third run stays as it is.
 #[test]
 fn a_gradient_picker_goes_on_when_runs_merge_beside_one_without_its_stop() {
     let (mut app, ctx) = app();
@@ -1833,13 +1841,17 @@ fn a_gradient_picker_goes_on_when_runs_merge_beside_one_without_its_stop() {
     let third = ["#ffffff", "#00ff00", "#808080", "#000000"];
     assert_eq!(colors(&app), [["#ffffff", "#ff0000", "#00ff00", "#000000"], ["#ffffff", "#0000ff", "#00ff00", "#000000"], third]);
 
-    app.run("gradient.selectStop", json!({"index": 1})).unwrap();
-    app.run("ui.colorPicker", json!({"stroke": false})).unwrap();
-    frame(&mut app, &ctx);
-    let target = app.color_dialogs.pickers.last().unwrap().target.clone();
-    let Target::GradientStop { stops, .. } = &target else { panic!("expected a stop, got {target:?}") };
-    let flagged: Vec<_> = stops.values().map(|stops| stops.iter().position(|stop| stop.recolors)).collect();
-    assert_eq!(flagged, [Some(1), Some(1), None], "the picker's stop in each run");
+    let open = |app: &mut VectorcraftApp| {
+        app.run("gradient.selectStop", json!({"index": 1})).unwrap();
+        app.run("ui.colorPicker", json!({"stroke": false})).unwrap();
+        frame(app, &ctx);
+        let target = app.color_dialogs.pickers.last().unwrap().target.clone();
+        let Target::GradientStop { stops, .. } = &target else { panic!("expected a stop, got {target:?}") };
+        let flagged: Vec<_> = stops.values().map(|stops| stops.iter().position(|stop| stop.recolors)).collect();
+        assert_eq!(flagged, [Some(1), Some(1), None], "the picker's stop in each run");
+        target
+    };
+    let target = open(&mut app);
     let steps = undo_len(&app);
     for color in ["#00ffff", "#ff8000"] {
         set_hex(&mut app, &ctx, color);
@@ -1851,6 +1863,25 @@ fn a_gradient_picker_goes_on_when_runs_merge_beside_one_without_its_stop() {
     assert_eq!(undo_len(&app), steps + 1);
     app.run("edit.undo", json!({})).unwrap();
     assert_eq!(paints(&app), before);
+
+    let target = open(&mut app);
+    let selection = app.session.proxy_text_selection();
+    app.session
+        .edit("Split", |doc, _| {
+            let NodeKind::Text(text) = &mut doc.node_mut(NodeId(id)).unwrap().kind else { panic!("text fixture") };
+            let mut second = text.runs[0].clone();
+            second.text = text.runs[0].text.split_off(1);
+            second.style.size = 30.0;
+            text.runs.insert(1, second);
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(app.session.proxy_text_selection(), selection);
+    let split = [before[0].clone(), before[0].clone(), before[1].clone(), before[2].clone()];
+    assert_eq!(paints(&app), split);
+    assert!(target.paint_row_problem(&app).is_some(), "the color would go to a stop of the third run");
+    set_hex(&mut app, &ctx, "#00ffff");
+    assert_eq!(paints(&app)[3], split[3], "the third run");
 }
 
 #[test]
