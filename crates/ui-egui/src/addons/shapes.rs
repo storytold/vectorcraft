@@ -300,7 +300,8 @@ struct ShapeNumberGesture {
     tool: String,
     target: Option<(u64, u64, Vec<vectorcraft_doc::NodeId>)>,
     opening: Map<String, Value>,
-    latest: Value,
+    /// The tool's options as the field last wrote them, and `None` once another change has taken them over.
+    latest: Option<Value>,
 }
 
 fn shape_target(app: &VectorcraftApp) -> Option<(u64, u64, Vec<vectorcraft_doc::NodeId>)> {
@@ -321,7 +322,7 @@ fn restore_tool_options(app: &mut VectorcraftApp, snapshot: &ShapeNumberGesture,
 
 /// Whether the tool, its options and the selected shape are still as the gesture of `snapshot` left them.
 fn holds_gesture(app: &VectorcraftApp, snapshot: &ShapeNumberGesture) -> bool {
-    snapshot.tool == app.session.tool_id() && snapshot.target == shape_target(app) && snapshot.latest == app.session.tool_options()
+    snapshot.tool == app.session.tool_id() && snapshot.target == shape_target(app) && snapshot.latest == Some(app.session.tool_options())
 }
 
 /// Tracks the gesture's starting shape and restores the field's complete tool option group on cancel and when the field
@@ -364,7 +365,7 @@ fn shape_number_edits(
                 tool: app.session.tool_id().to_owned(),
                 target: shape_target(app),
                 opening: keys.iter().filter_map(|key| latest.get(*key).cloned().map(|value| ((*key).to_owned(), value))).collect(),
-                latest,
+                latest: Some(latest),
             });
         }
         // Another edit has made the value of a settled gesture an undo step, so the tool keeps it too.
@@ -379,7 +380,7 @@ fn shape_number_edits(
             }
             _ => None,
         };
-        // A blank update that restores nothing writes no options, so a change made outside the field stays visible.
+        // A blank update that restores nothing leaves the options to the change that was made outside the field.
         let writes = restore.is_some() || matches!(event, EditEvent::Update { value: Some(_), .. });
         let gesture = held.as_ref().filter(|snapshot| event.id() == Some(snapshot.id));
         if !matches!(event, EditEvent::Cancel { .. }) {
@@ -391,9 +392,9 @@ fn shape_number_edits(
             restore_tool_options(app, &snapshot, keys);
         }
         match event {
-            EditEvent::Update { id, .. } if writes => {
+            EditEvent::Update { id, .. } => {
                 if let Some(snapshot) = held.as_mut().filter(|snapshot| snapshot.id == *id) {
-                    snapshot.latest = app.session.tool_options();
+                    snapshot.latest = writes.then(|| app.session.tool_options());
                 }
             }
             EditEvent::Commit { id, .. } if held.as_ref().is_some_and(|snapshot| snapshot.id == *id) => held = None,

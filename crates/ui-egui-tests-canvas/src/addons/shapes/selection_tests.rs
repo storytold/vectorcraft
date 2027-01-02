@@ -138,41 +138,39 @@ fn a_shape_field_left_blank_puts_the_shape_back() {
 }
 
 /// A count of the Star tool set outside the field during an edit stays when the emptied field is left with Enter or
-/// Escape. It can come before the field is emptied, or after that has put the tool's first count back.
+/// Escape. It can come before the field is emptied, after it, or both, and it can equal the typed count.
 #[test]
 fn an_emptied_shape_field_keeps_a_count_set_outside_it() {
-    for (after_clearing, count, end) in [(false, 9, Key::Enter), (false, 9, Key::Escape), (true, 7, Key::Enter), (true, 7, Key::Escape)] {
-        let case = format!("{count} set, after clearing: {after_clearing}, {end:?}");
+    let sets = [(Some(9), None), (None, Some(7)), (Some(9), Some(7))];
+    for ((early, late), end) in sets.into_iter().flat_map(|counts| [(counts, Key::Enter), (counts, Key::Escape)]) {
+        let case = format!("{early:?} before and {late:?} after the field is emptied, {end:?}");
         let (mut app, []) = drawn([]);
         app.run("tool.select", json!({"tool": "star"})).unwrap();
         let mut panel = bar(app);
         let options = |panel: &Panel| panel.app().session.tool_options_of("star");
         let opening = options(&panel);
-        let set_outside = |panel: &mut Panel| {
+        // Sets both counts of the tool, as the field does → its options then.
+        let set_outside = |panel: &mut Panel, count: i32| {
             for key in ["sides", "points"] {
                 panel.app().run("tool.setOption", json!({ "key": key, "value": count })).unwrap();
             }
             panel.frame();
-            options(panel)
+            let set = options(panel);
+            assert_eq!((&set["sides"], &set["points"]), (&json!(count), &json!(count)), "{case}");
+            set
         };
         panel.click_role("Points", Role::SPIN_BUTTON);
         panel.key(Key::A, Modifiers::COMMAND);
         panel.type_text("7");
         assert_eq!(options(&panel)["points"], 7, "{case}: the tool takes the typed count");
-        let early = (!after_clearing).then(|| set_outside(&mut panel));
+        let emptied = early.map_or(opening, |count| set_outside(&mut panel, count));
         panel.key(Key::A, Modifiers::COMMAND);
         panel.key(Key::Backspace, Modifiers::NONE);
-        let changed = match early {
-            Some(changed) => changed,
-            None => {
-                assert_eq!(options(&panel), opening, "{case}: the emptied field puts the first count back");
-                set_outside(&mut panel)
-            }
-        };
-        assert_eq!((&changed["sides"], &changed["points"]), (&json!(count), &json!(count)), "{case}");
+        assert_eq!(options(&panel), emptied, "{case}: only the typed count goes when the field is emptied");
+        let left = late.map_or(emptied, |count| set_outside(&mut panel, count));
         panel.key(end, Modifiers::NONE);
         panel.frame();
-        assert_eq!(options(&panel), changed, "{case}: the options stay as they were set");
+        assert_eq!(options(&panel), left, "{case}: the options stay as they were set");
     }
 }
 
