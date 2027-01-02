@@ -26624,7 +26624,8 @@ than 1,024 dots across has a warning too, since many receipt printers take no mo
 `turn` turns the picture clockwise by 0, 90, 180 or 270 degrees. `dither` is `diffusion` (the default), `pattern` or
 `none`; with `none`, each pixel darker than `threshold` (1 to 255, 128 by default) prints. Use `none` for bar codes
 and small text, whose edges a dither breaks up. `darkness` (0 to 15 in TSPL, 0 to 30 in ZPL), and `stock` (`gap` for
-separate labels or `continuous`) stay as the printer is set when they are left out; ESC/POS takes neither. `gap` is the
+separate labels or `continuous`) stay as the printer is set when they are left out; ESC/POS takes neither. In ZPL, a
+given `darkness` also sets the relative darkness, which the printer adds to it, to 0. `gap` is the
 space between separate labels in mm, which TSPL sends with `stock: "gap"`. `copies` is 1 to 1,000.
 
 `labelPrint.preview` returns `language`, the label's `width` and `length` in dots, `black` (the dots that print) and

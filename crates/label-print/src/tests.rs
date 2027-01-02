@@ -258,10 +258,11 @@ fn darkness_stock_and_copies_are_sent_only_when_they_are_set() {
     let rows: [(Language, Option<Stock>, &[&str]); _] = [
         (Language::Tspl, Some(Stock::Gap), &["SIZE 3 mm,3 mm", "GAP 2.5 mm,0 mm", "DENSITY 5", "PRINT 1,3"]),
         (Language::Tspl, Some(Stock::Continuous), &["SIZE 3 mm,3 mm", "GAP 0 mm,0 mm", "DENSITY 5", "PRINT 1,3"]),
-        (Language::Zpl, Some(Stock::Gap), &["~SD05", "^MNY", "^PQ3"]),
-        (Language::Zpl, Some(Stock::Continuous), &["~SD05", "^MNN", "^PQ3"]),
+        // `^MD0` counts inside the format, which `^XA` starts.
+        (Language::Zpl, Some(Stock::Gap), &["~SD05", "^XA", "^MD0", "^MNY", "^PQ3"]),
+        (Language::Zpl, Some(Stock::Continuous), &["~SD05", "^XA", "^MD0", "^MNN", "^PQ3"]),
     ];
-    let settings = ["SIZE", "GAP", "DENSITY", "PRINT", "~SD", "^MN", "^PQ"];
+    let settings = ["SIZE", "GAP", "DENSITY", "PRINT", "~SD", "^XA", "^MD", "^MN", "^PQ"];
     let found = |options: &Options| -> Vec<String> {
         job(&dot, options).unwrap().transcript().iter().filter(|line| settings.iter().any(|s| line.starts_with(s))).cloned().collect()
     };
@@ -270,7 +271,7 @@ fn darkness_stock_and_copies_are_sent_only_when_they_are_set() {
         assert_eq!(found(&set), expected, "{language:?} {stock:?}");
     }
     assert_eq!(found(&options(Language::Tspl, 24, 24)), ["SIZE 3 mm,3 mm", "PRINT 1,1"]);
-    assert_eq!(found(&options(Language::Zpl, 24, 24)), ["^PQ1"]);
+    assert_eq!(found(&options(Language::Zpl, 24, 24)), ["^XA", "^PQ1"]);
 }
 
 #[test]

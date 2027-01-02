@@ -1474,7 +1474,12 @@ fn a_recorded_paper_that_does_not_read_is_refused_outside_a_replay() {
         assert_eq!(s.journal.len(), before, "{id}: a refused step is not recorded");
         s.execute(id, &with(&good)).unwrap();
         assert_eq!(s.doc().unwrap().doc.print_setup, None, "{id} saves nothing");
-        assert_eq!(documents(&replayed(&s)), documents(&s), "{id}");
+        assert_eq!(s.journal.last().unwrap(), &(id.to_string(), with(&good)), "{id}: the step keeps the paper it was given");
+        let mut replay = Session::new();
+        for (step, p) in &s.journal {
+            replay.replay(step, p).unwrap_or_else(|e| panic!("{id}: {step}: {e}"));
+        }
+        assert_eq!(documents(&replay), documents(&s), "{id}");
     }
 }
 

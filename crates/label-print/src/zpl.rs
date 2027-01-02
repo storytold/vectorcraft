@@ -29,6 +29,10 @@ pub(crate) fn job(label: &Bitmap, options: &Options) -> Job {
         out.line(format!("~SD{darkness:02}"));
     }
     out.line("^XA".into());
+    if options.darkness.is_some() {
+        // The printer adds the `^MD` value that an earlier format set to the one of `~SD`.
+        out.line("^MD0".into());
+    }
     // The printer keeps the unit, the dot density, the label home, the label shift, the orientation,
     // the mirroring and the justification that an earlier format set. `^JMA` counts only before the
     // first `^FS`.

@@ -202,6 +202,8 @@ fn art(s: &Session, p: &Value, cmd: &str) -> Result<(Document, craft_geom::Rect)
 
 fn made_for(s: &Session, p: &Value, cmd: &str) -> Result<Made> {
     let (options, tone) = (options(p, cmd)?, tone(p, cmd)?);
+    // The label shows the linked files as they were read to measure the selection.
+    let _output = vectorcraft_doc::placed_document::OutputReads::begin();
     let (doc, area) = art(s, p, cmd)?;
     let layout = options.layout(area.width(), area.height()).map_err(|e| bad(cmd, e.to_string()))?;
     let base = LinkBase::of(s.doc()?);

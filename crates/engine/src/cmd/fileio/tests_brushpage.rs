@@ -457,6 +457,8 @@ fn assert_one_export_looks_once(name: &str, there: bool) {
             ("document.exportPdf", json!({"useArtboards": false})),
             ("document.exportSelection", json!({"format": "pdf"})),
             ("document.serialize", json!({"format": "vectorcraft", "includeLinked": true})),
+            ("labelPrint.preview", json!({"selection": true})),
+            ("labelPrint.dryRun", json!({"selection": true})),
             ("cut.exportPdfs", json!({"folder": dir.to_string_lossy(), "name": export, "cut": cut, "marks": null})),
         ] {
             LINKED_TRIES.take();
