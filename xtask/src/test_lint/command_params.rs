@@ -1131,7 +1131,7 @@ pub(super) fn literal(src: &[u8], m: &[u8], arg: Span) -> Option<String> {
 
 /// Every key that a command with this params text takes, or `None` when it takes others too or the
 /// text does not read: `accepted` of `crates/engine/src/cmd/params.rs`.
-fn accepted(texts: &HashMap<&str, &str>, text: &str, depth: usize) -> Option<BTreeSet<String>> {
+pub(super) fn accepted(texts: &HashMap<&str, &str>, text: &str, depth: usize) -> Option<BTreeSet<String>> {
     let read = text::doc_keys(text).ok()?;
     let mut keys: BTreeSet<String> = read.keys.into_iter().map(str::to_owned).collect();
     for entry in read.more {

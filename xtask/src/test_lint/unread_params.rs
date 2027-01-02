@@ -20,7 +20,7 @@ use crate::ui_commands::PANELS;
 /// Why a text is reported that [`command_specs::text_of`] cannot read.
 const NO_TEXT: &str = "it is not a string literal, a constant of the file or a `concat!` of these";
 /// What is reported of the table of the panels' commands when its declaration is not read.
-const NO_TABLE: &str = "the table `PANEL_COMMANDS` cannot be read: it is not a slice of rows";
+pub(super) const NO_TABLE: &str = "the table `PANEL_COMMANDS` cannot be read: it is not a slice of rows";
 
 /// Whether the file can declare commands.
 pub(super) fn concerns(path: &str, src: &str) -> bool {

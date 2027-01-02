@@ -507,6 +507,7 @@ impl ThumbSource<StyleKey> for LibThumbs<'_> {
         thumb_revision(self.style.look, self.look)
     }
 
+    // test-lint: allow ignored-key a `LibThumbs` holds the one style that its key names
     fn render(&self, _: &StyleKey, request: &ThumbRequest) -> ThumbRender {
         let paints = Paints::library(&self.style.lib);
         render(paints, self.style.style(), self.look, request.side).map_or(ThumbRender::Blank, ThumbRender::Ready)

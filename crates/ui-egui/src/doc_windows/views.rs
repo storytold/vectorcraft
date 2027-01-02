@@ -242,11 +242,12 @@ pub(crate) fn close_current(app: &mut VectorcraftApp) -> Result<Value, String> {
     close_window(app, w)
 }
 
-/// `params`' `index` and `view`: the window they name, `Ok(None)` without an `index`. Without a
-/// `view`, the document's shown view.
+/// `params`' `index` and `view`: the window they name, `Ok(None)` without both. Without a `view`, the
+/// document's shown view. A `view` without an `index` is an error.
 pub(crate) fn window_param(app: &VectorcraftApp, p: &Value) -> Result<Option<Win>, String> {
     let i = match p.get("index") {
-        None | Some(Value::Null) => return Ok(None),
+        None | Some(Value::Null) if p.get("view").is_none_or(Value::is_null) => return Ok(None),
+        None | Some(Value::Null) => return Err("`view` needs the `index` of its document".into()),
         Some(v) => v.as_u64().and_then(|i| usize::try_from(i).ok()).filter(|i| *i < app.session.documents().len()).ok_or("no such document")?,
     };
     let n = match p.get("view") {

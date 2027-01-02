@@ -2087,6 +2087,23 @@ fn a_canceled_remote_call_reconnects_only_to_close_an_undo_group() {
     assert_eq!(ended, Ok(json!({"ended": true})));
 }
 
+/// A request whose `command` or `id` is not a string runs nothing. A null counts as left out.
+#[test]
+fn a_headless_request_refuses_a_command_of_another_type() {
+    let mut h = Headless::new();
+    for (params, refused) in [
+        (json!({"command": 5, "id": "file.new"}), "`command` must be a string"),
+        (json!({"command": "file.new", "id": []}), "`id` must be a string"),
+        (json!({"id": ["file.new"]}), "`id` must be a string"),
+        (json!({"command": null}), "missing `command`"),
+    ] {
+        assert_eq!(h.call("engine.execute", params.clone()), Err(refused.to_string()), "{params}");
+        assert!(h.call("document.inspect", json!({})).is_err(), "no document opens: {params}");
+    }
+    h.call("engine.execute", json!({"command": null, "id": "file.new"})).unwrap();
+    h.call("document.inspect", json!({})).unwrap();
+}
+
 #[test]
 fn headless_backend_methods() {
     let mut h = Headless::new();

@@ -70,7 +70,7 @@ commands:
   i18n-report     list the strings each language's catalog lacks, shown in English (fails only on a
                   broken scan; ci runs it too)
   ui-commands     regenerate crates/mcp/src/ui_catalog.rs from desktop UI_COMMANDS; --check fails on drift;
-                  both fail on a params text that cannot be read
+                  both fail on a params text that cannot be read, and on one that names a key its command never reads
   pdf-deps        verify immutable shared PDF writer, patched Krilla, usvg and jxl-oxide sources
   layers         enforce the crate dependency layering (plan/architecture.md §3), and that the engine's and the
                   interface's test crates build their dependencies with the features the two crates' own tests do

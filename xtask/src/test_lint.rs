@@ -338,8 +338,9 @@
 //! - `empty-clip-box`: the box of the outline of a clipping path that an effect can empty, which is a
 //!   point at the origin of the page ([`empty_clip_box`]).
 //!
-//! `clamped-param` also reads code that ships: a command param outside its range that is moved into it,
-//! so the command does something other than it was asked and gives no error ([`clamped_param`]).
+//! `clamped-param` also reads code that ships: a param of a command of the engine or the interface or of an MCP
+//! method that is outside its range and is moved into it, so the command does something other than it was asked
+//! and gives no error ([`clamped_param`]).
 //!
 //! Two read code that ships for a mark or a size that art loses on the way to a symbol instance or a file:
 //! - `unmarked-clip-paint`: what a clipping path paints, taken from it without the mark that keeps the
@@ -376,6 +377,9 @@
 //!
 //! `ignored-type` also reads code that ships: a command param of another type that counts as left out,
 //! so the command runs with its default and gives no error ([`ignored_type`]).
+//!
+//! `ignored-key` also reads code that ships: a source for a shared widget that gives the same answer for every
+//! font or picture it is asked for, so the widget shows one under the name of another ([`ignored_key`]).
 //!
 //! `hex-alpha` also reads code that ships: a hex color from a param or a dialog field that loses its alpha part
 //! without an error ([`hex_alpha`]).
@@ -530,6 +534,7 @@ mod deep_stack;
 mod default_brush;
 mod default_extras;
 mod default_swatch;
+pub mod described_keys;
 mod dev_dependency;
 mod direct_files;
 mod document_date;
@@ -566,6 +571,7 @@ mod hex_alpha;
 mod hidden_error;
 pub mod icons;
 mod idle_frame;
+mod ignored_key;
 mod ignored_type;
 mod inexact_turn;
 mod inverted_rect;
@@ -814,6 +820,7 @@ pub enum Rule {
     ThreadSpawn,
     DroppedRefusal,
     IgnoredType,
+    IgnoredKey,
     HexAlpha,
     RandomSource,
     UncheckedRow,
@@ -972,6 +979,7 @@ impl Rule {
         Rule::ThreadSpawn,
         Rule::DroppedRefusal,
         Rule::IgnoredType,
+        Rule::IgnoredKey,
         Rule::HexAlpha,
         Rule::RandomSource,
         Rule::UncheckedRow,
@@ -1130,6 +1138,7 @@ impl Rule {
             Rule::ThreadSpawn => "thread-spawn",
             Rule::DroppedRefusal => "dropped-refusal",
             Rule::IgnoredType => "ignored-type",
+            Rule::IgnoredKey => "ignored-key",
             Rule::HexAlpha => "hex-alpha",
             Rule::RandomSource => "random-source",
             Rule::UncheckedRow => "unchecked-row",
@@ -1307,7 +1316,7 @@ impl Rule {
                 "`unwrap` the parse of each value, after leaving out what is no value by what it is (an empty part, another operator): a value written wrong otherwise disappears"
             }
             Rule::ClampedParam => {
-                "read the param with `number_in(p, key, default, (lo, hi), C)?`, or check the number with `in_range(n, key, (lo, hi), C)?`; with only a least value, use `number_at_least(p, key, default, lo, C)?` or `at_least(n, key, lo, C)?`. They give an error for a number outside the range. When the params text says that the nearest end counts, say so in an allow comment"
+                "read the param with `number_in(p, key, default, (lo, hi), C)?`, or check the number with `in_range(n, key, (lo, hi), C)?`; with only a least value, use `number_at_least(p, key, default, lo, C)?` or `at_least(n, key, lo, C)?`. They give an error for a number outside the range. In the interface and the MCP server, return an error that names the key and its range. When the params text says that the nearest end counts, say so in an allow comment"
             }
             Rule::MessageBorrow => {
                 "bind the compared value to a local before the assertion: `assert_eq!` holds the temporary values of its operands until the message is written"
@@ -1460,7 +1469,10 @@ impl Rule {
                 "start the thread with `std::thread::Builder::new().spawn(…)`, or `.spawn_scoped(scope, …)` in a scope, and handle the error: do the work on this thread, or report that it cannot be done"
             }
             Rule::IgnoredType => {
-                "read the param with `text_param`, `trimmed_param`, `number_or`, `switch_or`, `index_opt` or `choice` in the engine, or `opt_text` and `opt_bool` in the interface: they give an error for a value of another type. If the value was checked before, say where in an allow comment"
+                "read the param with `text_param`, `trimmed_param`, `number_or`, `switch_or`, `index_opt` or `choice` in the engine. In the interface, use `opt_text`, `opt_texts` or `opt_bool` of crates/ui-dialogs/src/menus/run.rs, or in crates/ui-egui `opt_number`, `opt_index` or `opt_point` of its menus/run.rs. They give an error for a value of another type. If the value was checked before, say where in an allow comment"
+            }
+            Rule::IgnoredKey => {
+                "look up what the parameters name, or compare them with the font or the key that `self` holds and answer nothing for another one. When one answer fits every value, as in a source that is made for one key, say why in an allow comment"
             }
             Rule::HexAlpha => {
                 "refuse the text when `vectorcraft_color::value::hex_with_alpha` holds, or read the param with `color_value`, which does. If another function refused it before, or the text is not from outside, say so in an allow comment"
@@ -4571,6 +4583,7 @@ pub fn lint_file(path: &str, src: &str, ctx: &Ctx) -> Vec<Hit> {
     hits.extend(thread_spawn::hits(&file, inherited_cfgs));
     hits.extend(dropped_refusal::hits(&file, inherited_cfgs));
     hits.extend(ignored_type::hits(&file, inherited_cfgs));
+    hits.extend(ignored_key::hits(&file, inherited_cfgs));
     hits.extend(hex_alpha::hits(&file, inherited_cfgs));
     hits.extend(random_source::hits(&file, inherited_cfgs));
     hits.extend(unchecked_row::hits(&file, inherited_cfgs));

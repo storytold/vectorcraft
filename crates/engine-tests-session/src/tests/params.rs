@@ -512,6 +512,66 @@ fn set_live_shape_refuses_an_unknown_key() {
     }
 }
 
+/// The commands that flatten transparency refuse a key that is no option of the flattener, beside the
+/// others, in `options` and in a batch step. Saving a preset takes none of the objects that the other two do.
+#[test]
+fn the_flattening_commands_refuse_an_unknown_key() {
+    let every = json!({"balance": 40, "lineArtPpi": 600, "gradientPpi": 150, "textToOutlines": true, "strokesToOutlines": true,
+        "clipComplexRegions": true, "antiAlias": false, "preserveAlpha": true, "preserveOverprints": false});
+    for id in ["flattener.presets.save", "flattener.preview", "object.flattenTransparency"] {
+        assert!(!UNCHECKED.contains(&id), "{id}");
+        assert_eq!(refusal(id, json!({"balnce": 90})), "unknown parameter `balnce`; did you mean `balance`?", "{id}");
+        let nested = json!({"preset": "high", "options": {"balance": 40, "balnce": 90}});
+        assert_eq!(refusal(id, nested.clone()), "unknown parameter `options.balnce`; did you mean `options.balance`?", "{id}");
+        let e = refusal(id, json!({"options": {"preset": "high"}}));
+        assert!(e.starts_with("unknown parameter `options.preset`; `options` takes: ") && e.contains("lineArtPpi"), "{id}: {e}");
+        let step = |params: &Value| json!({"commands": [{"command": "select.all"}, {"command": id, "params": params}]});
+        // A batch of steps on the open document names the step's command, and one on files names itself.
+        for (batch, named) in [("command.batch", id), ("action.batch", "action.batch")] {
+            match check_params(batch, &step(&nested)) {
+                Err(EngineError::BadParams { cmd, msg }) => assert!(cmd == named && msg.contains("`options.balnce`"), "{cmd} {msg}"),
+                other => panic!("{batch} {id}: {other:?}"),
+            }
+        }
+        for ok in [every.clone(), json!({"preset": "low", "options": every}), json!({"options": null})] {
+            for (command, params) in [("command.batch", step(&ok)), (id, ok)] {
+                assert_eq!(check_params(command, &params).map_err(|e| e.to_string()), Ok(()), "{command} {params}");
+            }
+        }
+    }
+    for key in ["ids", "trimInnerStrokeLobes"] {
+        let params = json!({(key): null});
+        assert_eq!(check_params("object.flattenTransparency", &params).map_err(|e| e.to_string()), Ok(()), "{key}");
+        assert!(refusal("flattener.presets.save", params).starts_with(&format!("unknown parameter `{key}`")));
+    }
+}
+
+/// A misnamed option leaves the art, the undo steps and the saved presets as they are. A saved step with
+/// that key still plays.
+#[test]
+fn an_unknown_flattening_key_changes_nothing_and_a_saved_step_plays() {
+    let (mut s, object) = square();
+    s.execute("transparency.set", &json!({"ids": [object], "opacity": 50})).unwrap();
+    let state = |s: &Session| (s.doc().unwrap().doc.clone(), s.doc().unwrap().history.undo.len(), s.journal.len(), s.prefs.flattener_presets.clone());
+    let before = state(&s);
+    let save = json!({"name": "Press", "options": {"balance": 40, "balnce": 0}});
+    let flatten = json!({"ids": [object], "options": {"balance": 40, "balnce": 0}});
+    // A batch is refused before its first step runs.
+    let steps = json!({"commands": [
+        {"command": "transparency.set", "params": {"ids": [object], "opacity": 20}},
+        {"command": "object.flattenTransparency", "params": flatten},
+    ]});
+    for (id, params) in [("flattener.presets.save", save), ("object.flattenTransparency", flatten), ("command.batch", steps)] {
+        let e = s.execute(id, &params).unwrap_err().to_string();
+        assert!(e.contains("unknown parameter `options.balnce`"), "{id}: {e}");
+        assert!(state(&s) == before, "{id}");
+    }
+    let saved = s.replay("flattener.presets.save", &json!({"name": "Press", "options": {"balance": 40, "balnce": 0}})).unwrap();
+    assert_eq!((&saved["name"], &saved["options"]["balance"]), (&json!("Press"), &json!(40.0)));
+    let flat = s.replay("object.flattenTransparency", &json!({"ids": [object], "balnce": 0, "options": {"balance": 30}})).unwrap();
+    assert_eq!(flat["options"]["balance"], json!(30.0));
+}
+
 /// An unknown key beside valid ones changes nothing and records no undo step or journal entry. A
 /// saved step with that key still plays, and so does a saved `transparency.set` with a key that only
 /// `object.setProps` takes.

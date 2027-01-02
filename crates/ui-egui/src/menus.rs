@@ -91,7 +91,7 @@ pub(crate) use labels::{holds_plugin_commands, item_shortcut_in, listed_shortcut
 pub(crate) use model::{MAC_LABELS, home_key, home_showing};
 pub(crate) use run::{assert_described, check_call, check_request_params, check_request_path, normalize_panel, ui_params};
 pub use run::{check_params, run_ui_command};
-pub(crate) use run::{opt_bool, opt_index, opt_number, opt_text, slot_number};
+pub(crate) use run::{opt_bool, opt_index, opt_number, opt_point, opt_text, slot_number};
 #[cfg(test)]
 use slots::RECENT_FONT_IDS;
 #[cfg(test)]
