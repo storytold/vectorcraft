@@ -2748,6 +2748,8 @@ pub enum Substitution<'a> {
     Ligature(&'a str, char),
     /// After the first letter, the lookup at this index replaces these letters in a row.
     After(char, &'a str, u16),
+    /// This lookup with its subtable this many times. It can't be another one of these.
+    Copies(usize, &'a Substitution<'a>),
 }
 
 /// `font`, [`SOURCE_SANS`] or a test font made from it, under `names`, with a `GSUB` table of these `lookups`.
@@ -2768,31 +2770,36 @@ pub fn with_features(font: &[u8], names: CopyNames<'_>, features: &[(&[u8; 4], &
     let gids = |letters: &str| letters.chars().map(gid).collect::<Option<Vec<_>>>();
     let cover = |glyph: GlyphId16| CoverageTable::from(CoverageFormat1::new(vec![glyph]));
     let lookup = |substitution: &Substitution<'_>| {
-        Some(match *substitution {
+        let (substitution, copies) = match *substitution {
+            Substitution::Copies(copies, substitution) => (*substitution, copies),
+            substitution => (substitution, 1),
+        };
+        Some(match substitution {
+            Substitution::Copies(..) => return None,
             Substitution::Single(pairs) => {
                 let mut pairs = pairs.iter().map(|&(from, to)| Some((gid(from)?, gid(to)?))).collect::<Option<Vec<_>>>()?;
                 pairs.sort_unstable();
                 let (from, to) = pairs.into_iter().unzip();
                 let table = SingleSubst::from(SingleSubstFormat2::new(CoverageFormat1::new(from).into(), to));
-                SubstitutionLookup::Single(Lookup::new(Default::default(), vec![table]))
+                SubstitutionLookup::Single(Lookup::new(Default::default(), vec![table; copies]))
             }
             Substitution::Alternates(letter, glyphs) => {
                 let set = AlternateSet::new(glyphs.iter().map(|&glyph| GlyphId16::new(glyph)).collect());
                 let table = AlternateSubstFormat1::new(cover(gid(letter)?), vec![set]);
-                SubstitutionLookup::Alternate(Lookup::new(Default::default(), vec![table]))
+                SubstitutionLookup::Alternate(Lookup::new(Default::default(), vec![table; copies]))
             }
             Substitution::Ligature(letters, to) => {
                 let mut rest = gids(letters)?;
                 let first = rest.remove(0);
                 let set = LigatureSet::new(vec![Ligature::new(gid(to)?, rest)]);
                 let table = LigatureSubstFormat1::new(cover(first), vec![set]);
-                SubstitutionLookup::Ligature(Lookup::new(Default::default(), vec![table]))
+                SubstitutionLookup::Ligature(Lookup::new(Default::default(), vec![table; copies]))
             }
             Substitution::After(before, letters, nested) => {
                 let input = gids(letters)?.into_iter().map(cover).collect();
                 let record = SequenceLookupRecord::new(0, nested);
                 let table = ChainedSequenceContextFormat3::new(vec![cover(gid(before)?)], input, vec![], vec![record]);
-                SubstitutionLookup::ChainContextual(Lookup::new(Default::default(), vec![ChainedSequenceContext::from(table).into()]))
+                SubstitutionLookup::ChainContextual(Lookup::new(Default::default(), vec![ChainedSequenceContext::from(table).into(); copies]))
             }
         })
     };

@@ -4653,8 +4653,9 @@ impl<'p> Builder<'p> {
 
     /// The type in the font of `look` is set in `face` from the glyph on that is being read. Where the glyphs
     /// before it took another face, those in the open and parked lines and in the open span take this one too,
-    /// each in the form that it gives them. Their places stay. When one of them was placed by its cell in a
-    /// column and `face` gives it another cell, the pages are to be read again ([`Self::faces_to_read_with`]).
+    /// each in the form that it gives them. Their places stay. When `face` gives one of them another cell in a
+    /// column than the one it was placed by, or only one of the two faces gives it a cell, the pages are to be
+    /// read again ([`Self::faces_to_read_with`]).
     fn settle_face(&mut self, look: &Look, face: &Arc<vectorcraft_text::FontFace>) {
         if self.settled.get(&look.font).is_some_and(|before| before.id() == face.id()) {
             return;
@@ -4675,9 +4676,9 @@ impl<'p> Builder<'p> {
         self.cells_moved |= moved.get();
     }
 
-    /// The face of the type in each embedded font, to read the pages again with them. `None` when no glyph was
-    /// placed by the cell of another face than that ([`Self::settle_face`]), or when the budgets of the import
-    /// leave no room for it.
+    /// The face of the type in each embedded font, to read the pages again with them. `None` when each
+    /// glyph was placed as that face has it in a column ([`Self::settle_face`]), or when the budgets of the
+    /// import leave no room for it.
     pub(super) fn faces_to_read_with(&mut self) -> Option<HashMap<u128, Arc<vectorcraft_text::FontFace>>> {
         if !self.cells_moved || !self.can_read_again() {
             return None;

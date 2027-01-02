@@ -3222,7 +3222,8 @@ fn alike_but_for_forms(a: &CharStyle, b: &CharStyle) -> bool {
     usual(a) == usual(b)
 }
 
-/// `s` with the characters of each syllable in reading order, for [`in_reading_order`].
+/// `s` with the characters of each syllable in reading order, for [`in_reading_order`]. `None` also when one of the
+/// two parts of a vowel sign has a glyph of its own choice, which the character for the whole sign does not have.
 fn reordered(mut s: Spacing) -> Option<Spacing> {
     let (chars, runs): (Vec<char>, Vec<usize>) =
         s.runs.iter().enumerate().flat_map(|(run, r)| r.text.chars().map(move |c| (c, run)).collect::<Vec<_>>()).unzip();
@@ -3266,10 +3267,14 @@ fn reordered(mut s: Spacing) -> Option<Spacing> {
         bytes += c.len_utf8();
         // The two parts of a vowel sign are written as the one character for it.
         if slot.is_none()
-            && let Some(TextRun { text, .. }) = read_runs.last_mut()
+            && let Some(TextRun { text, style, .. }) = read_runs.last_mut()
             && let Some(left) = text.chars().next_back()
             && let Some(whole) = import_syllables::whole_vowel(left, c)
         {
+            let right = &s.runs.get(*runs.get(i)?)?.style;
+            if style.glyph_alternate.is_some() || right.glyph_alternate.is_some() {
+                return None;
+            }
             text.pop();
             text.push(whole);
             fewer += left.len_utf8() + c.len_utf8() - whole.len_utf8();
@@ -5046,6 +5051,20 @@ mod tests {
             let found: Vec<_> = read.runs.iter().map(|run| (run.text.as_str(), forms(&run.style))).collect();
             let wanted: Vec<_> = read_runs.iter().map(|(text, style)| (*text, forms(style))).collect();
             assert_eq!(found, wanted);
+        }
+    }
+
+    /// A vowel drawn in two parts has no reading order when a glyph is chosen for its left or its right part. The
+    /// one character for both has no such glyph. A glyph chosen for the consonant between them stays.
+    #[test]
+    fn a_vowel_with_a_glyph_chosen_for_one_part_has_no_reading_order() {
+        let face = vectorcraft_text::FontDb::global().face("Source Sans 3", "Regular").expect("a bundled face");
+        let parts = ['\u{09C7}', '\u{0995}', '\u{09BE}'];
+        for (chosen, read) in [(0, None), (1, Some("\u{0995}\u{09CB}")), (2, None)] {
+            let mut t = TextObject::point(Point::ORIGIN, "", CharStyle::default());
+            let style = |i: usize, c: char| CharStyle { glyph_alternate: (i == chosen).then(|| face.choice(c, 5)), ..CharStyle::default() };
+            t.runs = parts.iter().enumerate().map(|(i, &c)| TextRun::new(c.to_string(), style(i, c))).collect();
+            assert_eq!(in_reading_order(&t, drawn(&t)).map(|t| t.plain_text()).as_deref(), read, "a glyph for character {chosen}");
         }
     }
 

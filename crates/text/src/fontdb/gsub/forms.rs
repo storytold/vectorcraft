@@ -57,10 +57,30 @@ pub struct FeatureGlyphs {
 /// The lookups that [`FontFace::feature_glyphs`] looks in.
 #[derive(Debug, Default)]
 pub(super) struct FeatureLookups {
-    /// Each with the tag of its feature, or `None` when that is on by default.
-    lookups: Vec<(u16, Option<Tag>)>,
-    /// Whether a limit left some of them out.
+    lookups: Vec<FeatureLookup>,
+    /// Whether a limit left some of them out, or some of the subtables of one.
     cut_short: bool,
+}
+
+/// A lookup that puts glyphs in place of others.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FeatureLookup {
+    index: u16,
+    /// The tag of its feature, or `None` when that is on by default.
+    tag: Option<Tag>,
+    /// Whether it joins a row of glyphs in a ligature. Otherwise it replaces them one by one.
+    joins: bool,
+}
+
+impl FeatureLookup {
+    /// Can it change `row`, glyphs that features `on` gave? Of several glyphs, only one explicit feature replaces
+    /// some before they are joined.
+    fn applies(self, row: &[u32], on: &[(Tag, u16)]) -> bool {
+        if self.joins {
+            return row.len() > 1;
+        }
+        on.is_empty() || row.len() == 1 || matches!(on, [(only, _)] if Some(*only) == self.tag)
+    }
 }
 
 impl FontFace {
@@ -90,9 +110,8 @@ impl FontFace {
         for _ in 0..MAX_STEPS {
             let mut next = vec![];
             for (row, on) in &rows {
-                for &(lookup, tag) in roots.lookups.iter().filter(|(_, tag)| follows(on, *tag)) {
-                    let replace = on.is_empty() || row.len() == 1 || matches!(on.as_slice(), [(only, _)] if Some(*only) == tag);
-                    for (row, value) in put_in_place(&lookups, lookup, row, replace, &mut reads) {
+                for &FeatureLookup { index, tag, .. } in roots.lookups.iter().filter(|lookup| follows(on, lookup.tag) && lookup.applies(row, on)) {
+                    for (row, value) in put_in_place(&lookups, index, row, &mut reads) {
                         // The last alternate of a glyph that is read.
                         found.cut_short |= usize::from(value) == MAX_SET;
                         if row.as_slice() == glyphs || row.iter().any(|&gid| gid == 0 || gid >= count) {
@@ -149,9 +168,23 @@ fn with_feature(on: &[(Tag, u16)], tag: Option<Tag>, value: u16) -> Option<Featu
     Some(features)
 }
 
-/// The lookups of the features, each with the tag of its feature, or `None` when that is on by
-/// default: those the feature records name, then those that their contextual rules call. Each pair
-/// comes once, and the caps of the parent module bound what a damaged table makes it read.
+/// The number of subtables that `subtables` has, and whether they join glyphs in a ligature (`true`) or replace
+/// them one by one (`false`). `None`: they do neither, as those that only call other lookups.
+fn kind_of(subtables: &SubstitutionSubtables<'_>) -> (usize, Option<bool>) {
+    match subtables {
+        SubstitutionSubtables::Single(s) => (s.len(), Some(false)),
+        SubstitutionSubtables::Multiple(s) => (s.len(), Some(false)),
+        SubstitutionSubtables::Alternate(s) => (s.len(), Some(false)),
+        SubstitutionSubtables::Ligature(s) => (s.len(), Some(true)),
+        SubstitutionSubtables::Contextual(s) => (s.len(), None),
+        SubstitutionSubtables::ChainContextual(s) => (s.len(), None),
+        _ => (0, None),
+    }
+}
+
+/// The lookups of the features that put glyphs in place of others: those the feature records name, and
+/// those that their contextual rules call. Each comes once with the same feature, and the caps of the
+/// parent module bound what a damaged table makes it read.
 fn read_feature_lookups(font: &FontRef<'_>, lookups: &SubstitutionLookupList<'_>) -> FeatureLookups {
     let mut found = FeatureLookups::default();
     let Some(features) = font.gsub().ok().and_then(|g| g.feature_list().ok()) else { return found };
@@ -184,14 +217,24 @@ fn read_feature_lookups(font: &FontRef<'_>, lookups: &SubstitutionLookupList<'_>
             continue;
         }
         let Ok(subtables) = lookup.subtables() else { continue };
-        found.lookups.push((index, tag));
-        if depth == MAX_CONTEXT_DEPTH {
+        let (count, joins) = kind_of(&subtables);
+        found.cut_short |= count > MAX_SUBTABLES;
+        if let Some(joins) = joins {
+            if count > 0 {
+                found.lookups.push(FeatureLookup { index, tag, joins });
+            }
             continue;
         }
         let mut calls = vec![];
         reads -= read_called_lookups(&subtables, MAX_SUBTABLES.min(reads), &mut rule_reads, &mut calls);
         for called in calls {
-            if seen.len() < MAX_LOOKUPS && seen.insert((called, tag)) {
+            if usize::from(called) >= all.len() || seen.contains(&(called, tag)) {
+                continue;
+            }
+            if depth == MAX_CONTEXT_DEPTH {
+                found.cut_short = true;
+            } else if seen.len() < MAX_LOOKUPS {
+                seen.insert((called, tag));
                 pending.push_back((called, tag, depth + 1));
             }
         }
@@ -201,26 +244,20 @@ fn read_feature_lookups(font: &FontRef<'_>, lookups: &SubstitutionLookupList<'_>
 }
 
 /// Returns the rows a lookup substitutes, each with its feature value. A ligature replaces the
-/// entire row. When `replace` permits component substitutions, each value replaces the glyphs
-/// that have a substitution at that value in their first applicable subtable.
+/// entire row. In another lookup each value replaces the glyphs that have a substitution at that
+/// value in their first applicable subtable.
 /// `reads` bounds the number of subtables and ligature rules examined.
-fn put_in_place(lookups: &SubstitutionLookupList<'_>, lookup: u16, row: &[u32], replace: bool, reads: &mut usize) -> Vec<(Vec<u32>, u16)> {
+fn put_in_place(lookups: &SubstitutionLookupList<'_>, lookup: u16, row: &[u32], reads: &mut usize) -> Vec<(Vec<u32>, u16)> {
     let Some((first, rest)) = row.split_first() else { return vec![] };
     let Ok(first) = u16::try_from(*first).map(GlyphId16::new) else { return vec![] };
     let all = lookups.lookups();
     let Ok(subtables) = all.get(usize::from(lookup)).and_then(|l| l.subtables()) else { return vec![] };
-    if let SubstitutionSubtables::Ligature(s) = &subtables
-        && !rest.is_empty()
-    {
+    if let SubstitutionSubtables::Ligature(s) = &subtables {
         let given = s.iter().take(MAX_SUBTABLES.min(*reads)).flatten().find_map(|t| {
             *reads = reads.saturating_sub(1);
             ligature(&t, first, rest, reads)
         });
         return given.into_iter().collect();
-    }
-    if !replace || !matches!(&subtables, SubstitutionSubtables::Single(_) | SubstitutionSubtables::Multiple(_) | SubstitutionSubtables::Alternate(_))
-    {
-        return vec![];
     }
     let mut given = BTreeMap::new();
     for (i, &gid) in row.iter().enumerate() {
@@ -292,6 +329,7 @@ fn ligature(t: &LigatureSubstFormat1<'_>, first: GlyphId16, rest: &[u32], reads:
 mod tests {
     use super::*;
     use crate::FontDb;
+    use crate::test_fonts::{SOURCE_SANS, Substitution, with_features};
 
     /// The names of the glyphs the features of `family` put in place of those of `text`, each with
     /// its features.
@@ -363,6 +401,82 @@ mod tests {
         assert_eq!(db.add_font(typed_ligatures_font(TYPED_LIGATURES_FAMILY).expect("the test font builds")), 1);
         assert_eq!(given(&db, TYPED_LIGATURES_FAMILY, "bb"), pairs(&[("C", "dlig=1 smcp=1")]));
         assert_eq!(given(&db, TYPED_LIGATURES_FAMILY, "gg"), pairs(&[("three", "dlig=1 sups=2")]));
+    }
+
+    /// What features `features` over `lookups` put in place of an `a`, as glyph ids, and whether the search for it
+    /// was cut short, with the lookups that it looked in.
+    fn searched(features: &[(&[u8; 4], &[u16])], lookups: &[Substitution<'_>]) -> (HashSet<u32>, bool, Vec<FeatureLookup>) {
+        const FAMILY: &str = "Lookup Limittest Sans";
+        let names = (FAMILY, "Regular", "Version 1.000", "LookupLimittestSans-Regular");
+        let db = FontDb::with_font_dirs(vec![]);
+        assert_eq!(db.add_font(with_features(SOURCE_SANS, names, features, lookups).expect("the test font builds")), 1);
+        let face = db.face(FAMILY, "Regular").expect("the face");
+        let found = face.feature_glyphs(&[face.glyph_for('a')]);
+        let roots = face.gsub_index().feature_lookups.get().expect("the lookups are read");
+        (found.glyphs.into_iter().map(|g| g.gid).collect(), found.cut_short, roots.lookups.clone())
+    }
+
+    /// The id that `b`'s glyph has in the fonts of [`searched`].
+    fn b() -> u32 {
+        FontDb::with_font_dirs(vec![]).face("Source Sans 3", "Regular").expect("a bundled face").glyph_for('b')
+    }
+
+    /// Glyphs are looked for in the lookups that replace some. A contextual rule only adds the ones it calls.
+    #[test]
+    fn a_contextual_lookup_is_not_looked_in() {
+        let lookups = [Substitution::After('x', "a", 1), Substitution::Single(&[('a', 'b')]), Substitution::Ligature("ab", 'K')];
+        let (glyphs, cut_short, looked_in) = searched(&[(b"dlig", &[2]), (b"ss01", &[0])], &lookups);
+        assert_eq!((glyphs, cut_short), (HashSet::from([b()]), false));
+        let wanted = [FeatureLookup { index: 2, tag: Some(*b"dlig"), joins: true }, FeatureLookup { index: 1, tag: Some(*b"ss01"), joins: false }];
+        assert_eq!(looked_in, wanted);
+    }
+
+    /// A ligature is made of several glyphs. Of those, another feature than the one that gave them replaces none.
+    #[test]
+    fn a_lookup_applies_to_the_rows_that_it_can_change() {
+        let (ss01, ss02) = (*b"ss01", *b"ss02");
+        let lookup = |joins| FeatureLookup { index: 0, tag: Some(ss01), joins };
+        for (row, on, joined, replaced) in [
+            ([1].as_slice(), [].as_slice(), false, true),
+            (&[1], &[(ss02, 1)], false, true),
+            (&[1, 2], &[], true, true),
+            (&[1, 2], &[(ss01, 1)], true, true),
+            (&[1, 2], &[(ss02, 1)], true, false),
+        ] {
+            assert_eq!([true, false].map(|joins| lookup(joins).applies(row, on)), [joined, replaced], "{row:?} with {on:?}");
+        }
+    }
+
+    /// Contextual rules are followed four calls deep. The search is cut short when a fifth call is of a lookup that
+    /// it has not come to in another way.
+    #[test]
+    fn a_search_says_that_it_left_out_deeper_calls() {
+        let replaces = Substitution::Single(&[('a', 'b')]);
+        // The lookup that each contextual lookup calls, and those the feature names.
+        for (calls, named, found, cut_short) in [
+            ([1, 2, 3, 4].as_slice(), [0].as_slice(), true, false),
+            (&[1, 2, 3, 4, 5], &[0], false, true),
+            (&[1, 2, 3, 4, 5], &[0, 5], true, false),
+            (&[1, 2, 3, 4, 99], &[0], false, false),
+        ] {
+            let lookups: Vec<_> = calls.iter().map(|&called| Substitution::After('x', "a", called)).chain([replaces]).collect();
+            let (glyphs, short, _) = searched(&[(b"ss01", named)], &lookups);
+            let wanted: HashSet<u32> = found.then(b).into_iter().collect();
+            assert_eq!((glyphs, short), (wanted, cut_short), "calls of {calls:?}, {named:?} in the feature");
+        }
+    }
+
+    /// The search is cut short when a lookup has more subtables than are read, one that replaces glyphs and one that
+    /// calls another lookup alike.
+    #[test]
+    fn a_search_says_that_it_left_out_subtables() {
+        let (replaces, calls) = (Substitution::Single(&[('a', 'b')]), Substitution::After('x', "a", 1));
+        for (copies, cut_short) in [(MAX_SUBTABLES, false), (MAX_SUBTABLES + 1, true)] {
+            for lookups in [vec![Substitution::Copies(copies, &replaces)], vec![Substitution::Copies(copies, &calls), replaces]] {
+                let (glyphs, short, _) = searched(&[(b"ss01", &[0])], &lookups);
+                assert_eq!((glyphs, short), (HashSet::from([b()]), cut_short), "{lookups:?}");
+            }
+        }
     }
 
     /// Two features are on together at most, each at one value, and none with `aalt`.

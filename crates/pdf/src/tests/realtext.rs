@@ -956,28 +956,35 @@ fn a_later_glyph_tells_which_of_two_versions_has_drawn_a_ligature() {
 }
 
 /// The marks of a column are placed by the cells of the version of their font that a later mark tells, where the
-/// version of the family and style has the form of the first mark in a shorter cell.
+/// version of the family and style has the form of the first mark in a shorter cell, or gives it by a feature for
+/// level type and so has no cell for it.
 #[test]
 fn a_column_takes_the_cells_of_the_version_that_a_later_mark_tells() {
     use vectorcraft_text::test_fonts::{Substitution, tall_punctuation_font, vertical_punctuation_font, with_features};
-    const FAMILY: &str = "Cell Versiontest Sans";
+    const SHORTER: &str = "Cell Versiontest Sans";
+    const WITHOUT: &str = "Cell Featuretest Sans";
     let db = FontDb::global();
-    // The form of the question mark is another one in each version.
-    for (version, base, form) in [("Version 1.000", vertical_punctuation_font(false), 'J'), ("Version 2.000", tall_punctuation_font(), 'L')] {
-        let names = (FAMILY, "Regular", version, "CellVersiontestSans-Regular");
-        let forms = Substitution::Single(&[('!', 'I'), ('?', form)]);
-        db.add_font(with_features(&base.unwrap(), names, &[(b"vert", &[0])], &[forms]).unwrap());
+    let by_vert: &[(&[u8; 4], &[u16])] = &[(b"vert", &[0, 1])];
+    let by_set: &[(&[u8; 4], &[u16])] = &[(b"ss01", &[0]), (b"vert", &[1])];
+    for (family, postscript, older) in [(SHORTER, "CellVersiontestSans-Regular", by_vert), (WITHOUT, "CellFeaturetestSans-Regular", by_set)] {
+        // The form of the question mark is another one in each version.
+        for (version, base, form, features) in
+            [("Version 1.000", vertical_punctuation_font(false), 'J', older), ("Version 2.000", tall_punctuation_font(), 'L', by_vert)]
+        {
+            let forms = [Substitution::Single(&[('!', 'I')]), Substitution::Single(&[('?', form)])];
+            db.add_font(with_features(&base.unwrap(), (family, "Regular", version, postscript), features, &forms).unwrap());
+        }
+        assert_eq!(db.face(family, "Regular").unwrap().version, "Version 1.000", "the version of the family and style");
     }
-    assert_eq!(db.face(FAMILY, "Regular").unwrap().version, "Version 1.000", "the version of the family and style");
-    for (version, readings) in [("Version 1.000", 1), ("Version 2.000", 2)] {
-        let st = CharStyle { font_family: FAMILY.into(), font_version: Some(version.into()), ..style(24.0) };
+    for (family, version, readings) in [(SHORTER, "Version 1.000", 1), (SHORTER, "Version 2.000", 2), (WITHOUT, "Version 2.000", 2)] {
+        let st = CharStyle { font_family: family.into(), font_version: Some(version.into()), ..style(24.0) };
         let d = doc(vec![TextObject { vertical: true, ..TextObject::point(Point::new(200.0, 60.0), "！？", st) }]);
         let bytes = pdf(&d, false).bytes;
         let before = imports_of(&bytes);
         let back = import_as(&bytes, TextAs::Text);
-        assert_eq!(imports_of(&bytes) - before, readings, "{version}: how often the pages are read");
-        assert_eq!(texts(&back), ["！？"], "{version}");
-        assert_same_glyphs(&d, &back, version);
+        assert_eq!(imports_of(&bytes) - before, readings, "{family}, {version}: how often the pages are read");
+        assert_eq!(texts(&back), ["！？"], "{family}, {version}");
+        assert_same_glyphs(&d, &back, &format!("{family}, {version}"));
     }
 }
 

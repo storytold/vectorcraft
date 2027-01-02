@@ -281,10 +281,11 @@ impl FormSearch {
     }
 
     /// Makes `form` the one that `face` gives for the same glyph of the file. It stays as it is when that face
-    /// has none. Gives whether `form` had a cell in a column that `face` does not give it.
+    /// has none. Gives whether its cell in a column is another one in `face`, also when only one of the two faces
+    /// gives it a cell.
     pub fn take_face(&self, form: &mut Arc<DrawnForm>, face: &Arc<FontFace>) -> bool {
         let found = self.find(form.drawn_by, face, &form.text, || form.outline.clone());
-        let moved = form.column.is_some() && found.as_ref().and_then(|found| found.column) != form.column;
+        let moved = found.as_ref().and_then(|found| found.column) != form.column;
         if let Some(found) = found {
             *form = found;
         }

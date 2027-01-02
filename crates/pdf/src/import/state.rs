@@ -1179,7 +1179,8 @@ pub(super) struct Builder<'p> {
     pub(super) undecided: HashMap<u128, Undecided>,
     /// Font (cache key) → the installed face that its type is set in so far ([`Builder::settle_face`]).
     pub(super) settled: HashMap<u128, Arc<vectorcraft_text::FontFace>>,
-    /// Whether a glyph was placed by the cell that another face than the one of its type gives it in a column.
+    /// Whether a glyph was placed by another face than the one of its type, and the two give it different cells in a
+    /// column, or only one of them gives it a cell.
     pub(super) cells_moved: bool,
     /// Whether this is the second reading of the pages, which a third one never follows.
     pub(super) again: bool,
