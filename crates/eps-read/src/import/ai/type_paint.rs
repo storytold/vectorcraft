@@ -15,7 +15,7 @@ use kurbo::Affine;
 use vectorcraft_color::gradient::{Gradient, GradientPaint, GradientStop};
 use vectorcraft_color::{Color, Paint};
 
-use super::paint::{Instance, ShownNames};
+use super::paint::{Instance, Named, ShownNames};
 use crate::ai_ops::keep_read_flat;
 use crate::import::ate::pattern_places;
 
@@ -57,30 +57,68 @@ pub(super) struct NewNames {
     /// The new name of each.
     pub(super) renamed: HashMap<String, String>,
     /// The process colors that keep a name whose spot ink took a new one.
-    pub(super) process: HashMap<String, Color>,
+    pub(super) process: HashMap<String, OneOfTwo>,
     /// The colors that share their name in the file with a color of the other kind, by that name.
     pub(super) apart: HashMap<String, Apart>,
 }
 
-/// One of the two colors of a file that defines a name both as a spot ink and as a global process color:
-/// the one that the swatch of the name isn't, which has a swatch of its own.
-#[derive(Debug)]
-pub(super) struct Apart {
+/// A color of the file as art shows its tints.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Tints {
     pub(super) color: Color,
     /// The RGB color that its tints below 100% are mixed from, if they aren't tints of `color`.
     pub(super) rgb: Option<Color>,
+}
+
+impl Tints {
+    /// The colors that art in this one can have at `tint`.
+    fn at(&self, tint: f32) -> impl Iterator<Item = Color> {
+        let mixed = self.rgb.filter(|_| tint < 1.0);
+        [Some(self.color), mixed].into_iter().flatten().map(move |c| c.tinted(tint))
+    }
+
+    /// Is `color` this one at `tint`? Every color is alike at no tint.
+    fn is(&self, color: &Color, tint: f32) -> bool {
+        tint > 0.0 && self.at(tint).any(|c| c == *color)
+    }
+}
+
+/// One of the two colors of a file that defines a name both as a spot ink and as a global process color.
+#[derive(Debug)]
+pub(super) struct OneOfTwo {
+    pub(super) own: Tints,
+    /// The other color of the name.
+    pub(super) other: Tints,
+}
+
+impl OneOfTwo {
+    /// Is `color` at `tint` this one and not the other? It is neither where the two look alike at that tint.
+    fn is(&self, color: &Color, tint: f32) -> bool {
+        self.own.is(color, tint) && !self.other.is(color, tint)
+    }
+
+    /// Does art in the two look alike at some tint because their colors, or those of their tints, match?
+    pub(super) fn alike(&self) -> bool {
+        let colors = |t: Tints| [Some(t.color), t.rgb];
+        colors(self.own).iter().flatten().any(|c| colors(self.other).contains(&Some(*c)))
+    }
+
+    /// Does `n`, a use of a color with the name, have this one's full color and a tint that shows the other one alike?
+    /// Two colors that differ can round to the same one at a low tint. A tint that shows nothing of `n` isn't one
+    /// ([`Named::is_blank`]).
+    pub(super) fn is_alike_in(&self, n: &Named) -> bool {
+        n.color == self.own.color && !n.is_blank() && self.own.at(n.tint).any(|c| self.other.is(&c, n.tint))
+    }
+}
+
+/// The one of the two colors of a name that the swatch of the name isn't, which has a swatch of its own.
+#[derive(Debug)]
+pub(super) struct Apart {
+    pub(super) color: OneOfTwo,
     /// Is it the spot ink?
     pub(super) spot: bool,
     /// The name of its swatch.
     pub(super) name: String,
-}
-
-impl Apart {
-    /// Is `color` this one at `tint`? Every color is alike at no tint.
-    fn is(&self, color: &Color, tint: f32) -> bool {
-        let mixed = self.rgb.filter(|_| tint < 1.0);
-        tint > 0.0 && (self.color.tinted(tint) == *color || mixed.is_some_and(|c| c.tinted(tint) == *color))
-    }
 }
 
 impl NewNames {
@@ -97,12 +135,12 @@ impl NewNames {
     }
 
     /// The name that a link to `name` takes, of an object in `color` at `tint` of the swatch, if it changes.
+    /// An object that either color of the name can be at that tint is linked to the swatch of the name.
     pub(super) fn of(&self, name: &str, color: &Color, tint: f32) -> Option<&String> {
-        if let Some(apart) = self.apart.get(name).filter(|a| a.is(color, tint)) {
+        if let Some(apart) = self.apart.get(name).filter(|a| a.color.is(color, tint)) {
             return Some(&apart.name);
         }
-        // Every color is alike at no tint.
-        let keeps = tint > 0.0 && self.process.get(name).is_some_and(|process| process.tinted(tint) == *color);
+        let keeps = self.process.get(name).is_some_and(|process| process.is(color, tint));
         self.renamed.get(name).filter(|_| !keeps)
     }
 }

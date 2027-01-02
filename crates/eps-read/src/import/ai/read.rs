@@ -218,6 +218,8 @@ mod types;
 
 pub(crate) use art::{IN_PLACED_EPS, join_and, linked_content_key};
 use art::{included_document, preview_png};
+#[cfg(test)]
+pub(crate) use brushed_path::GROUP_TAGS;
 pub(crate) use containers::{GROUP_CLIPS_NOT_JOINED, GROUP_FILLS_CUT, PATH_EFFECTS_LEFT_OUT, with_parts};
 #[cfg(test)]
 pub(crate) use containers::{GROUPED_TYPE_TAGS, SHARED_TYPE_ASSET, WRAPAROUND_PAINT_CLIP, WRAPAROUND_PATH_PAINT_CUT, WRAPAROUND_TRANSPARENCY};
@@ -278,11 +280,12 @@ mod legacy_text;
 
 /// What the notes of this reader start with that say something of the file is left out or opens changed, besides
 /// those that [`crate::is_loss`] names on their own.
-pub(crate) const READ_LOSSES: [&str; 37] = [
+pub(crate) const READ_LOSSES: [&str; 38] = [
     art::IMAGE_CUT_SHORT,
     art::IMAGE_REDUCED,
     art::MESH_LINKS_LIMIT,
     assets::CUT,
+    brushed_path::GROUP_TAGS,
     containers::GROUP_EFFECTS_NOT_COPIED,
     containers::GROUP_NOT_CLIPPED,
     containers::GROUPED_TYPE_TAGS,
@@ -1158,7 +1161,8 @@ struct Reader<'a> {
     pending_stroke: Option<Result<Paint, ()>>,
     /// The named colors defined by color operators and image separation inks.
     spots: Vec<Named>,
-    /// The named colors used by mesh corners, after color operators and image inks.
+    /// The named colors used by mesh corners, each with the tints that the meshes' points have it at, after
+    /// color operators and image inks.
     mesh_spots: Vec<Named>,
     /// The colors gradient stops name. A stop doesn't say whether its color is a spot or global
     /// process color, so these follow color operators, image inks, and mesh corner colors.
@@ -1429,6 +1433,9 @@ struct Reader<'a> {
     look_ended: Option<NodeId>,
     /// The drawn group or live envelope of the plug-in group whose `XP` was read last.
     plugin_group: Option<NodeId>,
+    /// The brushed path of a version 8 file that was read last, or its drawn look, and how many of its last
+    /// object tags are those of the group whose place it took. Tags that it gets itself go before them.
+    group_tags: Option<(NodeId, usize)>,
     /// A gradient mesh just ended (`/End X!`), its own state (`Xy`) not yet read: also after its
     /// dictionary (its name, its opacity mask and the mask's art).
     mesh_ended: bool,
@@ -1750,6 +1757,9 @@ struct Reader<'a> {
     /// The fewest objects the file would have had with art left out for lack of room, excluding the graph
     /// designs made before that art. The value is `usize::MAX` when no art was left out for lack of room.
     refused_nodes: usize,
+    /// Whether the symbol or brush art that this reader reads is left out because a placed PDF in it is past
+    /// a limit, which doesn't stop the reading.
+    definition_past_limit: bool,
     /// Graph designs aren't made: the graphs that use them come in as their art ([`Self::read_whole`]).
     designs_plain: bool,
     /// The graph designs made from patterns, by the pattern's name in the file: the name each has in
@@ -2075,6 +2085,7 @@ impl<'a> Reader<'a> {
             group_ended: false,
             look_ended: None,
             plugin_group: None,
+            group_tags: None,
             mesh_ended: false,
             layer_state: None,
             mesh_undo: None,
@@ -2177,6 +2188,7 @@ impl<'a> Reader<'a> {
             design_past_limit: false,
             design_objects: 0,
             refused_nodes: usize::MAX,
+            definition_past_limit: false,
             designs_plain: false,
             graph_designs: HashMap::new(),
             design_copies: crate::ai_graph::Copies::default(),

@@ -72,6 +72,18 @@ impl Named {
     fn tinted(&self) -> Color {
         self.rgb.filter(|_| self.tint < 1.0).unwrap_or(self.color).tinted(self.tint)
     }
+
+    /// Does `tint` of the color show none of it? A tint so low that it rounds to none doesn't either.
+    pub(super) fn is_blank_at(&self, tint: f32) -> bool {
+        let full = self.rgb.unwrap_or(self.color);
+        let blank = full.tinted(0.0);
+        tint <= 0.0 || (full != blank && full.tinted(tint) == blank)
+    }
+
+    /// [`Self::is_blank_at`] its own tint.
+    pub(super) fn is_blank(&self) -> bool {
+        self.is_blank_at(self.tint)
+    }
 }
 
 /// The paint of a colour operator's operands (`op`: its name, lower case or not), with the named

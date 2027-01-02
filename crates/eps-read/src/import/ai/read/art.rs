@@ -138,6 +138,11 @@ impl SymbolPdfs {
         Self { objects: 0, bytes: 0, most_bytes: 0, room: Room::new(0, 1), images: BTreeSet::new() }
     }
 
+    /// Are these PDFs read at all? They aren't where the symbols aren't used ([`Self::none`]).
+    fn are_read(&self) -> bool {
+        self.most_bytes > 0
+    }
+
     /// Is there room left? There is none after a PDF whose art took more than was left.
     pub(super) fn has_room(&self) -> bool {
         self.objects > 0
@@ -152,10 +157,11 @@ impl SymbolPdfs {
     }
 
     /// Takes what the art of `pdf`, read from a placed PDF, and the tiles of its patterns have past
-    /// the least that [`Self::start`] took for it. Returns whether a symbol can keep the art: it
-    /// holds no type, and there was room for it. Art that isn't kept is taken off what is left too,
-    /// as reading it took as long, and art there was no room for leaves none.
-    pub(super) fn takes(&mut self, pdf: &Document) -> bool {
+    /// the least that [`Self::start`] took for it. Returns whether a symbol can keep the art, which
+    /// it can't when the art holds type, or `None` when there was no room for it. Art that isn't kept
+    /// is taken off what is left too, as reading it took as long, and art there was no room for
+    /// leaves none.
+    pub(super) fn takes(&mut self, pdf: &Document) -> Option<bool> {
         let (mut objects, mut typed) = (0usize, false);
         let tiles = pdf.patterns.iter().flat_map(|p| &p.art);
         for n in pdf.layers.iter().filter_map(|l| l.children()).flatten().chain(tiles) {
@@ -167,16 +173,10 @@ impl SymbolPdfs {
         let new = pdf.images.iter().filter(|(key, _)| self.images.insert((*key).clone()));
         let bytes = new.fold(0usize, |sum, (_, b)| sum.saturating_add(b.bytes.len()));
         let objects = objects.saturating_sub(MIN_SYMBOL_PDF_OBJECTS);
-        let (Some(objects), Some(bytes)) = (self.objects.checked_sub(objects), self.bytes.checked_sub(bytes)) else {
-            *self = Self::none();
-            return false;
-        };
-        if self.room.check(self.most_bytes.saturating_sub(bytes)).is_err() {
-            *self = Self::none();
-            return false;
-        }
-        (self.objects, self.bytes) = (objects, bytes);
-        !typed
+        let left = self.objects.checked_sub(objects).zip(self.bytes.checked_sub(bytes));
+        let fits = left.filter(|(_, bytes)| self.room.check(self.most_bytes.saturating_sub(*bytes)).is_ok());
+        (self.objects, self.bytes) = fits.unwrap_or_default();
+        fits.map(|_| !typed)
     }
 }
 
@@ -489,7 +489,7 @@ impl<'a> Reader<'a> {
         if self.symbol.as_ref().is_some_and(|head| head.left_out) {
             return Ok(());
         }
-        let space = if in_symbol { self.image_space().filter(|_| self.symbol_pdfs.has_room()) } else { Some(self.space()) };
+        let space = if in_symbol { self.symbol_pdf_space() } else { Some(self.space()) };
         let Some(space) = space else {
             self.left_out_of_symbol();
             return Ok(());
@@ -521,7 +521,7 @@ impl<'a> Reader<'a> {
             ..Default::default()
         };
         if in_symbol && !self.symbol_pdfs.start() {
-            self.left_out_of_symbol();
+            self.symbol_past_pdf_limit();
             return Ok(());
         }
         // One `%` starts each line; the rest, `_` included, is data. Decoded last, for a PDF that has a
@@ -560,8 +560,7 @@ impl<'a> Reader<'a> {
             }
         };
         let shown = read.apart.as_deref().filter(|_| self.finishes).unwrap_or(&read.document);
-        if in_symbol && !(self.symbol_pdfs.takes(shown) && read.warnings.iter().all(|w| keeps_art(w))) {
-            self.left_out_of_symbol();
+        if in_symbol && !self.symbol_takes(shown, &read.warnings) {
             return Ok(());
         }
         let mut art: Vec<Node> = shown.layers.iter().filter_map(|l| l.children()).flatten().map(|n| n.as_ref().clone()).collect();
@@ -592,7 +591,7 @@ impl<'a> Reader<'a> {
         };
         if brought.patterns_left_out {
             // On a layer the rest of the art is drawn, and what the patterns left out paint is not.
-            self.foreign_left_out(&format!("patterns in placed PDFs are left out (the placed PDFs have more than {MAX_PATTERNS})"));
+            self.foreign_past_limit(&format!("patterns in placed PDFs are left out (the placed PDFs have more than {MAX_PATTERNS})"));
             if in_symbol {
                 return Ok(());
             }
@@ -605,7 +604,7 @@ impl<'a> Reader<'a> {
         let mut room = self.node_room;
         if let Err(why) = room.check(with_group) {
             self.refused_nodes = self.refused_nodes.min(with_group.saturating_sub(self.design_objects));
-            self.foreign_left_out(&format!("{NON_NATIVE_ART_UNREAD} ({why} with the placed PDF)"));
+            self.foreign_past_limit(&format!("{NON_NATIVE_ART_UNREAD} ({why} with the placed PDF)"));
             return Ok(());
         }
         if !in_symbol && !self.placed_images.takes(&read.document.images, &self.doc.images) {
@@ -653,6 +652,41 @@ impl<'a> Reader<'a> {
         // The state block after its dictionary is its own, as a group's follows its end.
         self.group_ended = true;
         Ok(())
+    }
+
+    /// The space for the art of a placed PDF in a symbol ([`Self::image_space`]): `None` without one, and
+    /// where there is no room to read the PDF ([`SymbolPdfs`]).
+    fn symbol_pdf_space(&mut self) -> Option<Affine> {
+        let space = self.image_space()?;
+        if !self.symbol_pdfs.has_room() {
+            self.symbol_past_pdf_limit();
+            return None;
+        }
+        Some(space)
+    }
+
+    /// Leave the symbol out as there is no room to read its placed PDF. That counts as a limit
+    /// ([`Self::definition_past_limit`]) where the PDFs of symbols are read at all.
+    fn symbol_past_pdf_limit(&mut self) {
+        self.definition_past_limit |= self.symbol_pdfs.are_read();
+        self.left_out_of_symbol();
+    }
+
+    /// Whether the symbol can keep the art of its placed PDF, `shown`, which was read with `warnings`
+    /// ([`SymbolPdfs::takes`]). It is left out otherwise.
+    fn symbol_takes(&mut self, shown: &Document, warnings: &[String]) -> bool {
+        match self.symbol_pdfs.takes(shown) {
+            Some(true) if warnings.iter().all(|w| keeps_art(w)) => return true,
+            Some(_) => self.left_out_of_symbol(),
+            None => self.symbol_past_pdf_limit(),
+        }
+        false
+    }
+
+    /// [`Self::foreign_left_out`] for art past a limit, which a symbol and brush art are left out for.
+    fn foreign_past_limit(&mut self, warning: &str) {
+        self.definition_past_limit |= self.symbol.is_some() || self.in_brush_art;
+        self.foreign_left_out(warning);
     }
 
     /// Leave non-native art out with `warning`. In a symbol's art, the symbol is left out instead,
@@ -2290,9 +2324,10 @@ mod tests {
             doc.layers.push(Arc::new(layer));
             doc
         };
-        for (objects, kept) in [(1, true), (MIN_SYMBOL_PDF_OBJECTS, true), (MIN_SYMBOL_PDF_OBJECTS + 1, false)] {
+        for (objects, kept) in [(1, Some(true)), (MIN_SYMBOL_PDF_OBJECTS, Some(true)), (MIN_SYMBOL_PDF_OBJECTS + 1, None)] {
             let mut pdfs = SymbolPdfs { objects: 2 * MIN_SYMBOL_PDF_OBJECTS, ..SymbolPdfs::default() };
-            assert!(pdfs.start() && pdfs.takes(&pdf(1)), "{objects}");
+            assert!(pdfs.start(), "{objects}");
+            assert_eq!(pdfs.takes(&pdf(1)), Some(true), "{objects}");
             assert_eq!(pdfs.objects, MIN_SYMBOL_PDF_OBJECTS, "{objects}");
             assert!(pdfs.start(), "{objects}");
             assert_eq!(pdfs.takes(&pdf(objects)), kept, "{objects}");
@@ -2307,11 +2342,11 @@ mod tests {
 
         let mut pdf = Document::new(10.0, 10.0);
         pdf.images.insert("image".into(), ImageBlob::new("image/png", vec![0; 2]));
-        for (free, kept) in [(0, false), (1, true)] {
+        for (free, kept) in [(0, None), (1, Some(true))] {
             let mut pdfs = SymbolPdfs { bytes: 3, most_bytes: 3, room: Room::new(1, 1), ..SymbolPdfs::default() };
             assert!(pdfs.start());
             assert_eq!(with_free(Some(SPARE_MEMORY + free), None, || pdfs.takes(&pdf)), kept);
-            assert_eq!(pdfs.has_room(), kept);
+            assert_eq!(pdfs.has_room(), kept.is_some());
         }
     }
 
@@ -2377,7 +2412,7 @@ mod tests {
             doc.swatches.push(Swatch { name: "Harbor".into(), paint: Paint::solid(Color::cmyk(1.0, 0.0, 0.0, 0.0)), global: true, spot: true });
             doc
         };
-        for (tile, kept) in [(MIN_SYMBOL_PDF_OBJECTS - 1, true), (MIN_SYMBOL_PDF_OBJECTS, false)] {
+        for (tile, kept) in [(MIN_SYMBOL_PDF_OBJECTS - 1, Some(true)), (MIN_SYMBOL_PDF_OBJECTS, None)] {
             let mut pdfs = SymbolPdfs { objects: MIN_SYMBOL_PDF_OBJECTS, ..SymbolPdfs::default() };
             assert!(pdfs.start(), "{tile}");
             assert_eq!(pdfs.takes(&pdf(vec![path(); tile])), kept, "{tile}");
@@ -2389,7 +2424,7 @@ mod tests {
         let text = Node::new(NodeId(102), NodeKind::Text(Box::new(vectorcraft_doc::TextObject::point(Point::ZERO, "Hi", Default::default()))));
         let mut pdfs = SymbolPdfs::default();
         assert!(pdfs.start());
-        assert!(!pdfs.takes(&pdf(vec![Arc::new(text)])), "type in a tile");
+        assert_eq!(pdfs.takes(&pdf(vec![Arc::new(text)])), Some(false), "type in a tile");
     }
 
     /// Check results keep their warnings and failures, respect depth, and expire with the outer check.
