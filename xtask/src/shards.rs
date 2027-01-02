@@ -617,16 +617,24 @@ mod tests {
         Member { name: name.into(), id: format!("path+file:///w/{name}#0.1.0"), version: "0.1.0".into(), doctests: true }
     }
 
+    /// The workspace has only crates of its own, because `cargo tree` downloads every dependency that it
+    /// shows, and the computer that runs the tests of an archive has none of them.
     #[test]
     fn tree_on_uses_the_requested_target() {
-        let selection = ["--locked", "-p", "vectorcraft"].map(str::to_owned);
+        let app = "[target.'cfg(windows)'.dependencies]\non-windows = { path = \"../on-windows\" }\n\
+                   [target.'cfg(unix)'.dependencies]\non-unix = { path = \"../on-unix\" }\n";
+        let files = ["app", "on-windows", "on-unix"].map(|name| format!("{name}/src/lib.rs"));
+        let (dir, _) =
+            crate::tests::workspace(&[("app", app), ("on-windows", ""), ("on-unix", "")], &files.each_ref().map(|file| (file.as_str(), "")));
+        let manifest = dir.path().join("Cargo.toml");
+        let selection = ["--offline", "--manifest-path", manifest.to_str().unwrap(), "-p", "app"].map(str::to_owned);
         let edges = "no-build,no-proc-macro";
-        let has_clipboard_win = |target| {
+        let shown = |target| {
             let output = tree_on(Some(target), &selection, edges).unwrap();
-            tree_packages(&output).any(|(package, _)| package.starts_with("clipboard-win v"))
+            tree_packages(&output).map(|(package, _)| package.split(' ').next().unwrap().to_owned()).collect::<Vec<_>>()
         };
-        assert!(has_clipboard_win(WINDOWS_TARGET));
-        assert!(!has_clipboard_win(CI_TARGET));
+        assert_eq!(shown(WINDOWS_TARGET), ["app", "on-windows"]);
+        assert_eq!(shown(CI_TARGET), ["app", "on-unix"]);
         assert_eq!(tree_on(None, &selection, edges).unwrap(), tree(&selection, edges).unwrap());
     }
 
