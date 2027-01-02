@@ -5,7 +5,9 @@
 //! `OutputReads` is alive, both steps use the file as it was first read.
 //!
 //! In the code of the commands and of the desktop interface that ships, the rule reports a function or a closure
-//! that calls one of [`MEASURES`], or a parameter that gives a document and its box, and then one of [`ENCODES`].
+//! that calls one of [`MEASURES`], or a parameter that gives a document and its box, and then an encoder.
+//! The encoders include [`ENCODES`] and `encode` with a path ending in `fileio::`.
+//! The rule also recognizes that path as the value of a local that the code calls.
 //! The calls can be in functions and closures of the file that it runs. They need one `OutputReads` that a `let`
 //! keeps over both, or an `OutputReads::go_on` over the encoding, which takes over the files that were read before.
 //! An `OutputReads` is for the thread that it starts on. An encoding on another thread needs its own `go_on`.
@@ -32,13 +34,14 @@ const EXPORTERS: &str = "crates/engine/src/cmd/fileio";
 const MEASURES: [&str; 3] = ["export_doc", "export_source", "selection_doc"];
 
 /// The functions that draw or write the art.
-const ENCODES: [&str; 11] = [
+const ENCODES: [&str; 12] = [
     "automatic_pens",
     "encode_all",
     "encode_all_with_base",
     "encode_native_into",
     "encode_native_to",
     "encode_with_base",
+    "encode_with_images",
     "encode_with_notes",
     "encode_with_notes_and_base",
     "encode_with_warnings",
@@ -51,7 +54,8 @@ const STEPS: usize = 5;
 
 pub(super) fn hits(file: &File, module_cfgs: &[String]) -> Vec<Hit> {
     let inside = FOLDERS.iter().any(|folder| file.path.starts_with(folder));
-    if !inside || !ENCODES.iter().any(|name| contains(&file.m, name.as_bytes())) {
+    let has_fileio_encode = || words(&file.m, b"encode", 0, file.m.len()).into_iter().any(|at| fileio_encode(&file.m, at, "encode").is_some());
+    if !inside || !(ENCODES.iter().any(|name| contains(&file.m, name.as_bytes())) || has_fileio_encode()) {
         return vec![];
     }
     let Some(m) = shipped(file, module_cfgs) else { return vec![] };
@@ -178,6 +182,16 @@ fn exporter(name: &str) -> Option<Step> {
     ENCODES.contains(&name).then_some(Step::Encodes { goes_on: false, away: false })
 }
 
+/// Returns the encoding step for `encode` with a path ending in `fileio::`.
+fn fileio_encode(m: &[u8], at: usize, name: &str) -> Option<Runs> {
+    if name != "encode" {
+        return None;
+    }
+    let prefix = m[..at].trim_ascii_end().strip_suffix(b"::")?.trim_ascii_end();
+    let owner = name_before(prefix)?;
+    (&prefix[owner..] == b"fileio").then_some(Runs::Step(Step::Encodes { goes_on: false, away: false }))
+}
+
 /// The arguments of each call of a `spawn`. The code in them runs on another thread.
 fn threads(m: &[u8]) -> Vec<Span> {
     let given = |(at, ..): (usize, String, bool)| {
@@ -238,6 +252,9 @@ impl Code<'_> {
             let methods: Vec<usize> = (0..all.len()).filter(|&i| all[i].name == name && is_method(&all[i])).collect();
             return (&m[from..to] == b"self" && methods.len() == 1).then_some(Runs::Own(methods));
         }
+        if let Some(encode) = fileio_encode(m, at, name) {
+            return Some(encode);
+        }
         let own = called(self.file, all, name, at);
         if !own.is_empty() && !(self.file.path.starts_with(EXPORTERS) && exporter(name).is_some()) {
             return own.iter().all(|&own| all[own].scope.is_none()).then_some(Runs::Own(own));
@@ -250,7 +267,8 @@ impl Code<'_> {
                 Source::Let(value) => {
                     let (from, to) = bare(m, value);
                     let last = from + name_before(&m[from..to])?;
-                    self.named(std::str::from_utf8(&m[last..to]).ok()?)
+                    let name = std::str::from_utf8(&m[last..to]).ok()?;
+                    fileio_encode(m, last, name).or_else(|| self.named(name))
                 }
             };
         }
@@ -383,6 +401,24 @@ mod tests {
             "    let write = |doc: &Document| fileio::encode_all(doc, \"tiff\", &p);\n    write(&crop(st, \"a\", \"tiff\")?.0)",
         ] {
             assert_eq!(in_function(body), 1, "{body}");
+        }
+    }
+
+    #[test]
+    fn fileio_encoders_need_the_reads_from_measuring() {
+        let measure = "    let (doc, _) = crop(st, \"a\", \"svg\")?;\n";
+        for encode in [
+            "fileio::encode(&doc, \"svg\", &p)",
+            "crate::cmd::fileio::encode(&doc, \"svg\", &p)",
+            "fileio::encode_with_images(&doc, \"svg\", &p, base)",
+            "let write = crate::cmd::fileio::encode;\n    write(&doc, \"svg\", &p)",
+        ] {
+            let body = format!("{measure}    {encode}");
+            assert_eq!(in_function(&body), 1, "{encode}");
+            assert_eq!(in_function(&format!("    let _output = OutputReads::begin();\n{body}")), 0, "{encode}");
+        }
+        for encode in ["png::encode(&doc)", "other_fileio::encode(&doc)", "encode(&doc)", "writer.encode(&doc)"] {
+            assert_eq!(in_function(&format!("{measure}    {encode}")), 0, "{encode}");
         }
     }
 

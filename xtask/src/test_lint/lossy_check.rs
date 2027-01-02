@@ -8,6 +8,8 @@
 //! or looks up a file, or of `Path::new` or `PathBuf::from`, when it is given such text: in the call, through the
 //! locals that hold it, or from a function, a closure or a method of the file whose body is one expression. It
 //! also reports a `format!` with the text of a path among its values.
+//! A call by name counts when a `use` starting with `std` or `::std` imports the function directly from `fs` or
+//! `path`, including under an alias.
 //!
 //! `to_str()` gives no text for such a path. A check whose argument a closure or a pattern takes from it
 //! (`path.to_str().is_some_and(|text| check_read(text).is_ok())`) is not made then, and is reported too.
@@ -19,13 +21,16 @@
 //! call with that value does not compile. The rule is for the texts that do.
 
 use super::flow::{
-    Callable, KEYWORDS, Source, Span, arguments, bare, binding, block_expression, callables, called, is_method, name_before, path_start, receiver,
-    source, value_of, whole_call,
+    Callable, KEYWORDS, Source, Span, arguments, bare, binding, block_expression, callables, called, is_declared, is_method, name_before, path_start,
+    receiver, source, value_of, whole_call,
 };
 use super::loops::{is_word, shipped};
 use super::random_source::captured;
+use super::shared_process::{scope_at, use_tree};
 use super::thread_spawn::ends_with_word;
-use super::{File, Hit, Rule, calls_at, contains, enclosing_open, is_assignment, let_pattern_end, matching, name_at, skip_ws, split_args, words};
+use super::{
+    File, Hit, Rule, calls_at, contains, enclosing_open, is_assignment, let_pattern_end, matching, name_at, skip_ws, split_args, statement_end, words,
+};
 
 /// The functions that check whether a path may be read or written. `resolve`, which finds the place that a
 /// path leads to, counts as `file_access::resolve`: other code has functions of that name.
@@ -49,13 +54,14 @@ pub(super) fn hits(file: &File, module_cfgs: &[String]) -> Vec<Hit> {
         return vec![];
     }
     let Some(m) = shipped(file, module_cfgs) else { return vec![] };
-    let code = Code { file, all: callables(&m), m: &m };
+    let code = Code { file, all: callables(&m), imports: path_imports(&m), m: &m };
     let mut hits = vec![];
     for (at, name, method) in calls_at(&m, 0, m.len()) {
         let check = CHECKS.contains(&name.as_str()) || name == "resolve" && m[..at].ends_with(b"file_access::");
         let paths = match check {
             true => usize::MAX,
             false if method => usize::from(name == "open" && code.is_options(receiver(&m, at))),
+            false if !m[..at].trim_ascii_end().ends_with(b"::") => code.imported_paths(at, &name),
             false => opened_paths(&m, at, &name),
         };
         // Most calls take no path.
@@ -82,13 +88,51 @@ fn opened_paths(m: &[u8], at: usize, name: &str) -> usize {
     let path = &m[path_start(m, at)..at];
     let Some(head) = path.strip_suffix(b"::") else { return 0 };
     let Some(owner) = name_before(head).and_then(|from| std::str::from_utf8(&head[from..]).ok()) else { return 0 };
-    let count = match (owner, name) {
+    let count = path_count(owner, name);
+    let declares = |at: usize| ["enum", "mod", "struct", "type", "union"].iter().any(|kind| ends_with_word(m[..at].trim_ascii_end(), kind));
+    if count > 0 && head.len() == owner.len() && words(m, owner.as_bytes(), 0, m.len()).into_iter().any(declares) { 0 } else { count }
+}
+
+/// Returns the number of leading arguments that the function takes as paths.
+fn path_count(owner: &str, name: &str) -> usize {
+    match (owner, name) {
         ("fs", name) if TWO_PATHS.contains(&name) => 2,
         ("fs", _) | ("File", "create" | "create_new" | "open") | ("Path", "new") | ("PathBuf", "from") | ("path", "absolute") => 1,
-        _ => return 0,
-    };
-    let declares = |at: usize| ["enum", "mod", "struct", "type", "union"].iter().any(|kind| ends_with_word(m[..at].trim_ascii_end(), kind));
-    if head.len() == owner.len() && words(m, owner.as_bytes(), 0, m.len()).into_iter().any(declares) { 0 } else { count }
+        _ => 0,
+    }
+}
+
+/// A function that a `use` brings in from `std::fs` or `std::path`.
+struct PathImport {
+    /// Its name in the file.
+    name: String,
+    /// Where the `use` is, as [`scope_at`] gives it.
+    scope: Vec<String>,
+    /// The [`path_count`] of the function.
+    paths: usize,
+}
+
+/// Finds direct imports of path functions in the code that ships.
+fn path_imports(m: &[u8]) -> Vec<PathImport> {
+    let mut imports = vec![];
+    for at in words(m, b"use", 0, m.len()) {
+        let from = skip_ws(m, at + "use".len());
+        let root = if m[from..].starts_with(b"::") { from + 2 } else { from };
+        let (start, end) = name_at(m, root);
+        if &m[start..end] != b"std" {
+            continue;
+        }
+        let mut names = vec![];
+        use_tree(m, (from, statement_end(m, from)), &[], &mut names);
+        for (name, path) in names {
+            let [_, owner, function] = path.as_slice() else { continue };
+            let paths = if matches!(owner.as_str(), "fs" | "path") { path_count(owner, function) } else { 0 };
+            if paths > 0 && name != "_" {
+                imports.push(PathImport { name, scope: scope_at(m, at), paths });
+            }
+        }
+    }
+    imports
 }
 
 /// The code that ships, with what the rule looks up in it.
@@ -96,9 +140,28 @@ struct Code<'a> {
     file: &'a File<'a>,
     m: &'a [u8],
     all: Vec<Callable>,
+    imports: Vec<PathImport>,
 }
 
 impl Code<'_> {
+    /// Returns the number of path arguments for a call by its imported name. A function or a binding can hide that name.
+    fn imported_paths(&self, at: usize, name: &str) -> usize {
+        let mut scope = None;
+        let in_scope = |import: &&PathImport| {
+            import.name == name
+                && scope
+                    .get_or_insert_with(|| scope_at(self.m, at))
+                    .strip_prefix(import.scope.as_slice())
+                    .is_some_and(|inside| inside.iter().all(|part| part.starts_with('{')))
+        };
+        let import = self.imports.iter().filter(in_scope).max_by_key(|import| import.scope.len());
+        let Some(import) = import else { return 0 };
+        if is_declared(self.m, at) || binding(self.m, &self.all, name, at).is_some() || !called(self.file, &self.all, name, at).is_empty() {
+            return 0;
+        }
+        import.paths
+    }
+
     /// Whether the expression is an `OpenOptions`: by a name in it, or by the value of the local that it starts with.
     fn is_options(&self, span: Span) -> bool {
         let m = self.m;
@@ -307,6 +370,26 @@ mod tests {
             ("    Label::new(dir.display().to_string())", 0),
         ] {
             assert_eq!(in_function(body), found, "{body}");
+        }
+    }
+
+    #[test]
+    fn imported_path_functions_are_reported_by_their_local_names() {
+        for (import, before, call, found) in [
+            ("use std::fs::read;", "", "read(dir.display().to_string())", 1),
+            ("use std::{fs::{self, rename}, path::Path};", "", "rename(dir.display().to_string(), text)", 1),
+            ("use std::{fs::{self, rename}, path::Path};", "", "rename(text, dir.display().to_string())", 1),
+            ("use std::path::absolute;", "", "absolute(dir.display().to_string())", 1),
+            ("use ::std::fs::{rename as move_file};", "", "move_file(text, dir.display().to_string())", 1),
+            ("", "", "read(dir.display().to_string())", 0),
+            ("use other::fs::read;", "", "read(dir.display().to_string())", 0),
+            ("use {std::fs::read};", "", "read(dir.display().to_string())", 0),
+            ("use std::fs::read;", "let read = |text: &str| text.len();", "read(&dir.display().to_string())", 0),
+            ("use std::fs::read;", "let read = str::len;", "read(&dir.display().to_string())", 0),
+            ("use std::fs::read;", "fn read(text: &str) -> usize { text.len() }", "read(&dir.display().to_string())", 0),
+        ] {
+            let src = format!("{import}\nfn process(dir: &std::path::Path, text: &str) {{\n    {before}\n    let _ = {call};\n}}\n");
+            assert_eq!(hits_in("crates/x/src/files.rs", &src).len(), found, "{src}");
         }
     }
 
