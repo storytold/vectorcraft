@@ -215,8 +215,9 @@ fn holds_no_pixels(doc: &Document, key: &str, blob: &ImageBlob) -> bool {
 
 /// Gives image `blob` the ink amounts that the process plates print. A file without pixels keeps its bytes.
 /// An RGB image keeps its bytes when it fails to decode or has partly transparent pixels that cause
-/// flattening to composite the whole image. Returns false for a CMYK image to convert that can't be read, and
-/// for an RGB image that decodes but has too many pixels or has alpha that is only clear or opaque at 8 bits.
+/// flattening to composite the whole image. Returns false for a CMYK image to convert that can't be read, for
+/// an opaque RGB image that decodes but has too many pixels, and for one whose alpha is only clear or opaque
+/// at 8 bits.
 fn take_amounts(separator: &Separator<'_>, key: &str, blob: &mut ImageBlob) -> bool {
     if holds_no_pixels(separator.doc, key, blob) {
         return true;
@@ -422,6 +423,14 @@ mod tests {
         ImageBlob::png(png)
     }
 
+    /// [`rgb_pixel`] with 16 bits for each channel.
+    fn deep_rgb_pixel(alpha: u16) -> ImageBlob {
+        let mut png = vec![];
+        let pixels = image::ImageBuffer::from_pixel(1, 1, image::Rgba([51_400_u16, 10_280, 23_130, alpha]));
+        image::DynamicImage::ImageRgba16(pixels).write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+        ImageBlob::png(png)
+    }
+
     /// A CMYK pixel with the profile of another printing condition than the job's.
     fn uncoated_pixel() -> ImageBlob {
         let profile = cms::icc_bytes(cms::FOGRA52_CMYK).unwrap();
@@ -541,6 +550,7 @@ mod tests {
             ("an opacity mask", |d| in_mask(d, |d| square(d, Paint::solid(Color::WHITE)))),
             ("an RGB image", |d| pixel(d, "photo", rgb_pixel(255))),
             ("a see-through RGB image", |d| pixel(d, "photo", rgb_pixel(128))),
+            ("a see-through 16-bit RGB image", |d| pixel(d, "photo", deep_rgb_pixel(32_768))),
             ("a CMYK image", |d| pixel(d, "photo", ImageBlob::cmyk_tiff(&inks([60, 120, 30, 10])).unwrap())),
             ("a CMYK image with a profile", |d| pixel(d, "photo", uncoated_pixel())),
             ("a mesh with a spot ink", |d| Node::new(d.alloc_id(), NodeKind::Mesh(mesh(&gold(1.0))))),
@@ -557,6 +567,8 @@ mod tests {
             ("a Perceptual gradient that an instance sets", repainted_instance),
             ("a CMYK image with transparency", |d| pixel(d, "photo", see_through_pixel())),
             ("an RGB image with clear pixels", |d| pixel(d, "photo", rgb_pixel(0))),
+            ("a 16-bit RGB image that is clear at 8 bits", |d| pixel(d, "photo", deep_rgb_pixel(50))),
+            ("a 16-bit RGB image that is opaque at 8 bits", |d| pixel(d, "photo", deep_rgb_pixel(u16::MAX - 1))),
             ("an image with plates of its own", |d| pixel(d, "photo", separated_pixel())),
             ("the pieces of a mesh with a spot ink", |d| cut_mesh(d, &gold(1.0))),
         ];
@@ -576,7 +588,8 @@ mod tests {
         assert_eq!(sharing(&alike, &printer), without(&["an opacity mask"]));
         // A page converts RGB pixels from sRGB with the profile of its CMYK space.
         printer.color.profile = cms::DEVICE_CMYK.into();
-        assert_eq!(sharing(&alike, &printer), without(&["an opacity mask", "an RGB image", "a see-through RGB image"]));
+        let from_srgb = ["an opacity mask", "an RGB image", "a see-through RGB image", "a see-through 16-bit RGB image"];
+        assert_eq!(sharing(&alike, &printer), without(&from_srgb));
 
         let mut d = document();
         let key = "placed-square";
