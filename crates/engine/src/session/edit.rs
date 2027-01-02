@@ -1279,10 +1279,10 @@ impl Session {
                     || selection_filtered
                     || (before_sel.objects.len() <= crate::history::SUBJECT_CHECK_LIMIT
                         && spread.edited.iter().any(|id| !before_sel.objects.contains(id)));
+                if in_batch {
+                    st.note_batch_edit(label, &before);
+                }
                 if let Some(it) = &mut st.interaction {
-                    if in_batch {
-                        it.edited_unrecorded = it.edited_unrecorded.and(cmd::Unrecorded::changed(&before, &st.doc));
-                    }
                     // Affine gestures record their matrix edit as Transform, including drag copies.
                     let affine_preview =
                         label == "Transform" && matches!(it.label.as_str(), "Move" | "Rotate" | "Scale" | "Reflect" | "Shear" | "Copy");

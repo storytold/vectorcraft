@@ -79,13 +79,115 @@ fn moves_history(step: &Value) -> bool {
     }
 }
 
-/// Before step `index` of a batch, as long as that is not after its last Undo or Redo step, `until`
-/// ([`last_history_move`]): keeps what the step before it changed as an undo step of its own, so that Undo takes back one
-/// step at a time.
-fn keep_step_apart(s: &mut Session, until: Option<usize>, index: usize) {
-    if until.is_none_or(|until| index > until) {
-        return;
+/// An undo group that is open while a batch runs.
+struct OpenGroup {
+    /// Its document ([`DocState::uid`]).
+    uid: u64,
+    /// [`crate::UndoGroup::id`].
+    id: Arc<()>,
+    /// Whether it was open before the batch.
+    earlier: bool,
+    /// No step that the batch resolved before this one belongs to the group.
+    from: usize,
+}
+
+/// The undo groups that are open while a batch runs, each with its first step in the batch's journal entry.
+struct OpenGroups(Vec<OpenGroup>);
+
+impl OpenGroups {
+    /// The groups open as the batch starts.
+    fn at_start(s: &Session) -> Self {
+        let mut groups = Self(Vec::new());
+        groups.add_begun(s, true, 0);
+        groups
     }
+
+    fn add_begun(&mut self, s: &Session, earlier: bool, from: usize) {
+        for st in &s.docs {
+            if let Some(group) = &st.undo_group
+                && !self.0.iter().any(|open| Arc::ptr_eq(&open.id, &group.id))
+            {
+                self.0.push(OpenGroup { uid: st.uid, id: group.id.clone(), earlier, from });
+            }
+        }
+    }
+
+    /// Whether what the steps before `step` changed is an undo step of its own because `step` begins or ends a group.
+    /// A group that begins and ends in the batch without a cancel stays in the batch's undo step, so its end is not such
+    /// a step.
+    fn ends_undo_step(&self, step: &Value) -> bool {
+        match step["command"].as_str() {
+            Some("edit.undoGroup.begin") => true,
+            Some("edit.undoGroup.end") => step["params"]["cancel"] == true || self.0.iter().any(|open| open.earlier),
+            _ => false,
+        }
+    }
+
+    /// After a step ran: the steps in `resolved` of a group that the step closed belong to no group anymore. A group that
+    /// was open before the batch loses its begin and its other entries in the journal when it is canceled, so its steps
+    /// go too. A group begun in the batch keeps them, with the steps that begin and end it.
+    fn follow(&mut self, s: &Session, resolved: &mut Vec<ResolvedStep>) {
+        let is_open = |group: &OpenGroup| {
+            s.docs.iter().any(|st| st.uid == group.uid && st.undo_group.as_ref().is_some_and(|open| Arc::ptr_eq(&open.id, &group.id)))
+        };
+        let (open, closed): (Vec<_>, Vec<_>) = std::mem::take(&mut self.0).into_iter().partition(is_open);
+        self.0 = open;
+        for group in closed {
+            let canceled = s.batch_stash.as_ref().filter(|_| group.earlier).and_then(|stash| stash.canceled_group(&group.id));
+            let Some(restored) = canceled else {
+                for (_, groups, _) in resolved.iter_mut().skip(group.from) {
+                    leave_group(groups, group.uid);
+                }
+                continue;
+            };
+            let steps = resolved.len();
+            resolved.retain_mut(|step| keep_without_group(step, group.uid, restored));
+            for open in &mut self.0 {
+                open.from = open.from.saturating_sub(steps - resolved.len());
+            }
+        }
+        self.add_begun(s, false, resolved.len());
+    }
+}
+
+/// Takes a batch step out of the undo group of document `uid`.
+fn leave_group(groups: &mut BatchStepGroups, uid: u64) {
+    match groups {
+        BatchStepGroups::Command { documents, history_move, .. } => {
+            documents.retain(|document| *document != uid);
+            *history_move = history_move.filter(|document| *document != uid);
+        }
+        BatchStepGroups::Selection(group) => *group = group.filter(|document| *document != uid),
+    }
+}
+
+/// Whether a batch's journal entry keeps `step` once the undo group of document `uid` is canceled. A step of the group
+/// that changed the active document becomes that change. A selection goes when the cancel `restored` the one from before
+/// the group.
+fn keep_without_group(step: &mut ResolvedStep, uid: u64, restored: bool) -> bool {
+    let (command, groups, origin) = step;
+    match groups {
+        BatchStepGroups::Command { documents, switched, .. } if documents.contains(&uid) => {
+            let Some(index) = *switched else { return false };
+            *command = json!({ "command": "document.activate", "params": { "index": index } });
+            documents.clear();
+            *origin = None;
+            true
+        }
+        BatchStepGroups::Selection(Some(group)) if *group == uid => {
+            leave_group(groups, uid);
+            !restored
+        }
+        _ => {
+            leave_group(groups, uid);
+            true
+        }
+    }
+}
+
+/// Keeps what the steps of a batch changed so far as an undo step of its own, before a step that uses the undo history or
+/// begins or ends an undo group.
+fn keep_steps_apart(s: &mut Session) {
     let paint = s.paint.clone();
     for st in &mut s.docs {
         if let Some(it) = st.interaction.take() {
@@ -961,7 +1063,9 @@ fn run_steps(
     let links_steps = !s.previewing && live.is_some() && crate::action_art::links_own_steps(cmds);
     let mut results = Vec::with_capacity(cmds.len());
     let mut resolved: Vec<ResolvedStep> = Vec::with_capacity(cmds.len());
+    // Undo takes back one step at a time, so each step up to the last Undo or Redo is kept apart.
     let until = last_history_move(s, cmds);
+    let mut groups_open = OpenGroups::at_start(s);
     for mut c in std::mem::take(cmds) {
         let id = c.get("command").and_then(Value::as_str).unwrap_or("").to_string();
         if id == "command.batch" {
@@ -972,7 +1076,9 @@ fn run_steps(
         }
         hold_histories(s);
         if s.active().is_some() {
-            keep_step_apart(s, until, results.len());
+            if until.is_some_and(|until| results.len() <= until) || (!s.previewing && groups_open.ends_undo_step(&c)) {
+                keep_steps_apart(s);
+            }
             s.begin_interaction(label)?;
         }
         hook(Step::Prepare(s, &mut c));
@@ -984,11 +1090,6 @@ fn run_steps(
         let restores = restores_selection(&id);
         let selection_group = s.active().filter(|st| st.undo_group.is_some()).map(|st| st.uid);
         let held: Vec<(u64, Arc<Document>)> = s.docs.iter().filter(|st| st.undo_group.is_some()).map(|st| (st.uid, st.doc.clone())).collect();
-        let ending_groups: Vec<_> = if id == "edit.undoGroup.end" {
-            s.docs.iter().filter(|st| st.undo_group.is_some()).map(|st| (st.uid, st.history_restores)).collect()
-        } else {
-            Vec::new()
-        };
         let step_error = |reason: &str| EngineError::Other(format!("batch step {} (`{id}`) failed: {reason}", results.len()));
         let step_art = art.prepare(s, &id, &mut params).map_err(|reason| step_error(&reason))?;
         let requested = step_note_request(s, c.get("params"), &params, &step_art);
@@ -1085,16 +1186,7 @@ fn run_steps(
         if s.previewing && s.active().map(|d| d.uid) != start {
             return Err(bad("command.batch", "a batch preview cannot switch documents"));
         }
-        if !ending_groups.is_empty() {
-            // Closing a group can undo its selection before the batch has journaled it. A
-            // selection that survived the close must also lose its old undo-group ownership.
-            resolved.retain_mut(|(_, step, _)| {
-                let BatchStepGroups::Selection(group @ Some(_)) = step else { return true };
-                let Some(&(uid, restores)) = ending_groups.iter().find(|&&(uid, _)| Some(uid) == *group) else { return true };
-                *group = None;
-                s.docs.iter().any(|st| st.uid == uid && st.history_restores == restores)
-            });
-        }
+        groups_open.follow(s, &mut resolved);
         for (group, (command, params)) in prefix {
             let groups = selection_step_group(&command, group);
             let step = json!({ "command": command, "params": params, (RESTORED_SELECTION): true });

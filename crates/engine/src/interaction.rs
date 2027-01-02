@@ -624,6 +624,9 @@ pub struct UndoGroup {
     pub(crate) moved_states: Vec<MovedState>,
     /// The undo step's name; else the first edit's.
     pub(crate) label: Option<String>,
+    /// The name of the first edit that a batch step made in the group: it names the group's undo step when the group has
+    /// no `label` and began in that batch.
+    pub(crate) first_edit: Option<String>,
     /// The isolated object when the group began: a canceled group isolates it again when the
     /// group's edits removed it or ended isolation ([`crate::DocState::restore_isolation`]).
     pub(crate) isolation: Option<NodeId>,
@@ -706,6 +709,9 @@ pub(crate) struct BatchStash {
     /// The journal as it was before the first `edit.undoGroup.end {cancel: true}` step that took entries out of it.
     /// `None` until then, so other batches copy nothing.
     pub(crate) journal: Option<crate::Journal>,
+    /// The undo groups that its steps canceled and whose journal entries went ([`UndoGroup::id`]), each with whether the
+    /// cancel put back the selection from before the group.
+    pub(crate) canceled_groups: Vec<(Arc<()>, bool)>,
     /// Each of its `standalonePaints` steps updates the last color, the last gradient and the recent colors as it ends.
     /// Otherwise only the last paint of the batch does, as it ends.
     pub(crate) remembers_each_paint: bool,
@@ -741,6 +747,13 @@ impl BatchStash {
         if self.journal.is_none() {
             self.journal = step.journal;
         }
+        self.canceled_groups.extend(step.canceled_groups);
+    }
+
+    /// Whether canceling the undo group `id` put back the selection from before it. `None` when no step canceled the
+    /// group, or when the journal kept its entries.
+    pub(crate) fn canceled_group(&self, id: &Arc<()>) -> Option<bool> {
+        self.canceled_groups.iter().find(|(group, _)| Arc::ptr_eq(group, id)).map(|&(_, restored)| restored)
     }
 }
 

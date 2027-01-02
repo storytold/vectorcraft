@@ -81,6 +81,7 @@ impl Session {
                 joined_scopes: vec![],
                 moved_states: vec![],
                 label,
+                first_edit: None,
                 paint,
                 gradient_marks,
                 isolation,
@@ -120,6 +121,7 @@ impl Session {
                     joined_scopes: vec![],
                     moved_states: vec![],
                     label: label.clone(),
+                    first_edit: None,
                     paint: paint.clone(),
                     gradient_marks,
                     isolation,
@@ -227,6 +229,7 @@ impl Session {
             joined_scopes: vec![],
             moved_states: vec![],
             label: Some(newest.label.clone()),
+            first_edit: None,
             paint,
             gradient_marks: newest.gradient_marks.unwrap_or(gradient_marks),
             isolation: st.isolation,
@@ -296,6 +299,9 @@ impl Session {
                     }
                     journal.extend(g.journal);
                     steps.extend(g.steps);
+                    if let Some(stash) = &mut self.batch_stash {
+                        stash.canceled_groups.push((g.id.clone(), group_step));
+                    }
                 }
                 st.history.redo.retain(|e| !e.group_redo);
                 g.earlier_redo.extend(g.redo.into_iter().filter(|e| !e.group_redo));

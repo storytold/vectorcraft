@@ -1887,6 +1887,12 @@ dropped; the call reports uncertainty like any reply that never arrived whole.
 Closing an undo group with `edit.undoGroup.end {cancel: true}` restores the document and the Redo
 steps available before its edits. An internal edit scope that rolls back after a command fails
 also restores those steps. Accepting a group with edits replaces the previous Redo history.
+In a `command.batch`, canceling a group takes back only the edits made since the group began. The edits
+that the batch made before the group and after the cancel stay, and they are the batch's undo step. A
+group that begins and ends in the same batch is part of the batch's undo step. A group that is still open
+after the batch is an undo step of its own, named by its `label` or else after its first edit, and the
+batch's edits from before the group are another step. Canceling that group later restores the selection,
+the isolation and the active Appearance row from when it began.
 When a `command.batch` step cancels a group begun before the batch and a later step fails, the group
 is open again with its edits, and the session's journal again holds the commands that made them.
 

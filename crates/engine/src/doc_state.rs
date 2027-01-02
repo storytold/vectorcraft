@@ -1436,6 +1436,39 @@ impl DocState {
         !Arc::ptr_eq(&was, &it.doc) && self.unchanged_for_history(&was)
     }
 
+    /// Note in the interaction of a running batch that its step named `label` edited the document, which was `before`. The
+    /// first edit that changes something after an undo group began names the group's undo step ([`UndoGroup::first_edit`]).
+    pub(crate) fn note_batch_edit(&mut self, label: &str, before: &Arc<Document>) {
+        let Some(it) = &mut self.interaction else { return };
+        it.edited_unrecorded = it.edited_unrecorded.and(cmd::Unrecorded::changed(before, &self.doc));
+        let Some(group) = self.undo_group.as_mut().filter(|group| group.label.is_none() && group.first.is_none()) else { return };
+        if Arc::ptr_eq(before, &it.doc) {
+            group.first_edit = None;
+        }
+        if group.first_edit.is_none() && !self.doc.unchanged_since(before) {
+            group.first_edit = Some(label.to_string());
+        }
+    }
+
+    /// Whether the open undo group began in the batch that `began` describes. Its undo step at `at`, if any, then takes the
+    /// name of its first edit, unless the group has a name.
+    fn name_step_of_batch_group(&mut self, at: Option<usize>, began: &crate::history::BatchBegan<'_>) -> bool {
+        let Some(group) = &self.undo_group else { return false };
+        let was_open = |st: &Self| st.uid == self.uid && st.undo_group.as_ref().is_some_and(|before| Arc::ptr_eq(&before.id, &group.id));
+        if began.docs.iter().any(was_open) {
+            return false;
+        }
+        if group.label.is_none()
+            && let Some(name) = &group.first_edit
+            && let Some(step) = at.and_then(|at| self.history.undo.get_mut(at))
+            && step.label != *name
+        {
+            step.label.clone_from(name);
+            (step.named, step.effect, step.subject) = (None, None, None);
+        }
+        true
+    }
+
     /// Keep what the steps of a batch changed in interaction `it` (taken from this document and settled,
     /// [`DocState::settle_unchanged_interaction`]), as an undo step. What commands change without an undo step records
     /// none in a batch either, unless an edit changed it ([`Interaction::edited_unrecorded`]), and the bookmarks of the
@@ -1463,13 +1496,15 @@ impl DocState {
 
     /// Join the undo steps that a batch made in this document, those numbered after `since`
     /// ([`crate::history::next_serial`]), into one. The step of an undo group that the batch began and left open stays
-    /// apart from those before it. Several steps take the name `label`. They leave no step when they take each other back
-    /// and are not the group's ([`DocState::drop_unchanged_step`]), and the redo steps that they cleared come back. A view
-    /// option that an edit changed keeps the step ([`HistoryEntry::edited_unrecorded`]). A joined step that goes back to
-    /// the document the batch `began` with also puts back the selection, the gradient marks and the Appearance row of
-    /// then. Changes that record no undo step, such as the choice of a brush or the dates of a save, can come before that
-    /// step. `paint_docs` lists the documents whose last step gets the paints of new art after the command: this one is
-    /// added when the joined step is the last one and changes them, and taken out when no step is left.
+    /// apart from those before it, and keeps the selection, the gradient marks and the Appearance row from when the group
+    /// began. Several steps take the name `label`. They leave no step when they take each other back and are not the
+    /// group's ([`DocState::drop_unchanged_step`]), and the redo steps that they cleared come back
+    /// ([`DocState::put_back_redo_of_dropped`]). A view option that an edit changed keeps the step
+    /// ([`HistoryEntry::edited_unrecorded`]). Another joined step that goes back to the document the batch `began` with
+    /// also puts back the selection, the gradient marks and the Appearance row of then. Changes that record no undo step,
+    /// such as the choice of a brush or the dates of a save, can come before that step. `paint_docs` lists the documents
+    /// whose last step gets the paints of new art after the command: this one is added when the joined step is the last
+    /// one and changes them, and taken out when no step is left.
     pub(crate) fn join_batch_steps(&mut self, since: u64, label: &str, began: &crate::history::BatchBegan<'_>, paint_docs: &mut Vec<u64>) {
         let from = self.history.undo.iter().rposition(|e| e.origin() <= since).map_or(0, |below| below + 1);
         if from >= self.history.undo.len() {
@@ -1484,6 +1519,8 @@ impl DocState {
         // Whether the joined steps are the open group's, and else where its own step is.
         let in_group = group_start == Some(from);
         let group_step = group_start.filter(|_| !in_group);
+        let starts_group = self.name_step_of_batch_group(group_start, began) && in_group;
+        let undo = &self.history.undo;
         let to = group_step.unwrap_or(undo.len());
         let several = to > from + 1;
         let next = undo.get(to).map_or(&self.doc, |e| &e.doc).clone();
@@ -1509,7 +1546,7 @@ impl DocState {
             |before: &Arc<Document>| same_content.same(before, &step.doc) || step.doc.unchanged_since(&with_unrecorded_of(&step.doc, before));
         // The steps to redo that go forward from the document that the joined step goes back to.
         let cleared_redo = step.cleared_redo.clone();
-        let start = began.docs.iter().find(|st| st.uid == uid).filter(|before| goes_back(&before.doc));
+        let start = began.docs.iter().find(|st| st.uid == uid && !starts_group).filter(|before| goes_back(&before.doc));
         if let Some(before) = start {
             let (marks, group) = (began.gradient_marks, self.undo_group.as_ref().filter(|_| in_group));
             if *step.selection != before.selection || step.selection.pen_endpoint.0 != before.selection.pen_endpoint.0 {
@@ -1533,11 +1570,27 @@ impl DocState {
         if entered_later {
             self.history.symbol_edit_return.entry = None;
         }
-        if several && !in_group && only_document && self.drop_unchanged_step(from, &next) && group_step.is_none() {
-            paint_docs.retain(|doc| *doc != uid);
-            if let Some(redo) = cleared_redo {
-                self.history.put_back_redo(redo);
+        if several && !in_group && only_document && self.drop_unchanged_step(from, &next) {
+            if group_step.is_none() {
+                paint_docs.retain(|doc| *doc != uid);
             }
+            if let Some(redo) = cleared_redo {
+                self.put_back_redo_of_dropped(redo, group_step.is_some());
+            }
+        }
+    }
+
+    /// Puts back `redo`, the redo steps that a dropped batch step cleared. When the open undo group has a step of its own,
+    /// to undo (`group_step`) or to redo, that step clears them instead, and a cancel of the group brings them back. They
+    /// stay cleared when Undo left other steps.
+    fn put_back_redo_of_dropped(&mut self, redo: Arc<Vec<HistoryEntry>>, group_step: bool) {
+        let undone = self.history.redo.iter().any(|e| e.group_redo);
+        let Some(group) = self.undo_group.as_mut().filter(|_| group_step || undone) else {
+            self.history.put_back_redo(redo);
+            return;
+        };
+        if !group.saved_redo().chain(&self.history.redo).any(|e| !e.group_redo) {
+            group.earlier_redo.extend(Arc::unwrap_or_clone(redo));
         }
     }
 
