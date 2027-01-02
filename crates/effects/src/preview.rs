@@ -39,7 +39,8 @@
 //! the effects before it need on every side. An object's own effects spread what it paints, without
 //! unpainted members, fills and strokes at 0% opacity, and art outside a clip; its editing box is
 //! added afterwards. Objects at zero opacity keep their editing bounds ([`Drawn::paint`],
-//! [`spread_stack`]). [`visual_bounds`] and [`bounds_in`] measure the art without raster effects.
+//! [`spread_stack`]). [`BlurReach::Room`] also measures the raster effects of visible objects, fills
+//! and strokes at 0% opacity. [`visual_bounds`] and [`bounds_in`] measure the art without raster effects.
 //! In one object, the art of at most 4,096 symbol instances is measured with its geometry, 3D and
 //! raster effects and trimmed strokes, and the other instances in it are measured without them.
 //! Instances that place the same art alike count once for its raster effects ([`Drawn::shares_symbol_paint`]),
@@ -873,9 +874,9 @@ fn own_raster(n: &Node, blurs: BlurReach) -> OwnRaster {
         .enumerate()
         .filter(|(_, i)| draws(i))
         .map(|(j, i)| (j, i, item_raster(n, i)))
-        // A fill or stroke at 0% opacity and a stroke of no weight give shadows, glows, blurs and pixel
-        // filters nothing to work on; a white Rasterize and an SVG filter can still paint.
-        .filter(|(_, i, fx)| (i.opacity() > 0.0 && paints(i)) || !fx.iter().all(needs_paint))
+        // Room includes paint at 0% opacity. A stroke of no weight can still have effects
+        // that create pixels, such as Rasterize on white or an SVG filter with a flood.
+        .filter(|(_, i, fx)| (paints(i) && (i.opacity() > 0.0 || matches!(blurs, BlurReach::Room))) || !fx.iter().all(needs_paint))
         .filter(|(_, _, fx)| fx.iter().any(|fx| reaches(fx, blurs)))
         .map(|(j, _, fx)| (j, fx))
         .collect();
@@ -1685,7 +1686,7 @@ struct PlacedNode {
 enum Items {
     /// The one at this index ([`with_item_alone`]).
     One(usize),
-    /// Those that paint and are not at 0% opacity.
+    /// Those that count as paint in the current measurement.
     Shown,
 }
 
@@ -2203,9 +2204,18 @@ impl<'s, 'd> Drawn<'s, 'd> {
         union_opt(r, paint.bounds.filter(|_| paint.raster))
     }
 
+    /// Whether paint at `opacity` counts toward the measured bounds.
+    fn counts_paint_at(&self, opacity: f32) -> bool {
+        opacity > 0.0 || matches!(self.blurs, BlurReach::Room)
+    }
+
     /// Whether `n` is omitted from paint measurement. Template layers still count for Preview Bounds.
     fn skips_paint(&self, n: &Node) -> bool {
-        !n.visible || n.opacity <= 0.0 || n.is_guide() || (matches!(self.blurs, BlurReach::Drawn) && n.is_template()) || !shows_member(n)
+        !n.visible
+            || !self.counts_paint_at(n.opacity)
+            || n.is_guide()
+            || (matches!(self.blurs, BlurReach::Drawn) && n.is_template())
+            || !shows_member(n)
     }
 
     /// What `n` (its box without raster effects is `own_box`) and the raster effects in it paint
@@ -2424,7 +2434,7 @@ impl<'s, 'd> Drawn<'s, 'd> {
                 }
             }
             NodeKind::Path { .. } | NodeKind::Compound { .. } if whole => {
-                let shown = |i: &AppearanceItem| paints(i) && i.opacity() > 0.0;
+                let shown = |i: &AppearanceItem| paints(i) && self.counts_paint_at(i.opacity());
                 out.bounds = if !n.appearance.items.iter().any(shown) {
                     None
                 } else if n.appearance.items.iter().filter(|i| paints(i)).all(shown) {
@@ -2453,7 +2463,7 @@ impl<'s, 'd> Drawn<'s, 'd> {
             let clipped = (clip.is_some() || clipped_stroke) && !matches!(self.blurs, BlurReach::Room);
             let page = needs_raster_page(fx, a, clipped).then(on_page).flatten();
             let extent = needs_extent(fx).then(|| page.or_else(on_page)).flatten();
-            let frame = measure(&alone).filter(|_| item.opacity() > 0.0 && paints(item));
+            let frame = measure(&alone).filter(|_| paints(item) && self.counts_paint_at(item.opacity()));
             let Some(base) = RasterBounds::painted(frame, page, extent, a) else { continue };
             // The outline of a stroke of no weight is empty, and a clip to it leaves nothing.
             let clip = clip
@@ -4008,7 +4018,7 @@ impl<'s, 'd> Drawn<'s, 'd> {
     /// it: a visible Drop Shadow, Outer Glow, Gaussian Blur, Rasterize or pixel filter of a visible
     /// object or of a fill or stroke that paints.
     fn has_raster_reach(&self, n: &Node) -> bool {
-        n.visible && n.opacity > 0.0 && self.reaches_within(n, true)
+        n.visible && self.counts_paint_at(n.opacity) && self.reaches_within(n, true)
     }
 
     /// Whether the measurement includes the room for `n`'s halftone dots.
@@ -4016,11 +4026,11 @@ impl<'s, 'd> Drawn<'s, 'd> {
         matches!(self.blurs, BlurReach::Room) && has_halftone(n)
     }
 
-    /// [`Self::has_raster_reach`] of the visible objects in `n`, or of hidden ones and those at 0%
-    /// opacity too unless `shown`. The steps of a blend can show the effects of a key that is hidden
-    /// or at 0% opacity. A clipped Repeater's boundary holds what the effects in it paint.
+    /// Raster reach of the objects in `n` that count as paint. When `shown` is false, measure hidden
+    /// objects and objects at 0% opacity in every mode, since their effects can appear in the steps
+    /// of a blend. A clipped Repeater's boundary holds what the effects in it paint.
     fn reaches_within(&self, n: &Node, shown: bool) -> bool {
-        if shown && !(n.visible && n.opacity > 0.0) {
+        if shown && !(n.visible && self.counts_paint_at(n.opacity)) {
             return false;
         }
         // An instance's fill or stroke without paint passes its effects on too.
@@ -4758,14 +4768,25 @@ mod tests {
             (vec![clipped.clone()], square, 30.0),
             (vec![moved, shadow], beside, 30.0),
             // The Transform effect enlarges the image with the room in it.
-            (vec![blur, imaged, doubled.clone()], square.inflate(5.0, 5.0), 60.0),
+            (vec![blur.clone(), imaged, doubled.clone()], square.inflate(5.0, 5.0), 60.0),
             (vec![clipped, doubled], square.inflate(5.0, 5.0), 60.0),
         ];
         let mut fill_shadow = with_effects(vec![]);
         let transparent_shadow = ("stylize.dropShadow", serde_json::json!({"x": 30, "y": 0, "blur": 0, "opacity": 0}));
         fill_shadow.appearance.fill_mut().unwrap().effects.push(make_effect(transparent_shadow));
+        let mut transparent_path = with_effects(vec![blur.clone()]);
+        transparent_path.opacity = 0.0;
+        let mut transparent_fill_path = with_effects(vec![]);
+        let fill = transparent_fill_path.appearance.fill_mut().unwrap();
+        fill.opacity = 0.0;
+        fill.effects.push(make_effect(blur));
         let paths = rows.into_iter().map(|(effects, art, room)| (with_effects(effects), art, room));
-        for (n, art, room) in paths.chain([(fill_shadow, square, 30.0), (instance, square.inflate(5.0, 5.0), 12.0)]) {
+        for (n, art, room) in paths.chain([
+            (fill_shadow, square, 30.0),
+            (transparent_path, square, 30.0),
+            (transparent_fill_path, square, 30.0),
+            (instance, square.inflate(5.0, 5.0), 12.0),
+        ]) {
             for n in [n.clone(), Node::group(NodeId(901), vec![Arc::new(n)])] {
                 let boxes = art_and_painted_bounds(&symbols, &brushes, &n);
                 for (found, expected) in [(boxes.art, art), (boxes.painted, art.inflate(room, room))] {
