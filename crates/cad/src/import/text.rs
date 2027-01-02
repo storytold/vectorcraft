@@ -23,8 +23,12 @@ pub(crate) fn mtext(s: &str) -> (String, Option<String>) {
                 Some(c @ ('\\' | '{' | '}')) => out.push(c),
                 Some('L' | 'l' | 'O' | 'o' | 'K' | 'k') => {}
                 Some('S') => {
-                    // A stacked fraction `\Snum^den;` (or / or #): written as num/den.
+                    // A stacked fraction `\Snum^den;` (or / or #): written as num/den, after a space
+                    // where it follows a digit (`2\S1/2;` is 2 1/2, not 21/2).
                     let arg = until_semicolon(&mut chars);
+                    if out.ends_with(|c: char| c.is_ascii_digit()) && arg.starts_with(|c: char| c.is_ascii_digit()) {
+                        out.push(' ');
+                    }
                     out.push_str(&arg.replace("^ ", "^").replace(['^', '#'], "/"));
                 }
                 Some(f @ ('f' | 'F')) => {
@@ -224,5 +228,12 @@ mod tests {
         assert_eq!(mtext("trailing\\").0, "trailing\\");
         assert_eq!(mtext("a\\\\U+0041b").0, "a\\U+0041b", "an escaped backslash is not a Unicode escape");
         assert_eq!(mtext("a\\U+0041b").0, "aAb");
+    }
+
+    #[test]
+    fn a_stacked_fraction_stays_apart_from_the_whole_number_before_it() {
+        assert_eq!(mtext("2'-6\\S1/2;\"").0, "2'-6 1/2\"");
+        assert_eq!(mtext("3{\\H0.7x;\\S3#4;}").0, "3 3/4", "with codes between them");
+        assert_eq!(mtext("3 \\S3/4;").0, "3 3/4", "a space already there is enough");
     }
 }
