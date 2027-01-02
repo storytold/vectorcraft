@@ -34,6 +34,7 @@
 
 mod action_batch;
 mod batch;
+mod brush_sizes;
 mod bundles;
 mod clip_region;
 mod cmx;

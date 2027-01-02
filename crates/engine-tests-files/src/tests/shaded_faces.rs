@@ -532,6 +532,95 @@ fn an_export_checks_the_size_drawn_by_a_symbol_instance() {
     }
 }
 
+/// How often an SVG of lines of 60 pt with the brush "Raised" says that a 3D render is too large. `kind` makes the brush
+/// of a square of `side` pt whose image has 2400 ppi, and each line has one of the weights `widths`.
+fn too_large_in_brush(kind: fn(Node) -> vectorcraft_brush::BrushKind, side: f64, widths: &[f64]) -> usize {
+    let (mut s, _) = squares();
+    let id = super::rect(&mut s, 0.0, 0.0, side, side);
+    let lines: Vec<NodeId> = (0..widths.len())
+        .map(|i| {
+            let y = 30 + 20 * i;
+            NodeId(s.execute("shape.line", &json!({"x1": 20, "y1": y, "x2": 80, "y2": y})).unwrap()["id"].as_u64().unwrap())
+        })
+        .collect();
+    s.edit("Set Up", |d, _| {
+        store_raised(d, id, kind);
+        for (line, width) in lines.iter().zip(widths) {
+            d.node_mut(*line).unwrap().appearance = raised_stroke(*width).into();
+        }
+        Ok(())
+    })
+    .unwrap();
+    told(&s.execute("document.export", &json!({"format": "svg"})).unwrap(), TOO_LARGE)
+}
+
+/// Takes the square `id` out of `d` for the art of the brush "Raised", with a 3D effect whose image has 2400 ppi.
+fn store_raised(d: &mut Document, id: NodeId, kind: fn(Node) -> vectorcraft_brush::BrushKind) {
+    let mut art = Arc::unwrap_or_clone(d.remove(id).unwrap());
+    art.appearance = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0).into();
+    art.appearance.effects = image();
+    art.appearance.effects[0].params["render"]["resolution"] = json!(2400);
+    vectorcraft_brush::store(d, &[vectorcraft_brush::Brush { name: "Raised".into(), kind: kind(art) }]);
+}
+
+/// A stroke of `width` pt with the brush "Raised".
+fn raised_stroke(width: f64) -> Appearance {
+    let mut look = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), width);
+    look.stroke_mut().unwrap().brush = Some("Raised".into());
+    look
+}
+
+/// An image has room for about 120 pt at 2400 ppi. The art of a brush counts at the size at which a stroke draws it,
+/// which is its own size times the stroke weight across the path. The largest of several strokes decides.
+#[test]
+fn an_export_checks_the_size_at_which_strokes_draw_the_art_of_a_brush() {
+    use vectorcraft_brush::{ArtBrush, BrushKind, PatternBrush, Scatter};
+
+    // The first copy lies half a step from the start of the line, at 50 pt for a copy of 500 pt.
+    let scatter: fn(Node) -> BrushKind = |art| BrushKind::Scatter(Scatter { art, spacing: (20.0, 20.0), ..Default::default() });
+    let along: fn(Node) -> BrushKind = |art| BrushKind::Art(ArtBrush { art, ..Default::default() });
+    let tiles: fn(Node) -> BrushKind = |side| BrushKind::Pattern(PatternBrush { side, ..Default::default() });
+    let sizes: [(f64, &[f64], usize); 7] = [
+        (20.0, &[1.0], 0),
+        (20.0, &[25.0], 1),
+        (500.0, &[0.04], 0),
+        (500.0, &[1.0], 1),
+        (20.0, &[1.0, 25.0], 1),
+        (20.0, &[25.0, 1.0], 1),
+        (500.0, &[0.04, 0.02], 0),
+    ];
+    for (case, kind) in [("scatter", scatter), ("art", along), ("pattern", tiles)] {
+        for (side, widths, want) in sizes {
+            assert_eq!(too_large_in_brush(kind, side, widths), want, "{case} brush of {side} pt, strokes of {widths:?} pt");
+        }
+    }
+}
+
+/// The stroke of an object in a symbol draws the art of its brush at the size that the instance gives it, with its weight
+/// at the factor of the instance for stroke weights.
+#[test]
+fn an_export_checks_the_size_of_brush_art_in_a_symbol_as_its_instance_draws_it() {
+    for (strokes, want) in [(1.0, 0), (25.0, 1)] {
+        let (mut s, _) = squares();
+        let id = super::rect(&mut s, 0.0, 0.0, 20.0, 20.0);
+        let line = s.execute("shape.line", &json!({"x1": 0, "y1": 0, "x2": 2.4, "y2": 0})).unwrap();
+        let line = NodeId(line["id"].as_u64().unwrap());
+        s.edit("Set Up", |d, _| {
+            store_raised(d, id, |art| vectorcraft_brush::BrushKind::Art(vectorcraft_brush::ArtBrush { art, ..Default::default() }));
+            let mut art = d.remove(line).unwrap();
+            Arc::make_mut(&mut art).appearance = raised_stroke(1.0).into();
+            d.symbols.push(Symbol { name: "Line".into(), art, dynamic: false });
+            let mut instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Line".into(), xf: Affine::scale(25.0) });
+            instance.extras_mut().art_stroke_scale = Some(strokes);
+            d.insert(Some(d.layers[0].id), 0, instance).unwrap();
+            Ok(())
+        })
+        .unwrap();
+        let reply = s.execute("document.export", &json!({"format": "svg"})).unwrap();
+        assert_eq!(told(&reply, TOO_LARGE), want, "strokes at {strokes}");
+    }
+}
+
 /// A symbol that only an opacity mask or only a pattern tile shows counts when the file holds that art.
 #[test]
 fn an_export_checks_symbols_used_by_the_masks_and_tiles_it_holds() {
