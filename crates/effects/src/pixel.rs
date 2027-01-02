@@ -995,9 +995,12 @@ impl PixelFx {
     /// Pointillize, Stained Glass and Patchwork take the pixel that holds a point, whose center lies up
     /// to half a pixel farther each way. The softenings and slopes of the other Sketch filters take in
     /// the pixels beside a pixel ([`sketch_relief::SOFT_PIXELS`]). Glowing Edges and Diffuse Glow work on
-    /// tones that the coverage a few pixels away decides ([`paper::TONE_PIXELS`]).
+    /// tones that the coverage a few pixels away decides ([`paper::TONE_PIXELS`]). Spin and zoom
+    /// Radial Blur use bilinear interpolation, which reads pixel centers up to one pixel farther
+    /// along each axis (√2 pixels diagonally).
     pub fn pixels_around(&self) -> f64 {
         match *self {
+            PixelFx::RadialBlur { amount, .. } if amount > 0.0 => std::f64::consts::SQRT_2,
             PixelFx::Crystallize { .. } | PixelFx::Pointillize { .. } | PixelFx::StainedGlass { .. } | PixelFx::Patchwork { .. } => {
                 std::f64::consts::FRAC_1_SQRT_2
             }

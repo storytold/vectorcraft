@@ -4933,7 +4933,8 @@ mod tests {
     }
 
     /// A zoomed Radial Blur of 100 paints half the diagonal of what it runs on past it, so each one
-    /// makes a square 1 + √2 times as wide, and the next one paints that much farther.
+    /// makes a square 1 + √2 times as wide, and the next one paints that much farther. Each distance
+    /// also holds the √2 pixels that the blur interpolates across and one pixel for the art's edge.
     #[test]
     fn effects_are_measured_around_what_the_ones_before_them_paint() {
         let zoom = Effect { id: "blur.radial".into(), params: serde_json::json!({"amount": 100, "method": "zoom"}), visible: true };
@@ -4943,9 +4944,10 @@ mod tests {
         let wider = 1.0 + std::f64::consts::SQRT_2;
         let carries = effects_carry(&fx, square(side), grid);
         let first = side * std::f64::consts::FRAC_1_SQRT_2;
-        assert!((carries[0] - first).abs() < 1e-6 && (carries[1] - first * wider).abs() < 1e-6, "{carries:?}");
         let px = vectorcraft_render::effect_pixel(square(side * wider * wider), grid.px);
         assert!(px > grid.px, "the art is drawn in larger pixels");
+        let beside = (std::f64::consts::SQRT_2 + 1.0) * px;
+        assert!((carries[0] - first - beside).abs() < 1e-6 && (carries[1] - first * wider - beside).abs() < 1e-6, "{carries:?}");
         assert!((effects_pixels(&fx, square(side), grid).px - px).abs() < 1e-9, "the pixels of what both paint: {px}");
     }
 
