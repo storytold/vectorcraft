@@ -1318,63 +1318,65 @@ fn flatten_work(d: &Document, images: &[(usize, NodeId)], limit: usize) -> Optio
                         total.expanded = self.add(total.expanded, self.add(a.expanded, b.expanded)?.checked_mul(steps)?)?;
                     }
                 }
-                NodeKind::Repeat(r) => {
-                    // Count the source and nested live art for every retained copy.
-                    // The source's tree visits are accounted separately.
-                    let doc = self.boxes.document();
-                    if matches!(r.kind, vectorcraft_doc::RepeatKind::Repeater(_))
-                        && let Some(outer) = placement.exact()
-                    {
-                        // The Repeater lays out its cells after the containing
-                        // placement, so measure its placed source and boundary.
-                        let mut placed;
-                        let repeat = if outer == Affine::IDENTITY {
-                            r
-                        } else {
-                            placed = r.clone();
-                            placed.transform(outer, false);
-                            &placed
-                        };
-                        let transforms = repeat.transforms_by_source(Some(doc));
-                        let source = r.repeated();
-                        let (mut whole, mut single) = ((0usize, 0.0_f64), vec![(0usize, 0.0_f64); source.len()]);
-                        total.own = self.add(total.own, transforms.len())?;
-                        for (xf, index) in transforms {
-                            let Some((copies, stretch)) = (if let Some(i) = index { single.get_mut(i) } else { Some(&mut whole) }) else { continue };
-                            *copies += 1;
-                            let scale = vectorcraft_doc::image_quad::max_stretch(xf * outer);
-                            *stretch = if scale.is_finite() { stretch.max(scale) } else { f64::INFINITY };
-                        }
-                        // A template can draw only one of its sources per copy.
-                        for (child, (copies, stretch)) in source.iter().zip(single) {
-                            let copies = whole.0.checked_add(copies)?;
-                            if copies == 0 {
-                                continue;
-                            }
-                            let copied = Placement::Original.resized(whole.1.max(stretch));
-                            let cost = self.node(child, depth + 1, copied, true)?;
-                            total.own = self.add(total.own, cost.own.checked_mul(copies)?)?;
-                            total.expanded = self.add(total.expanded, cost.expanded.checked_mul(copies)?)?;
-                        }
-                    } else {
-                        let copies = r.instances(Some(doc));
-                        if copies != 0 {
-                            let copied =
-                                if matches!(r.kind, vectorcraft_doc::RepeatKind::Repeater(_)) { Placement::Unknown } else { placement.resized(1.0) };
-                            let mut source = Cost { own: 1, expanded: 0 };
-                            for child in r.repeated() {
-                                let cost = self.node(child, depth + 1, copied, true)?;
-                                source.own = self.add(source.own, cost.own)?;
-                                source.expanded = self.add(source.expanded, cost.expanded)?;
-                            }
-                            total.own = self.add(total.own, source.own.checked_mul(copies)?)?;
-                            total.expanded = self.add(total.expanded, source.expanded.checked_mul(copies)?)?;
-                        }
-                    }
-                }
+                NodeKind::Repeat(r) => self.repeat_copies(r, depth, placement, &mut total)?,
                 _ => {}
             }
             Some(total)
+        }
+
+        fn repeat_copies(&mut self, r: &'a vectorcraft_doc::RepeatSpec, depth: usize, placement: Placement, total: &mut Cost) -> Option<()> {
+            // Count the source and nested live art for every retained copy.
+            // The source's tree visits are accounted separately.
+            let doc = self.boxes.document();
+            if matches!(r.kind, vectorcraft_doc::RepeatKind::Repeater(_))
+                && let Some(outer) = placement.exact()
+            {
+                // The Repeater lays out its cells after the containing
+                // placement, so measure its placed source and boundary.
+                let mut placed;
+                let repeat = if outer == Affine::IDENTITY {
+                    r
+                } else {
+                    placed = r.clone();
+                    placed.transform(outer, false);
+                    &placed
+                };
+                let transforms = repeat.transforms_by_source(Some(doc));
+                let source = r.repeated();
+                let (mut whole, mut single) = ((0usize, 0.0_f64), vec![(0usize, 0.0_f64); source.len()]);
+                total.own = self.add(total.own, transforms.len())?;
+                for (xf, index) in transforms {
+                    let Some((copies, stretch)) = (if let Some(i) = index { single.get_mut(i) } else { Some(&mut whole) }) else { continue };
+                    *copies += 1;
+                    let scale = vectorcraft_doc::image_quad::max_stretch(xf * outer);
+                    *stretch = if scale.is_finite() { stretch.max(scale) } else { f64::INFINITY };
+                }
+                // A template can draw only one of its sources per copy.
+                for (child, (copies, stretch)) in source.iter().zip(single) {
+                    let copies = whole.0.checked_add(copies)?;
+                    if copies == 0 {
+                        continue;
+                    }
+                    let copied = Placement::Original.resized(whole.1.max(stretch));
+                    let cost = self.node(child, depth + 1, copied, true)?;
+                    total.own = self.add(total.own, cost.own.checked_mul(copies)?)?;
+                    total.expanded = self.add(total.expanded, cost.expanded.checked_mul(copies)?)?;
+                }
+            } else {
+                let copies = r.instances(Some(doc));
+                if copies != 0 {
+                    let copied = if matches!(r.kind, vectorcraft_doc::RepeatKind::Repeater(_)) { Placement::Unknown } else { placement.resized(1.0) };
+                    let mut source = Cost { own: 1, expanded: 0 };
+                    for child in r.repeated() {
+                        let cost = self.node(child, depth + 1, copied, true)?;
+                        source.own = self.add(source.own, cost.own)?;
+                        source.expanded = self.add(source.expanded, cost.expanded)?;
+                    }
+                    total.own = self.add(total.own, source.own.checked_mul(copies)?)?;
+                    total.expanded = self.add(total.expanded, source.expanded.checked_mul(copies)?)?;
+                }
+            }
+            Some(())
         }
 
         fn prefix(
