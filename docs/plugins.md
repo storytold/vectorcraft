@@ -760,6 +760,7 @@ defaults):
 | Module size | 32 MiB | rejected |
 | Linear memory | 512 MiB per instance (input and parameters: at most half) | `memory.grow` returns -1; oversized input or initial memory fails |
 | Output | 64 MiB of JSON | `Limit("output size")` |
+| Decoded effect textures | 512 Mi pixels (536,870,912 pixels), shared by one plug-in output | output rejected, naming the texture decoding limit |
 | Instructions (fuel) | 50 M per call + 4,000 per input byte for `vc_run`; an object filter with the [Large instruction budget](#instruction-budget-preference) 250 M + 4,000 per byte; a [heavy filter](#heavy-filters) 1 G + 4,000 per byte; an export or import 10 G + 4,000 per byte; a [heavy exporter](#heavy-exporters)'s export 100 G + 4,000 per byte; [storage calls](#settings-and-cache) and reads of [chosen files](#chosen-files-api-level-8) take one more for every 64 bytes they move | `Limit("instruction budget")` |
 | Wall clock | 60 s per filter run, 5 s per live-effect run, 300 s per heavy filter run, export or import (checked every 20 M instructions, after each [storage call](#settings-and-cache) and with each MiB read of a [chosen file](#chosen-files-api-level-8); the web build reads the page's `performance.now()`) | `Limit("time budget")` |
 | Chosen files | 32 files per run, 16 MiB per `vc_file_read` call, 64 MiB read per run (VectorCraft's own values) | more files can't be chosen; a read past a limit returns a negative code |
@@ -2025,8 +2026,9 @@ For an **object filter**, the output is the new state of the input objects:
   stays as it is; a new one is admitted as `effect.apply` admits it: an effect `effect.list` lists or an installed
   live-effect plug-in, with parameters it takes (filled in to their defaults; a plug-in's checked against its
   manifest), at most one 3D effect (its fills' and strokes' own effects counted), which must fit the object, and a
-  Glass `textureImage` as Glass stores it (base64 of a PNG: a plug-in can't have the host read a file). A tool can
-  then set up objects for a live effect in one step. The symbols a 3D effect's `graphics` and `mapArt` name must be in
+  Glass `textureImage` as Glass stores it (base64 of a PNG: a plug-in can't have the host read a file). One output can
+  decode up to 512 Mi texture pixels in total, including repeated decodes after eviction; cache hits do not spend that
+  budget again. A tool can then set up objects for a live effect in one step. The symbols a 3D effect's `graphics` and `mapArt` name must be in
   the document, unless a 3D effect of an object the plug-in can be given already names them (for a filter, before its
   calls), or generated art that maps a symbol is drawn again (the symbol may be renamed since); the new document an importer makes has none. A name in the
   output means the document's symbol of that name once the filter's calls have run. When it has none because a call

@@ -1080,19 +1080,23 @@ impl FlattenBudget {
     }
 }
 
-/// Count the work of a full prefix, including guides visited by `up_to`, opacity masks,
-/// and the art drawn by plain and nested symbol instances. Memoize shared subtrees and
-/// definitions, but charge each use. Stop as soon as a full prefix cannot fit, without
-/// expanding symbols or traversing their reused subtrees again.
-fn flatten_nodes(d: &Document, limit: usize) -> Option<usize> {
+/// Charge structural visits (including guides and the siblings examined by `up_to`) for
+/// every image, but charge expanded art only to prefixes that include it. A retained clipping
+/// path can be above the image, so its whole subtree enters with its enclosing group.
+fn flatten_work(d: &Document, images: &[(usize, NodeId)], limit: usize) -> Option<usize> {
     struct Count<'a> {
         symbols: HashMap<&'a str, &'a Node>,
+        boxes: vectorcraft_doc::SymbolBoxes<'a>,
         // A pending entry is a cycle, which must not recurse indefinitely.
         memo: HashMap<*const Node, Option<usize>>,
         limit: usize,
     }
 
     impl<'a> Count<'a> {
+        fn add(&self, a: usize, b: usize) -> Option<usize> {
+            a.checked_add(b).filter(|&total| total <= self.limit)
+        }
+
         fn node(&mut self, n: &'a Node, depth: usize) -> Option<usize> {
             if depth > vectorcraft_doc::depth::MAX_DRAWN_DEPTH || self.limit == 0 {
                 return None;
@@ -1102,27 +1106,90 @@ fn flatten_nodes(d: &Document, limit: usize) -> Option<usize> {
                 return count;
             }
             self.memo.insert(key, None);
-            let symbol = match &n.kind {
-                NodeKind::SymbolInstance { symbol, .. } => self.symbols.get(symbol.as_str()).copied(),
-                _ => None,
-            };
-            let mask = n.extras().mask.as_ref().map(|mask| mask.art.as_ref());
-            let mut total = 1usize;
-            for child in n.children().into_iter().flatten().map(Arc::as_ref).chain(mask).chain(symbol) {
-                total = total.checked_add(self.node(child, depth + 1)?).filter(|&total| total <= self.limit)?;
+            let mut total = self.extra(n, depth, true)?;
+            total = self.add(total, 1)?;
+            for child in n.children().into_iter().flatten() {
+                let cost = self.node(child, depth + 1)?;
+                total = self.add(total, cost)?;
             }
             self.memo.insert(key, Some(total));
             Some(total)
         }
+
+        fn extra(&mut self, n: &'a Node, depth: usize, nested: bool) -> Option<usize> {
+            let mut total = 0;
+            if let Some(mask) = n.extras().mask.as_ref() {
+                total = self.node(&mask.art, depth + 1)?;
+            }
+            match &n.kind {
+                NodeKind::SymbolInstance { symbol, xf } => {
+                    if let Some(art) = self.symbols.get(symbol.as_str()).copied() {
+                        let mut cost = self.node(art, depth + 1)?;
+                        // A nested instance's placement may be changed by its outer symbol.
+                        // Charge the published maximum slice growth, including repeated
+                        // nested references, without placing art or walking it for every map.
+                        let sliced = if nested {
+                            self.boxes.document().symbol_nine_slice(symbol).is_some()
+                        } else {
+                            self.boxes.slice_map(symbol, *xf).is_some()
+                        };
+                        if sliced {
+                            cost = cost.checked_mul(vectorcraft_doc::MAX_SLICE_GROWTH as usize)?;
+                        }
+                        total = self.add(total, cost)?;
+                    }
+                }
+                NodeKind::Text(t) => {
+                    for inline in t.runs.iter().filter_map(|r| r.inline.as_ref()) {
+                        if let Some(art) = self.symbols.get(inline.symbol.as_str()).copied() {
+                            let cost = self.node(art, depth + 1)?;
+                            total = self.add(total, cost)?;
+                        }
+                    }
+                }
+                _ => {}
+            }
+            Some(total)
+        }
+
+        fn prefix(
+            &mut self,
+            n: &'a Node,
+            images: &[(usize, NodeId)],
+            at: &mut usize,
+            forced: Option<usize>,
+            depth: usize,
+            total: &mut usize,
+        ) -> Option<()> {
+            if depth > vectorcraft_doc::depth::MAX_DRAWN_DEPTH {
+                return None;
+            }
+            let first = forced.unwrap_or(*at);
+            *at += 1;
+            *total = self.add(*total, images.len())?;
+            let remaining = images.len() - images.partition_point(|&(index, _)| index < first);
+            if remaining != 0 {
+                let extras = self.extra(n, depth, false)?;
+                *total = self.add(*total, extras.checked_mul(remaining)?)?;
+            }
+            let clip = n.clipping_path_index();
+            for (k, child) in n.children().into_iter().flatten().enumerate() {
+                self.prefix(child, images, at, if Some(k) == clip { Some(first) } else { forced }, depth + 1, total)?;
+            }
+            Some(())
+        }
     }
 
-    // As the renderer does, keep the first definition of each name.
     let mut symbols = HashMap::new();
     for symbol in &d.symbols {
         symbols.entry(symbol.name.as_str()).or_insert(symbol.art.as_ref());
     }
-    let mut count = Count { symbols, memo: HashMap::new(), limit };
-    d.layers.iter().try_fold(0usize, |total, layer| total.checked_add(count.node(layer, 1)?).filter(|&total| total <= limit))
+    let mut count = Count { symbols, boxes: d.symbol_boxes().quick(), memo: HashMap::new(), limit };
+    let (mut at, mut total) = (0, 0);
+    for layer in &d.layers {
+        count.prefix(layer, images, &mut at, None, 1, &mut total)?;
+    }
+    Some(total)
 }
 
 /// Replace each of `images` (from [`see_through_images`]) with an opaque image of what shows
@@ -1138,8 +1205,8 @@ fn flatten_images(
     if images.is_empty() {
         return Ok(());
     }
-    let nodes = flatten_nodes(d, budget.work / images.len()).ok_or_else(|| FlattenBudget::too_much(cmd, "object work"))?;
-    FlattenBudget::check_flatten_work(cmd, &mut budget.work, images.len(), nodes, "object work")?;
+    let work = flatten_work(d, images, budget.work).ok_or_else(|| FlattenBudget::too_much(cmd, "object work"))?;
+    budget.work -= work;
     let src = d.clone();
     for &(at, id) in images {
         crate::cancel::check()?;
@@ -1481,8 +1548,8 @@ mod flatten_budget_tests {
         d.insert(Some(layer), 3, guide).unwrap();
 
         // Layer, image, guide and two instances each of outer(group, inner instance, path).
-        assert_eq!(flatten_nodes(&d, 11), Some(11));
-        assert_eq!(flatten_nodes(&d, 10), None, "the ruler guide still costs a visit");
+        assert_eq!(flatten_work(&d, &see_through_images(&d, SeeThrough::Flatten), 11), Some(11));
+        assert_eq!(flatten_work(&d, &see_through_images(&d, SeeThrough::Flatten), 10), None, "the ruler guide still costs a visit");
         let error = encode_with_budget(
             "document.save",
             super::super::format("ai").unwrap(),
@@ -1503,6 +1570,92 @@ mod flatten_budget_tests {
     }
 
     #[test]
+    fn legacy_ai_flattening_counts_sliced_symbol_art() {
+        use craft_geom::shapes;
+        use vectorcraft_color::{Gradient, GradientPaint};
+        use vectorcraft_doc::{Appearance, SymbolNineSlice};
+
+        let mut d = Document::new(50., 50.);
+        let layer = d.layers[0].id;
+        let path = Node::path(
+            d.alloc_id(),
+            shapes::rectangle(Rect::new(0., 0., 20., 20.)),
+            Appearance::basic(Paint::Gradient(Box::new(GradientPaint::new(Gradient::default()))), Paint::None, 0.),
+        );
+        symbol(&mut d, "sliced", path);
+        let xf = Affine::scale_non_uniform(2., 1.5);
+        let placed = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "sliced".into(), xf });
+        d.insert(Some(layer), 0, placed).unwrap();
+        let image = partial_image(&mut d, 10.);
+        d.insert(Some(layer), 1, image).unwrap();
+        let images = see_through_images(&d, SeeThrough::Flatten);
+        assert_eq!(images.len(), 1);
+        let run = |doc: &mut Document| flatten_images("document.save", doc, &images, None, &mut FlattenBudget::new(4, 10_000));
+        run(&mut d.clone()).unwrap();
+        d.set_symbol_nine_slice("sliced", Some(SymbolNineSlice::default()));
+        let map = d.symbol_slice_map("sliced", xf).unwrap();
+        assert!(map.most_placed(&d.symbols[0].art, &d) > 1);
+        assert!(run(&mut d).unwrap_err().to_string().contains("object work"));
+    }
+
+    #[test]
+    fn legacy_ai_flattening_counts_inline_symbols_only_in_rendered_prefixes() {
+        use craft_geom::shapes;
+        use vectorcraft_color::Color;
+        use vectorcraft_doc::{Appearance, CharStyle, InlineArt, TextObject, TextRun};
+
+        let mut d = Document::new(50., 50.);
+        let layer = d.layers[0].id;
+        let path = Node::path(
+            d.alloc_id(),
+            shapes::rectangle(Rect::new(10., 10., 20., 20.)),
+            Appearance::basic(Paint::solid(Color::WHITE), Paint::None, 0.),
+        );
+        symbol(&mut d, "inline", path);
+        let image = partial_image(&mut d, 10.);
+        d.insert(Some(layer), 0, image).unwrap();
+        let mut t = TextObject::point(Point::new(10., 20.), "", CharStyle::default());
+        t.runs = vec![TextRun::inline(InlineArt::new("inline"), CharStyle::default())];
+        let text = Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)));
+        let text_id = text.id;
+        d.insert(Some(layer), 1, text).unwrap();
+        let run = |doc: &mut Document, work| {
+            let images = see_through_images(doc, SeeThrough::Flatten);
+            assert_eq!(images.len(), 1);
+            flatten_images("document.save", doc, &images, None, &mut FlattenBudget::new(work, 10_000))
+        };
+        run(&mut d.clone(), 3).unwrap();
+        let text = d.node(text_id).unwrap().clone();
+        d.remove(text_id).unwrap();
+        d.insert(Some(layer), 0, text).unwrap();
+        assert!(run(&mut d.clone(), 3).unwrap_err().to_string().contains("object work"));
+        run(&mut d, 4).unwrap();
+    }
+
+    #[test]
+    fn legacy_ai_flattening_does_not_charge_symbol_art_above_the_image() {
+        let mut d = Document::new(50., 50.);
+        let layer = d.layers[0].id;
+        let art = Node::group(d.alloc_id(), vec![]);
+        symbol(&mut d, "symbol", art);
+        let image = partial_image(&mut d, 10.);
+        d.insert(Some(layer), 0, image).unwrap();
+        let placed = instance(&mut d, "symbol");
+        let placed_id = placed.id;
+        d.insert(Some(layer), 1, placed).unwrap();
+        let run = |doc: &mut Document| {
+            let images = see_through_images(doc, SeeThrough::Flatten);
+            assert_eq!(images.len(), 1);
+            flatten_images("document.save", doc, &images, None, &mut FlattenBudget::new(3, 10_000))
+        };
+        run(&mut d.clone()).unwrap();
+        let placed = d.node(placed_id).unwrap().clone();
+        d.remove(placed_id).unwrap();
+        d.insert(Some(layer), 0, placed).unwrap();
+        assert!(run(&mut d).unwrap_err().to_string().contains("object work"));
+    }
+
+    #[test]
     fn legacy_ai_flattening_refuses_cyclic_and_explosive_symbol_counts() {
         let mut d = Document::new(50., 50.);
         let layer = d.layers[0].id;
@@ -1517,12 +1670,12 @@ mod flatten_budget_tests {
         }
         let placed = instance(&mut d, "S29");
         d.insert(Some(layer), 0, placed).unwrap();
-        assert_eq!(flatten_nodes(&d, 100_000), None, "a compact graph can contain too much expanded art");
+        assert_eq!(flatten_work(&d, &[(1, d.layers[0].id)], 100_000), None, "a compact graph can contain too much expanded art");
 
         // A cycle is invalid as drawn art. The count must refuse, not follow it forever.
         let cyclic = instance(&mut d, "S29");
         d.symbols[29].art = Arc::new(cyclic);
-        assert_eq!(flatten_nodes(&d, 100_000), None);
+        assert_eq!(flatten_work(&d, &[(1, d.layers[0].id)], 100_000), None);
     }
 
     #[test]
