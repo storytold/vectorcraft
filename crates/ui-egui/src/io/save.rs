@@ -1478,15 +1478,13 @@ fn next_step(app: &mut VectorcraftApp, uid: u64) -> Option<SaveStep<SaveKey>> {
 /// ([`replaceable_data_file`]).
 fn settled(app: &mut VectorcraftApp, uid: u64, check: Option<Checking>, step: SaveStep<SaveKey>) -> SaveStep<SaveKey> {
     let Some(check) = check else { return step };
-    let since = |path: &Path| app.saves.done.get(&uid).is_some_and(|done| changed_since_compared(&done.compared, path));
-    let changed = match &step {
-        SaveStep::Write { path, .. } => since(path),
-        SaveStep::AskChangedOnDisk { path, .. } => {
-            since(path) && replaceable_data_file(app, uid, SaveTarget::InPlace, crate::autosave::saving(app, uid)).is_some()
-        }
-        _ => false,
-    };
+    let (SaveStep::Write { path, .. } | SaveStep::AskChangedOnDisk { path, .. }) = &step else { return step };
+    let changed = app.saves.done.get(&uid).is_some_and(|done| changed_since_compared(&done.compared, path));
     if !check.copied && !changed {
+        return step;
+    }
+    let data = replaceable_data_file(app, uid, SaveTarget::InPlace, crate::autosave::saving(app, uid));
+    if !check.copied && data.is_none() && matches!(step, SaveStep::AskChangedOnDisk { .. }) {
         return step;
     }
     // The flow names the write its question holds; [`compare_again`] ends that write before it starts.
@@ -1494,7 +1492,7 @@ fn settled(app: &mut VectorcraftApp, uid: u64, check: Option<Checking>, step: Sa
         SaveStep::AskChangedOnDisk { .. } => app.saves.flows.get_mut(&uid).map_or(SaveStep::Busy, SaveFlow::replace),
         step => step,
     };
-    compare_again(app, uid, write, check.started)
+    compare_again(app, uid, write, check.started, data)
 }
 
 /// Whether the file at `path` differs from `compared`, the version the save compared or was allowed to replace.
@@ -1516,15 +1514,15 @@ fn replaceable_data_file(app: &VectorcraftApp, uid: u64, target: SaveTarget, aut
 
 #[cfg(not(target_arch = "wasm32"))]
 /// Compares document `uid`'s file again before `write`, a [`SaveStep::Write`] of it that has not started, with the version
-/// the app last read or wrote now, a data file included ([`replaceable_data_file`]) → the step that comparison gives.
-/// Any other step is given back. `started` is when the save's first comparison started.
-fn compare_again(app: &mut VectorcraftApp, uid: u64, write: SaveStep<SaveKey>, started: f64) -> SaveStep<SaveKey> {
+/// the app last read or wrote now → the step that comparison gives. Any other step is given back. `started` is when the
+/// save's first comparison started. `data` is what [`replaceable_data_file`] gives now for a save in place.
+fn compare_again(app: &mut VectorcraftApp, uid: u64, write: SaveStep<SaveKey>, started: f64, data: Option<Arc<Vec<u8>>>) -> SaveStep<SaveKey> {
     let SaveStep::Write { path, target, file_type, .. } = &write else { return write };
     let Some(done) = app.saves.done.get_mut(&uid) else { return write };
     let (path, target) = (path.clone(), *target);
     let mut document = done.document.clone();
     done.compared = OwnVersion::at(&path);
-    document.saved = replaceable_data_file(app, uid, target, crate::autosave::saving(app, uid));
+    document.saved = data.filter(|_| target == SaveTarget::InPlace);
     let compare = compare_for(Some(&path.to_string_lossy()));
     // A file named in the save panel is given to the flow as that panel's answer, so no panel opens.
     let picked = ScriptedFiles::answering([Picked::Saved { path: path.clone(), file_type: *file_type }]);
@@ -1585,7 +1583,8 @@ fn compare_overtaken(app: &mut VectorcraftApp, uid: u64, save: Overtaken<'_>) ->
     }
     let started = crate::export_progress::now(app);
     let write = SaveStep::Write { key: save_key(uid), path: path.clone(), target: SaveTarget::InPlace, file_type: None };
-    let step = compare_again(app, uid, write, started);
+    let data = replaceable_data_file(app, uid, SaveTarget::InPlace, crate::autosave::saving(app, uid));
+    let step = compare_again(app, uid, write, started, data);
     crate::autosave::compares_again(app, uid);
     after_start(app, uid, step, (path, started), later)
 }

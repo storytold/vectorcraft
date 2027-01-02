@@ -1909,7 +1909,13 @@ mod tests {
             Node::new(NodeId(45), NodeKind::Group { children: vec![Arc::new(area), Arc::new(image)], clip: true })
         };
         let shape = Node::path(NodeId(40), PathData::new(vec![triangle(0.0, true)]), filled());
-        for (past, right) in [(true, -0.5), (false, 0.0)] {
+        for visible in [true, false] {
+            let beside = Node { visible, ..blend(&picture(40), true) };
+            let art = repeat(Node::group(NodeId(46), vec![Arc::new(picture(44)), Arc::new(beside)]));
+            assert_eq!(clipped(50, 200.5, art).shows_image_in(Some(&d)).shows, visible, "a blend in a Repeat, visible: {visible}");
+        }
+        // The last envelope maps from a box that is wider than its content.
+        for (past, right) in [(true, -0.5), (false, 0.0), (false, 1.0)] {
             for (what, art) in [
                 ("a blend in a Repeat", repeat(blend(&picture(40), past))),
                 ("a blend in a group in a Repeat", repeat(Node::group(NodeId(46), vec![Arc::new(blend(&picture(40), past))]))),

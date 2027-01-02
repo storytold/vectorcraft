@@ -209,19 +209,24 @@ fn holds_unmeasured_image(n: &Node, unmeasured: bool) -> bool {
     n.children().into_iter().flatten().enumerate().any(|(i, c)| c.visible && path != Some(i) && holds_unmeasured_image(c, unmeasured))
 }
 
-/// Can a live object that `n` is or holds draw past the box that `n` is measured by? An envelope does whose
-/// content reaches past the box it maps from ([`crate::live::EnvelopeOptions::bounds_shift`]), and so does a
-/// blend in another live object when it moves its steps along a spine ([`crate::blend::moves_keys`]).
-/// [`Node::reach_bounds`] measures the steps of a blend that is in no other live object. `in_live` tells
-/// whether `n` itself is in a live object.
-fn draws_past_its_box(n: &Node, in_live: bool) -> bool {
+/// Can a live object that `n` is or holds draw past the box that `n` is measured by? An envelope does when a
+/// side of the box it maps from lies inside its content ([`crate::live::EnvelopeOptions::bounds_shift`]), and
+/// so does a blend in another live object when it moves its steps along a spine ([`crate::blend::moves_keys`]).
+/// [`Node::reach_bounds`] measures the steps of a blend that is in no other live object. Hidden members count
+/// only in a clipping path. `in_live` tells whether `n` itself is in a live object, and `in_path` whether it is
+/// a clipping path or in one.
+fn draws_past_its_box(n: &Node, in_live: bool, in_path: bool) -> bool {
     let past = match &n.kind {
-        NodeKind::Envelope { options, .. } => options.bounds_shift != [0.0; 4],
+        NodeKind::Envelope { options, .. } => options.bounds_shift.iter().any(|shift| *shift < 0.0),
         NodeKind::Blend { spec, .. } => in_live && crate::blend::moves_keys(spec),
         _ => false,
     };
     let in_live = in_live || matches!(n.kind, NodeKind::Repeat(_) | NodeKind::Blend { .. } | NodeKind::Envelope { .. });
-    past || n.children().into_iter().flatten().any(|c| draws_past_its_box(c, in_live))
+    let path = n.clipping_path_index();
+    past || n.children().into_iter().flatten().enumerate().any(|(i, c)| {
+        let in_path = in_path || path == Some(i);
+        (c.visible || in_path) && draws_past_its_box(c, in_live, in_path)
+    })
 }
 
 /// The box that the clipping path of `n` shows at `place`. `None` without a clipping path, for one of type,
@@ -239,7 +244,7 @@ fn clip_box(n: &Node, place: Option<Place<'_>>, objects: &mut usize) -> Option<R
         blends |= matches!(n.kind, NodeKind::Blend { .. });
         if *objects > MAX_OBJECTS || has_unmeasured_region(n) { Break(()) } else { Continue(()) }
     };
-    if path.try_walk(&mut look).is_break() || draws_past_its_box(path, false) {
+    if path.try_walk(&mut look).is_break() || draws_past_its_box(path, false, true) {
         return None;
     }
     if lays_out_again(path, place) {
@@ -273,7 +278,8 @@ impl Search {
                 let past = |b: Rect| xf.transform_rect_bbox(b).intersect(clip).area() <= 0.0;
                 // The steps of a blend can lie past its keys and its spine.
                 let drawn = || if matches!(n.kind, NodeKind::Blend { .. }) { n.reach_bounds() } else { n.geometric_bounds() };
-                let measured = || !crate::inline::holds_instances(n) && !holds_unmeasured_image(n, false) && !draws_past_its_box(n, false);
+                let unmeasured = || holds_unmeasured_image(n, false) || draws_past_its_box(n, false, false);
+                let measured = || !crate::inline::holds_instances(n) && !unmeasured();
                 (measured() && drawn().is_some_and(past) && !lays_out_copies_into(n, place, clip)).then_some(Rect::ZERO)
             }
             (shown, _) => shown,
