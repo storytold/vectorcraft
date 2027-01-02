@@ -597,8 +597,7 @@ mod tests {
             "    app.status(reason);\n",
             "}\n",
         );
-        for (src, lines) in
-            [(early, [2, 6, 8].as_slice()), (tail, &[2, 6, 8]), (optional, &[2, 4, 5, 6]), (wrapped, &[2, 6, 7]), (bound, &[2, 3, 5])]
+        for (src, lines) in [(early, [2, 6, 8].as_slice()), (tail, &[2, 6, 8]), (optional, &[2, 4, 5, 6]), (wrapped, &[2, 6, 7]), (bound, &[2, 3, 5])]
         {
             assert_eq!(counting(src), lines, "{src}");
         }
