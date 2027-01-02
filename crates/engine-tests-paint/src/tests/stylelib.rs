@@ -916,6 +916,60 @@ fn a_library_pattern_takes_no_name_that_art_or_a_style_gives_for_a_missing_one()
     }
 }
 
+/// The tile of the library's "Dots" is painted with its "Dots 2", and an object here names a missing "Dots". The
+/// library's "Dots" gets a number that leaves "Dots 2" to the other pattern, whether or not that one comes in too and
+/// whichever comes in first, so its tile is not painted with itself.
+#[test]
+fn a_numbered_library_pattern_takes_no_name_of_another_pattern_of_the_library() {
+    let mut source = session();
+    add_pattern(&mut source, "Dots", 4.0);
+    add_pattern(&mut source, "Dots 2", 6.0);
+    source
+        .edit("Fill", |d, _| {
+            Arc::make_mut(&mut d.patterns[0].art[0]).appearance.set_fill(pattern("Dots 2"));
+            Ok(())
+        })
+        .unwrap();
+    let shape = rect(&mut source, 0.0, 0.0, 40.0, 40.0);
+    for (style, swatch) in [("Dotted", "Dots"), ("Second", "Dots 2")] {
+        run(&mut source, "paint.setFill", json!({"ids": [shape.0], "swatch": swatch}));
+        run(&mut source, "graphicStyle.new", json!({"name": style, "id": shape.0}));
+    }
+    let file = run(&mut source, "document.serialize", json!({}))["dataBase64"].clone();
+
+    for (styles, brought) in [
+        (&["Dotted"][..], &["Dots 3"][..]),
+        (&["Dotted", "Second"][..], &["Dots 3", "Dots 2"][..]),
+        (&["Second", "Dotted"][..], &["Dots 2", "Dots 3"][..]),
+    ] {
+        let mut target = session();
+        let ours = rect(&mut target, 0.0, 0.0, 30.0, 30.0);
+        target
+            .edit("Fill", |d, _| {
+                d.node_mut(ours).unwrap().appearance.set_fill(pattern("Dots"));
+                Ok(())
+            })
+            .unwrap();
+        let loaded = run(&mut target, "graphicStyle.loadLibrary", json!({"dataBase64": file, "name": "dots.vectorcraft"}));
+        let library = loaded["library"].clone();
+        let first = run(&mut target, "graphicStyle.addFromLibrary", json!({"library": library, "names": styles}));
+        assert_eq!(first["added"], json!(styles), "{first}");
+        let patterns: Vec<&str> = doc(&target).patterns.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(patterns, brought, "{first}");
+        let painted = |style: &str| doc(&target).graphic_style(style).unwrap().appearance.fill_paint();
+        assert_eq!(painted("Dotted"), pattern("Dots 3"), "{first}");
+        if styles.contains(&"Second") {
+            assert_eq!(painted("Second"), pattern("Dots 2"), "{first}");
+        }
+        assert_eq!(doc(&target).pattern("Dots 3").unwrap().art[0].appearance.fill_paint(), pattern("Dots 2"), "{first}");
+
+        let steps = undo_len(&target);
+        let again = run(&mut target, "graphicStyle.addFromLibrary", json!({"library": library, "names": styles}));
+        assert_eq!((&again["existing"], &again["added"]), (&json!(styles), &json!([])), "{again}");
+        assert_eq!(undo_len(&target), steps, "{again}");
+    }
+}
+
 /// The connector in a library pattern's tile stays attached to a square in a clip group of the tile
 /// and to one beside it. The pattern matches the library's wherever each keeps the clipping path.
 #[test]

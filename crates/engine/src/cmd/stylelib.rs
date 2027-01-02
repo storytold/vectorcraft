@@ -59,7 +59,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Add to Graphic Styles",
             ["Window", "Graphic Style Libraries"],
             None,
-            "{library: id or name, name? | names?: [style names in the library] (default: all of it), apply?: false (also apply the first one to `ids` or the selection, as graphicStyle.apply; with nothing selected or targeted and no ids the next object drawn takes it, see appearance.newArt), add?: false (with apply: add its appearance on top, as Alt-click), ids? (with apply, an empty list is refused, as is a library without styles)} copy library styles into the document's Graphic Styles as one undo step (with the apply). A style the document already has (same name and look, whether or not its colors are linked to swatches) isn't added again. If it names a missing brush the library supplies under that name, the style is reused and the brush is restored in the same undo step. A name taken by another style gets a number (\"Halo 2\"). The patterns and brushes they paint with come along, the brushes their pattern tiles' strokes use included (a name taken by another pattern or swatch, by a missing pattern that the document's art, styles or swatches or the library's styles or pattern tiles name, by another brush, or by a missing brush that a document stroke names gets a number, including references in type paths, opacity masks, Shaper edits, graphic styles and the art of unused brushes; otherwise, one the document already has under any name is used as it is) → {library, added: [names in the document], existing: [names already there], applied?: name (applied to objects), newArt?: true (set for the next object drawn), warning?: a brush the styles use is in neither the library nor the document, so their strokes are drawn without it, or the type in a pattern keeps its saved Text Wrap shapes, warningDetails?: the same warnings as separate strings}",
+            "{library: id or name, name? | names?: [style names in the library] (default: all of it), apply?: false (also apply the first one to `ids` or the selection, as graphicStyle.apply; with nothing selected or targeted and no ids the next object drawn takes it, see appearance.newArt), add?: false (with apply: add its appearance on top, as Alt-click), ids? (with apply, an empty list is refused, as is a library without styles)} copy library styles into the document's Graphic Styles as one undo step (with the apply). A style the document already has (same name and look, whether or not its colors are linked to swatches) isn't added again. If it names a missing brush the library supplies under that name, the style is reused and the brush is restored in the same undo step. A name taken by another style gets a number (\"Halo 2\"). The patterns and brushes they paint with come along, the brushes their pattern tiles' strokes use included (a name taken by another pattern or swatch, by a missing pattern that the document's art, styles or swatches or the library's styles or pattern tiles name, by another brush, or by a missing brush that a document stroke names gets a number, including references in type paths, opacity masks, Shaper edits, graphic styles and the art of unused brushes, and a numbered pattern never gets the name of another pattern of the library, nor a numbered brush that of another brush its styles use; otherwise, one the document already has under any name is used as it is) → {library, added: [names in the document], existing: [names already there], applied?: name (applied to objects), newArt?: true (set for the next object drawn), warning?: a brush the styles use is in neither the library nor the document, so their strokes are drawn without it, or the type in a pattern keeps its saved Text Wrap shapes, warningDetails?: the same warnings as separate strings}",
             has_doc,
             add
         ),
@@ -182,8 +182,9 @@ fn missing_patterns(d: &Document, lib: &StyleLibrary) -> BTreeSet<String> {
 
 /// Pattern `name` of `lib` in `d`, with the brushes its tile strokes use brought along and named as
 /// in `d` ([`Brushes::bring_tile`]): the document's own when it has the same pattern (under any
-/// name), else the library's added (under a free name), its type wrapped. Returns the name
-/// it has in `d`. Objects of the tile that share an opacity mask share one copy of it.
+/// name), else the library's added (under a free name), its type wrapped. The free name is
+/// not that of another pattern of `lib`, which a tile can be painted with. Returns the name it has
+/// in `d`. Objects of the tile that share an opacity mask share one copy of it.
 fn bring_pattern(d: &mut Document, lib: &StyleLibrary, name: &str, brushes: &mut Brushes, adding: &mut Adding) -> String {
     let Some(def) = lib.patterns.iter().find(|p| p.name == name) else { return name.to_string() };
     if let Some(same) = matching_pattern(d, def, brushes) {
@@ -194,7 +195,8 @@ fn bring_pattern(d: &mut Document, lib: &StyleLibrary, name: &str, brushes: &mut
     let mut def = def.clone();
     brushes.bring_tile(&mut def.art);
     let missing = adding.missing.get_or_init(|| missing_patterns(d, lib));
-    let new = unique_name(name, |n| d.pattern(n).is_some() || d.swatch_name_taken(n) || missing.contains(n));
+    let of_another = |n: &str| n != name && lib.patterns.iter().any(|p| p.name == n);
+    let new = unique_name(name, |n| d.pattern(n).is_some() || d.swatch_name_taken(n) || missing.contains(n) || of_another(n));
     let mut art = copy_tile_art(d, &def.art);
     // A library read from a file holds type without its layout.
     let mut masks = ChangedMasks::default();

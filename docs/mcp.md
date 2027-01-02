@@ -14747,7 +14747,9 @@ by a document stroke whose brush is missing.
 That reservation includes type paths, opacity masks, Shaper edits, graphic styles and the art of every stored brush, even
 unused ones. A scatter, calligraphic or bristle brush that gets a number keeps the random placement it has in the library.
 An incoming pattern gets a number when its name belongs to a different pattern or to a swatch, or when art, a swatch or a
-style of the document, or a style or a pattern tile of the library, paints with a missing pattern of that name. When a brush is in neither
+style of the document, or a style or a pattern tile of the library, paints with a missing pattern of that name. A
+numbered pattern never gets the name of another pattern of the library, nor a numbered brush that of another brush that
+the library's styles use. When a brush is in neither
 the library nor the document (a
 library file saved before libraries held brushes, for example), the style is added, its strokes are drawn without the
 brush, and the result names the brush in `warning` and `warningDetails`. `apply: true` also applies the first one to `ids` or the selection
