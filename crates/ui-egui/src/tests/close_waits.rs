@@ -187,11 +187,72 @@ impl RecoveryStore for HeldStore {
     }
 }
 
-/// A recovery copy that does not end holds neither the second close of a window without graphics nor Quit Without
-/// Waiting, which asks about the document that has no copy.
+/// The end of the session keeps copies of unsaved changes and closes without the question, also when that is open. A
+/// request that the app closes keeps them too, and the close after it asks. Without unsaved changes there are no copies.
+#[test]
+fn the_end_of_the_session_keeps_copies_of_unsaved_changes() {
+    for (edited, asked, closes) in
+        [(true, false, true), (true, true, true), (true, false, false), (true, true, false), (false, false, true), (false, false, false)]
+    {
+        let case = format!("edited: {edited}, asked: {asked}, closes: {closes}");
+        let mut app = app(Gate::default()).0;
+        let store = recovery(&mut app);
+        app.now_override = Some(0.0);
+        app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+        if edited {
+            rect(&mut app);
+        }
+        frame(&mut app);
+        if asked {
+            assert!(matches!(app.close_decision(), CloseDecision::Hold), "{case}");
+        }
+        assert_eq!(copies(&store), 0, "{case}: before");
+        app.session_ends(closes);
+        assert_eq!((copies(&store), app.quits()), (usize::from(edited), closes), "{case}");
+        let goes = matches!(app.close_decision(), CloseDecision::Close);
+        assert_eq!((goes, asks_to_save(&app)), (closes || !edited, asked || edited && !closes), "{case}: the close after it");
+        assert_eq!(copies(&store), usize::from(edited), "{case}: after the close");
+    }
+}
+
+/// The copies made when the app closes without a question hold the SVG Source draft, also of a document without other
+/// changes that is not in front. A draft that is not valid leaves the copy of the document's other changes.
+#[test]
+fn copies_made_without_a_question_hold_the_svg_source_draft() {
+    for (session, valid, edited) in [(true, true, true), (true, true, false), (true, false, true), (false, true, false)] {
+        let case = format!("the end of the session: {session}, valid: {valid}, edited: {edited}");
+        let gate = Gate::default();
+        let mut app = app(gate.clone()).0;
+        let store = recovery(&mut app);
+        app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+        app.run("path.create", json!({"d": "M10 10 L50 10"})).unwrap();
+        if !edited {
+            app.run("file.save", json!({"path": A})).unwrap();
+            release(&mut app, &gate);
+        }
+        assert_eq!(app.session.active().unwrap().is_dirty(), edited, "{case}");
+        crate::panels::svg_source::stage_draft_for_test(&mut app, |source| {
+            if valid { source.replace("L50 10", "L70 10") } else { source.replace("</svg>", "") }
+        });
+        app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+        if session {
+            app.session_ends(true);
+        } else {
+            app.close_without_questions();
+        }
+        let names = store.list().unwrap();
+        let copy = names.iter().find(|n| n.ends_with(".vectorcraft")).unwrap_or_else(|| panic!("{case}: no copy"));
+        let doc = vectorcraft_format::load(&store.read(copy).unwrap()).unwrap();
+        assert_eq!(vectorcraft_svg::source::project(&doc).source.contains("L70 10"), valid, "{case}");
+        assert!(app.quits(), "{case}");
+    }
+}
+
+/// A recovery copy that does not end holds neither the second close of a window without graphics, nor the end of the
+/// session, nor Quit Without Waiting, which asks about the document that has no copy.
 #[test]
 fn a_stuck_recovery_copy_does_not_hold_the_app() {
-    for quit in [false, true] {
+    for (quit, session) in [(false, false), (false, true), (true, false)] {
         let gate = Gate::default();
         let mut app = app(Gate::default()).0;
         let (entered, stores) = std::sync::mpsc::sync_channel(1);
@@ -212,11 +273,15 @@ fn a_stuck_recovery_copy_does_not_hold_the_app() {
             press(&mut app, PromptChoice::Alternate);
             assert!(asks_to_save(&app) && !app.quits());
         } else {
-            app.close_without_questions();
-            app.close_without_questions();
+            if session {
+                app.session_ends(true);
+            } else {
+                app.close_without_questions();
+                app.close_without_questions();
+            }
             assert!(matches!(app.close_decision(), CloseDecision::Close));
         }
-        assert!(!store.listed.load(std::sync::atomic::Ordering::SeqCst), "quit: {quit}");
+        assert!(!store.listed.load(std::sync::atomic::Ordering::SeqCst), "quit: {quit}, the end of the session: {session}");
         gate.open();
     }
 }

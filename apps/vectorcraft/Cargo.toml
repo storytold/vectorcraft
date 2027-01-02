@@ -84,7 +84,9 @@ pollster = "1"
 # display's color profile for the canvas. Win32_UI_HiDpi has `GetDpiForMonitor`, which
 # src/windows_display_size.rs uses to read a monitor's raw density for Display Print Size.
 # Win32_UI_Shell has `SHChangeNotify`, which src/windows_explorer_icons.rs uses to make Explorer ask
-# for thumbnails again. Win32_Graphics_Printing has the spooler API
+# for thumbnails again, and `SetWindowSubclass`, which src/windows_session_end.rs uses with
+# Win32_Graphics_Gdi's `RedrawWindow` to write recovery copies before Windows ends the session.
+# Win32_Graphics_Printing has the spooler API
 # (src/printing/postscript.rs: OpenPrinterW, GetPrinterDriverW, StartDocPrinterW, WritePrinter),
 # so a PostScript printer gets the job as PostScript and keeps CutContour and other spot colours,
 # as a print-and-cut RIP expects.

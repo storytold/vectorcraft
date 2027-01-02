@@ -72,6 +72,16 @@ impl VectorcraftApp {
         crate::unsaved::close_unseen(self);
     }
 
+    /// The system ends the session, or only asks the app to close (`closes` is false): it can stop the
+    /// process as soon as the host has answered, so recovery copies of the unsaved changes are written
+    /// before this returns. At the end of the session the app then closes without a question
+    /// ([`Self::quits`]), and the next launch offers the copies. Without unsaved changes it keeps none. A
+    /// Shape Builder merge that is still computed is waited for only after the copies are written, when an
+    /// SVG Source draft is applied.
+    pub fn session_ends(&mut self, closes: bool) {
+        crate::unsaved::session_ends(self, closes);
+    }
+
     /// Whether the host closes the window now: Quit has nothing left to ask or to wait for, whatever
     /// the status bar shows since.
     pub fn quits(&self) -> bool {

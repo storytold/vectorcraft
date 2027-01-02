@@ -91,6 +91,8 @@ mod windows_display_size;
 #[cfg(any(windows, test))]
 mod windows_explorer_icons;
 mod windows_input;
+#[cfg(any(windows, test))]
+mod windows_session_end;
 mod windows_stylus;
 mod windows_symbol_chars;
 mod windows_tablet;
