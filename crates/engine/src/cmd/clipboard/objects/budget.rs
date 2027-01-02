@@ -5,7 +5,7 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use craft_geom::{Affine, FillRule, PathData, Rect};
+use craft_geom::{Affine, FillRule, PathData};
 use vectorcraft_color::Color;
 use vectorcraft_doc::blend::{
     KeyPlacing, MAX_BLEND_STEPS, blend_steps_at, member_pairs_of, most_blend_steps_at, most_step_anchors_at, step_stretches,
