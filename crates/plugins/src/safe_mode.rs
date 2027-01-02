@@ -28,6 +28,7 @@
 //! window) is never taken for one that stopped. A marker that is missing, empty, unreadable,
 //! malformed, larger than [`MAX_MARKER_BYTES`] or of another version names nothing.
 
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Mutex, RwLock};
 
@@ -113,7 +114,7 @@ pub fn check() -> Result<()> {
 /// was loaded from, and its name. Two items are the same plug-in when their ids match, or, when
 /// either has no id, their files match. An id or file longer than [`MAX_FIELD_CHARS`] characters
 /// is kept, and compared, as its start followed by a hash of the whole ([`bound`]).
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Item {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
@@ -259,6 +260,14 @@ impl Choice {
         self.item.same(entry) || (!self.item.has_other_id(entry) && self.undoes.iter().any(|i| i.same(entry)))
     }
 
+    /// Does turning the plug-in on remove an entry that has only the id of `item`, and one that has
+    /// only its file?
+    fn removes_each_name(&self, item: &Item) -> bool {
+        let id = item.id.clone().map(|id| Item { id: Some(id), ..Item::default() });
+        let file = item.file.clone().map(Item::file);
+        id.iter().chain(&file).all(|name| self.removes(name))
+    }
+
     /// Turns the plug-in on (removes every entry for it) or off (adds it unless an entry has it,
     /// within [`MAX_DISABLED`]) in `list` → whether it changed.
     fn apply(&self, list: &mut Vec<Item>) -> bool {
@@ -293,15 +302,12 @@ impl Disabled {
         let off: Vec<&Item> = off.map(|(_, c)| &c.item).collect();
         let overrides = if enabled { !off.is_empty() } else { earlier.last().is_some_and(|c| c.enabled) };
         let undoes = off.into_iter().filter(|i| !i.same(item)).cloned().collect();
-        // Turned on by its other name before: this name is turned on in the file's list too.
-        let other_name = enabled && earlier.last().is_some_and(|c| c.enabled && !c.removes(item));
-        let mut names = vec![item.clone()];
+        // Turned on by another name before: the file's list can name it by one that only `item` has.
+        let other_name = enabled && earlier.last().is_some_and(|c| c.enabled && !c.removes_each_name(item));
         let entries = self.saved.iter().filter(|e| e.same(item));
-        for name in entries.chain(earlier.iter().flat_map(|c| &c.names)) {
-            if !item.has_other_id(name) && !names.contains(name) {
-                names.push(name.clone());
-            }
-        }
+        let known = entries.chain(earlier.iter().flat_map(|c| &c.names)).filter(|name| !item.has_other_id(name));
+        let mut listed = HashSet::new();
+        let names = std::iter::once(item).chain(known).filter(|name| listed.insert(*name)).cloned().collect();
         let choice = Choice { item: item.clone(), enabled, names, undoes };
         let changed = choice.apply(&mut self.saved) || overrides;
         if changed || other_name {
@@ -1098,13 +1104,16 @@ mod tests {
         let id = |s: &str| Item { id: Some(s.into()), ..Item::default() };
         let by_file = Item::file("/p/z.wasm");
         let entry = |s: &str| Item { file: by_file.file.clone(), ..id(s) };
-        set_disabled(vec![entry("z")]);
-        assert!(set_enabled(&by_file, true));
-        assert_eq!(unsaved_choices(), [by_file.clone(), entry("z")]);
-        // Turned on again by its id, it is removed from a list that has only the id.
-        assert!(!set_enabled(&id("z"), true), "it is on already");
-        let _ = merge_saved(Some(vec![id("z"), id("y")]));
-        assert_eq!(disabled(), [id("y")]);
+        // Turned on again by its id, or by its id and its file, it is removed from a list that has
+        // only the id.
+        for again in [id("z"), entry("z")] {
+            set_disabled(vec![entry("z")]);
+            assert!(set_enabled(&by_file, true));
+            assert_eq!(unsaved_choices(), [by_file.clone(), entry("z")]);
+            assert!(!set_enabled(&again, true), "{again:?}: it is on already");
+            let _ = merge_saved(Some(vec![id("z"), id("y")]));
+            assert_eq!(disabled(), [id("y")], "{again:?}");
+        }
 
         // Another window's list names it by its id: turning it off here keeps it off.
         set_disabled(vec![entry("z")]);
