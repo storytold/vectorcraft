@@ -63,12 +63,16 @@ impl NewNames {
 
     /// Runs `f`, which writes to paths that nobody picked in a save panel, apart from the names in force on this thread:
     /// it replaces a file at a name noted there as at any other path, and that name stays noted. The names `f` leaves
-    /// noted itself, those of a question it opened say, are noted there afterwards.
+    /// noted itself, those of a question it opened say, are noted there afterwards, also when it panics.
     pub fn apart<T>(f: impl FnOnce() -> T) -> T {
-        let own = Self::default();
-        let r = own.run(f);
-        own.hand_back();
-        r
+        struct HandBack(NewNames);
+        impl Drop for HandBack {
+            fn drop(&mut self) {
+                self.0.hand_back();
+            }
+        }
+        let own = HandBack(Self::default());
+        own.0.run(f)
     }
 
     /// Lets go of the names → them.
@@ -278,6 +282,26 @@ mod tests {
         assert!(expects_new(other));
         settle_new(path);
         settle_new(other);
+    }
+
+    /// A run apart from the noted names that panics still leaves the names it noted in force.
+    #[test]
+    fn a_name_noted_before_a_panic_stays_noted() {
+        let dir = vectorcraft_testkit::TempDir::new("expect-new-panic");
+        let file = dir.join("asked.svg");
+        let path = file.to_str().unwrap();
+        let names = NewNames::default();
+        names.run(|| {
+            let run = || {
+                NewNames::apart::<()>(|| {
+                    expect_new(path);
+                    std::panic::resume_unwind(Box::new("stopped"))
+                })
+            };
+            assert!(std::panic::catch_unwind(run).is_err());
+            assert!(expects_new(path), "the names in force take it over");
+        });
+        assert_eq!(names.take(), [path]);
     }
 
     /// A name that is still free is written, and later writes replace the file as usual.
