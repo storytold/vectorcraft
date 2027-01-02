@@ -6,18 +6,21 @@
 //!
 //! In code that ships, the rule reports `list.clear()` anywhere in the then block of an `if` that tests
 //! whether `list.len()` exceeds, reaches, or equals a limit. Equality with a literal zero is left out.
+//! Another condition beside that test makes no difference: `len >= MAX || stale` and the same condition
+//! written as `!(len < MAX && !stale)` both empty a list that is full.
 //! The rule checks the declared types of the list and the values added to it. It looks for
 //! `TextureHandle` or a name that starts or ends with `Texture`, excluding known metadata types.
 //! It also recognizes added values that keep the result of `load_texture`. It misses limits checked
 //! in another function, maps replaced with new ones, and textures added through `entry`.
 
-use super::flow::{Callable, Source, Span, arguments, callables, receiver, source, type_name};
+use super::double_borrow::has_left;
+use super::flow::{Callable, Source, Span, arguments, binding, callables, receiver, source, type_name};
 use super::loops::{constant, is_word, shipped};
 use super::name_scan::GROWS;
 use super::shared_process::type_head;
 use super::{
-    File, Hit, Rule, angle_end, block_close, boolean_operands, calls_at, conditional_body, contains, enclosing_open, integer_literal, is_ident,
-    matching, norm, skip_turbofish, skip_ws, unparenthesized, words,
+    File, Hit, Rule, angle_end, boolean_operands, calls_at, conditional_body, contains, enclosing_open, integer_literal, is_ident, matching, norm,
+    skip_turbofish, skip_ws, split_args, unparenthesized, words,
 };
 
 pub(super) fn hits(file: &File, module_cfgs: &[String]) -> Vec<Hit> {
@@ -35,7 +38,8 @@ pub(super) fn hits(file: &File, module_cfgs: &[String]) -> Vec<Hit> {
     // Whether the function `own` adds a texture to `list`.
     let takes_textures = |own: &Callable, list: &str| {
         let is_texture = |(name, at): (String, usize)| {
-            declares_textures(m, own, &name, at) || matches!(source(m, &functions, &name, at), Some(Source::Let(value)) if loads_texture(m, value))
+            declares_textures(m, &functions, own, &name, at)
+                || matches!(source(m, &functions, &name, at), Some(Source::Let(value)) if loads_texture(m, value))
         };
         let grows = calls.iter().filter(|(at, name)| own.span.0 < *at && *at < own.span.1 && GROWS.contains(&name.as_str()));
         let added = grows.filter(|(at, _)| list_of(*at).1 == list).flat_map(|(at, _)| arguments(m, *at));
@@ -49,7 +53,7 @@ pub(super) fn hits(file: &File, module_cfgs: &[String]) -> Vec<Hit> {
             let holders = functions.iter().filter(|f| f.scope.is_none() && f.body.0 < at && at < f.body.1);
             let own = holders.max_by_key(|f| f.body.0)?;
             let limit = limit_of(m, from, &list, own.body.0)?;
-            (takes_textures(own, &list) || declares_textures(m, own, &list, at)).then(|| {
+            (takes_textures(own, &list) || declares_textures(m, &functions, own, &list, at)).then(|| {
                 let note = format!("empties `{list}`, which holds textures, when it is full");
                 Hit { column: file.lines.column(at), first: file.lines.of(limit), ..file.hit(at, Rule::ClearedCache, "", note) }
             })
@@ -62,19 +66,45 @@ pub(super) fn hits(file: &File, module_cfgs: &[String]) -> Vec<Hit> {
 fn names_in(m: &[u8], (from, to): Span) -> Vec<(String, usize)> {
     let starts = (from..to).filter(|&at| is_ident(m[at]) && (at == from || !is_ident(m[at - 1]) && m[at - 1] != b'.'));
     let names = starts.map(|at| (m[at..to].iter().take_while(|&&c| is_ident(c)).map(|&c| char::from(c)).collect::<String>(), at));
-    names
-        .filter(|(name, at)| {
-            let next = skip_ws(m, at + name.len());
-            m.get(next) != Some(&b'.') || is_word(m, skip_ws(m, next + 1), b"clone")
-        })
-        .collect()
+    names.filter(|(name, at)| is_passed_on(m, at + name.len(), to)).collect()
+}
+
+/// Whether the value that ends at `end` is passed whole or as a clone in the expression up to `to`, also out of
+/// parentheses around it: `(tex).clone()`, but not `(tex).id()` or `tex.clone().id()`.
+fn is_passed_on(m: &[u8], mut end: usize, to: usize) -> bool {
+    loop {
+        let next = skip_ws(m, end);
+        if next >= to {
+            return true;
+        }
+        if m[next] == b'.' {
+            let name = skip_ws(m, next + 1);
+            let open = skip_ws(m, name + "clone".len());
+            match matching(m, open).filter(|_| is_word(m, name, b"clone") && m[open] == b'(') {
+                Some(close) => end = close + 1,
+                None => return false,
+            }
+        } else if m[next] == b')' && enclosing_open(m, next).is_some_and(|open| is_group(m, open, next)) {
+            end = next + 1;
+        } else {
+            return true;
+        }
+    }
+}
+
+/// Whether the parentheses only group the expression in them: they are no arguments and no tuple.
+fn is_group(m: &[u8], open: usize, close: usize) -> bool {
+    !has_left(m, open)
+        && !m[..open].trim_ascii_end().ends_with(b"!")
+        && split_args(m, open + 1, close).len() == 1
+        && !m[..close].trim_ascii_end().ends_with(b",")
 }
 
 /// Whether a value in `from..to` is a texture that is loaded there: not the `id()` of one.
 fn loads_texture(m: &[u8], (from, to): Span) -> bool {
     words(m, b"load_texture", from, to).into_iter().any(|at| {
         let open = skip_turbofish(m, skip_ws(m, at + "load_texture".len()));
-        m.get(open) == Some(&b'(') && matching(m, open).is_some_and(|close| close < to && !m[close + 1..to].trim_ascii_start().starts_with(b"."))
+        m.get(open) == Some(&b'(') && matching(m, open).is_some_and(|close| close < to && is_passed_on(m, close + 1, to))
     })
 }
 
@@ -98,59 +128,108 @@ fn limit_of(m: &[u8], at: usize, list: &str, body: usize) -> Option<usize> {
             return None;
         }
         let condition = unlocked(&m[head..open]);
-        let limits = condition.match_indices(&length).any(|(at, _)| {
-            let (mut before, mut after) = (&condition[..at], &condition[at + length.len()..]);
-            while let (Some(left), Some(right)) = (before.strip_suffix('('), after.strip_prefix(')')) {
-                if left.bytes().last().is_some_and(|c| is_ident(c) || matches!(c, b')' | b']')) {
-                    break;
-                }
-                (before, after) = (left, right);
-            }
-            // `other.tiles.len()` is the length of another list.
-            let whole = !before.bytes().last().is_some_and(|c| is_ident(c) || matches!(c, b'.' | b'!'));
-            let greater = after.starts_with('>') && !after.starts_with(">>");
-            let left = before.strip_suffix('=').unwrap_or(before);
-            let less = left.ends_with('<') && !left.ends_with("<<");
-            whole
-                && (greater || less)
-                && !before.match_indices("!(").any(|(not, _)| matching(condition.as_bytes(), not + 1).is_some_and(|close| at < close))
-        });
-        (limits || equals_limit(&condition, &length)).then_some(start)
+        let mut terms = vec![];
+        limit_terms(&condition, true, &mut terms);
+        let is_limit = |&(positive, term): &(bool, &str)| passes_limit(term, positive, &length) || equals_limit(term, positive, &length);
+        terms.iter().any(is_limit).then_some(start)
     })
 }
 
-/// Whether `condition` needs `length` to be equal to a limit other than a literal zero.
-fn equals_limit(condition: &str, length: &str) -> bool {
+/// The operands of `condition` ([`boolean_operands`]), each with whether it has to hold. A block gives the operands
+/// of its result, and its statements as one more text.
+fn limit_terms<'a>(condition: &'a str, positive: bool, out: &mut Vec<(bool, &'a str)>) {
     let mut operands = vec![];
-    boolean_operands(condition, true, 0, &mut operands);
-    operands.into_iter().filter(|(positive, _, _)| *positive).any(|(_, _, term)| {
-        let Some((left, right)) = term.split_once("==") else { return false };
-        let (left, right) = (unparenthesized(left), unparenthesized(right));
-        (left == length && integer_literal(right) != Some(0)) || (right == length && integer_literal(left) != Some(0))
+    boolean_operands(condition, positive, 0, &mut operands);
+    for (positive, _, term) in operands {
+        match block_parts(term) {
+            Some((statements, result)) => {
+                out.push((true, statements));
+                limit_terms(result, positive, out);
+            }
+            None => out.push((positive, term)),
+        }
+    }
+}
+
+/// The statements and the result of a `term` that is a block: `record();` and `c.len()==MAX` of
+/// `{record();c.len()==MAX}`.
+fn block_parts(term: &str) -> Option<(&str, &str)> {
+    let inner = term.strip_prefix('{')?.strip_suffix('}').filter(|_| matching(term.as_bytes(), 0) == Some(term.len() - 1))?;
+    let code = inner.as_bytes();
+    let (mut at, mut result) = (0, 0);
+    while at < code.len() {
+        let next = matching(code, at).map_or(at + 1, |close| close + 1);
+        let rest = &code[next..];
+        // A statement can end with a block: `if a { b(); } c.len() == MAX`.
+        let after_block =
+            code[at] == b'{' && rest.first().is_some_and(|&c| is_ident(c)) && !rest.starts_with(b"else{") && !rest.starts_with(b"elseif");
+        if code[at] == b';' || after_block {
+            result = next;
+        }
+        at = next;
+    }
+    Some(inner.split_at(result))
+}
+
+/// Whether `term` compares `length` with a limit that it is over or has reached. A term that is not `positive` has to
+/// be false: `c.len() < MAX` of `!(c.len() < MAX)`.
+fn passes_limit(term: &str, positive: bool, length: &str) -> bool {
+    term.match_indices(length).any(|(at, _)| {
+        let (mut before, mut after) = (&term[..at], &term[at + length.len()..]);
+        while let (Some(left), Some(right)) = (before.strip_suffix('('), after.strip_prefix(')')) {
+            if left.bytes().last().is_some_and(|c| is_ident(c) || matches!(c, b')' | b']')) {
+                break;
+            }
+            (before, after) = (left, right);
+        }
+        // `other.tiles.len()` is the length of another list.
+        let whole = !before.bytes().last().is_some_and(|c| is_ident(c) || matches!(c, b'.' | b'!'));
+        // What a function makes of a comparison is not its opposite: `!is_low(c.len() < MAX)`.
+        let whole = whole && (positive || enclosing_open(term.as_bytes(), before.len()).is_none());
+        let (over, under) = if positive { ('>', '<') } else { ('<', '>') };
+        // Two of one sign are a shift.
+        let greater = after.strip_prefix(over).is_some_and(|rest| !rest.starts_with(over));
+        let left = before.strip_suffix('=').unwrap_or(before);
+        let less = left.strip_suffix(under).is_some_and(|rest| !rest.ends_with(under));
+        whole && (greater || less) && !before.match_indices("!(").any(|(not, _)| matching(term.as_bytes(), not + 1).is_some_and(|close| at < close))
     })
+}
+
+/// Whether `term` compares `length` for equality with a limit other than a literal zero. A term that is not `positive`
+/// has to be false: `c.len() != MAX` of `!(c.len() != MAX)`.
+fn equals_limit(term: &str, positive: bool, length: &str) -> bool {
+    let Some((left, right)) = term.split_once(if positive { "==" } else { "!=" }) else { return false };
+    let (left, right) = (unparenthesized(left), unparenthesized(right));
+    (left == length && integer_literal(right) != Some(0)) || (right == length && integer_literal(left) != Some(0))
 }
 
 /// Whether `list`, which the function `own` uses at `at`, is declared with a type that names a texture: a field of the
-/// function's own type (`self.tiles`), a local or a parameter, or a `static` of the file.
-fn declares_textures(m: &[u8], own: &Callable, list: &str, at: usize) -> bool {
+/// function's own type (`self.tiles`), a local or a parameter, or a `static` of the file. `functions` are the
+/// [`callables`] of the file.
+fn declares_textures(m: &[u8], functions: &[Callable], own: &Callable, list: &str, at: usize) -> bool {
     let field = list.strip_prefix("self.");
-    let (name, (from, to)) = match field {
-        Some(field) => match fields_of(m, own) {
-            Some(fields) => (field, fields),
-            None => return false,
-        },
-        None if constant(list) => (list, (0, m.len())),
-        None => (list, (own.span.0, at)),
-    };
+    let name = field.unwrap_or(list);
     if name.is_empty() || !name.bytes().all(is_ident) {
         return false;
     }
-    let kinds = words(m, name.as_bytes(), from, to).into_iter().rev().find_map(|decl| {
+    let kind_at = |decl: usize| {
         let kind = skip_ws(m, decl + name.len());
         let typed = m.get(kind) == Some(&b':') && m.get(kind + 1) != Some(&b':');
-        (typed && (field.is_some() || at < block_close(m, decl))).then(|| (kind + 1, kind_end(m, kind + 1)))
-    });
-    kinds.is_some_and(|(from, to)| {
+        typed.then(|| (kind + 1, kind_end(m, kind + 1)))
+    };
+    let last_typed = |(from, to): Span| words(m, name.as_bytes(), from, to).into_iter().rev().find_map(kind_at);
+    let kind = if field.is_some() {
+        fields_of(m, own).and_then(last_typed)
+    } else if constant(list) {
+        last_typed((0, m.len()))
+    } else {
+        // Only the binding that the code at `at` sees counts, also when it has no type.
+        binding(m, functions, name, at).and_then(|(bound, _)| match functions.iter().find(|f| f.body.0 == bound) {
+            Some(function) => last_typed((function.span.0, bound)),
+            None => words(m, name.as_bytes(), bound, at).first().and_then(|&decl| kind_at(decl)),
+        })
+    };
+    kind.is_some_and(|(from, to)| {
         m[from..to].split(|&c| !is_ident(c)).any(|name| match name {
             b"SizedTexture" | b"TextureId" | b"TextureOptions" | b"TextureFilter" | b"TextureWrapMode" | b"TextureMeta" | b"TextureFormat"
             | b"TextureDescriptor" => false,
@@ -214,6 +293,19 @@ mod tests {
             ("if ((c.len())) > MAX {\nc.clear();\n}\nc.push(made);", 4),
             ("if c.len() == MAX {\nc.clear();\n}\nc.push(made);", 4),
             ("if ready() && MAX == (c.len()) {\nc.clear();\n}\nc.push(made);", 4),
+            ("if !!(c.len() > MAX) {\nc.clear();\n}\nc.push(made);", 4),
+            ("if (c.len() <= MAX) == false {\nc.clear();\n}\nc.push(made);", 4),
+            ("if !(MAX > c.len()) {\nc.clear();\n}\nc.push(made);", 4),
+            ("if !(c.len() != MAX) {\nc.clear();\n}\nc.push(made);", 4),
+            // One condition, written in two ways: both empty the full cache.
+            ("if c.len() >= MAX || stale {\nc.clear();\n}\nc.push(made);", 4),
+            ("if !(c.len() < MAX && !stale) {\nc.clear();\n}\nc.push(made);", 4),
+            ("if { record_size(); c.len() == MAX } {\nc.clear();\n}\nc.push(made);", 4),
+            ("if { if ready { record_size(); } c.len() == MAX } {\nc.clear();\n}\nc.push(made);", 4),
+            ("if { let full = c.len() > MAX; full } {\nc.clear();\n}\nc.push(made);", 4),
+            ("if c.len() > MAX {\nc.clear();\n}\nc.push((made).clone());", 4),
+            ("if c.len() > MAX {\nc.clear();\n}\nc.push((key, (made)));", 4),
+            ("if c.len() > MAX {\nc.clear();\n}\nc.push(ctx.load_texture(other, image, options).clone());", 4),
             ("CACHE.with(|c| {\nlet mut c = c.borrow_mut();\nif c.len() >= MAX {\nc.clear();\n}\nc.insert(key, made);\n});", 6),
             ("if CACHE.borrow().len() > MAX {\nCACHE.borrow_mut().clear();\n}\nCACHE.borrow_mut().insert(key, made);", 4),
             ("if !cache.contains_key(&key) && MAX <= cache.len() {\ncache.clear();\n}\ncache.insert(key, (tries, made.clone()));", 4),
@@ -251,6 +343,10 @@ mod tests {
             ("fn sweep(made: &mut Vec<TextureHandle>) {\n{ let made: Vec<u32> = Vec::new(); }", "made", 1),
             ("fn sweep(made: &mut Vec<u32>) {\n{ let made: Vec<TextureHandle> = Vec::new(); }", "made", 0),
             ("fn sweep(made: &mut Vec<TextureHandle>) {\nlet mut made: Vec<u32> = Vec::new();", "made", 0),
+            ("fn sweep(made: &mut Vec<TextureHandle>) {\nlet mut made = vec![0u32];", "made", 0),
+            ("fn sweep(made: &mut Vec<TextureHandle>) {\nlet (mut made, size) = (vec![0u32], 1);", "made", 0),
+            ("fn sweep(made: &mut Vec<TextureHandle>) {\n{ let mut made = vec![0u32]; }", "made", 1),
+            ("fn sweep(sizes: &[u32]) {\nlet mut made: Vec<TextureHandle> = Vec::new();", "made", 1),
         ] {
             let src = format!("{head}\nif {list}.len() > 9 {{\n{list}.clear();\n}}\n}}\n");
             assert_eq!(hits_in(FILE, &src).len(), count, "{src}");
@@ -273,10 +369,17 @@ mod tests {
             "if c.len() > MAX {\nreturn;\n}\n{\nc.clear();\n}\nc.push(made);",
             "if c.len() > MAX {\nfn sweep(c: &mut Vec<TextureHandle>) {\nc.clear();\n}\n}",
             "if !(c.len() > LIMIT) {\nc.clear();\n}\nc.push(made);",
+            "if (c.len() > MAX) == false {\nc.clear();\n}\nc.push(made);",
+            "if false == (c.len() >= MAX) {\nc.clear();\n}\nc.push(made);",
+            "if !!(c.len() < MAX) {\nc.clear();\n}\nc.push(made);",
+            "if { record_size(); c.len() == 0 } {\nc.clear();\n}\nc.push(made);",
+            "if !{ record_size(); c.len() == MAX } {\nc.clear();\n}\nc.push(made);",
             "if c.len() != MAX {\nc.clear();\n}\nc.push(made);",
             "if c.len() == 0 && ready() {\nc.clear();\n}\nc.push(made);",
             "if ready() && (0usize) == (c.len()) {\nc.clear();\n}\nc.push(made);",
             "if !(c.len() == MAX) {\nc.clear();\n}\nc.push(made);",
+            "if !std::ops::Not::not(c.len() < MAX) {\nc.clear();\n}\nc.push(made);",
+            "if !is_low((c.len()) < MAX) {\nc.clear();\n}\nc.push(made);",
             "if adjust(c.len()) > MAX {\nc.clear();\n}\nc.push(made);",
             "if (c.len() >> SHIFT) != 0 {\nc.clear();\n}\nc.push(made);",
             "if (MASK << c.len()) != 0 {\nc.clear();\n}\nc.push(made);",
@@ -284,6 +387,9 @@ mod tests {
             "if sizes.len() > 256 {\nsizes.clear();\n}\nsizes.push(side);\ntiles.insert(key, made);",
             "if sizes.len() > 256 {\nsizes.clear();\n}\nsizes.insert(made.id(), made.size());",
             "if ids.len() > 256 {\nids.clear();\n}\nids.push(ctx.load_texture(other, image, options).id());",
+            "if ids.len() > 256 {\nids.clear();\n}\nids.push((made).id());",
+            "if ids.len() > 256 {\nids.clear();\n}\nids.push(made.clone().id());",
+            "if ids.len() > 256 {\nids.clear();\n}\nids.push((ctx.load_texture(other, image, options)).id());",
             "let id = ctx.load_texture(other, image, options).id();\nif ids.len() > MAX {\nids.clear();\n}\nids.push(id);",
             "let id = load_texture;\nif ids.len() > MAX {\nids.clear();\n}\nids.push(id);",
             "if ids.len() > MAX {\nids.clear();\n}\nids.push(load_texture);",

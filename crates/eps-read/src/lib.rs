@@ -82,6 +82,12 @@ pub fn included_eps_reads() -> usize {
     INCLUDED_EPS_READS.with(std::cell::Cell::get)
 }
 
+/// Sets what [`included_eps_reads`] gives on this thread, for work that goes on on another thread.
+#[cfg(any(test, feature = "work-count"))]
+pub fn set_included_eps_reads(reads: usize) {
+    INCLUDED_EPS_READS.set(reads);
+}
+
 /// An image the caller rendered: straight (not premultiplied) RGBA, row by row from the top.
 #[derive(Clone, Debug, Default)]
 pub struct Raster {

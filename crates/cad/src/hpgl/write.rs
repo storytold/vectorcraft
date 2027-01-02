@@ -825,15 +825,14 @@ impl<'a> Walk<'a> {
     /// is its frame, which its glyphs can hang past, and type on a path's is its path, each grown by
     /// the type's own strokes. Type itself is measured by its glyphs without their strokes, as the
     /// plot draws center lines. An object that holds type is measured by how far that type can paint
-    /// past the object's box ([`vectorcraft_effects::type_reach_within`]), and the type in it again
-    /// when it is drawn.
+    /// past the object's box ([`PlacedBoxes::type_reach`]), and the type in it again when it is drawn.
     fn type_reaches(&self, n: &Node, b: Rect, area: Rect) -> bool {
         if let NodeKind::Text(t) = &n.kind
             && n.projection().is_none()
         {
             return glyphs_box(t).is_some_and(|glyphs| overlaps(glyphs, area));
         }
-        let reach = vectorcraft_effects::type_reach_within(&self.symbols, n);
+        let reach = self.placed.type_reach(&self.symbols, n);
         reach > 0.0 && overlaps(b.inflate(reach, reach), area)
     }
 
@@ -955,13 +954,25 @@ impl<'a> Walk<'a> {
         self.off_boards |= made.off && !made.on && self.runs.len() == before;
     }
 
-    /// Note in [`Walk::made`] where `n`, whose box `b` is off the page, lies.
+    /// Note in [`Walk::made`] where `n`, whose box `b` is off the page, lies, if it would plot. The members
+    /// of a group that reaches an artboard are noted each. An object on an artboard counts also when a look
+    /// that ran out of copies did not find that it would plot.
     fn note_made(&mut self, n: &Node, b: Rect) {
-        let Some(mut made) = self.made else { return };
+        let Some(mut made) = self.made.filter(|made| !made.on) else { return };
         self.board_points = self.board_points.saturating_add(self.boards.len());
-        let on = self.board_points >= MAX_BOARD_POINTS || self.boards.iter().any(|board| self.lies_on(n, b, *board));
-        if on {
+        if self.board_points >= MAX_BOARD_POINTS {
             made.on = true;
+        } else if self.boards.iter().any(|board| self.lies_on(n, b, *board)) {
+            if let NodeKind::Group { children, clip: false } = &n.kind {
+                for c in children.iter().filter(|c| !skips_plot_paint(c, false)) {
+                    if let Some(b) = self.reach(c) {
+                        self.note_made(c, b);
+                    }
+                }
+                return;
+            }
+            let (plots, cut) = self.seen_symbols.watched(|| self.would_plot(n));
+            made.on = plots || cut;
         } else if !made.off {
             made.off = self.would_plot(n);
         }
@@ -975,13 +986,14 @@ impl<'a> Walk<'a> {
         if self.notes_off() {
             let copies = self.seen_symbols.left.get();
             self.off_page = self.off_page || (!self.lies_on(n, b, self.page) && self.would_plot(n));
+            // The looks at `n` have the same copies left, so that they agree on what it draws.
+            let left = self.seen_symbols.left.replace(copies);
             if !self.off_boards && self.looks_past_page() {
-                // Both looks at `n` have the same copies left, so that they agree on what it draws.
-                let left = self.seen_symbols.left.replace(copies);
                 self.off_boards = self.holds_art_off_boards(n, b);
-                self.seen_symbols.left.set(left.min(self.seen_symbols.left.get()));
+            } else {
+                self.note_made(n, b);
             }
-            self.note_made(n, b);
+            self.seen_symbols.left.set(left.min(self.seen_symbols.left.get()));
         }
     }
 
@@ -1202,7 +1214,7 @@ impl<'a> Walk<'a> {
             }
             _ => {
                 // Effects paint around the type that hangs past the box too, so the two add up.
-                let past = vectorcraft_effects::type_reach_within(&self.symbols, n) + self.inner_effects_reach(n, 0, 0);
+                let past = self.placed.type_reach(&self.symbols, n) + self.inner_effects_reach(n, 0, 0);
                 self.reach(n)?.inflate(past, past)
             }
         };

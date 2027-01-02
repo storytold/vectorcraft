@@ -839,12 +839,34 @@ impl Edges {
         Self(Boxes::new(edges.into_iter().map(|(id, e)| (Rect::from_points(e.0, e.1), (id, e))).collect()))
     }
 
-    /// Whether one of the edges and the edge `e` of path `id` lie on each other for more than a point
-    /// ([`overlaps`]), where the clipping masks show both.
-    fn on(&self, masks: &Masks<'_, '_>, id: NodeId, e: (Point, Point)) -> bool {
+    /// Which ends of the edge `e` of path `id` move with the edges that lie on it for more than a point
+    /// ([`overlaps`]), where the clipping masks show both. The masks of such an edge must show it at its place
+    /// nearest to the end.
+    fn taking(&self, masks: &Masks<'_, '_>, id: NodeId, e: (Point, Point)) -> [bool; 2] {
         let r = Rect::from_points(e.0, e.1).inflate(COINCIDENCE, COINCIDENCE);
         let line = |(from, to): (Point, Point)| CubicBez::new(from, from, to, to);
-        self.0.meeting(r).any(|&(other, edge)| overlaps(edge, e) && shown_together(masks, (other, line(edge)), (id, line(e)), false, true))
+        let nearest = |(from, to): (Point, Point), p: Point| {
+            let way = to - from;
+            let t = (p - from).dot(way) / way.hypot2();
+            if t <= 0.0 {
+                from
+            } else if t >= 1.0 {
+                to
+            } else {
+                from + way * t
+            }
+        };
+        let mut taken = [false; 2];
+        for &(other, edge) in self.0.meeting(r) {
+            if taken == [true; 2] {
+                break;
+            }
+            if overlaps(edge, e) && shown_together(masks, (other, line(edge)), (id, line(e)), false, true) {
+                let shows = masks.show(other);
+                taken = [taken[0] || shows(nearest(edge, e.0)), taken[1] || shows(nearest(edge, e.1))];
+            }
+        }
+        taken
     }
 }
 
@@ -881,8 +903,9 @@ fn neighbors(cx: &ToolContext) -> SharedAnchors {
         let mut set: BTreeSet<AnchorRef> =
             path.anchors().filter(|(_, _, a)| places.within(a.p, COINCIDENCE).is_some() && shows(a.p)).map(|(si, ai, _)| (si, ai)).collect();
         let mut beside = vec![];
-        for (refs, (from, to)) in straight_edges(path).filter(|(_, e)| edges.on(&masks, id, *e)) {
-            beside.extend(refs.into_iter().zip([from, to]).filter(|(r, p)| shows(*p) && set.insert(*r)).map(|(_, p)| (p, ())));
+        for (refs, e) in straight_edges(path) {
+            let ends = refs.into_iter().zip([e.0, e.1]).zip(edges.taking(&masks, id, e));
+            beside.extend(ends.filter(|((r, p), taken)| *taken && shows(*p) && set.insert(*r)).map(|((_, p), _)| (p, ())));
         }
         if !set.is_empty() && !is_source_in(doc, id) {
             found.insert(id, set);

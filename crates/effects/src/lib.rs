@@ -47,6 +47,7 @@ pub mod contour;
 pub mod dataurl;
 mod distort;
 mod drawn;
+mod file_reach;
 mod group;
 mod lighting;
 mod lighting_presets;
@@ -137,6 +138,7 @@ pub use distort::{
     same_reference_maps, transform_growth, transform_move, valid_placement_map,
 };
 pub use drawn::{BrushArt, MAX_LOOKED_AT, any_blend_step, art_draws, crop_marks_draw, item_draws};
+pub use file_reach::{draws_brush_art, file_art_box, file_brush_reach, letters_box, with_outlying_files_as_art};
 pub use group::{
     OutlineHook, OwnPaintShapes, PATHFINDER_AFTER_PAINT, PATHFINDER_EFFECT_PRECISION, PATHFINDER_EFFECTS, PATHFINDER_MAX_SEGMENTS,
     PATHFINDER_OPTION_KEYS, PATHFINDER_OPTIONS_DOC, PaintRows, PathfinderEffectOptions, SharedSymbolArt, SymbolArtBudget, after_paint_matters,
@@ -157,7 +159,7 @@ pub use live::{
     expand_live_counted, expand_live_deep, expand_live_deep_for_drawing, expand_live_deep_mounted, expand_live_deep_placed,
     expand_live_deep_to_check, expand_live_for_drawing, expand_painted, expanded_clipping_live_group, expanded_live_group,
     expanded_live_group_bounded, expanded_live_group_charged, expanded_live_group_charged_with, expanded_live_group_for_drawing, files_shown_unbaked,
-    outline_object, paint_groups_charged, paint_groups_charged_where, text_outliner,
+    files_shown_undistorted, outline_object, paint_groups_charged, paint_groups_charged_where, painted_live_group_charged, text_outliner,
 };
 pub use marks::{
     CROP_MARKS, crop_marks_art, has_crop_marks, has_outer_crop_marks, is_marked_copy, remove_measured_groups, remove_measured_paint,

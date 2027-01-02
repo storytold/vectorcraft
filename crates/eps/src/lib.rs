@@ -76,7 +76,7 @@ pub use vectorcraft_eps_read::{
     layered_ai_with_mismatch, metafile_preview, native, page, page_picture_key, page_widths_note, recover_ai_page_sizes, sections, thumbnail,
 };
 #[cfg(any(test, feature = "work-count"))]
-pub use vectorcraft_eps_read::{ai_decodes, blend_work, included_eps_reads, with_ai_decode_limits};
+pub use vectorcraft_eps_read::{ai_decodes, blend_work, included_eps_reads, set_included_eps_reads, with_ai_decode_limits};
 
 use craft_geom::{Point, Rect};
 use vectorcraft_doc::Document;

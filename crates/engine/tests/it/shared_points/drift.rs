@@ -393,6 +393,27 @@ fn an_edge_that_overlaps_in_part_is_marked_where_the_press_acts_on_it() {
     }
 }
 
+/// The end of a line on another line marks that one while a drag of the end adds an anchor to it. With both selected,
+/// the lines move together, and nothing is marked.
+#[test]
+fn a_line_that_moves_with_the_point_on_it_is_not_marked() {
+    for (both, marked) in [(false, 1), (true, 0)] {
+        let mut s = session();
+        let [across, down] = [[(100, 150), (360, 150)], [(200, 150), (200, 300)]].map(|[a, b]| {
+            let anchors = json!([{"x": a.0, "y": a.1}, {"x": b.0, "y": b.1}]);
+            run(&mut s, "path.create", json!({"anchors": anchors, "closed": false}))["id"].clone()
+        });
+        ready(&mut s);
+        run(&mut s, "select.set", json!({"ids": [across]}));
+        if both {
+            run(&mut s, "select.anchorsMany", json!({"items": [{"id": down, "anchors": [[0, 0]]}], "mode": "add"}));
+        }
+        pointer(&mut s, PointerKind::Move, (200.0, 150.0), NONE);
+        let marks = edge_marks(&mut s, view());
+        assert_eq!(marks.iter().filter(|w| **w == 2.0).count(), marked, "both selected: {both}: {marks:?}");
+    }
+}
+
 /// Alt marks an edge only where its clip group shows the insertion point.
 #[test]
 fn add_hover_agrees_with_insertion_on_a_clipped_shared_edge() {

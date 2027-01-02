@@ -574,8 +574,9 @@ fn install_command(session: &mut Session, p: &Value) -> crate::Result<Value> {
         "family": build.family, "style": style, "format": build.format, "glyphs": glyphs, "changed": installed == Ok(Installed::Changed),
     });
     // A failed update can still have changed the store, for one when only the copies for other programs failed.
+    let mut reflow = vec![];
     if fonts.generation() != before || (installed.is_ok() && lists_are_behind(&build)) {
-        take_up_fonts(session, &mut report)?;
+        reflow = take_up_fonts(session, &mut report);
     }
     if fonts.copies_are_behind(&build.family) {
         let scan = report["warning"].as_str().map(|warning| format!("\n{warning}")).unwrap_or_default();
@@ -584,7 +585,16 @@ fn install_command(session: &mut Session, p: &Value) -> crate::Result<Value> {
             details.insert(0, json!(COPIES_BEHIND));
         }
     }
-    installed.map(|_| report).map_err(|error| bad(INSTALL, error))
+    install_reply(session, installed, report, &reflow)
+}
+
+/// The reply of an installation: `report`, or the error of a failed one. An error can't tell of the type that was laid
+/// out again meanwhile, so its warnings `reflow` wait in the session.
+fn install_reply(session: &mut Session, installed: Result<Installed, String>, report: Value, reflow: &[&'static str]) -> crate::Result<Value> {
+    installed.map(|_| report).map_err(|error| {
+        session.keep_reflow_warnings(reflow);
+        bad(INSTALL, error)
+    })
 }
 
 fn remove_command(session: &mut Session, p: &Value) -> crate::Result<Value> {
@@ -619,16 +629,17 @@ fn remove_command(session: &mut Session, p: &Value) -> crate::Result<Value> {
     validate_family(&family).map_err(|error| bad(REMOVE, error))?;
     fonts.remove(Caller::Agent, &family, style).map_err(|error| bad(REMOVE, error))?;
     let mut report = json!({ "family": family, "style": style, "installed": false });
-    take_up_fonts(session, &mut report)?;
+    take_up_fonts(session, &mut report);
     Ok(report)
 }
 
 /// Scans the fonts again, as Refresh Font List does: the lists take up the change, and type set in the font is laid out
-/// again without an undo step.
-fn take_up_fonts(session: &mut Session, report: &mut Value) -> crate::Result<()> {
-    let scan = crate::cmd::fonts::rescan(session, &Value::Null)?;
+/// again without an undo step. → the warnings about that type, which `report` holds too.
+fn take_up_fonts(session: &mut Session, report: &mut Value) -> Vec<&'static str> {
+    let (mut scan, warnings) = crate::cmd::fonts::scan_again(session);
+    crate::cmd::fonts::include_reflow_warnings(&mut scan, &warnings);
     crate::cmd::fontfiles::include_rescan_result(report, &scan);
-    Ok(())
+    warnings
 }
 
 #[cfg(test)]
@@ -653,6 +664,23 @@ mod tests {
         assert_eq!(fonts.install(Caller::User, &build, &Cancel::new()), Ok(Installed::Changed));
         assert!(fonts.styles("Instance Proof", Style::Regular).contains(&"Black".to_owned()));
         assert_eq!(fonts.styles("Instance Proof", Style::Bold), ["Bold"], "a style that is not installed");
+    }
+
+    /// The warnings about type that a failed installation laid out again wait in the session, each for where the window
+    /// looks for it. The report of a successful one holds them.
+    #[test]
+    fn a_failed_installation_keeps_the_warnings_about_reflowed_type() {
+        use crate::{FONT_REFLOW_SELECTION_WARNING, KEPT_SHAPES};
+
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
+        let reflow = [FONT_REFLOW_SELECTION_WARNING, KEPT_SHAPES];
+        let report = json!({"warningDetails": reflow});
+        for (installed, waiting) in [(Ok(Installed::Changed), [None, None]), (Err("no room".to_owned()), reflow.map(Some))] {
+            let reply = install_reply(&mut s, installed.clone(), report.clone(), &reflow);
+            assert_eq!(reply.ok(), installed.is_ok().then(|| report.clone()), "{installed:?}");
+            assert_eq!([s.poll_fonts_with_warning().1, s.take_type_wrap_warning()], waiting, "{installed:?}");
+        }
     }
 
     /// A build of the letter A, `width` wide.

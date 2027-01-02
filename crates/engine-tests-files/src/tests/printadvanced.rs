@@ -628,6 +628,45 @@ fn an_export_warns_of_a_pattern_tile_that_art_beside_the_artboard_leaves_incompl
     assert!(got.is_empty(), "{got:#?}");
 }
 
+/// So are the tiles of a pattern that only the art of a placed file paints with.
+#[test]
+fn an_export_warns_of_a_tile_of_a_placed_file_that_art_beside_the_artboard_leaves_incomplete() {
+    use vectorcraft_doc::pattern::{PatternDef, pattern_paint};
+
+    if !crate::tests::in_own_process(
+        "tests::printadvanced::an_export_warns_of_a_tile_of_a_placed_file_that_art_beside_the_artboard_leaves_incomplete",
+    ) {
+        return;
+    }
+    let mut file = distorted_repeaters(&[10]);
+    file.edit("Set Up", |d, _| {
+        let layer = d.default_layer();
+        let repeater = d.children(layer).unwrap()[0].id;
+        let tile = d.remove(repeater)?;
+        d.patterns.push(PatternDef::new("Tile", vec![tile]));
+        let look = Appearance::basic(pattern_paint("Tile"), Paint::None, 0.0);
+        let square = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(60.0, 10.0, 140.0, 90.0)), look);
+        d.insert(layer, 0, square)?;
+        Ok(())
+    })
+    .unwrap();
+    let dir = crate::tests_links::Folder::new("file-tile-effect-limit");
+    let src = dir.file("tile.vectorcraft");
+    file.execute("file.saveCopy", &json!({"path": src})).unwrap();
+
+    let placing = |beside: &[i32]| {
+        let mut s = distorted_repeaters(beside);
+        s.execute("file.place", &json!({"path": src, "at": [100, 50]})).unwrap();
+        s
+    };
+    let (mut alone, mut both) = (placing(&[]), placing(&[400]));
+    let emf = json!({"format": "emf"});
+    let export = ("document.export", &emf);
+    let limit = limit_of_one_repeater(&mut alone, export);
+    assert_eq!(incomplete_warnings(&mut both, export, limit), 1, "the Repeater in the layer takes the limit");
+    assert_eq!(incomplete_warnings(&mut both, export, 2 * limit), 0, "room for both");
+}
+
 #[test]
 fn pdf_warns_of_an_incomplete_effect_when_only_raster_padding_reaches_the_artboard() {
     use vectorcraft_doc::{Effect, setup::Background};

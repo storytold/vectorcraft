@@ -509,6 +509,7 @@ mod tests {
             "s.edit(\"Grid\", |d, _| { return {\nset_rows(d, p)\n}; })?;",
             // In a closure inside the one of the edit.
             "s.edit(\"Grid\", |d, _| {\nids.iter().try_for_each(|id| { set_rows(d, id, p)?; Ok(()) })\n})?;",
+            "s.edit(\"Grid\", |d, _| {\nids.iter().try_for_each(|id| -> Result<(), EngineError> { set_rows(d, id, p)?; Ok(()) })\n})?;",
             "s.edit(\"Grid\", |d, _| {\nlet rows = ids.iter().map(|id| rows_of(id, p)).collect::<Result<Vec<_>>>()?;\nOk(rows)\n})?;",
             "s.edit(\"Grid\", |d, _| {\nlet row = |id| rows_of(id, p);\nrow(first)?;\nOk(())\n})?;",
             "s.edit(\"Grid\", |d, _| {\nlet row = |id| rows_of(id, p);\nids.iter().try_for_each(row)\n})?;",
@@ -549,6 +550,8 @@ mod tests {
             "let given = rows;\ns.edit(\"Grid\", |d, _| {\nd.set(given)?;\nlet given = p.clone();\nd.keep(given);\nOk(())\n})?;",
             // An error that stays inside the edit, and a branch whose value is not the one of the closure.
             "s.edit(\"Grid\", |d, _| {\nlet row = || -> Result<u64> { Ok(count(p)?) };\nd.rows = row().unwrap_or(1);\nOk(())\n})?;",
+            "s.edit(\"Grid\", |d, _| {\nlet row = || -> Result<u64, EngineError> {\nlet n = count(p)?;\nOk(n)\n};\nd.rows = row().unwrap_or(1);\nOk(())\n})?;",
+            "s.edit(\"Grid\", |d, _| {\nd.rows = Some(1).map(|n| -> Result<u64, EngineError> { let n = count(p, n)?; Ok(n) }).and_then(Result::ok).unwrap_or(1);\nOk(())\n})?;",
             "s.edit(\"Grid\", |d, _| {\nd.rows = Some(1).map(|n| count(p, n)).and_then(Result::ok).unwrap_or(1);\nOk(())\n})?;",
             "s.edit(\"Grid\", |d, _| {\nids.iter().filter(|id| names(p, id)).try_for_each(|id| d.remove(id))\n})?;",
             "s.edit(\"Grid\", |d, _| {\nlet keep = |id| names(p, id);\nids.iter().filter(keep).try_for_each(|id| d.remove(id))\n})?;",

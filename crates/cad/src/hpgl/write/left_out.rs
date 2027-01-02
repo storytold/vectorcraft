@@ -55,16 +55,29 @@ impl LeftOut {
                 members(n).for_each(|c| self.look(doc, brushes, c, painted));
             }
             NodeKind::Path { .. } | NodeKind::Compound { .. } | NodeKind::Text(_) if !painted && !self.unpainted => {
-                self.unpainted = holds_art(doc, n) && plots_nothing(doc, brushes, n);
+                let paints = matches!(n.kind, NodeKind::Text(_)) || path_draws(doc, brushes, n);
+                self.unpainted = holds_art(doc, n) && (!paints || plots_nothing(doc, brushes, n));
             }
             _ => {}
         }
     }
 }
 
-/// Whether `n` has a fill or stroke of its own that paints, or a visible effect.
+/// Whether `n` has a fill or stroke of its own that paints, or a visible effect that can draw lines.
 fn has_own_look(doc: &Document, brushes: &BrushLookup, n: &Node) -> bool {
-    paints(doc, brushes, n) || n.appearance.effects.iter().any(|e| e.visible)
+    paints(doc, brushes, n) || has_line_effect(n)
+}
+
+/// Whether `n` has a visible effect of its own other than raster effects, which draw no lines.
+fn has_line_effect(n: &Node) -> bool {
+    n.appearance.effects.iter().any(|e| e.visible && !vectorcraft_effects::is_raster(&e.id))
+}
+
+/// Whether path or compound path `n` has something that draws its lines or adds others: a fill or stroke
+/// that paints, a live-effect plug-in that paints, a colored fill that Document Setup left off, Crop Marks
+/// or the dots of a Vector Halftone. Its other effects draw nothing without one of these.
+fn path_draws(doc: &Document, brushes: &BrushLookup, n: &Node) -> bool {
+    paints(doc, brushes, n) || vectorcraft_effects::has_painted_effects(n) || n.appearance.lost_colored_fill() || adds_plot_art(doc, n)
 }
 
 /// The members of group or layer `n` without its clipping path and without the source art of a Shaper
@@ -113,8 +126,15 @@ pub(super) struct SeenSymbols {
     pub(super) sizes: RefCell<HashMap<String, usize>>,
     /// What the art of each symbol draws in an instance without changes of its own, by its name.
     plain: RefCell<HashMap<String, PlainLook>>,
+    /// The symbols whose art is being looked at. In its own art, a symbol draws nothing.
+    active: RefCell<HashSet<String>>,
+    /// The symbols found to draw nothing while one that is still looked at counted as drawing nothing, each
+    /// with what was known of it before.
+    unsettled: RefCell<Vec<(String, Option<Nothing>)>>,
     /// Did the current look leave out an instance because too little was left to copy its art?
     cut: Cell<bool>,
+    /// Did the current look leave out an instance because the art of its symbol is being looked at?
+    inside: Cell<bool>,
     /// The placed files of the document. `None` in a search that takes them all to fit in a plot.
     files: Option<Rc<PlacedBoxes>>,
 }
@@ -125,14 +145,40 @@ pub(super) struct SeenSymbols {
 struct PlainLook {
     /// The most symbols around an instance that draws something.
     draws_to: Option<u32>,
-    /// The fewest symbols around an instance that draws nothing, and the most that can be left to copy for
-    /// that to hold: a look that left out an instance can find more with more left.
-    nothing_from: Option<(u32, usize)>,
+    /// Where an instance draws nothing.
+    nothing: Option<Nothing>,
+    /// How many times the art was looked at.
+    looks: u8,
 }
+
+/// The last look at the art of a symbol that found nothing it draws.
+#[derive(Clone, Copy)]
+struct Nothing {
+    /// How many symbols were around the instance. With more of them it draws nothing either.
+    nest: u32,
+    /// How much was left to copy when the look left out an instance for it. With another amount left it can
+    /// leave out other instances, and find some that draw. `usize::MAX` when it left out none.
+    left: usize,
+    /// Does this depend on a symbol that is still looked at ([`SeenSymbols::unsettled`])?
+    open: bool,
+}
+
+/// How many times the art of one symbol is looked at because less is left to copy, or because of the symbols
+/// it holds in a circle. After that, what the last look found counts.
+const MAX_LOOKS: u8 = 8;
 
 impl SeenSymbols {
     pub(super) fn new(left: usize) -> Self {
-        Self { left: Cell::new(left), sizes: RefCell::default(), plain: RefCell::default(), cut: Cell::new(false), files: None }
+        Self {
+            left: Cell::new(left),
+            sizes: RefCell::default(),
+            plain: RefCell::default(),
+            active: RefCell::default(),
+            unsettled: RefCell::default(),
+            cut: Cell::new(false),
+            inside: Cell::new(false),
+            files: None,
+        }
     }
 
     /// The same search, in which the files of `files` that have too many objects to be drawn draw nothing.
@@ -181,29 +227,76 @@ impl SeenSymbols {
             return true;
         }
         let left = self.left.get();
-        if let Some((_, most)) = known.nothing_from.filter(|(fewest, most)| *fewest <= nest && left <= *most) {
-            self.cut.set(self.cut.get() || most != usize::MAX);
+        let holds = |found: &Nothing| {
+            found.nest <= nest && (found.left == usize::MAX || found.left == left || (known.looks >= MAX_LOOKS && left < found.left))
+        };
+        if let Some(found) = known.nothing.filter(holds) {
+            self.cut.set(self.cut.get() || found.left != usize::MAX);
+            self.inside.set(self.inside.get() || found.open);
             return false;
         }
-        let keep = |look: PlainLook| self.plain.borrow_mut().insert(symbol.to_string(), look);
-        // Until the look ends, the symbol draws nothing in its own art.
-        keep(PlainLook { nothing_from: Some((nest, usize::MAX)), ..known });
-        let cut_before = self.cut.replace(false);
-        let draws = doc.symbol(symbol).is_some_and(|s| shown_draws(doc, brushes, &s.art, nest + 1, self));
-        let cut = self.cut.replace(cut_before || self.cut.get());
-        if draws {
-            keep(PlainLook { draws_to: Some(nest), ..known });
-        } else if cut {
-            keep(PlainLook { nothing_from: Some((nest, left)), ..known });
+        if !self.active.borrow_mut().insert(symbol.to_string()) {
+            self.inside.set(true);
+            return false;
         }
+        let unsettled = self.unsettled.borrow().len();
+        let inside_before = self.inside.replace(false);
+        let (draws, cut) = self.watched(|| doc.symbol(symbol).is_some_and(|s| shown_draws(doc, brushes, &s.art, nest + 1, self)));
+        let inside = self.inside.replace(inside_before || self.inside.get());
+        self.active.borrow_mut().remove(symbol);
+        let look = if draws {
+            PlainLook { draws_to: Some(nest), ..known }
+        } else {
+            if inside {
+                self.unsettled.borrow_mut().push((symbol.to_string(), known.nothing));
+            }
+            PlainLook { nothing: Some(Nothing { nest, left: if cut { left } else { usize::MAX }, open: inside }), ..known }
+        };
+        self.plain.borrow_mut().insert(symbol.to_string(), PlainLook { looks: known.looks.saturating_add(1), ..look });
+        self.settle(draws, unsettled);
         draws
+    }
+
+    /// Runs `look` and tells what it found and whether it left out an instance because too little was left to
+    /// copy its art.
+    pub(super) fn watched(&self, look: impl FnOnce() -> bool) -> (bool, bool) {
+        let before = self.cut.replace(false);
+        let found = look();
+        let cut = self.cut.get();
+        self.cut.set(before || cut);
+        (found, cut)
+    }
+
+    /// Settle [`Self::unsettled`] from place `from` on after a look at the art of a symbol. When it `draws`,
+    /// the symbols in its art can draw too where it is in theirs, so what the look found of them goes. When
+    /// it draws nothing and no other symbol is looked at, all that was found holds.
+    fn settle(&self, draws: bool, from: usize) {
+        let mut plain = self.plain.borrow_mut();
+        let mut unsettled = self.unsettled.borrow_mut();
+        if draws {
+            for (symbol, before) in unsettled.drain(from..).rev() {
+                if let Some(look) = plain.get_mut(&symbol) {
+                    if look.looks < MAX_LOOKS {
+                        look.nothing = before;
+                    } else if let Some(found) = &mut look.nothing {
+                        found.open = false;
+                    }
+                }
+            }
+        } else if self.active.borrow().is_empty() {
+            for (symbol, _) in unsettled.drain(..) {
+                if let Some(found) = plain.get_mut(&symbol).and_then(|look| look.nothing.as_mut()) {
+                    found.open = false;
+                }
+            }
+        }
     }
 }
 
-/// Whether symbol instance `n` has a stroke of its own that paints, or a visible effect. Its fill and the
-/// effects of that fill do not count: a fill only stains the symbol's art.
+/// Whether symbol instance `n` has a stroke of its own that paints, or a visible effect that can draw lines.
+/// Its fill and the effects of that fill do not count: a fill only stains the symbol's art.
 fn instance_has_own_look(doc: &Document, brushes: &BrushLookup, n: &Node) -> bool {
-    top_stroke(doc, brushes, n).is_some() || n.appearance.effects.iter().any(|e| e.visible)
+    top_stroke(doc, brushes, n).is_some() || has_line_effect(n)
 }
 
 /// [`draws`] of `n` as if it were visible, as the root of a symbol's art is in every instance.
@@ -223,6 +316,7 @@ fn shown_draws(doc: &Document, brushes: &BrushLookup, n: &Node, nest: u32, seen:
             !seen.only_oversized(doc, n) && (has_own_look(doc, brushes, n) || live_draws(doc, brushes, n, nest, seen))
         }
         NodeKind::Image(_) => true,
+        NodeKind::Path { .. } | NodeKind::Compound { .. } => holds_art(doc, n) && path_draws(doc, brushes, n),
         NodeKind::Text(_) => holds_art(doc, n) || n.type_path_shape().is_some_and(|frame| paints(doc, brushes, &frame)),
         _ => holds_art(doc, n) && !seen.only_oversized(doc, n),
     }

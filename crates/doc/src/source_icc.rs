@@ -7,7 +7,7 @@ use std::cell::RefCell;
 use std::sync::Arc;
 
 use image::DynamicImage;
-use vectorcraft_color::cms::{Cms, IccProfile, Intent};
+use vectorcraft_color::cms::{Cms, IccProfile, Intent, ProfileKind};
 
 /// The converter processes this many pixels at a time.
 const RUN: usize = 4096;
@@ -45,6 +45,13 @@ pub fn sample_profile(icc: Option<&[u8]>, color: bool) -> Option<IccProfile> {
 /// with the relative colorimetric intent, as the image's readers convert it.
 pub fn carries_rgb(icc: &[u8], profile: &IccProfile) -> bool {
     crate::cmyk::valid_icc(icc, *b"RGB ") && profile.to_srgb(&[1.0; 3], Intent::RelativeColorimetric).is_some()
+}
+
+/// The RGB profile `icc` that the pixels of an AVIF or a HEIC image are in. `None` for one that can't
+/// be read, isn't of RGB colors or converts nothing, where the image's `nclx` color description counts.
+pub fn rgb_source(icc: &[u8]) -> Option<IccProfile> {
+    let profile = IccProfile::from_bytes(None, icc).ok().filter(|p| p.kind == ProfileKind::Rgb)?;
+    profile.to_srgb(&[1.0; 3], Intent::RelativeColorimetric).is_some().then_some(profile)
 }
 
 fn read_profile(icc: Option<&[u8]>, color: bool) -> Option<(&[u8], IccProfile)> {

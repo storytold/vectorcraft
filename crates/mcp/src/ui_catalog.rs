@@ -2715,7 +2715,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "print.printerSetup",
         "Printer Setup…",
         "",
-        "{printer?} open the system's settings of the printer (the Print dialog's Setup…; desktop). Windows shows the driver's own dialog, and this session's jobs on that printer use its settings (not directPdf jobs) → {width?, height? (points; the upright paper, when one of another size was chosen there), custom? (true when that paper is a custom size), landscape? (when the orientation was changed there)}, or null when neither changed and on macOS and Linux; a paper the driver gives no size for is left out; the Print dialog's Setup… sets its Size (not while a PPD supplies the paper sizes) and Orientation to them",
+        "{printer?} open the system's settings of the printer (the Print dialog's Setup…; desktop). Windows shows the driver's own dialog, and this session's jobs on that printer use its settings (not directPdf jobs) → {width?, height? (points; the upright paper, when one of another size was chosen there), custom? (true when that paper is a custom size), landscape? (when the orientation was changed there)}, or null when neither changed and on macOS and Linux; a paper the driver gives no size for is left out; the Print dialog's Setup… sets its Size (not while a PPD supplies the paper sizes, and not to a custom size with a side under 3 or over 14,400 pt) and Orientation to them",
     ),
     (
         "ui.printPresetsDialog",
@@ -2733,7 +2733,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "plugin.dialog",
         "Plug-in…",
         "",
-        "{id: an object filter or generator plug-in (plugin.list), params?: {…}} Object › Plug-ins: run the filter at once when it takes no parameters or params are given (plugin.run), else open its dialog (dialog `plugin`: a field per parameter at the value the filter last ran with in this session, a script's runs left out, else its default, and `preview`, the live preview, except for a heavy filter, a filter with a `file` parameter or a filter that runs in a Web Worker; OK runs plugin.run as one undo step; a person chooses the files of a `file` parameter, which can only be set to [], and presses OK while a field that is shown has files; on the web no file can be chosen). Switching documents closes a layer- or document-scoped filter dialog. A heavy filter, and a filter that lists `progress` and no commandAllowlist, run in the background when they run at once or OK runs them without a kept preview → {background: true, status} (see plugin.cancelRuns). On the web the filter's dialog has no live preview, and every filter it runs, at once or on OK, runs in a Web Worker → {background: true, status}. A generator draws new generated art at once when it takes no parameters or params are given (plugin.generate), else opens dialog `pluginGenerate` (a row per parameter; OK runs plugin.generate)",
+        "{id: an object filter or generator plug-in (plugin.list), params?: {…} ({} for the defaults)} Object › Plug-ins: run the filter at once when it takes no parameters or params are given (plugin.run), else open its dialog (dialog `plugin`: a field per parameter at the value the filter last ran with in this session, a script's runs left out, else its default, and `preview`, the live preview, except for a heavy filter, a filter with a `file` parameter or a filter that runs in a Web Worker; OK runs plugin.run as one undo step; a person chooses the files of a `file` parameter, which can only be set to [], and presses OK while a field that is shown has files, which runs the filter in the background; on the web no file can be chosen). Switching documents closes a layer- or document-scoped filter dialog. A heavy filter, and a filter that lists `progress` and no commandAllowlist, run in the background when they run at once or OK runs them without a kept preview → {background: true, status} (see plugin.cancelRuns). On the web the filter's dialog has no live preview, and every filter it runs, at once or on OK, runs in a Web Worker → {background: true, status}. A generator draws new generated art at once when it takes no parameters or params are given (plugin.generate), else opens dialog `pluginGenerate` (a row per parameter; OK runs plugin.generate)",
     ),
     (
         "ui.editGeneratedArt",
@@ -2769,7 +2769,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "plugin.cancelRuns",
         "Cancel Plug-in Run",
         "",
-        "{} stop every filter running in the background (its progress window's Cancel): it stops at the next slice of its budget and changes nothing → {cancelled: n}",
+        "{} stop every filter running in the background (its progress window's Cancel), which then changes nothing: a run that waits for the fonts, a run with chosen files, a run that calls commands and a run in a Web Worker end at once, and any other run at the next slice of its budget → {cancelled: n}",
     ),
     (
         "plugin.hideRuns",

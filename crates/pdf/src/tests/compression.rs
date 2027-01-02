@@ -2390,7 +2390,7 @@ fn rgb_two_intents() -> Vec<u8> {
 
 /// The conversion of a tagged image to an sRGB destination uses the colour settings' intent: an
 /// RGB profile with a perceptual table and a colorimetric one converts with the table the intent
-/// picks.
+/// picks, and with the perceptual one for an intent it has no table for.
 #[test]
 fn convert_to_srgb_converts_images_with_the_color_settings_intent() {
     use vectorcraft_color::cms::{self, ColorSettings, Intent, SRGB};
@@ -2399,10 +2399,14 @@ fn convert_to_srgb_converts_images_with_the_color_settings_intent() {
     let d = doc(tagged(&img, &icc, ImageFormat::Tiff), "image/tiff");
     let settings = json!({"output": {"conversion": "destination", "destination": SRGB}});
     let mut seen = vec![];
-    for intent in [Intent::RelativeColorimetric, Intent::Perceptual] {
+    for (intent, table) in [
+        (Intent::RelativeColorimetric, Intent::RelativeColorimetric),
+        (Intent::Perceptual, Intent::Perceptual),
+        (Intent::Saturation, Intent::Perceptual),
+    ] {
         let active = std::sync::Arc::new(cms::Cms::new(&ColorSettings { intent, ..ColorSettings::default() }).unwrap());
         let samples = image_samples(&cms::with_active(active, || export_images(&d, settings.clone())).1);
-        let want = srgb_samples(&img, &icc, intent, false);
+        let want = srgb_samples(&img, &icc, table, false);
         assert!(samples.len() == 1 && samples_close(&samples[0], &want, false, 1), "{intent:?}: converted samples");
         seen.push(samples[0].clone());
     }

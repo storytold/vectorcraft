@@ -74,7 +74,7 @@ fn prints(amount: f32) -> bool {
 }
 
 /// Does stop `s` have process plates that print?
-fn prints_plates(s: &GradientStop) -> bool {
+pub(crate) fn prints_plates(s: &GradientStop) -> bool {
     s.plates.is_some_and(|p| p.into_iter().any(prints))
 }
 

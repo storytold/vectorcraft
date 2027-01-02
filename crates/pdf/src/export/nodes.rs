@@ -2028,8 +2028,8 @@ impl Exporter<'_> {
 
     /// The box of `n`, and of the members of a plain group or layer. A box grows by the room brush
     /// art can paint past the brushed strokes of `n` and of the objects in it
-    /// ([`vectorcraft_brush::reach_within`]), and by how far the type in it can paint past it
-    /// ([`vectorcraft_effects::type_reach_within`]), as the renderer culls it. Brush art along glyphs
+    /// ([`vectorcraft_brush::reach_within`]), and by how far the type in it and the art of the files
+    /// placed in it can paint past it ([`vectorcraft_effects::type_reach_within`]). Brush art along glyphs
     /// starts where they end, so the box grows by both together, and by what live effects in brush art
     /// add ([`vectorcraft_effects::BrushArtBaker::reach`]). The box of a piece of a mesh-warped
     /// image also holds the outline it can knock out ([`vectorcraft_effects::knockout_outline_box`]).

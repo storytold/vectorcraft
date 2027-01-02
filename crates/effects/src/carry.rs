@@ -10,7 +10,7 @@ use crate::{adjust, bake, geometry, live, render_allowance, reshape};
 pub struct Carried {
     left_out: bake::LeftOutCounts,
     incomplete: geometry::IncompleteCounts,
-    unbaked: u64,
+    unbaked: live::UnbakedFiles,
     inlines: reshape::InlineCounts,
     scopes: bake::Scopes,
     recolored: Option<adjust::RecoloredImage>,
@@ -22,7 +22,7 @@ pub fn carried() -> Carried {
     Carried {
         left_out: bake::left_out_counts(),
         incomplete: geometry::incomplete_counts(),
-        unbaked: live::files_shown_unbaked(),
+        unbaked: live::unbaked_files(),
         inlines: reshape::inline_counts(),
         scopes: bake::scopes(),
         recolored: adjust::recolored_images(),
@@ -35,7 +35,7 @@ impl Carried {
     pub fn set(&self) {
         bake::set_left_out_counts(&self.left_out);
         geometry::set_incomplete_counts(self.incomplete);
-        live::set_files_shown_unbaked(self.unbaked);
+        live::set_unbaked_files(self.unbaked);
         reshape::set_inline_counts(self.inlines);
         bake::set_scopes(self.scopes);
         adjust::set_recolored_images(self.recolored);

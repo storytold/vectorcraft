@@ -339,7 +339,7 @@ pub(crate) struct LeftOut {
     group_effects: u64,
     /// [`effects::blend_steps_left_out`].
     blend_steps: u64,
-    /// [`effects::files_shown_unbaked`].
+    /// [`effects::files_shown_undistorted`].
     files: u64,
     /// [`effects::art_left_out`].
     art: u64,
@@ -354,7 +354,7 @@ impl LeftOut {
         Self {
             group_effects: effects::group_effects_left_out(),
             blend_steps: effects::blend_steps_left_out(),
-            files: effects::files_shown_unbaked(),
+            files: effects::files_shown_undistorted(),
             art: effects::art_left_out(),
             incomplete: effects::incomplete_bakes(),
             incomplete_brush_art: effects::incomplete_brush_art(),
@@ -711,7 +711,7 @@ fn effect_image_with_cache(
     look.finish_pixels(&mut img.pixels);
     let compression = png_compression(stored.png, img.pixels.len());
     // Can't encode: keep the object as it is (vector, effects ignored) rather than fail the export.
-    let blob = ImageBlob::png(img.to_png_with(compression).ok()?);
+    let blob = ImageBlob::png_at(img.to_png_with(compression).ok()?, (scale * 72.0, scale * 72.0));
     let size = (img.width, img.height);
     if let Some((cache, key)) = cache.zip(key) {
         cache.remember(key, &blob, size);
@@ -744,11 +744,12 @@ fn knock_out<const N: usize>(pixels: &mut [u8], art: &[u8]) {
 /// with an opacity mask of their coverage when they are see-through; `None` when an image can't be
 /// made.
 fn ink_node(out: &mut Document, px: &InkPixels, png: PngCompression, region: Rect, scale: f64) -> Option<Node> {
-    let blob = px.image()?;
+    let ppi = scale * 72.0;
+    let blob = px.image(ppi)?;
     let mask = px.mask(png_compression(png, px.alpha().len())).ok()?;
     let mut image = effect_node(out, blob, px.size(), region, scale);
     if let Some(mask) = mask {
-        let art = effect_node(out, ImageBlob::png(mask), px.size(), region, scale);
+        let art = effect_node(out, ImageBlob::png_at(mask, (ppi, ppi)), px.size(), region, scale);
         image.extras_mut().mask = Some(Box::new(OpacityMask::new(art, true)));
     }
     Some(image)
@@ -799,7 +800,7 @@ fn effect_images_in_spots(
         (spots::Process::Rgba(px.to_straight(), px.width), (px.width, px.height))
     };
     let place = |d: &mut Document, blob: ImageBlob| effect_node(d, blob, size, region, scale);
-    let mut images = spots::group(out, process, plates, found.keeps_process(), &place)?;
+    let mut images = spots::group(out, process, plates, scale * 72.0, found.keeps_process(), &place)?;
     // The images have the inks of the mesh pieces, but not those that an effect took from them.
     if let Some(lost) = vectorcraft_doc::existing_mesh_ink_losses(out, whole) {
         images.extras_mut().mesh_ink_sources = Some(lost);
@@ -1311,7 +1312,7 @@ fn rasterize_in_spots(d: &mut Document, whole: &Node, p: &Value, ink_amounts: bo
         (image.blob, image.alpha) = (blob, None);
         image.into_node(d)
     };
-    let mut images = spots::group(d, pixels, plates, found.keeps_process(), &place)?;
+    let mut images = spots::group(d, pixels, plates, process.ppi, found.keeps_process(), &place)?;
     job.note_mixes(d, whole, &found);
     if let Some(lost) = vectorcraft_doc::existing_mesh_ink_losses(d, whole) {
         images.extras_mut().mesh_ink_sources = Some(lost);
@@ -3963,7 +3964,7 @@ fn flatten_in_rgb(doc: &Document, clips: bool) -> (Option<Document>, LostImages)
 }
 
 /// What the engine and the crates below it count on a thread for the warnings and output of an export,
-/// carried to the thread that [`on_deep_stack`] runs the export on, and read back when it ends.
+/// carried to the thread that [`on_deep_stack_if`] runs the work on, and read back when it ends.
 #[derive(Clone)]
 struct Carried {
     effects: vectorcraft_render::effects::carry::Carried,
@@ -3973,6 +3974,8 @@ struct Carried {
     output_files: Option<super::links::OutputFiles>,
     read_limit: Option<usize>,
     type_edges: bool,
+    #[cfg(test)]
+    reads: super::place::document::ReadCounts,
 }
 
 impl Carried {
@@ -3986,6 +3989,8 @@ impl Carried {
             output_files: super::links::captured_output_files(),
             read_limit: super::fileio::read_limit(),
             type_edges: super::fonts::type_edges_checked(),
+            #[cfg(test)]
+            reads: super::place::document::ReadCounts::here(),
         }
     }
 
@@ -3998,16 +4003,18 @@ impl Carried {
         super::links::set_captured_output_files(self.output_files.clone());
         super::fileio::set_read_limit(self.read_limit);
         super::fonts::set_type_edges_checked(self.type_edges);
+        #[cfg(test)]
+        self.reads.set();
     }
 }
 
 thread_local! {
-    /// Whether this thread is doing the work of an export on a deep stack ([`on_deep_stack_if`]), where an
-    /// export that the work starts runs where it is.
+    /// Whether this thread is doing work on a deep stack ([`on_deep_stack_if`]), where an export or a read
+    /// that the work starts runs where it is.
     static ON_DEEP_STACK: Cell<bool> = const { Cell::new(false) };
 }
 
-/// Marks this thread as doing the work of an export on a deep stack, while it lives.
+/// Marks this thread as doing work on a deep stack, while it lives.
 struct OnDeepStack(bool);
 
 impl OnDeepStack {
@@ -4033,8 +4040,8 @@ fn on_deep_stack<T: Send>(doc: &Document, work: impl Fn() -> T + Sync) -> T {
 /// [`on_deep_stack`] for work that is deep when `deep` is set, and that does not run on a deep stack already.
 /// The counts and scopes of this thread that the work reads or notes (the engine's, those of the crates below
 /// it, the document's own and the text crate's) are put on that thread, and what the work leaves on it is put
-/// back here when it ends, so the warnings the export gives are the same.
-fn on_deep_stack_if<T: Send>(deep: bool, work: impl Fn() -> T + Sync) -> T {
+/// back here when it ends, so the warnings the work gives are the same.
+pub(super) fn on_deep_stack_if<T: Send>(deep: bool, work: impl Fn() -> T + Sync) -> T {
     if !deep || ON_DEEP_STACK.get() {
         return work();
     }
@@ -4649,52 +4656,57 @@ mod tests {
         assert_eq!(super::row_blend(&n), None);
     }
 
-    /// An export says that Repeaters are not distorted when baking took placed files into other art as
-    /// the files have them, which no writer sees. One such warning is enough.
+    /// An export tells what placed files lost when baking took them into other art as the files have them,
+    /// which no writer sees: the distortion of a Repeater, or else other effects. One such warning is enough.
     #[test]
     fn placed_files_taken_into_art_unbaked_are_reported_once() {
         use std::sync::Arc;
 
         use craft_geom::{Affine, Rect, shapes};
-        use vectorcraft_doc::{Appearance, Document, ImageBlob, LinkInfo, Node, NodeId, PlacedDocument};
-        use vectorcraft_render::effects::{GROUP_EFFECTS_LEFT_OUT, REPEATER_UNDISTORTED, expand_live_deep};
+        use vectorcraft_doc::repeater::BoundaryDistortion;
+        use vectorcraft_doc::{Appearance, Document, Effect, ImageBlob, LinkInfo, Node, NodeId, PlacedDocument, RepeatKind, RepeatSpec};
+        use vectorcraft_render::effects::{ART_LEFT_OUT, GROUP_EFFECTS_LEFT_OUT, REPEATER_UNDISTORTED, expand_live_deep};
 
         use super::{LeftOut, left_out_warnings};
 
-        let squares = |n| {
-            let square = Arc::new(Node::path(NodeId(0), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art()));
-            Node::group(NodeId(0), vec![square; n])
-        };
-        let p = PlacedDocument {
-            link: LinkInfo::new("squares.vectorcraft"),
-            key: "engine-baked-too-large".into(),
-            bounding: false,
-            page_box: Default::default(),
-            width: 100.0,
-            height: 100.0,
-            xf: Affine::IDENTITY,
-            placement: Default::default(),
-        };
-        let key = p.key.clone();
-        let blob = ImageBlob::new("application/json", vec![48]);
-        let read = (Document::new(100.0, 100.0), squares(1), Rect::new(0.0, 0.0, 100.0, 100.0));
-        vectorcraft_doc::placed_document::prime(&p, blob.bytes.clone(), read);
-        let mut doc = Document::new(100.0, 100.0);
-        doc.images.insert(key.clone(), blob);
-        let placed = Node::new(doc.alloc_id(), NodeKind::PlacedDocument(Box::new(p)));
-        doc.insert(Some(doc.layers[0].id), 0, placed.clone()).unwrap();
-        let mut doc = doc.with_placed_art().into_owned();
-        doc.bake_placed_art(&key, squares(200));
+        let square = |side| Arc::new(Node::path(NodeId(0), shapes::rectangle(Rect::new(0.0, 0.0, side, side)), Appearance::default_art()));
+        let squares = |n| Node::group(NodeId(0), vec![square(10.0); n]);
+        let mut spec = RepeatSpec::repeater(vec![square(10.0)], square(30.0));
+        let RepeatKind::Repeater(grid) = &mut spec.kind else { panic!("a Repeater") };
+        grid.distorted = true;
+        let moved = Effect { id: "distort.transform".into(), params: json!({"moveH": 20}), visible: true };
+        grid.boundary_distortion = Some(Box::new(BoundaryDistortion { outline: None, effects: vec![moved] }));
+        let repeater = Node::new(NodeId(0), NodeKind::Repeat(spec));
+        for (name, art, lost) in [("repeater", repeater, REPEATER_UNDISTORTED), ("squares", squares(1), ART_LEFT_OUT)] {
+            let p = PlacedDocument {
+                link: LinkInfo::new(format!("{name}.vectorcraft")),
+                key: format!("engine-baked-too-large-{name}"),
+                bounding: false,
+                page_box: Default::default(),
+                width: 100.0,
+                height: 100.0,
+                xf: Affine::IDENTITY,
+                placement: Default::default(),
+            };
+            let key = p.key.clone();
+            let blob = ImageBlob::new("application/json", vec![48]);
+            let read = (Document::new(100.0, 100.0), art, Rect::new(0.0, 0.0, 100.0, 100.0));
+            vectorcraft_doc::placed_document::prime(&p, blob.bytes.clone(), read);
+            let mut doc = Document::new(100.0, 100.0);
+            doc.images.insert(key.clone(), blob);
+            let placed = Node::new(doc.alloc_id(), NodeKind::PlacedDocument(Box::new(p)));
+            doc.insert(Some(doc.layers[0].id), 0, placed.clone()).unwrap();
+            let mut doc = doc.with_placed_art().into_owned();
+            doc.bake_placed_art(&key, squares(200));
 
-        let before = LeftOut::so_far();
-        let expand = |room| vectorcraft_doc::live::with_generation_budget(room, || expand_live_deep(Some(&doc), &placed));
-        expand(1_000);
-        assert!(left_out_warnings(before, std::iter::empty()).is_empty(), "the baked art fits");
-        expand(150);
-        for (given, want) in
-            [(None, Some(REPEATER_UNDISTORTED)), (Some(GROUP_EFFECTS_LEFT_OUT), Some(REPEATER_UNDISTORTED)), (Some(REPEATER_UNDISTORTED), None)]
-        {
-            assert_eq!(left_out_warnings(before, given.into_iter()), Vec::from_iter(want), "after {given:?}");
+            let before = LeftOut::so_far();
+            let expand = |room| vectorcraft_doc::live::with_generation_budget(room, || expand_live_deep(Some(&doc), &placed));
+            expand(1_000);
+            assert!(left_out_warnings(before, std::iter::empty()).is_empty(), "{name}: the baked art fits");
+            expand(150);
+            for (given, want) in [(None, Some(lost)), (Some(GROUP_EFFECTS_LEFT_OUT), Some(lost)), (Some(lost), None)] {
+                assert_eq!(left_out_warnings(before, given.into_iter()), Vec::from_iter(want), "{name}, after {given:?}");
+            }
         }
     }
 

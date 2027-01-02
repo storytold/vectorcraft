@@ -266,6 +266,9 @@ impl PrintService for SystemPrint {
             system::setup(printer).map(|()| DriverSheet::default())
         }
     }
+    fn setup_holds_the_app(&self) -> bool {
+        cfg!(windows)
+    }
     fn scripts_may_print(&self) -> bool {
         true
     }
@@ -906,6 +909,12 @@ mod tests {
         let submit = SystemPrint::default().shared_print().unwrap();
         let err = submit(&job).unwrap_err();
         assert!(err.starts_with("PostScript print:"), "{err}");
+    }
+
+    /// The driver's dialog runs on the app's own thread, so the app writes its recovery copies before it opens.
+    #[test]
+    fn setup_holds_the_app_while_the_drivers_dialog_is_open() {
+        assert!(SystemPrint::default().setup_holds_the_app());
     }
 
     #[test]

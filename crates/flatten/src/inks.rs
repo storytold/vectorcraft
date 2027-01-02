@@ -84,10 +84,10 @@ impl InkPixels {
         self.inks.as_chunks::<4>().0.iter().zip(&self.alpha).all(|(px, a)| px.iter().all(|v| u32::from(*v) * u32::from(*a) / 255 <= 2))
     }
 
-    /// The inks as an opaque CMYK image; `None` when it can't be made. A clear pixel beside covered
-    /// ones holds their inks: the image is smoothed apart from its opacity mask, and without ink
-    /// there its edge would come out lighter than the art.
-    pub fn image(&self) -> Option<ImageBlob> {
+    /// The inks as an opaque CMYK image that declares `ppi` pixels per inch; `None` when it can't be
+    /// made. A clear pixel beside covered ones holds their inks: the image is smoothed apart from its
+    /// opacity mask, and without ink there its edge would come out lighter than the art.
+    pub fn image(&self, ppi: f64) -> Option<ImageBlob> {
         let mut inks = self.inks.clone();
         let clear = self.alpha.iter().enumerate().filter(|(_, a)| **a == 0);
         for (i, px) in clear.filter_map(|(i, _)| self.inks_around(i).map(|px| (i, px))) {
@@ -95,7 +95,7 @@ impl InkPixels {
                 *out = px;
             }
         }
-        Inks::new(self.width, self.height, inks)?.into_cmyk_tiff(None, None)
+        Inks::new(self.width, self.height, inks)?.into_cmyk_tiff(None, Some((ppi, ppi)))
     }
 
     /// The mean inks of the pixels around pixel `i`, each counted by how much of it the art covers;
@@ -144,9 +144,11 @@ mod tests {
     fn a_partly_covered_pixel_holds_the_inks_of_its_art() {
         // Black over half of a pixel and over all of one.
         let px = InkPixels::new(2, 1, vec![0, 0, 0, 128, 0, 0, 0, 255], vec![128, 255]);
-        assert_eq!(px.image().unwrap().cmyk().unwrap().data, [0, 0, 0, 255, 0, 0, 0, 255]);
+        let image = px.image(300.0).unwrap();
+        assert_eq!(image.cmyk().unwrap().data, [0, 0, 0, 255, 0, 0, 0, 255]);
+        assert_eq!(vectorcraft_doc::ppi::resolution(&image.bytes), Some((300.0, 300.0)));
         let mask = px.mask(PngCompression::default()).unwrap().expect("part of the image is see-through");
-        let back = InkPixels::read(&px.image().unwrap(), Some(&mask)).unwrap();
+        let back = InkPixels::read(&image, Some(&mask)).unwrap();
         assert_eq!((back.inks, back.alpha), (px.inks, px.alpha));
     }
 
@@ -157,7 +159,7 @@ mod tests {
         // Black over all of a pixel and cyan over a third of the one below it, at the left edge.
         let (black, cyan, clear) = ([0, 0, 0, 255], [85, 0, 0, 0], [0; 4]);
         let px = InkPixels::new(3, 2, [black, clear, clear, cyan, clear, clear].concat(), vec![255, 0, 0, 85, 0, 0]);
-        let shown = px.image().unwrap().cmyk().unwrap().data;
+        let shown = px.image(72.0).unwrap().cmyk().unwrap().data;
         let mixed = [64, 0, 0, 191];
         assert_eq!(shown.as_chunks::<4>().0, [black, mixed, clear, [255, 0, 0, 0], mixed, clear]);
         let mask = px.mask(PngCompression::default()).unwrap().unwrap();
@@ -179,7 +181,7 @@ mod tests {
             Node::new(d.alloc_id(), NodeKind::Image(Box::new(object)))
         };
         let mask = placed("mask", ImageBlob::png(px.mask(PngCompression::default()).unwrap().unwrap()));
-        let art = placed("art", px.image().unwrap()).with_mask(Some(Box::new(OpacityMask::new(mask, true))));
+        let art = placed("art", px.image(72.0).unwrap()).with_mask(Some(Box::new(OpacityMask::new(mask, true))));
         d.insert(d.default_layer(), 0, art).unwrap();
         let page = craft_geom::Rect::new(0.0, 0.0, 40.0, 20.0);
         let inks = vectorcraft_render::Renderer::new().render_region_inks(&d, page, 1.0, &Default::default());
@@ -195,7 +197,7 @@ mod tests {
         let px = InkPixels::new(2, 1, vec![9; 8], vec![255, 100]);
         let other = InkPixels::new(1, 1, vec![9; 4], vec![100]);
         let mask = other.mask(PngCompression::default()).unwrap().unwrap();
-        assert!(InkPixels::read(&px.image().unwrap(), Some(&mask)).is_none());
+        assert!(InkPixels::read(&px.image(72.0).unwrap(), Some(&mask)).is_none());
         assert!(InkPixels::read(&ImageBlob::png(mask), None).is_none(), "not a CMYK image");
     }
 

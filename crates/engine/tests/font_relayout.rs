@@ -14,7 +14,7 @@ use vectorcraft_doc::{
     Document, FILE_FONT_MIME, FileFont, FileFonts, GraphDesign, ImageBlob, Node, NodeId, NodeKind, OpacityMask, Symbol, TextKind, TextObject,
     WrapShape,
 };
-use vectorcraft_engine::cmd::plugin::{Ready, WaitingRun};
+use vectorcraft_engine::cmd::plugin::{RESOLVED_SELECTION_IDS, Ready, WaitingRun};
 use vectorcraft_engine::tools::{PointerEvent, PointerKind};
 use vectorcraft_engine::{Session, ViewInfo};
 use vectorcraft_text::test_fonts::{layouts_on_this_thread, named_copy};
@@ -1610,13 +1610,42 @@ fn a_script_reads_the_selected_word_after_it_flows_to_the_next_frame() {
 
 /// Installs the test filter `id`, which is given type and returns its input unchanged.
 fn install_type_filter(s: &mut Session, id: &str, scope: &str) {
+    install_type_filter_with_commands(s, id, scope, &[]);
+}
+
+/// Installs a type filter with the given command allowlist.
+fn install_type_filter_with_commands(s: &mut Session, id: &str, scope: &str, commands: &[&str]) {
     use vectorcraft_plugins::wat as tpl;
-    let manifest = format!(
-        r#"{{"id":"{id}","name":"Test {id}","kind":"filter","api":7,"permissions":["doc.read","doc.write"],"inputs":["type"],"inputScope":"{scope}"}}"#
-    );
-    let wasm = wat::parse_str(tpl::module(&manifest, tpl::ECHO, "", 1)).unwrap();
+    let mut grant = vec!["doc.read", "doc.write"];
+    if !commands.is_empty() {
+        grant.push("commands");
+    }
+    let manifest = json!({
+        "id": id, "name": format!("Test {id}"), "kind": "filter", "api": 7,
+        "permissions": grant, "inputs": ["type"], "inputScope": scope, "commandAllowlist": commands,
+    });
+    let wasm = wat::parse_str(tpl::module(&manifest.to_string(), tpl::ECHO, "", 1)).unwrap();
     s.allow_plugin_grants_from_requests();
-    s.execute("plugin.install", &json!({"dataBase64": vectorcraft_format::base64_encode(&wasm), "grant": ["doc.read", "doc.write"]})).unwrap();
+    let data = vectorcraft_format::base64_encode(&wasm);
+    s.execute("plugin.install", &json!({"dataBase64": data, "grant": grant})).unwrap();
+}
+
+/// Creates three linked frames and puts the caret at the end of the middle frame, or selects all its text.
+fn select_in_linked_frames(s: &mut Session, family: &str, all_characters: bool) -> (u64, u64) {
+    s.prefs.placeholder_text = false;
+    s.execute("file.new", &json!({"width": 800, "height": 600})).unwrap();
+    let p = json!({
+        "x": 10, "y": 10, "text": "word ".repeat(80), "font": family, "size": 12, "area": {"width": 150, "height": 60},
+    });
+    let a = id_of(&s.execute("text.create", &p).unwrap());
+    let b = id_of(&s.execute("text.thread.add", &json!({"from": a, "rect": [300, 10, 150, 60]})).unwrap());
+    let c = id_of(&s.execute("text.thread.add", &json!({"from": b, "rect": [300, 200, 150, 400]})).unwrap());
+    s.execute("select.set", &json!({"ids": [b]})).unwrap();
+    s.select_tool("type", ViewInfo::default()).unwrap();
+    let end = text(s, b).plain_text().len();
+    let start = if all_characters { 0 } else { end };
+    s.set_tool_option("textSelection", &json!({"editing": b, "start": start, "end": end}));
+    (b, c)
 }
 
 /// A filter that waits for the fonts is given the frame it was asked for on, whatever the new layout does to
@@ -1629,18 +1658,8 @@ fn a_filter_that_waits_is_given_the_frame_it_was_asked_for_on() {
     let cases: [(&str, bool); _] = [("Relayout Filter Caret Sans", false), ("Relayout Filter Range Sans", true)];
     for (family, all_characters) in cases {
         let mut s = Session::new();
-        s.prefs.placeholder_text = false;
-        s.execute("file.new", &json!({"width": 800, "height": 600})).unwrap();
         install_type_filter(&mut s, FILTER, "selection");
-        let p = json!({"x": 10, "y": 10, "text": "word ".repeat(80), "font": family, "size": 12, "area": {"width": 150, "height": 60}});
-        let a = id_of(&s.execute("text.create", &p).unwrap());
-        let b = id_of(&s.execute("text.thread.add", &json!({"from": a, "rect": [300, 10, 150, 60]})).unwrap());
-        let c = id_of(&s.execute("text.thread.add", &json!({"from": b, "rect": [300, 200, 150, 400]})).unwrap());
-        s.execute("select.set", &json!({"ids": [b]})).unwrap();
-        s.select_tool("type", ViewInfo::default()).unwrap();
-        let end = text(&s, b).plain_text().len();
-        let start = if all_characters { 0 } else { end };
-        s.set_tool_option("textSelection", &json!({"editing": b, "start": start, "end": end}));
+        let (b, c) = select_in_linked_frames(&mut s, family, all_characters);
         let asked = json!({"id": FILTER});
         let mut waiting = WaitingRun::new(&s, asked).unwrap();
 
@@ -1654,6 +1673,32 @@ fn a_filter_that_waits_is_given_the_frame_it_was_asked_for_on() {
         assert_eq!(run.inputs(), [NodeId(b)], "{family}");
         assert!(vectorcraft_plugins::registry::remove(FILTER));
     }
+}
+
+/// A waiting filter that calls commands starts with the frame requested before the selection moved.
+#[test]
+fn a_waiting_calling_filter_starts_on_the_requested_frame() {
+    let _serial = serial();
+    const FAMILY: &str = "Relayout Calling Filter Sans";
+    const FILTER: &str = "test.engine.relayout.calling";
+    let mut s = Session::new();
+    install_type_filter_with_commands(&mut s, FILTER, "selection", &["select.all"]);
+    let (b, c) = select_in_linked_frames(&mut s, FAMILY, false);
+    let mut params = json!({"id": FILTER, "params": {}, "useSelection": true});
+    let mut waiting = WaitingRun::new(&s, params.clone()).unwrap();
+
+    install(&mut Session::new(), FAMILY);
+    assert_eq!(waiting.prepare(&mut s).unwrap(), Ready::Now);
+    assert_eq!(s.doc().unwrap().selection.objects, [NodeId(c)]);
+    assert_eq!(waiting.run().inputs(), [NodeId(b)]);
+    params[RESOLVED_SELECTION_IDS] = json!([b]);
+    let job = waiting.begin_calls(&mut s, &params).unwrap();
+    s.end_plugin_calls();
+    assert!(vectorcraft_plugins::registry::remove(FILTER));
+
+    let input: Value = serde_json::from_slice(&job.input).unwrap();
+    let ids: Vec<_> = input["objects"].as_array().unwrap().iter().map(|object| object["id"].as_u64().unwrap()).collect();
+    assert_eq!(ids, [b]);
 }
 
 /// A filter asked for while type is typed is given the typing, which is kept first, as one undo step.

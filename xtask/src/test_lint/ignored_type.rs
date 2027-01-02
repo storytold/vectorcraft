@@ -18,16 +18,17 @@
 //! such as `check_numbers(p, &["size"], C)`, also when a loop or an iterator over a list of keys makes the
 //! call. These do not count as such a call: `p.get("size").is_some()`, a call in a function declared inside
 //! that function or in a closure that is not called, a call whose error the code drops
-//! (`let _ = switch_or(…);`), and another `bool_or`, `f64_or`, `str_param` or `and_then(Value::as_…)` read that does
-//! not lead to an error.
+//! (`let _ = switch_or(…);`), a call in a closure whose own error the code drops (`check().ok();`), and another
+//! `bool_or`, `f64_or`, `str_param` or `and_then(Value::as_…)` read that does not lead to an error. An error that
+//! a `break` or a `continue` before it can skip, on the way to the read, does not count, and neither does an
+//! `if let None` in a condition that can leave it out for a param that was given.
 
-use std::collections::BTreeSet;
-
-use super::flow::{Callable, Span, arguments, callables, can_run, receiver, unborrowed};
-use super::loops::shipped;
+use super::flow::{Callable, IN_ORDER, Span, arguments, callables, can_run_by, conditions, receiver, unborrowed};
+use super::loops::{is_word, jump_target, shipped};
+use super::os_paths::grouping_paren;
 use super::{
-    File, Hit, Rule, arm_end, block_arm_end, calls_at, closure_params_end, enclosing_open, is_ident, match_arm_arrow, matching, skip_turbofish,
-    skip_ws, split_args, statement_end, words,
+    File, Hit, Rule, arm_end, block_arm_end, calls_at, closure_params_end, enclosing_open, int_literal, is_ident, let_pattern_end, match_arm_arrow,
+    matching, skip_turbofish, skip_ws, split_args, statement_end, statement_start, turbofish_head, words,
 };
 
 /// Where the commands read their params.
@@ -39,6 +40,9 @@ const ADAPTERS: [&str; 5] = ["and_then", "cloned", "copied", "filter", "map"];
 /// The methods that take a `None` for a param that was left out.
 const FALLBACKS: [&str; 9] =
     ["is_none", "is_none_or", "is_some", "is_some_and", "map_or", "map_or_else", "unwrap_or", "unwrap_or_default", "unwrap_or_else"];
+
+/// The methods of an iterator that can leave out some of its items.
+const PARTIAL: [&str; 9] = ["filter", "filter_map", "map_while", "nth", "skip", "skip_while", "step_by", "take", "take_while"];
 
 /// A param that the code reads: the object it is in ([`object_name`]), and its key as written (a literal with
 /// its quotes, or the name that a loop gives it).
@@ -113,7 +117,7 @@ fn read(file: &File, m: &[u8], at: usize, name: &str, method: bool) -> Option<Re
     };
     let param = Param { object: object_name(file, m, object), key: literal(m, key)? };
     let end = matching(m, skip_turbofish(m, skip_ws(m, at + name.len())))? + 1;
-    let outcome = outcome(file, m, (from, end), &param, typed);
+    let outcome = outcome(file, m, (from, end), &param, typed, None);
     Some(Read { at, param, outcome })
 }
 
@@ -138,8 +142,9 @@ fn follows_keyword(m: &[u8], start: usize, keyword: &[u8]) -> bool {
 }
 
 /// What the `match` on the read in `start..end` of `param` does with a `None`: the outcome of the first
-/// arm that takes it. `None` when the read is not matched on, or no pattern has a `None` or a `_`.
-fn matched(file: &File, m: &[u8], (start, end): Span, param: &Param) -> Option<Outcome> {
+/// arm that takes it. `None` when the read is not matched on, or no pattern has a `None` or a `_`. `used` is where the
+/// code uses the param, for a read that checks it ([`goes_on_to`]).
+fn matched(file: &File, m: &[u8], (start, end): Span, param: &Param, used: Option<usize>) -> Option<Outcome> {
     if !follows_keyword(m, start, b"match") {
         return None;
     }
@@ -163,7 +168,11 @@ fn matched(file: &File, m: &[u8], (start, end): Span, param: &Param) -> Option<O
             // when its default is only for a param that was left out (`None if p.get("axis").is_none()`).
             let passes_on = if refused { guard.is_some() } else { needs_left_out(file, m, (arm, arrow), param) };
             if !passes_on {
-                return Some(if refused { Outcome::Kept } else { Outcome::Default((from + body.len()).saturating_sub(1)) });
+                return Some(match refused {
+                    true if goes_on_to(m, (from, from + body.len()), used) => Outcome::Dropped,
+                    true => Outcome::Kept,
+                    false => Outcome::Default((from + body.len()).saturating_sub(1)),
+                });
             }
         }
         arm = skip_ws(m, to);
@@ -262,6 +271,51 @@ fn last_statement(body: &[u8]) -> &[u8] {
     last.trim_ascii()
 }
 
+/// Whether the read in `start..end` is the whole value of an `if let` whose pattern takes a `None` and whose block
+/// ends with the return of an error and does not go on to `used` ([`goes_on_to`]):
+/// `if let None = str_param(p, "axis") { return Err(…); }`. One that [`is_left_out`] does not count.
+fn if_let_returns_err(file: &File, m: &[u8], (start, end): Span, param: &Param, used: Option<usize>) -> bool {
+    let from = statement_start(m, 0, start);
+    let Some(at) = words(m, b"let", from, start).last().copied().filter(|&at| follows_keyword(m, at, b"if")) else { return false };
+    let equals = let_pattern_end(m, at + "let".len());
+    // The path of the reader: `super::str_param`.
+    let is_value = equals < start && m[equals + 1..start].iter().all(|&c| is_ident(c) || c == b':' || c.is_ascii_whitespace());
+    let Some(close) = matching(m, end).filter(|_| m[end] == b'{') else { return false };
+    let last = last_statement(&m[end + 1..close]);
+    let refuses = is_value && takes_none(m, (at + "let".len(), equals)) && last.starts_with(b"return") && returns_err(last);
+    refuses && !goes_on_to(m, (end, close), used) && !used.is_some_and(|used| is_left_out(file, m, at, param, used))
+}
+
+/// Whether a condition around the check of `param` at `at`, and not around the code at `used`, can leave the check out.
+/// One that only asks whether the param was given (`if p.get("axis").is_some()`) does not. Neither does the loop that
+/// gives the check its key (`for key in ["axis", "size"]`): [`each_checked`] knows which keys it leaves out.
+fn is_left_out(file: &File, m: &[u8], at: usize, param: &Param, used: usize) -> bool {
+    let read = format!("{}.get({})", param.object, file.src_norm(param.key));
+    let asks_given = |head: Span| {
+        let head = file.src_norm(head);
+        let Some(condition) = head.strip_prefix("if") else { return false };
+        let pattern = condition.strip_suffix(read.as_str()).and_then(|head| head.strip_prefix("letSome(")?.strip_suffix(")="));
+        condition.strip_suffix(".is_some()") == Some(read.as_str()) || pattern.is_some_and(|name| name.bytes().all(is_ident))
+    };
+    let key = file.src_norm(param.key);
+    let key = key.trim_start_matches(['&', '*']);
+    let gives_key = |(from, open): Span| {
+        let pattern_end = words(m, b"in", from, open).first().copied().filter(|_| is_word(m, from, b"for"));
+        pattern_end.is_some_and(|end| !words(m, key.as_bytes(), from, end).is_empty())
+    };
+    conditions(m, at, used).any(|head| !gives_key(head) && !asks_given(head))
+}
+
+/// Whether a `break` or a `continue` in `m[from..to]` skips the error at its end and lets the code at `used` run. The
+/// code in the block or the loop that it leaves does not run after it in this pass.
+fn goes_on_to(m: &[u8], (from, to): Span, used: Option<usize>) -> bool {
+    let Some(used) = used else { return false };
+    [&b"break"[..], b"continue"].into_iter().flat_map(|word| words(m, word, from, to)).any(|at| {
+        let leaves = |(open, close): Span| open < from && !(to <= used && used < close);
+        jump_target(m, at).is_some_and(leaves)
+    })
+}
+
 /// Checks for a bare `Err` call or a `return Err` with an optional semicolon.
 fn returns_err(statement: &[u8]) -> bool {
     let call = match statement.strip_prefix(b"return").filter(|rest| rest.first().is_some_and(u8::is_ascii_whitespace)) {
@@ -295,8 +349,9 @@ fn literal(m: &[u8], (from, to): Span) -> Option<Span> {
 }
 
 /// What the code does with a value of another type for `param`, read in `start..end`, after the methods
-/// that pass on a `None`. `typed`: the read already gives a `None` for such a value.
-fn outcome(file: &File, m: &[u8], (start, end): Span, param: &Param, mut typed: bool) -> Outcome {
+/// that pass on a `None`. `typed`: the read already gives a `None` for such a value. `used` is where the code uses the
+/// param, for a read that checks it ([`goes_on_to`]).
+fn outcome(file: &File, m: &[u8], (start, end): Span, param: &Param, mut typed: bool, used: Option<usize>) -> Outcome {
     let mut at = end;
     loop {
         at = skip_ws(m, at);
@@ -306,9 +361,9 @@ fn outcome(file: &File, m: &[u8], (start, end): Span, param: &Param, mut typed: 
             return Outcome::Default(at + 1);
         }
         if m.get(at) != Some(&b'.') {
-            return match matched(file, m, (start, at), param) {
+            return match matched(file, m, (start, at), param, used) {
                 Some(outcome) if typed => outcome,
-                None if typed && else_returns_err(m, at) => Outcome::Kept,
+                None if typed && (else_returns_err(m, at, used) || if_let_returns_err(file, m, (start, at), param, used)) => Outcome::Kept,
                 _ => unknown,
             };
         }
@@ -332,12 +387,12 @@ fn outcome(file: &File, m: &[u8], (start, end): Span, param: &Param, mut typed: 
     }
 }
 
-/// Whether the `else` of a `let … else` at `at` ends with an error.
-fn else_returns_err(m: &[u8], at: usize) -> bool {
+/// Whether the `else` of a `let … else` at `at` ends with an error and does not go on to `used` ([`goes_on_to`]).
+fn else_returns_err(m: &[u8], at: usize, used: Option<usize>) -> bool {
     let open = skip_ws(m, at + "else".len());
     m[at..].starts_with(b"else")
         && m.get(open) == Some(&b'{')
-        && matching(m, open).is_some_and(|close| returns_err(last_statement(&m[open + 1..close])))
+        && matching(m, open).is_some_and(|close| returns_err(last_statement(&m[open + 1..close])) && !goes_on_to(m, (open, close), used))
 }
 
 /// Whether the argument of an `and_then` is `Value::as_str` or another reader of one type.
@@ -348,12 +403,12 @@ fn reads_type(argument: &[u8]) -> bool {
 
 /// Whether the key at `at` goes to a call that can refuse the value ([`refuses`]), as in
 /// `check_numbers(p, &["size"], C)`, or is in a list that a loop or an iterator goes through with such a call.
-/// `runs` tells whether the code at an index runs.
-fn refusing(file: &File, m: &[u8], at: usize, object: &str, runs: &dyn Fn(usize) -> bool) -> bool {
+/// `read` is the read that the call checks the param for, and `runs` tells whether the code at an index runs.
+fn refusing(file: &File, m: &[u8], at: usize, read: &Read, runs: &dyn Fn(usize) -> bool) -> bool {
     let mut open = enclosing_open(m, at);
     while let Some(from) = open.filter(|&from| m[from] == b'[') {
         let Some(close) = matching(m, from) else { return false };
-        if let Some(checked) = each_checked(file, m, (from, close), object, runs) {
+        if let Some(checked) = each_checked(file, m, ((from, close), at), read, runs) {
             return checked;
         }
         open = enclosing_open(m, from);
@@ -361,15 +416,16 @@ fn refusing(file: &File, m: &[u8], at: usize, object: &str, runs: &dyn Fn(usize)
     let Some(open) = open.filter(|&open| m[open] == b'(') else { return false };
     let name = m[..open].trim_ascii_end().iter().rposition(|&c| !is_ident(c)).map_or(0, |i| i + 1);
     let key = m[at + 1..].iter().position(|&c| c == b'"').map_or(at, |i| at + i + 2);
-    let param = Param { object: object.to_owned(), key: (at, key) };
-    refuses(file, m, name, &param)
+    let param = Param { object: read.param.object.clone(), key: (at, key) };
+    refuses(file, m, name, &param, read.at)
 }
 
 /// Whether the call whose name starts at `at` gets the object and the key of `param` and can refuse a value of
 /// another type. A call that only tells whether the param was given (`given(p, "size").is_some()`) cannot, except
 /// a `str_param` whose `is_none()` leads straight to an error. Neither can a read that takes such a value for a
-/// param that was left out, or a call whose error is dropped ([`drops_error`]).
-fn refuses(file: &File, m: &[u8], at: usize, param: &Param) -> bool {
+/// param that was left out, or a call whose error is dropped ([`drops_error`]). `used` is where the code uses the param
+/// ([`goes_on_to`]).
+fn refuses(file: &File, m: &[u8], at: usize, param: &Param, used: usize) -> bool {
     let name = &m[at..at + m[at..].iter().take_while(|&&c| is_ident(c)).count()];
     let open = skip_turbofish(m, skip_ws(m, at + name.len()));
     let Some(close) = matching(m, open) else { return false };
@@ -382,9 +438,9 @@ fn refuses(file: &File, m: &[u8], at: usize, param: &Param) -> bool {
     match name {
         b"bool_or" | b"f64_or" => false,
         // It gives a `None` for another type too, so an error for the `None` refuses the value ([`none_returns_error`]).
-        b"str_param" => outcome(file, m, (at, close + 1), param, true) == Outcome::Kept,
+        b"str_param" => outcome(file, m, (at, close + 1), param, true, Some(used)) == Outcome::Kept,
         _ if after.starts_with(b".is_some()") || after.starts_with(b".is_none()") => false,
-        b"get" if from_object => outcome(file, m, (skip_ws(m, receiver(m, at).0), close + 1), param, false) == Outcome::Kept,
+        b"get" if from_object => outcome(file, m, (skip_ws(m, receiver(m, at).0), close + 1), param, false, Some(used)) == Outcome::Kept,
         // `given(p, "size")` gives the value itself, which the code after a fallback can still refuse.
         b"given" if arguments(m, at).len() == 2 => true,
         _ => !drops_error(m, at, close),
@@ -395,7 +451,9 @@ fn refuses(file: &File, m: &[u8], at: usize, param: &Param) -> bool {
 /// `let _ = switch_or(…);`, `switch_or(…).ok();` or `switch_or(…).unwrap_or(false)`. A `?` before that keeps it.
 fn drops_error(m: &[u8], at: usize, close: usize) -> bool {
     let path = m[..at].iter().rposition(|&c| !is_ident(c) && c != b':').map_or(0, |i| i + 1);
-    let before = m[..path].trim_ascii_end();
+    // A method is in the expression that starts with its receiver.
+    let start = if m[..path].trim_ascii_end().ends_with(b".") { receiver(m, path).0 } else { path };
+    let before = m[..start].trim_ascii_end();
     let is_statement = before.last().is_none_or(|c| matches!(c, b';' | b'{' | b'}'));
     let mut next = skip_ws(m, close + 1);
     while m.get(next) == Some(&b'.') {
@@ -414,25 +472,129 @@ fn drops_error(m: &[u8], at: usize, close: usize) -> bool {
     m.get(next) == Some(&b';') && unnamed.is_some_and(|before| follows_keyword(before, before.len(), b"let"))
 }
 
-/// Whether the loop or the iterator that goes through the list at `list` gives each key to a call that
+/// Whether the code drops the error of the closure at `span`, or of the one whose name is there ([`drops_error`]): in its
+/// call (`check().ok();`, `(|| …)().ok();`), or in the call of a `try_for_each` or of a function that gets it. Another
+/// method, and a fallback after a function, can keep the error: `found.map(check).unwrap_or(Ok(()))`.
+fn drops_closure_error(m: &[u8], (mut from, mut to): Span) -> bool {
+    loop {
+        let next = skip_ws(m, to);
+        if m.get(next) == Some(&b'(') {
+            return matching(m, next).is_some_and(|close| drops_error(m, from, close));
+        }
+        let Some(open) = enclosing_open(m, from).filter(|&open| m[open] == b'(') else { return false };
+        let Some(close) = matching(m, open) else { return false };
+        if !grouping_paren(m, open) {
+            let head = turbofish_head(m[..open].trim_ascii_end());
+            let name = head.len() - head.iter().rev().take_while(|&&c| is_ident(c)).count();
+            let is_method = head[..name].trim_ascii_end().ends_with(b".");
+            // The fallback after `Option::map(found, check)` or `catch_unwind(check)` is not for the error of the closure.
+            let end = statement_end(m, close + 1);
+            let has_fallback = || ["unwrap_or", "unwrap_or_default", "unwrap_or_else"].iter().any(|f| !words(m, f.as_bytes(), close, end).is_empty());
+            let gives_error = head[name..].starts_with(b"try_") || name < head.len() && !is_method && !has_fallback();
+            return gives_error && drops_error(m, name, close);
+        }
+        (from, to) = (open, close + 1);
+    }
+}
+
+/// Whether the loop or the iterator that goes through the list at `from..close` gives the key at `key` to a call that
 /// [`refuses`]. `None` when no loop goes through the list and no iterator does that, so that the call around the
 /// list decides (`check_switches(p, ["copy"].as_slice(), C)`).
-fn each_checked(file: &File, m: &[u8], (from, close): Span, object: &str, runs: &dyn Fn(usize) -> bool) -> Option<bool> {
+fn each_checked(file: &File, m: &[u8], ((from, close), key): (Span, usize), read: &Read, runs: &dyn Fn(usize) -> bool) -> Option<bool> {
     let (end, arguments) = chain(m, close + 1);
     let before = m[..from].trim_ascii_end();
     let before = before.strip_suffix(b"&").unwrap_or(before).trim_ascii_end();
+    // What comes after an adapter that leaves out the key does not get it.
+    let cut = leaves_out_key(m, (from, close), key, &read.param.object);
+    let arguments: Vec<Span> = arguments.into_iter().filter(|&(from, _)| cut.is_none_or(|cut| from < cut)).collect();
     if let Some(head) = before.strip_suffix(b"in").filter(|head| head.last().is_some_and(u8::is_ascii_whitespace)) {
+        if cut.is_some() {
+            return Some(false);
+        }
         let pattern = words(head, b"for", 0, head.len()).last().map_or(head.len(), |&at| at + "for".len());
         let body = matching(m, end).filter(|_| m[end] == b'{').map(|to| (end, to));
-        return Some(body.is_some_and(|body| key_checked(file, m, body, &head[pattern..], object, runs)));
+        return Some(body.is_some_and(|body| key_checked(file, m, body, &head[pattern..], read, runs)));
     }
     let checked = arguments.into_iter().any(|(from, to)| {
-        let from = skip_ws(m, from);
-        let pipe = if m[from..to].starts_with(b"move") { skip_ws(m, from + "move".len()) } else { from };
-        let list = closure_params_end(m, pipe, to).filter(|_| m[pipe] == b'|');
-        list.is_some_and(|list| key_checked(file, m, (list + 1, to), &m[pipe + 1..list], object, runs))
+        closure_params(m, (from, to)).is_some_and(|(pipe, list)| key_checked(file, m, (list + 1, to), &m[pipe + 1..list], read, runs))
     });
-    checked.then_some(true)
+    checked.then_some(true).or(cut.map(|_| false))
+}
+
+/// The `|` before and the one after the parameters of the closure that is the argument `m[from..to]`.
+fn closure_params(m: &[u8], (from, to): Span) -> Option<Span> {
+    let from = skip_ws(m, from);
+    let pipe = if m[from..to].starts_with(b"move") { skip_ws(m, from + "move".len()) } else { from };
+    closure_params_end(m, pipe, to).filter(|_| m[pipe] == b'|').map(|list| (pipe, list))
+}
+
+/// Whether the closure that is the argument `m[from..to]` binds no name to its item: `|_| "big"`.
+fn ignores_item(m: &[u8], (from, to): Span) -> bool {
+    closure_params(m, (from, to)).is_some_and(|(pipe, list)| {
+        let name = m[pipe + 1..list].split(|&c| c == b':').next().unwrap_or_default();
+        name.trim_ascii() == b"_"
+    })
+}
+
+/// The end of the first call after the list at `from..list_end` that leaves out its key at `key`, as `take(0)` does, or
+/// that gives something else for each key, as `map(|_| "big")` does. One that reads `object` in its argument leaves out
+/// the params that were not given, which need no check.
+fn leaves_out_key(m: &[u8], (from, list_end): Span, key: usize, object: &str) -> Option<usize> {
+    let (at, keys) = (list_end + 1, split_args(m, from + 1, list_end));
+    let end = chain(m, at).0;
+    let index = keys.iter().position(|&(from, to)| from <= key && key < to);
+    let mut place = index.map(|index| Place { index, count: keys.len() });
+    let calls = calls_at(m, at, end).into_iter().filter(|(call, _, method)| *method && enclosing_open(m, *call) == enclosing_open(m, at));
+    for (call, name, _) in calls {
+        let open = skip_turbofish(m, skip_ws(m, call + name.len()));
+        let close = matching(m, open)?;
+        if name == "map" && ignores_item(m, (open + 1, close)) {
+            return Some(close);
+        }
+        let number = std::str::from_utf8(&m[open + 1..close]).ok().and_then(|number| int_literal(number.trim()));
+        place = match (place, number) {
+            (Some(place), Some(number)) if PARTIAL.contains(&name.as_str()) => match place.after(&name, number) {
+                Some(place) => Some(place),
+                None => return Some(close),
+            },
+            (Some(Place { index, count }), None) if name == "rev" => Some(Place { index: count - 1 - index, count }),
+            (place, None) if IN_ORDER.contains(&name.as_str()) => place,
+            _ => {
+                let keeps_all = match (name.as_str(), number) {
+                    ("take", Some(number)) => number >= keys.len(),
+                    ("skip", Some(number)) => number == 0,
+                    ("step_by", Some(number)) => number == 1,
+                    _ => !words(m, object.as_bytes(), open, close).is_empty(),
+                };
+                if PARTIAL.contains(&name.as_str()) && !keeps_all {
+                    return Some(close);
+                }
+                None
+            }
+        };
+    }
+    None
+}
+
+/// Where a key is in what an iterator gives: its index, and the count of all items.
+#[derive(Clone, Copy)]
+struct Place {
+    index: usize,
+    count: usize,
+}
+
+impl Place {
+    /// The place after the method `name` of [`PARTIAL`] with the argument `number`. `None` when it leaves out the key.
+    fn after(self, name: &str, number: usize) -> Option<Self> {
+        let Self { index, count } = self;
+        match name {
+            "take" => (index < number).then_some(Self { index, count: count.min(number) }),
+            "skip" => index.checked_sub(number).map(|index| Self { index, count: count - number }),
+            "step_by" => (number > 0 && index.is_multiple_of(number)).then(|| Self { index: index / number, count: count.div_ceil(number) }),
+            "nth" => (index == number).then_some(Self { index: 0, count: 1 }),
+            _ => None,
+        }
+    }
 }
 
 /// The end of the method calls and the `?` after an expression that ends at `at`, and the arguments of the calls.
@@ -458,12 +620,12 @@ fn chain(m: &[u8], mut at: usize) -> (usize, Vec<Span>) {
 }
 
 /// Whether the code in `body` gives a name that `pattern` binds, as the key, to a call that [`refuses`].
-fn key_checked(file: &File, m: &[u8], body: Span, pattern: &[u8], object: &str, runs: &dyn Fn(usize) -> bool) -> bool {
+fn key_checked(file: &File, m: &[u8], body: Span, pattern: &[u8], read: &Read, runs: &dyn Fn(usize) -> bool) -> bool {
     let names: Vec<&[u8]> = pattern.split(|&c| !is_ident(c)).filter(|name| !name.is_empty()).collect();
     let is_key = |&(from, to): &Span| m[from..to].split(|&c| !is_ident(c)).any(|word| names.contains(&word));
     calls_at(m, body.0, body.1).into_iter().any(|(at, ..)| {
         let Some(key) = arguments(m, at).into_iter().find(is_key) else { return false };
-        refuses(file, m, at, &Param { object: object.to_owned(), key }) && runs(at)
+        refuses(file, m, at, &Param { object: read.param.object.clone(), key }, read.at) && runs(at)
     })
 }
 
@@ -475,20 +637,19 @@ fn is_params(m: &[u8], span: Span) -> bool {
 
 /// Whether the function around `read` gives the same object and key to a call that can refuse the value. A
 /// function declared in it does not count, and neither does a closure that is not called: nothing says that
-/// they run.
+/// they run. A closure whose error is dropped ([`drops_closure_error`]) does not refuse the value.
 fn checked(file: &File, m: &[u8], all: &[Callable], read: &Read) -> bool {
     let holds = |c: &&Callable| c.scope.is_none() && c.span.0 <= read.at && read.at < c.span.1;
     let Some(function) = all.iter().filter(holds).min_by_key(|c| c.span.1 - c.span.0) else { return false };
-    let Param { object, key } = &read.param;
-    let key = &file.src[key.0..key.1];
+    let key = &file.src[read.param.key.0..read.param.key.1];
     let (start, end) = function.span;
     let nested: Vec<Span> = all.iter().filter(|c| c.scope.is_none() && start < c.span.0 && c.span.1 <= end).map(|c| c.span).collect();
     // A check after the read refuses the value too, so a closure can be called up to the end of the function.
     let runs = |at: usize| {
         !nested.iter().any(|&(from, to)| from <= at && at < to)
-            && [read.at, end].into_iter().any(|pos| can_run(m, all, at, pos, &mut BTreeSet::new()))
+            && [read.at, end].into_iter().any(|pos| can_run_by(m, all, at, pos, &|closure| !drops_closure_error(m, closure)))
     };
-    (start..end).any(|at| m[at] == b'"' && file.src[at..].starts_with(key) && refusing(file, m, at, object, &runs) && runs(at))
+    (start..end).any(|at| m[at] == b'"' && file.src[at..].starts_with(key) && refusing(file, m, at, read, &runs) && runs(at))
 }
 
 #[cfg(test)]
@@ -574,6 +735,51 @@ mod tests {
             "    for key in [\"copy\"] {\n        if p.get(key).is_some() { note(key); }\n    }\n    let copy = bool_or(p, \"copy\", false);",
             "    for key in [\"copy\"] {\n        note(bool_or(p, key, true));\n    }\n    let copy = bool_or(p, \"copy\", false);",
             "    for key in [\"copy\"] {\n        switch_or(params, key, false, C)?;\n    }\n    let copy = bool_or(p, \"copy\", false);",
+            // An iterator that leaves out keys before the check.
+            "    for key in [\"copy\"].iter().take(0) {\n        switch_or(p, key, false, C)?;\n    }\n    let copy = bool_or(p, \"copy\", false);",
+            "    for key in [\"big\", \"copy\"].iter().take(1) {\n        switch_or(p, key, false, C)?;\n    }\n    let copy = bool_or(p, \"copy\", false);",
+            "    for key in [\"big\", \"copy\"].iter().rev().skip(1) {\n        switch_or(p, key, false, C)?;\n    }\n    let copy = bool_or(p, \"copy\", false);",
+            "    for key in [\"copy\", \"big\"].iter().rev().take(1) {\n        switch_or(p, key, false, C)?;\n    }\n    let copy = bool_or(p, \"copy\", false);",
+            "    for key in [\"copy\", \"big\"].iter().skip(1) {\n        switch_or(p, key, false, C)?;\n    }\n    let copy = bool_or(p, \"copy\", false);",
+            "    for key in [\"big\", \"copy\", \"all\"].iter().step_by(2) {\n        switch_or(p, key, false, C)?;\n    }\n    let copy = bool_or(p, \"copy\", false);",
+            "    for key in [\"big\", \"all\", \"copy\"].iter().skip(1).take(1) {\n        switch_or(p, key, false, C)?;\n    }\n    let copy = bool_or(p, \"copy\", false);",
+            "    for key in [\"copy\", \"big\"].iter().nth(1) {\n        switch_or(p, key, false, C)?;\n    }\n    let copy = bool_or(p, \"copy\", false);",
+            // Nothing is known of the key after a `map`, or of the order after a sort.
+            "    for key in [\"copy\", \"big\"].into_iter().map(|_| \"big\").take(1) {\n        switch_or(p, key, false, C)?;\n    }\n    let copy = bool_or(p, \"copy\", false);",
+            "    for key in [\"copy\", \"big\"].iter().sorted().take(1) {\n        switch_or(p, key, false, C)?;\n    }\n    let copy = bool_or(p, \"copy\", false);",
+            "    [\"copy\"].iter().filter(|key| known(key)).try_for_each(|key| check(p, key))?;\n    let copy = bool_or(p, \"copy\", false);",
+            "    check_switches(p, [\"copy\"].iter().take(0), C)?;\n    let copy = bool_or(p, \"copy\", false);",
+            // A `map` that gives the same text for each key.
+            "    for key in [\"copy\", \"big\"].into_iter().take(1).map(|_| \"big\") {\n        switch_or(p, key, false, C)?;\n    }\n    let copy = bool_or(p, \"copy\", false);",
+            "    for key in [\"copy\"].into_iter().map(move |_: &str| \"big\") {\n        switch_or(p, key, false, C)?;\n    }\n    let copy = bool_or(p, \"copy\", false);",
+            "    [\"copy\"].iter().map(|_| \"big\").try_for_each(|key| check(p, key))?;\n    let copy = bool_or(p, \"copy\", false);",
+            // The default arm comes after a bitwise or whose first operand is a raw name.
+            "    let axis = match str_param(p, \"axis\") {\n        Some(\"x\") => r#return | a,\n        None | Some(_) => 3,\n    };",
+            // The default arm comes after a closure with two parameters.
+            "    let place = match str_param(p, \"axis\") {\n        Some(\"x\") => |a, b| a + b,\n        Some(_) => return Err(bad(C, \"axis\")),\n        None => |a, b| a - b,\n    };",
+            "    let place = match str_param(p, \"axis\") {\n        Some(\"x\") => move |a, b| -> Pair<A, B> { pair(a, b) },\n        _ => other,\n    };",
+            // An `if let` that takes the `None` and gives no error, and one that gives it for the text only.
+            "    if let None = str_param(p, \"axis\") { note(\"axis\"); }\n    let axis = str_param(p, \"axis\").unwrap_or(\"vertical\");",
+            "    if let Some(\"z\") = str_param(p, \"axis\") { return Err(bad(C, \"axis\")); }\n    let axis = str_param(p, \"axis\").unwrap_or(\"vertical\");",
+            "    if let None = str_param(p, \"axis\") { if strict { return Err(bad(C, \"axis\")); } }\n    let axis = str_param(p, \"axis\").unwrap_or(\"vertical\");",
+            // A `break` or a `continue` that skips the error and goes on to the read.
+            "    'check: {\n        if let None = str_param(p, \"axis\") {\n            if !strict { break 'check; }\n            return Err(bad(C, \"axis\"));\n        }\n    }\n    let axis = str_param(p, \"axis\").unwrap_or(\"vertical\");",
+            "    'check: { let Some(_) = str_param(p, \"axis\") else { if !strict { break 'check; } return Err(bad(C, \"axis\")) }; }\n    let axis = str_param(p, \"axis\").unwrap_or(\"vertical\");",
+            "    'check: { match str_param(p, \"axis\") { Some(_) => note(), _ => { if !strict { break 'check; } return Err(bad(C, \"axis\")) } } }\n    let axis = str_param(p, \"axis\").unwrap_or(\"vertical\");",
+            "    for row in rows { if let None = str_param(p, \"axis\") { if !strict { continue; } return Err(bad(C, \"axis\")); } }\n    let axis = str_param(p, \"axis\").unwrap_or(\"vertical\");",
+            // A condition that can leave out the check of a param that was given.
+            "    if strict { if let None = str_param(p, \"axis\") { return Err(bad(C, \"axis\")); } }\n    let axis = str_param(p, \"axis\").unwrap_or(\"vertical\");",
+            "    let _ = strict && { if let None = str_param(p, \"axis\") { return Err(bad(C, \"axis\")); } true };\n    let axis = str_param(p, \"axis\").unwrap_or(\"vertical\");",
+            "    if strict { note(); } else { if let None = str_param(p, \"axis\") { return Err(bad(C, \"axis\")); } }\n    let axis = str_param(p, \"axis\").unwrap_or(\"vertical\");",
+            "    match mode { Mode::Strict => { if let None = str_param(p, \"axis\") { return Err(bad(C, \"axis\")); } } _ => {} }\n    let axis = str_param(p, \"axis\").unwrap_or(\"vertical\");",
+            "    let _ = strict && { true } == { if let None = str_param(p, \"axis\") { return Err(bad(C, \"axis\")); } true };\n    let axis = str_param(p, \"axis\").unwrap_or(\"vertical\");",
+            "    for row in rows { if let None = str_param(p, \"axis\") { return Err(bad(C, \"axis\")); } }\n    let axis = str_param(p, \"axis\").unwrap_or(\"vertical\");",
+            "    for _ in [0].iter().take(0) { if let None = str_param(p, \"axis\") { return Err(bad(C, \"axis\")); } }\n    let axis = str_param(p, \"axis\").unwrap_or(\"vertical\");",
+            "    if p.get(\"mode\").is_some() { if let None = str_param(p, \"axis\") { return Err(bad(C, \"axis\")); } }\n    let axis = str_param(p, \"axis\").unwrap_or(\"vertical\");",
+            "    if p.get(\"axis\").is_none() { if let None = str_param(p, \"axis\") { return Err(bad(C, \"axis\")); } }\n    let axis = str_param(p, \"axis\").unwrap_or(\"vertical\");",
+            "    let Some(_) = hint else { if let None = str_param(p, \"axis\") { return Err(bad(C, \"axis\")); } return Ok(x) };\n    let axis = str_param(p, \"axis\").unwrap_or(\"vertical\");",
+            "    for key in [\"axis\"] { if strict { if let None = str_param(p, key) { return Err(bad(C, key)); } } }\n    let axis = str_param(p, \"axis\").unwrap_or(\"vertical\");",
+            "    for key in [\"big\", \"copy\"].iter().take(0x1) {\n        switch_or(p, key, false, C)?;\n    }\n    let copy = bool_or(p, \"copy\", false);",
             // A check whose error is dropped.
             "    let _ = switch_or(p, \"copy\", false, C);\n    let copy = bool_or(p, \"copy\", false);",
             "    let _ = super::switch_or(p, \"copy\", false, C).map_err(note);\n    let copy = bool_or(p, \"copy\", false);",
@@ -586,6 +792,18 @@ mod tests {
             "    match str_param(p, \"axis\") { None if !(p.get(\"axis\").is_none() && a) => Ok(y), Some(_) => Ok(x), _ => Err(bad(C, \"axis\")) }",
             // A closure that is not called.
             "    let check = || check_switches(p, &[\"copy\"], C);\n    let copy = bool_or(p, \"copy\", false);",
+            // A closure whose error is dropped.
+            "    let check = || {\n        if let None = str_param(p, \"axis\") { return Err(bad(C, \"axis\")); }\n        Ok(())\n    };\n    check().ok();\n    let axis = str_param(p, \"axis\").unwrap_or(\"vertical\");",
+            "    let check = || check_switches(p, &[\"copy\"], C);\n    let _ = check();\n    let copy = bool_or(p, \"copy\", false);",
+            "    let check = || check_switches(p, &[\"copy\"], C);\n    check().unwrap_or_default();\n    let copy = bool_or(p, \"copy\", false);",
+            "    let check = || check_switches(p, &[\"copy\"], C);\n    let all = || { check()?; Ok(()) };\n    all().ok();\n    let copy = bool_or(p, \"copy\", false);",
+            "    let check = || check_switches(p, &[\"copy\"], C);\n    run(&check).ok();\n    let copy = bool_or(p, \"copy\", false);",
+            "    (|| check_switches(p, &[\"copy\"], C))().ok();\n    let copy = bool_or(p, \"copy\", false);",
+            "    let check = |_: &str| check_switches(p, &[\"copy\"], C);\n    names.try_for_each(check).unwrap_or_default();\n    let copy = bool_or(p, \"copy\", false);",
+            "    [\"copy\"].iter().try_for_each(|key| check(p, key)).ok();\n    let copy = bool_or(p, \"copy\", false);",
+            "    let _ = [\"copy\"].iter().try_for_each(|key| check(p, key));\n    let copy = bool_or(p, \"copy\", false);",
+            // A method whose error is dropped.
+            "    self.switch_or(p, \"copy\", false, C).ok();\n    let copy = bool_or(p, \"copy\", false);",
             // A check of another object.
             "    check_switches(params, &[\"copy\"], C)?;\n    let copy = bool_or(p, \"copy\", false);",
             "    check_switches((params), &[\"copy\"], C)?;\n    let copy = bool_or((p), \"copy\", false);",
@@ -636,11 +854,49 @@ mod tests {
             "    match str_param(p, \"axis\") {\n        None if p.get(\"axis\") // omitted\n            .is_none() => \"both\",\n        Some(axis) => axis,\n        _ => return Err(bad(C, \"axis\")),\n    }",
             // A loop that reads each param or gives it to a check.
             "    for key in &[\"size\", \"x\"] {\n        if let Some(v) = p.get(key) {\n            size_of(v)?;\n        }\n    }\n    let size = p.get(\"size\").and_then(Value::as_f64).unwrap_or(12.0);",
+            "    for key in [\"big\", \"copy\"].iter().skip(0).step_by(1).take(2) {\n        switch_or(p, key, false, C)?;\n    }\n    let copy = bool_or(p, \"copy\", false);",
+            "    for key in [\"big\", \"copy\"].iter().skip(0u8).step_by(0b1).take(1_0usize) {\n        switch_or(p, key, false, C)?;\n    }\n    let copy = bool_or(p, \"copy\", false);",
+            "    for key in [\"copy\"].iter().take(0x1) {\n        switch_or(p, key, false, C)?;\n    }\n    let copy = bool_or(p, \"copy\", false);",
+            // An adapter that leaves out another key only.
+            "    for key in [\"copy\", \"big\"].iter().take(1) {\n        switch_or(p, key, false, C)?;\n    }\n    let copy = bool_or(p, \"copy\", false);",
+            "    for key in [\"big\", \"copy\"].iter().skip(1) {\n        switch_or(p, key, false, C)?;\n    }\n    let copy = bool_or(p, \"copy\", false);",
+            "    for key in [\"copy\", \"big\"].iter().rev().skip(1) {\n        switch_or(p, key, false, C)?;\n    }\n    let copy = bool_or(p, \"copy\", false);",
+            "    for key in [\"big\", \"all\", \"copy\"].iter().step_by(2).skip(1) {\n        switch_or(p, key, false, C)?;\n    }\n    let copy = bool_or(p, \"copy\", false);",
+            "    for key in [\"big\", \"copy\"].iter().nth(1) {\n        switch_or(p, key, false, C)?;\n    }\n    let copy = bool_or(p, \"copy\", false);",
+            // A `map` that gives the key on, and one that checks it.
+            "    for (key, at) in [\"copy\", \"big\"].into_iter().map(|key| (key, 1)) {\n        switch_or(p, key, at, C)?;\n    }\n    let copy = bool_or(p, \"copy\", false);",
+            "    for key in [\"copy\"].into_iter().map(|_key| _key) {\n        switch_or(p, key, false, C)?;\n    }\n    let copy = bool_or(p, \"copy\", false);",
+            "    [\"copy\"].iter().map(|key| check(p, key)).map(|_| 1).sum::<usize>();\n    let copy = bool_or(p, \"copy\", false);",
+            // A check in a block that always runs, or that runs when the param was given or with the read.
+            "    { if let None = str_param(p, \"axis\") { return Err(bad(C, \"axis\")); } }\n    let axis = str_param(p, \"axis\").unwrap_or(\"vertical\");",
+            "    for key in [\"axis\", \"mode\"] { if let None = str_param(p, key) { return Err(bad(C, key)); } }\n    let axis = str_param(p, \"axis\").unwrap_or(\"vertical\");",
+            "    for key in [\"axis\", \"mode\"].iter().skip(0) { if let None = str_param(p, key) { return Err(bad(C, key)); } }\n    let axis = str_param(p, \"axis\").unwrap_or(\"vertical\");",
+            "    for _ in [0] { if let None = str_param(p, \"axis\") { return Err(bad(C, \"axis\")); } }\n    let axis = str_param(p, \"axis\").unwrap_or(\"vertical\");",
+            "    if p.get(\"axis\").is_some() { if let None = str_param(p, \"axis\") { return Err(bad(C, \"axis\")); } }\n    let axis = str_param(p, \"axis\").unwrap_or(\"vertical\");",
+            "    if let Some(_) = p.get(\"axis\") { if let None = str_param(p, \"axis\") { return Err(bad(C, \"axis\")); } }\n    let axis = str_param(p, \"axis\").unwrap_or(\"vertical\");",
+            "    if strict {\n        if let None = str_param(p, \"axis\") { return Err(bad(C, \"axis\")); }\n        let axis = str_param(p, \"axis\").unwrap_or(\"vertical\");\n    }",
+            // The read leads to the error itself.
+            "    for row in rows { match str_param(row, \"axis\") { Some(axis) => use_it(axis), _ => { if row.hidden { continue; } return Err(bad(C, \"axis\")) } } }",
+            // A jump that stays in the block with the error, and one that leaves the pass with the read.
+            "    if let None = str_param(p, \"axis\") {\n        for op in ops { if op.known { break; } }\n        return Err(bad(C, \"axis\"));\n    }\n    let axis = str_param(p, \"axis\").unwrap_or(\"vertical\");",
+            "    for row in rows {\n        if let None = str_param(row, \"axis\") { if row.hidden { continue; } return Err(bad(C, \"axis\")); }\n        let axis = str_param(row, \"axis\").unwrap_or(\"vertical\");\n    }",
+            "    for key in [\"copy\"].iter().filter(|key| p.get(key).is_some()) {\n        switch_or(p, key, false, C)?;\n    }\n    let copy = bool_or(p, \"copy\", false);",
+            "    [\"copy\"].iter().try_for_each(|key| check(p, key)).map(|()| rows.iter().take(1))?;\n    let copy = bool_or(p, \"copy\", false);",
+            "    if let None = str_param(p, \"axis\") {\n        return Err(bad(C, \"axis\"));\n    }\n    let axis = str_param(p, \"axis\").unwrap_or(\"vertical\");",
+            "    if let None | Some(\"\") = super::str_param(p, \"axis\") { note(); return Err(bad(C, \"axis\")); }\n    let axis = str_param(p, \"axis\").unwrap_or(\"vertical\");",
             "    for (i, key) in [\"copy\", \"big\"].iter().enumerate() {\n        check_switches(p, &[key], C)?;\n    }\n    let copy = bool_or(p, \"copy\", false);",
             "    check_switches(p, [\"copy\"].as_slice(), C)?;\n    let copy = bool_or(p, \"copy\", false);",
             // A closure that is called, before the read or after it.
             "    let check = || check_switches(p, &[\"copy\"], C);\n    check()?;\n    let copy = bool_or(p, \"copy\", false);",
             "    let check = || check_switches(p, &[\"copy\"], C);\n    let copy = bool_or(p, \"copy\", false);\n    check()?;",
+            // The error of the closure is returned, also when another call drops it.
+            "    let check = || {\n        if let None = str_param(p, \"axis\") { return Err(bad(C, \"axis\")); }\n        Ok(())\n    };\n    check()?;\n    let axis = str_param(p, \"axis\").unwrap_or(\"vertical\");",
+            "    let check = || check_switches(p, &[\"copy\"], C);\n    check().ok();\n    check()?;\n    let copy = bool_or(p, \"copy\", false);",
+            "    let check = || check_switches(p, &[\"copy\"], C);\n    let all = || { check()?; Ok(()) };\n    all()?;\n    let copy = bool_or(p, \"copy\", false);",
+            "    let check = || check_switches(p, &[\"copy\"], C);\n    if let Err(error) = check() { return Err(error); }\n    let copy = bool_or(p, \"copy\", false);",
+            "    (|| check_switches(p, &[\"copy\"], C))()?;\n    let copy = bool_or(p, \"copy\", false);",
+            "    let checked = found.map(|_| check_switches(p, &[\"copy\"], C)).unwrap_or(Ok(()));\n    checked?;\n    let copy = bool_or(p, \"copy\", false);",
+            "    let checked = Option::map(found, |_| check_switches(p, &[\"copy\"], C)).unwrap_or(Ok(()));\n    checked?;\n    let copy = bool_or(p, \"copy\", false);",
             // A check of the same object under another name than `p`.
             "    text_param(&row, \"suffix\", C)?;\n    let suffix = str_param(&row, \"suffix\").unwrap_or(\"\");",
             // A `None` or a `_` in the guard or the body of another arm.

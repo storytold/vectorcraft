@@ -142,7 +142,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Rasterize…",
             ["Object"],
             None,
-            "{ppi?, background?: transparent|white|black|\"#rrggbb\" (#rrggbbaa and #rgba are refused), antiAlias?: none|art|type (text snapped to pixels)|bool, padding?|addAround?: pt (0–1000), colorModel?: \"rgb\"|\"cmyk\"|\"grayscale\"|\"bitmap\", clippingMask?: bool (a clip group with the art's outline, and with the edges of a Rasterize image on white that a Transform effect moves, a fill's or stroke's included, cut to the image with clipBounds), ids?: [object id…] (these objects instead of the selection, each directly in a layer or group and not a clipping path of a clip group or clipped layer, unlocked in unlocked layers and groups, containing no locked descendants, off locked artboards, and visible in visible layers and groups; an object inside another listed one is left out, as from a selection; the nearest clip group or clipped layer around each object must be the same one, or none for all; the selection stays as it is, less the objects rasterized), clipBounds?: [x0, y0, x1, y1] (points, y down: only the part of the art's area inside this rectangle; a rectangle that misses it is refused; dimensions within floating-point error of whole pixels use that pixel count, and other fractional dimensions round up), trimInnerStrokeLobes?: bool (default: the General preference; the value used joins the journal entry)} replace the selection with an embedded image (PNG; grayscale makes a gray PNG, and bitmap a 1-bit TIFF or, where it has transparency, a black-and-white gray PNG with alpha; in a CMYK document with its own colour model, a CMYK image of the art's inks, its transparency as its opacity mask); each defaults to document.rasterEffectsSettings; an image larger than 64 Mpx or 32,768 px a side is refused; art with a visible geometry effect that can't be applied in full (its result is too complex, a Transform effect can't make all its copies, or its plug-in fails, is missing or is turned off, as in Safe Mode) is an error and nothing changes; a frame of threaded text that is rasterized leaves its thread with the text it shows; without a background, an object that draws nothing because Don't Fill Open Paths hides its fills stays as it is, and a selection of only such objects is an error; the image of other art leaves hidden fills out → {id (the image, or its clip group), imageId (the image), width, height, warning?: \"an image couldn't be decoded and is missing from the picture\", \"a Rasterize image could not be drawn on its own grid and was made at the resolution of the drawing around it\" (as raster exports say), a contour gradient was drawn with its first color stop or at a lower resolution, \"the clipping path could not be cut to clipBounds and is the whole outline of the art\", a stroke outline was too complex to trim, or the clip group lost the objects' text wrap options because wrapping text around it would take too much work, joined by \"; \", warningDetails?: the same warnings as separate strings}",
+            "{ppi?, background?: transparent|white|black|\"#rrggbb\" (#rrggbbaa and #rgba are refused), antiAlias?: none|art|type (text snapped to pixels)|bool, padding?|addAround?: pt (0–1000), colorModel?: \"rgb\"|\"cmyk\"|\"grayscale\"|\"bitmap\", clippingMask?: bool (a clip group with the art's outline, and with the edges of a Rasterize image on white that a Transform effect moves, a fill's or stroke's included, cut to the image with clipBounds), ids?: [object id…] (these objects instead of the selection, each directly in a layer or group and not a clipping path of a clip group or clipped layer, unlocked in unlocked layers and groups, containing no locked descendants, off locked artboards, and visible in visible layers and groups; an object inside another listed one is left out, as from a selection; the nearest clip group or clipped layer around each object must be the same one, or none for all; the selection stays as it is, less the objects rasterized), clipBounds?: [x0, y0, x1, y1] (points, y down: only the part of the art's area inside this rectangle; a rectangle that misses it is refused; dimensions within floating-point error of whole pixels use that pixel count, and other fractional dimensions round up), trimInnerStrokeLobes?: bool (default: the General preference; the value used joins the journal entry)} replace the selection with an embedded image (PNG; grayscale makes a gray PNG, and bitmap a 1-bit TIFF or, where it has transparency, a black-and-white gray PNG with alpha; in a CMYK document with its own colour model, a CMYK image of the art's inks, its transparency as its opacity mask) that declares the resolution it is drawn at; each defaults to document.rasterEffectsSettings; an image larger than 64 Mpx or 32,768 px a side is refused; art with a visible geometry effect that can't be applied in full (its result is too complex, a Transform effect can't make all its copies, or its plug-in fails, is missing or is turned off, as in Safe Mode) is an error and nothing changes; a frame of threaded text that is rasterized leaves its thread with the text it shows; without a background, an object that draws nothing because Don't Fill Open Paths hides its fills stays as it is, and a selection of only such objects is an error; the image of other art leaves hidden fills out → {id (the image, or its clip group), imageId (the image), width, height, warning?: \"an image couldn't be decoded and is missing from the picture\", \"a Rasterize image could not be drawn on its own grid and was made at the resolution of the drawing around it\" (as raster exports say), a contour gradient was drawn with its first color stop or at a lower resolution, \"the clipping path could not be cut to clipBounds and is the whole outline of the art\", a stroke outline was too complex to trim, or the clip group lost the objects' text wrap options because wrapping text around it would take too much work, joined by \"; \", warningDetails?: the same warnings as separate strings}",
             has_selection,
             rasterize
         ),
@@ -160,7 +160,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Crop Image",
             ["Object"],
             None,
-            "{rect?: [x, y, width, height] | trim?: true (to the pixels that aren't fully transparent, pixel for pixel; an image with none to cut is left as it is, trimmed: false), ppi?: number (without trim: the cropped image's resolution in pixels per inch, resampled from the cut pixels; 1 to 2400, at most the image's own, or 300 for a linked image; default the image's own; a rect over the whole image with a new ppi only resamples it)} crop the selected image (default: to the artboard it sits on); what its Color Mask hides stays hidden; a linked image that shows its preview is an error: embed or relink it first; the artwork of a Mockup stays where it lies when its photo is cropped, and a crop that leaves the Mockup's surface far off the photo is an error → {id, width, height, trimmed? (with trim), warning? (without trim: as object.rasterize says), warningDetails?: the same warnings as separate strings}",
+            "{rect?: [x, y, width, height] | trim?: true (to the pixels that aren't fully transparent, pixel for pixel; an image with none to cut is left as it is, trimmed: false), ppi?: number (without trim: the cropped image's resolution in pixels per inch, resampled from the cut pixels; 1 to 2400, at most the image's own, or 300 for a linked image; default the image's own; a rect over the whole image with a new ppi only resamples it)} crop the selected image (default: to the artboard it sits on); an image that is drawn or resampled declares the resolution it is made at; what its Color Mask hides stays hidden; a linked image that shows its preview is an error: embed or relink it first; the artwork of a Mockup stays where it lies when its photo is cropped, and a crop that leaves the Mockup's surface far off the photo is an error → {id, width, height, trimmed? (with trim), warning? (without trim: as object.rasterize says), warningDetails?: the same warnings as separate strings}",
             has_image,
             crop_image
         ),
@@ -978,9 +978,9 @@ fn render_png(
     Ok((img.to_png().map_err(EngineError::Other)?, img.width, img.height, warnings))
 }
 
-/// `doc` over `region` as a CMYK image of its ink amounts (as CMYK exports draw them), with the
-/// transparency of `img` (the same art in screen colours) as a greyscale PNG when it has any: a
-/// CMYK image keeps no alpha of its own.
+/// `doc` over `region` as a CMYK image of its ink amounts (as CMYK exports draw them) that declares the
+/// resolution it is drawn at, with the transparency of `img` (the same art in screen colours) as a
+/// greyscale PNG when it has any: a CMYK image keeps no alpha of its own.
 fn cmyk_raster(
     doc: &vectorcraft_doc::Document,
     region: Rect,
@@ -991,7 +991,7 @@ fn cmyk_raster(
     let inks = vectorcraft_render::Renderer::for_pictures().render_region_inks(doc, region, scale, opts);
     let alpha = img.pixels.as_chunks::<4>().0.iter().map(|p| p[3]).collect();
     let pixels = super::rasterfx::InkPixels::new(img.width, img.height, inks, alpha);
-    let blob = pixels.image().ok_or_else(|| EngineError::Other("the CMYK image couldn't be written".into()))?;
+    let blob = pixels.image(scale * 72.0).ok_or_else(|| EngineError::Other("the CMYK image couldn't be written".into()))?;
     Ok((blob, pixels.mask(Default::default()).map_err(EngineError::Other)?))
 }
 
@@ -1001,10 +1001,12 @@ fn cmyk_raster(
 pub(crate) struct Rasterized {
     /// A PNG (greyscale for the Grayscale colour model), a 1-bit TIFF or greyscale PNG for Bitmap
     /// ([`vectorcraft_render::Rendered::to_bilevel`]), or a CMYK image of the art's inks
-    /// ([`cmyk_raster`]).
+    /// ([`cmyk_raster`]). It declares the resolution `ppi`.
     pub(super) blob: vectorcraft_doc::ImageBlob,
     /// A CMYK image's transparency, a greyscale PNG: it becomes the image's opacity mask.
     pub(super) alpha: Option<Vec<u8>>,
+    /// The pixels per inch the art is drawn at.
+    pub(super) ppi: f64,
     width: u32,
     height: u32,
     /// Image pixels → document.
@@ -1028,7 +1030,7 @@ impl Rasterized {
         };
         let mut node = image(d, self.blob);
         if let Some(png) = self.alpha {
-            let art = image(d, vectorcraft_doc::ImageBlob::new("image/png", png));
+            let art = image(d, vectorcraft_doc::ImageBlob::png_at(png, (self.ppi, self.ppi)));
             node.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(art, true)));
         }
         match self.clip {
@@ -1073,6 +1075,7 @@ fn cropped_clip(path: PathData, rule: craft_geom::FillRule, rect: Rect) -> (Path
 /// ([`rasterize_bounds`]) and the room around them, in whole pixels. With `inks`,
 /// a CMYK document's colour model makes a CMYK image ([`cmyk_raster`]); otherwise images are PNGs,
 /// greyscale for the Grayscale and Bitmap colour models (an opaque Bitmap image is a 1-bit TIFF).
+/// The image declares the resolution it is drawn at.
 /// `fine_images` draws it as finely as its images need ([`RenderOptions::fine_images`]), and
 /// `overprints` as Overprint Preview draws it ([`RenderOptions::overprint_preview`]).
 pub(crate) fn rasterize_art(
@@ -1260,7 +1263,7 @@ fn rasterize_art_showing(
     let img = render_pixels(&tmp, region, scale, &opts, look.color_model)?;
     whole()?;
     let png =
-        |bytes: std::result::Result<Vec<u8>, String>| bytes.map(|b| vectorcraft_doc::ImageBlob::new("image/png", b)).map_err(EngineError::Other);
+        |bytes: std::result::Result<Vec<u8>, String>| bytes.map(|b| vectorcraft_doc::ImageBlob::png_at(b, (ppi, ppi))).map_err(EngineError::Other);
     let (blob, alpha) = match look.color_model {
         RasterColorModel::Document if inks && doc.color_mode == vectorcraft_doc::ColorMode::Cmyk => cmyk_raster(&tmp, region, scale, &opts, &img)?,
         RasterColorModel::Document => (png(img.to_png())?, None),
@@ -1274,7 +1277,7 @@ fn rasterize_art_showing(
     let mut warnings = raster_warnings(failed, band_fallbacks, contours, strokes);
     warnings.extend(uncut);
     let xf = Affine::translate(region.origin().to_vec2()) * Affine::scale(1.0 / scale);
-    Ok(Rasterized { blob, alpha, width: img.width, height: img.height, xf, clip, warnings })
+    Ok(Rasterized { blob, alpha, ppi, width: img.width, height: img.height, xf, clip, warnings })
 }
 
 /// The objects `ids` names for Rasterize, in paint order: each an object of the active document,
@@ -1713,7 +1716,7 @@ struct Cut {
     px: image::DynamicImage,
     /// The ICC profile the image's file embeds.
     icc: Option<Vec<u8>>,
-    /// The resolution the image's file declares.
+    /// The resolution the image's file declares, or that of the pixels the cut is resampled to.
     ppi: Option<(f64, f64)>,
     /// Maps the cut pixels into the document.
     xf: Affine,
@@ -1736,12 +1739,14 @@ impl Cut {
         }
     }
 
-    /// The cut resampled to `w` × `h` pixels at 8 bits a sample, gray when it was gray.
+    /// The cut resampled to `w` × `h` pixels at 8 bits a sample, gray when it was gray, with the
+    /// resolution those pixels have in the document.
     fn resampled(self, w: u32, h: u32) -> Result<Self> {
         let (cw, ch, color) = (self.px.width(), self.px.height(), self.px.color());
         let resized = resize_premultiplied(&self.px.into_rgba8(), w, h)?;
         let xf = self.xf * Affine::scale_non_uniform(f64::from(cw) / f64::from(w), f64::from(ch) / f64::from(h));
-        Ok(Self { px: as_gray_if(resized, color), icc: self.icc, ppi: None, xf })
+        let ppi = Some(vectorcraft_tools::cropimage::resolution(xf)).filter(vectorcraft_doc::ppi::in_range);
+        Ok(Self { px: as_gray_if(resized, color), icc: self.icc, ppi, xf })
     }
 }
 
@@ -1782,7 +1787,7 @@ fn crop_pixels(blob: &vectorcraft_doc::ImageBlob, im: &ImageObject, r: Rect) -> 
     }
     let inv = im.xf.inverse();
     let (p0, p1) = (inv * Point::new(r.x0, r.y0), inv * Point::new(r.x1, r.y1));
-    // Only a rect on the pixel grid is cut from the pixels; one between pixels keeps its exact bounds by being drawn.
+    // Only a rect on the pixel grid is cut from the pixels; one between pixels is drawn from its own corner.
     // Checked before decoding, so an off-grid crop of a large image doesn't decode it for nothing.
     let on_grid = |v: f64| (v - v.round()).abs() < 1e-3;
     if ![p0.x, p0.y, p1.x, p1.y].into_iter().all(on_grid) {
@@ -2020,24 +2025,30 @@ fn crop_image(s: &mut Session, p: &Value) -> Result<Value> {
             * bi.xf;
     }
     let read_png = |png: &[u8]| image::load_from_memory_with_format(png, image::ImageFormat::Png).map_err(|e| bad(C, e.to_string()));
+    // Fitted to the box at a resolution asked for, so the image keeps its size.
+    let xf = match target {
+        Some(t) => {
+            let (w, h) = ((r.width() * t).round().max(1.0), (r.height() * t).round().max(1.0));
+            Affine::translate(r.origin().to_vec2()) * Affine::scale_non_uniform(r.width() / w, r.height() / h)
+        }
+        None => Affine::translate(region.origin().to_vec2()) * Affine::scale(1.0 / scale),
+    };
+    // The new image declares the resolution its pixels have in the document.
+    let ppi = vectorcraft_tools::cropimage::resolution(xf);
+    let stored = |png: Vec<u8>| vectorcraft_doc::ImageBlob::png_at(png, ppi);
     // The image drawn as a PNG, with its size and drawing warnings.
-    let draw = |tmp: vectorcraft_doc::Document| -> Result<(Vec<u8>, u32, u32, Vec<&'static str>)> {
+    let draw = |tmp: vectorcraft_doc::Document| -> Result<(vectorcraft_doc::ImageBlob, u32, u32, Vec<&'static str>)> {
         let (png, w, h, warnings) =
             render_png(&tmp, region, scale, &RasterExportOptions::default().render_options(RasterFormat::Png), RasterColorModel::Document)?;
         // At a resolution asked for, the drawing is resampled to the box's size at that resolution.
-        let Some(t) = target else { return Ok((png, w, h, warnings)) };
+        let Some(t) = target else { return Ok((stored(png), w, h, warnings)) };
         let drawn = read_png(&png)?.into_rgba8();
         // Only the decoded pixels are held while they are resampled.
         drop(png);
         let (tw, th) = ((r.width() * t).round().max(1.0) as u32, (r.height() * t).round().max(1.0) as u32);
-        Ok((encode_png(&resize_premultiplied(&drawn, tw, th)?)?, tw, th, warnings))
+        Ok((stored(encode_png(&resize_premultiplied(&drawn, tw, th)?)?), tw, th, warnings))
     };
-    let (png, w, h, warnings) = draw(isolated_doc(&st.doc, vec![bare.clone()]))?;
-    // Fitted to the box at a resolution asked for, so the image keeps its size.
-    let xf = match target {
-        Some(_) => Affine::translate(r.origin().to_vec2()) * Affine::scale_non_uniform(r.width() / f64::from(w), r.height() / f64::from(h)),
-        None => Affine::translate(region.origin().to_vec2()) * Affine::scale(1.0 / scale),
-    };
+    let (own, w, h, warnings) = draw(isolated_doc(&st.doc, vec![bare.clone()]))?;
     // What its color mask shows is drawn in the same way.
     let shown = match MaskPixels::of(&st.doc, &node) {
         Some(MaskPixels::Masked(blob)) => {
@@ -2051,15 +2062,15 @@ fn crop_image(s: &mut Session, p: &Value) -> Result<Value> {
             // Masked pixels that can't be decoded draw nothing: the mask is made again after the edit.
             if masked_warnings != warnings {
                 None
-            } else if hides_any(&read_png(&png)?, &read_png(&masked)?) {
-                Some(MaskPixels::Masked(vectorcraft_doc::ImageBlob::new("image/png", masked)))
+            } else if hides_any(&read_png(&own.bytes)?, &read_png(&masked.bytes)?) {
+                Some(MaskPixels::Masked(masked))
             } else {
                 Some(MaskPixels::Own)
             }
         }
         other => other,
     };
-    put_cropped(s, id, vectorcraft_doc::ImageBlob::new("image/png", png), shown, (w, h), xf)?;
+    put_cropped(s, id, own, shown, (w, h), xf)?;
     let mut out = json!({ "id": id.0, "width": w, "height": h });
     if !warnings.is_empty() {
         out["warning"] = json!(warnings.join("; "));

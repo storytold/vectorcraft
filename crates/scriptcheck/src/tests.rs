@@ -327,6 +327,71 @@ fn a_script_that_shares_names_between_engines_is_a_script() {
     }
 }
 
+/// A line break after the last name ends a statement that shares names between script engines, so a
+/// `/` on the next line starts a regular expression.
+#[test]
+fn a_line_break_ends_an_engine_statement_before_a_regular_expression() {
+    for src in [
+        "export a\n/}/;",
+        "export a, b // names\n/}/;",
+        "export let\n/}/;",
+        "import library.a\n/}/;",
+        "function f(){ import library.a, library.b\n/}/;\n}",
+    ] {
+        let r = report(src);
+        assert_eq!(r.kind, Kind::Script, "{src}");
+        assert!(r.problems.is_empty(), "{src}: {:?}", r.problems);
+    }
+}
+
+/// A name a script imports from another engine is the script's own variable: for the whole function
+/// whose body imports it, and from the statement on in the global code. An exported name keeps its
+/// meaning.
+#[test]
+fn an_imported_name_no_longer_stands_for_the_platforms_object() {
+    for src in [
+        "import library.Socket;\nSocket();",
+        "import library.File, library.Socket;\nSocket();",
+        "function f(){ import library.Socket; return Socket; }\nf();",
+        "function f(){ Socket(); import library.Socket; }\nf();",
+    ] {
+        let r = report(src);
+        assert!(feature(&r, "socket").is_none(), "{src}: {:?}", r.features);
+        assert!(!r.needs.contains(&Need::HostOnly), "{src}: {:?}", r.needs);
+    }
+    // A variable loses the value it held, and a root of the document model is hidden.
+    for (src, lines) in [
+        ("var d = app.preferences;\nd.x;", &[1, 2][..]),
+        ("var d = app.preferences; import library.d;\nd.x;", &[1]),
+        ("app.preferences.x; import library.app;\napp.preferences.x;", &[1]),
+    ] {
+        assert_eq!(feature(&report(src), "preferences").map(|f| f.lines.as_slice()), Some(lines), "{src}");
+    }
+    for src in [
+        "export Socket;\nSocket();",
+        "import library.other;\nSocket();",
+        "Socket.x;\nSocket();\nimport library.Socket;",
+        "function f(){ import library.Socket; }\nSocket();",
+    ] {
+        let r = report(src);
+        assert!(feature(&r, "socket").unwrap().lines.contains(&2), "{src}");
+        assert!(r.needs.contains(&Need::HostOnly), "{src}: {:?}", r.needs);
+    }
+}
+
+/// A script that exports `eval` runs no code given as text, so its own `saveAs` still writes no file.
+#[test]
+fn an_exported_eval_runs_no_text() {
+    let own = "\nvar d = {saveAs: function () {}};\nd.saveAs('x');";
+    let writes = |first: &str| feature(&report(&format!("{first}{own}")), "file.write").map(|f| f.lines.clone());
+    for first in ["export eval;", "export a, eval", "import library.eval;"] {
+        assert_eq!(writes(first), None, "{first}");
+    }
+    for first in ["export a;eval(t);", "export eval;eval(t);"] {
+        assert_eq!(writes(first), Some(vec![3]), "{first}");
+    }
+}
+
 #[test]
 fn binary_and_oversized_files_are_not_checked() {
     let limits = Limits::default();

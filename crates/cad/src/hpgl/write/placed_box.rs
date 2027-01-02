@@ -8,7 +8,7 @@ use std::rc::Rc;
 use craft_geom::{Affine, Rect};
 use vectorcraft_doc::{Document, Node, NodeId, NodeKind, PlacedDocument, SymbolBoxes};
 
-use super::left_out::members;
+use super::left_out::{MAX_INSTANCE_COPIES, members};
 use super::{MAX_NEST, max_generated, shown, skips_plot_paint};
 
 /// How far past the box of a placed file its art may reach by rounding alone, in points.
@@ -53,8 +53,33 @@ struct FileArt {
 struct Visible {
     /// Is there a file with too many objects to be drawn ([`PlacedBoxes::never_fits`])?
     oversized: bool,
-    /// The symbols of its instances.
+    /// The symbols of its instances, without those in `instances`.
     symbols: HashSet<String>,
+    /// Its instances with overrides, which can each show other art than the symbol, up to
+    /// [`MAX_INSTANCE_COPIES`] of them.
+    instances: Vec<Node>,
+}
+
+impl Visible {
+    /// Add instance `n` of `symbol`.
+    fn add_instance(&mut self, n: &Node, symbol: &str) {
+        if n.extras().symbol_overrides.is_empty() || self.instances.len() >= MAX_INSTANCE_COPIES {
+            self.symbols.insert(symbol.to_string());
+        } else {
+            self.instances.push(n.clone());
+        }
+    }
+
+    /// Add what `other`, the art of a placed file, shows.
+    fn add(&mut self, other: &Visible) {
+        self.oversized |= other.oversized;
+        self.symbols.extend(other.symbols.iter().cloned());
+        for n in &other.instances {
+            if let NodeKind::SymbolInstance { symbol, .. } = &n.kind {
+                self.add_instance(n, symbol);
+            }
+        }
+    }
 }
 
 impl PlacedBoxes {
@@ -78,6 +103,19 @@ impl PlacedBoxes {
         }
     }
 
+    /// How far type in `n` can paint past the box that [`Self::reach`] gives for `n`
+    /// ([`vectorcraft_effects::type_reach_within`]). Nothing past the box of a placed file that is measured
+    /// by its art, as that box holds the type in the art too.
+    pub(super) fn type_reach(&self, symbols: &SymbolBoxes, n: &Node) -> f64 {
+        match &n.kind {
+            NodeKind::Layer { clip: false, .. } | NodeKind::Group { clip: false, .. } if self.any && !vectorcraft_effects::has_pathfinder(n) => {
+                shown(n.editing_children()).map(|c| self.type_reach(symbols, c)).fold(0.0, f64::max)
+            }
+            NodeKind::PlacedDocument(p) if self.drawn_box(symbols, p).is_some() => 0.0,
+            _ => vectorcraft_effects::type_reach_within(symbols, n),
+        }
+    }
+
     /// Does `n` hold a placed file that draws past its box where [`Self::reach`] does not measure that: in
     /// a live object, under a clipping path, or in the art of another placed file that holds one so?
     pub(super) fn hides_art(&self, symbols: &SymbolBoxes, n: &Node) -> bool {
@@ -93,7 +131,9 @@ impl PlacedBoxes {
     }
 
     /// Does the visible art of the document show a placed file with too many objects to be drawn, wherever
-    /// it lies? Symbols without a visible instance do not count.
+    /// it lies? Symbols without a visible instance do not count. An instance with overrides counts by the art
+    /// it shows, while the objects copied for that stay within [`MAX_INSTANCE_COPIES`]. One whose art does
+    /// not fit counts by the art of its symbol.
     pub(super) fn shows_oversized(&self, symbols: &SymbolBoxes) -> bool {
         if !self.any {
             return false;
@@ -102,10 +142,24 @@ impl PlacedBoxes {
         let mut found = Visible::default();
         doc.layers.iter().for_each(|l| self.add_visible(symbols, l, false, &mut found));
         let mut looked = HashSet::new();
+        let mut left = MAX_INSTANCE_COPIES;
+        let mut sizes: HashMap<String, usize> = HashMap::new();
         for _ in 0..MAX_NEST {
-            let names: Vec<String> = found.symbols.drain().filter(|name| looked.insert(name.clone())).collect();
-            if found.oversized || names.is_empty() {
+            let instances = std::mem::take(&mut found.instances);
+            let mut names: Vec<String> = found.symbols.drain().filter(|name| looked.insert(name.clone())).collect();
+            if found.oversized || (names.is_empty() && instances.is_empty()) {
                 break;
+            }
+            for n in &instances {
+                let NodeKind::SymbolInstance { symbol, .. } = &n.kind else { continue };
+                let Some(s) = symbols.symbol(symbol) else { continue };
+                let size = *sizes.entry(symbol.clone()).or_insert_with(|| s.art.count_with_masks().max(1));
+                if size <= left {
+                    left -= size;
+                    self.add_visible(symbols, &vectorcraft_brush::instance_art(&s.art, n), true, &mut found);
+                } else if looked.insert(symbol.clone()) {
+                    names.push(symbol.clone());
+                }
             }
             for art in names.iter().filter_map(|name| symbols.symbol(name)).map(|s| &s.art) {
                 self.add_visible(symbols, art, true, &mut found);
@@ -121,14 +175,11 @@ impl PlacedBoxes {
             return;
         }
         match &n.kind {
-            NodeKind::SymbolInstance { symbol, .. } => {
-                found.symbols.insert(symbol.clone());
-            }
+            NodeKind::SymbolInstance { symbol, .. } => found.add_instance(n, symbol),
             NodeKind::PlacedDocument(p) if self.never_fits(symbols.document(), p) => found.oversized = true,
             NodeKind::PlacedDocument(p) => {
                 if let Some(art) = self.file_art(symbols, p) {
-                    found.oversized |= art.visible.oversized;
-                    found.symbols.extend(art.visible.symbols.iter().cloned());
+                    found.add(&art.visible);
                 }
             }
             _ => members(n).for_each(|c| self.add_visible(symbols, c, false, found)),
@@ -137,15 +188,18 @@ impl PlacedBoxes {
 
     /// Is `n` a placed file with too many objects to be drawn, or does it show nothing but such files: in a
     /// group, a live object, a symbol or another placed file? A clipping path counts only when it paints.
-    /// Hidden members of a live object count, because it can draw them, and an instance with overrides can
-    /// show other art than its symbol.
+    /// What has Crop Marks shows the marks as well, except a file that is not drawn itself. Hidden members
+    /// of a live object count, because it can draw them, and an instance with overrides can show other art
+    /// than its symbol.
     pub(super) fn only_oversized(&self, symbols: &SymbolBoxes, n: &Node) -> bool {
         if !self.any {
             return false;
         }
         match &n.kind {
+            NodeKind::PlacedDocument(p) if self.never_fits(symbols.document(), p) => true,
+            _ if vectorcraft_effects::has_crop_marks(n) => false,
             NodeKind::SymbolInstance { .. } if !n.extras().symbol_overrides.is_empty() => false,
-            NodeKind::PlacedDocument(p) => self.never_fits(symbols.document(), p) || self.file_art(symbols, p).is_some_and(|art| art.only_oversized),
+            NodeKind::PlacedDocument(p) => self.file_art(symbols, p).is_some_and(|art| art.only_oversized),
             NodeKind::SymbolInstance { symbol, .. } => {
                 let known = self.oversized_symbols.borrow().get(symbol).copied();
                 known.unwrap_or_else(|| {
@@ -218,7 +272,7 @@ impl PlacedBoxes {
         let mut names = HashSet::new();
         art.iter().for_each(|n| self.add_symbols(symbols, n, &mut names));
         let reach = art.iter().filter_map(|n| {
-            let type_reach = vectorcraft_effects::type_reach_within(symbols, n);
+            let type_reach = self.type_reach(symbols, n);
             self.reach(symbols, n).map(|b| b.inflate(type_reach, type_reach))
         });
         let reach = reach.reduce(|a, b| a.union(b));

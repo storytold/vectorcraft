@@ -22,12 +22,14 @@
 //! work alike, and they are listed. Embed (Break Link) turns one into an editable copy of its art.
 
 use std::borrow::Cow;
+#[cfg(test)]
+use std::cell::Cell;
 use std::cell::{OnceCell, RefCell};
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
 use craft_docpath::PathKind;
 use craft_geom::{Affine, FillRule, Homography, PathData, Rect, shapes};
@@ -36,9 +38,7 @@ use vectorcraft_brush::stored_art::StoredArt;
 use vectorcraft_color::cms::{self, Cms};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::color_mask::ColorMask;
-use vectorcraft_doc::links::{
-    Align, DROPPED_PATH, LinkGiven, PROXY_SIZE, Preserve, ShownFile, dropped_path_key, hash_bytes, hash_reader, path_separators,
-};
+use vectorcraft_doc::links::{Align, DROPPED_PATH, LinkGiven, Preserve, ShownFile, dropped_path_key, hash_bytes, hash_reader, path_separators};
 use vectorcraft_doc::placed_document::key_for;
 use vectorcraft_doc::separated::PlateFile;
 use vectorcraft_doc::source::{Source, SourceError};
@@ -54,6 +54,7 @@ pub(crate) use vectorcraft_import::load::{kept_unread, readable, readable_and_ke
 
 use super::fileio::{self, FileBytes, RasterImage, absolute_path, file_created, file_stamp, read_file, write_data_file};
 use super::place::dcs::{PlateComparison, PlateFingerprints, compare_plate_files, compare_plate_files_with};
+use super::place::document::ColorsShown;
 use super::{
     CommandSpec, EngineError, Result, Session, bad, cmd, has_doc, ids_param, object_param, recorded_switch_or, recorded_text, str_param, switch_or,
     text_param,
@@ -770,8 +771,29 @@ impl Found {
     fn read(&mut self) -> Result<Arc<Vec<u8>>> {
         match self.bytes.take() {
             Some(b) => Ok(b),
-            None => read_file(&self.path).map(fileio::share_file),
+            None => {
+                let key = ProbeReads::key(self);
+                if let Some(bytes) = ProbeReads::bytes(key.as_ref()) {
+                    return Ok(bytes);
+                }
+                ProbeReads::before_read();
+                #[cfg(test)]
+                if FAILED_BUFFER_READS.get().is_some() {
+                    FAILED_BUFFER_READS.set(FAILED_BUFFER_READS.get().map(|n| n + 1));
+                    return Err(SourceError::Memory.into());
+                }
+                let bytes = read_file(&self.path).map(fileio::share_file)?;
+                if key == ProbeReads::key(self) && bytes.len() as u64 == self.size {
+                    ProbeReads::keep_bytes(key, &bytes);
+                }
+                Ok(bytes)
+            }
         }
+    }
+
+    /// The fingerprint of the bytes which were read, shared by the comparisons and reads of this file.
+    fn bytes_hash(&self, bytes: &[u8]) -> String {
+        ProbeReads::hash_bytes(self, bytes)
     }
 
     /// Whether the file has the size and the time that `link` keeps.
@@ -787,7 +809,19 @@ impl Found {
         if link.size.is_some_and(|size| size != self.size) {
             return fileio::can_read(&self.path, self.size).then_some(false);
         }
-        let hash = fileio::hash_file(&self.path, self.size)?;
+        let key = ProbeReads::key(self);
+        let hash = if let Some(hash) = ProbeReads::hash(key.as_ref()) {
+            hash
+        } else if let Some(bytes) = ProbeReads::bytes(key.as_ref()) {
+            self.bytes_hash(&bytes)
+        } else {
+            ProbeReads::count_read();
+            let hash = fileio::hash_file(&self.path, self.size)?;
+            if key == ProbeReads::key(self) {
+                ProbeReads::keep_hash(key, &hash);
+            }
+            hash
+        };
         let same = hash == *kept;
         self.hash = Some(hash);
         Some(same)
@@ -797,7 +831,10 @@ impl Found {
     /// [`file_room`](super::place::document::file_room). Where the free memory isn't known, any file is read.
     fn has_room(&self) -> bool {
         use super::place::document::file_room;
-        self.bytes.is_some() || vectorcraft_doc::source::free_memory().is_none() || self.size <= file_room(self.size) as u64
+        self.bytes.is_some()
+            || ProbeReads::retain_for(self)
+            || vectorcraft_doc::source::free_memory().is_none()
+            || self.size <= file_room(self.size) as u64
     }
 
     /// Reads and holds the bytes of a file whose hash was taken on disk and checks that hash.
@@ -808,7 +845,7 @@ impl Found {
             return None;
         }
         let bytes = self.read().ok()?;
-        let same = hash_bytes(&bytes) == hash;
+        let same = self.bytes_hash(&bytes) == hash;
         self.bytes = Some(bytes);
         Some(same)
     }
@@ -816,7 +853,7 @@ impl Found {
     /// `base` pointing at this file with the size and hash of `bytes`. Keeps the settled time only
     /// when the bytes read match the size found earlier.
     fn link(&self, bytes: &[u8], base: &LinkInfo) -> LinkInfo {
-        self.link_hashed(hash_bytes(bytes), bytes.len() as u64, base)
+        self.link_hashed(self.bytes_hash(bytes), bytes.len() as u64, base)
     }
 
     /// [`Self::link`] with the hash already taken of the `size` bytes read of the file.
@@ -833,6 +870,164 @@ impl Found {
             _ => base.relative.clone(),
         };
         LinkInfo { path: self.path.clone(), relative, ..base.clone() }
+    }
+}
+
+/// A file as located and stamped in the current operation. An exact modification time and the
+/// file's identity distinguish most replacements and rewrites; Unix also supplies a change time.
+/// Windows does not expose change time through our safe file identity API. We accept that an
+/// in-place rewrite preserving size and modification time may go unnoticed within one operation.
+/// A separate operation does not reuse this cache.
+type ProbedFile = (PathBuf, u64, (bool, std::time::Duration), Option<[u64; 4]>);
+
+#[derive(Default)]
+struct ProbeResult {
+    hash: Option<String>,
+    bytes: Weak<Vec<u8>>,
+}
+
+#[derive(Default)]
+struct Probed {
+    files: BTreeMap<ProbedFile, ProbeResult>,
+    // Retain only the last read ourselves. A placed page or decoded image that still holds the
+    // original file keeps its weak entry usable, even across intervening reads of other files.
+    last: Option<Arc<Vec<u8>>>,
+}
+
+thread_local! {
+    static PROBED: RefCell<Option<Probed>> = const { RefCell::new(None) };
+}
+
+#[cfg(test)]
+thread_local! {
+    // Counts actual full-file reads, including the streamed hash that status checks use.
+    static PROBE_READS: Cell<usize> = const { Cell::new(0) };
+    // Simulate a failed full-buffer allocation without affecting the streamed comparison.
+    static FAILED_BUFFER_READS: Cell<Option<usize>> = const { Cell::new(None) };
+}
+
+/// Within each check, update or resolve, reuse a file's fingerprint and any already-held bytes.
+/// Nested operations on a thread share the outer scope; separate operations and threads do not.
+pub(super) struct ProbeReads(bool);
+
+impl ProbeReads {
+    pub(super) fn begin() -> Self {
+        Self(PROBED.with(|p| {
+            let mut p = p.borrow_mut();
+            let outermost = p.is_none();
+            p.get_or_insert_with(Probed::default);
+            outermost
+        }))
+    }
+
+    fn key(f: &Found) -> Option<ProbedFile> {
+        if !PROBED.with(|p| p.borrow().is_some()) {
+            return None;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if !fileio::hash_read_allowed(f.size) {
+            return None;
+        }
+        // Recheck the path's authority and stamp, not just the earlier locate. A refused path
+        // must never get bytes through another authorized path's cached entry.
+        let stamp = fileio::source_stamp(&f.path)?;
+        if !fileio::can_read(&f.path, f.size) {
+            return None;
+        }
+        if stamp.size != f.size || stamp.modified.and_then(|(before, time)| (!before).then_some(time.as_millis() as u64)) != f.modified {
+            return None;
+        }
+        crate::file_access::check_read(&f.path).ok()?;
+        let real = std::fs::canonicalize(&f.path).unwrap_or_else(|_| PathBuf::from(&f.path));
+        #[cfg(windows)]
+        let identity = {
+            let (volume, index) = vectorcraft_doc::source::file_id(&real)?;
+            Some([volume, index, 0, 0])
+        };
+        #[cfg(not(windows))]
+        let identity = stamp.id;
+        Some((real, stamp.size, stamp.modified?, identity))
+    }
+
+    fn bytes(key: Option<&ProbedFile>) -> Option<Arc<Vec<u8>>> {
+        PROBED.with(|p| p.borrow().as_ref()?.files.get(key?)?.bytes.upgrade())
+    }
+
+    fn hash(key: Option<&ProbedFile>) -> Option<String> {
+        PROBED.with(|p| p.borrow().as_ref()?.files.get(key?)?.hash.clone())
+    }
+
+    fn count_read() {
+        #[cfg(test)]
+        PROBE_READS.with(|n| n.set(n.get() + 1));
+    }
+
+    /// Whether this file's bytes are already held. Drop the cache's unrelated most-recent
+    /// buffer on a miss, before the caller asks the system how much memory remains.
+    fn retain_for(f: &Found) -> bool {
+        let cached = Self::bytes(Self::key(f).as_ref()).is_some();
+        if !cached {
+            Self::release_last();
+        }
+        cached
+    }
+
+    fn before_read() {
+        Self::count_read();
+        Self::release_last();
+    }
+
+    fn release_last() {
+        PROBED.with(|p| {
+            if let Some(p) = p.borrow_mut().as_mut() {
+                p.last = None;
+            }
+        });
+    }
+
+    fn keep_bytes(key: Option<ProbedFile>, bytes: &Arc<Vec<u8>>) {
+        let Some(key) = key else { return };
+        PROBED.with(|p| {
+            if let Some(p) = p.borrow_mut().as_mut() {
+                let result = p.files.entry(key).or_default();
+                // A previous streamed fingerprint may describe a different read. Only use it
+                // together with the exact buffer whose hash we computed.
+                result.hash = None;
+                result.bytes = Arc::downgrade(bytes);
+                p.last = Some(Arc::clone(bytes));
+            }
+        });
+    }
+
+    fn keep_hash(key: Option<ProbedFile>, hash: &str) {
+        let Some(key) = key else { return };
+        PROBED.with(|p| {
+            if let Some(p) = p.borrow_mut().as_mut() {
+                p.files.entry(key).or_default().hash = Some(hash.to_owned());
+            }
+        });
+    }
+
+    fn hash_bytes(f: &Found, bytes: &[u8]) -> String {
+        let key = Self::key(f);
+        // The saved hash can stand for this slice only if the slice is the actual cached buffer.
+        let cached = Self::bytes(key.as_ref()).is_some_and(|held| std::ptr::eq(held.as_slice(), bytes));
+        if cached && let Some(hash) = Self::hash(key.as_ref()) {
+            return hash;
+        }
+        let hash = hash_bytes(bytes);
+        if cached {
+            Self::keep_hash(key, &hash);
+        }
+        hash
+    }
+}
+
+impl Drop for ProbeReads {
+    fn drop(&mut self) {
+        if self.0 {
+            PROBED.with(|p| *p.borrow_mut() = None);
+        }
     }
 }
 
@@ -1162,7 +1357,12 @@ fn refused(link: &LinkInfo, doc_path: Option<&str>) -> Option<craft_docpath::Ref
 /// file of a link that keeps no hash, and one whose hash can't be taken on disk, is read as others. An
 /// image placed from a DCS file is modified when one of its plate files of their own changed.
 fn probe(g: &Group, base: LinkBase) -> (Status, Option<Found>) {
-    find_file(g, base).map_or((Status::Missing, None), |f| compare_file(g, f, None))
+    probe_with_bytes(g, base, false)
+}
+
+/// Like `probe`, but keep a file that must be read again when the comparison needs its bytes.
+fn probe_with_bytes(g: &Group, base: LinkBase, prefer_bytes: bool) -> (Status, Option<Found>) {
+    find_file(g, base).map_or((Status::Missing, None), |f| compare_file(g, f, None, prefer_bytes))
 }
 
 /// Where the file of group `g` (of a document looking from `base`) is.
@@ -1174,14 +1374,14 @@ fn find_file(g: &Group, base: LinkBase) -> Option<Found> {
 
 /// What [`probe`] tells of the file `f` found for group `g`. `scanned`: the images whose plate files the
 /// panel's worker found changed in the same document.
-fn compare_file(g: &Group, f: Found, scanned: Option<&BTreeSet<NodeId>>) -> (Status, Option<Found>) {
+fn compare_file(g: &Group, f: Found, scanned: Option<&BTreeSet<NodeId>>, prefer_bytes: bool) -> (Status, Option<Found>) {
     if plates_changed(g, &f, scanned) {
         return (Status::Modified, Some(f));
     }
     if f.is_as_linked(&g.link) {
         return (Status::Ok, Some(f));
     }
-    compare_contents(g, f)
+    compare_contents(g, f, prefer_bytes)
 }
 
 /// Whether the plate files of group `g` beside its file `f` changed, with `scanned` as in [`compare_file`].
@@ -1192,16 +1392,37 @@ fn plates_changed(g: &Group, f: &Found, scanned: Option<&BTreeSet<NodeId>>) -> b
 }
 
 /// [`compare_file`] by the contents of the file, whatever its size and time tell.
-fn compare_contents(g: &Group, mut f: Found) -> (Status, Option<Found>) {
+fn compare_contents(g: &Group, mut f: Found, prefer_bytes: bool) -> (Status, Option<Found>) {
     let l = &g.link;
+    // A known fingerprint answers the comparison even after the temporary source buffer was
+    // released. Only read a placed file again if it will actually be needed.
+    let known = g.document.is_some() && ProbeReads::hash(ProbeReads::key(&f).as_ref()).is_some();
+    // Status checks keep the disk-only path; a read that will use the result can fingerprint
+    // the same buffer it decodes. Do not allocate merely for a known hash, a changed size or over the room limit.
+    let keep = prefer_bytes && !known && f.has_room() && l.size.is_none_or(|size| size == f.size);
     if g.document.is_some()
+        && !keep
         && let Some(same) = f.has_contents_of(l)
     {
         return (if same { Status::Ok } else { Status::Modified }, Some(f));
     }
-    let Ok(bytes) = f.read() else { return (Status::Missing, None) };
+    let bytes = match f.read() {
+        Ok(bytes) => bytes,
+        Err(_) => {
+            // The early full-buffer read is only an optimization for placed documents. If it
+            // fails (e.g. an allocation), retain the streamed comparison and let the actual
+            // update report its own read error if the file is modified.
+            if g.document.is_some()
+                && keep
+                && let Some(same) = f.has_contents_of(l)
+            {
+                return (if same { Status::Ok } else { Status::Modified }, Some(f));
+            }
+            return (Status::Missing, None);
+        }
+    };
     let same = match &l.hash {
-        Some(h) => *h == hash_bytes(&bytes),
+        Some(h) => *h == f.bytes_hash(&bytes),
         // Linked before links kept a hash: the image the file decodes to.
         None => g.document.is_none() && super::place::dcs::raster(&bytes, Some(&f.path)).is_ok_and(|img| img.key == g.key),
     };
@@ -1249,7 +1470,7 @@ fn shown_status(doc: &Document, g: &Group, base: LinkBase, scanned: Option<Scann
     {
         return (if same { Status::Ok } else { Status::Modified }, Some(f));
     }
-    compare_file(g, f, plates)
+    compare_file(g, f, plates, false)
 }
 
 /// Whether [`probe`] would find group `g`'s file missing, without reading or hashing its content.
@@ -1815,6 +2036,12 @@ pub(super) fn output_linked_images_with_cache<'a>(
         decoded.primary_notes = notes;
     } else if !matches!(art, OutputArt::Editable { image_warnings: false }) {
         warnings = notes.warnings();
+        let images = notes.images_by_warning();
+        if !images.is_empty() {
+            let out = out.to_mut();
+            out.keep_image_notes(&images);
+            out.mark_unaffected_images(notes.unaffected);
+        }
     }
     if search != OutputSearch::Primary && !keys.is_empty() {
         let limited = base.alternate.is_some_and(|alternate| alternate.limited.load(Ordering::Relaxed));
@@ -1896,9 +2123,16 @@ struct RecoveredImage {
 }
 
 impl RecoveredImage {
-    fn report_color(&self, notes: &mut ProfileNotes, included: bool, loss: Option<&str>) {
-        if included && let Some(note) = joined_image_notes(self.color_note.as_deref(), loss) {
+    /// Adds to `notes` what image object `id`, which shows this file, loses of its color, when it is `included`.
+    fn report_color(&self, notes: &mut ProfileNotes, id: NodeId, included: &BTreeSet<NodeId>, loss: Option<&str>) {
+        if !included.contains(&id) {
+            return;
+        }
+        if let Some(note) = joined_image_notes(self.color_note.as_deref(), loss) {
             notes.add(&self.link.path, note);
+            notes.add_image(&self.link.path, &self.image.blob.bytes);
+        } else {
+            notes.unaffected.insert(id);
         }
     }
 }
@@ -2097,14 +2331,14 @@ fn use_raster_sources(
         im.key.clone_from(&source.image.key);
         // Only a source never read has its colors here.
         let Some(colors) = colors.get(&key) else {
-            source.report_color(refused, included.contains(&n.id), None);
+            source.report_color(refused, n.id, included, None);
             return (out, ClipTo::Keep);
         };
         let img = &source.image;
         // A hidden image takes the pixels too, but its color is not missing from a print.
         let mut settle = |out: &mut Node| {
             let loss = colors.settle(out, awaits_file_color(n));
-            source.report_color(refused, included.contains(&n.id), loss);
+            source.report_color(refused, n.id, included, loss);
         };
         if n.is_distorted_image() {
             let link = im.link.clone();
@@ -2593,21 +2827,156 @@ impl ShownInks {
     /// `blob`, a linked image, with a preview in the colors its inks show in; making it also checks
     /// that the pixels can be read. Unchanged when it isn't a CMYK image, is no larger than a preview,
     /// its inks can't be read or there isn't enough memory for them; [`readable`] then checks it and
-    /// makes its preview.
+    /// makes its preview. The preview keeps the file's clipping path ([`fileio::preview_with_clip`]),
+    /// and copies of the documents that link to the file store it ([`Self::stored_preview`]).
     pub(crate) fn preview(&self, blob: ImageBlob) -> ImageBlob {
-        if !shows_inks(&blob) || blob.header_size().is_none_or(|(w, h)| w.max(h) <= PROXY_SIZE) {
-            return blob;
+        self.previewed(&blob).unwrap_or(blob)
+    }
+
+    /// [`Self::preview`], `None` when `blob` stays unchanged.
+    fn previewed(&self, blob: &ImageBlob) -> Option<ImageBlob> {
+        let shown = cms::with_active(Arc::clone(&self.through), || vectorcraft_render::with_ink_preview(blob, self.own));
+        let previewed = fileio::preview_with_clip(shown.ok().flatten()?);
+        #[cfg(test)]
+        INK_PREVIEWS_MADE.set(INK_PREVIEWS_MADE.get() + 1);
+        if let Some(preview) = &previewed.proxy {
+            ink_previews().note((&blob.bytes, self.own), ColorsShown::of_inks(&self.through), preview);
         }
-        match cms::with_active(Arc::clone(&self.through), || vectorcraft_render::cmyk_rgba(&blob, self.own)) {
-            Ok(Some(shown)) => blob.with_shown_proxy(shown),
-            Ok(None) | Err(_) => blob,
-        }
+        Some(previewed)
+    }
+
+    /// The preview that a copy of a document stores for `blob`, a linked CMYK image the document shows
+    /// this way: the one made of its file in these colors before, else one made now and kept for the
+    /// next copies. `None` when it can't be made.
+    fn stored_preview(&self, blob: &ImageBlob) -> Option<Arc<Vec<u8>>> {
+        let made = ink_previews().reuse((&blob.bytes, self.own), &ColorsShown::of_inks(&self.through));
+        made.or_else(|| {
+            let preview = self.previewed(blob)?.proxy?;
+            ink_previews().keep(&blob.bytes, &preview, InkPreviews::MOST_BYTES);
+            Some(preview)
+        })
     }
 }
 
+/// The previews made of the inks of linked CMYK images. A save takes the previews it stores from here,
+/// and so does Data Recovery, which makes a copy of a document at every interval.
+struct InkPreviews {
+    /// Those of each file in memory, by the address of its bytes and by whether its inks show through
+    /// the profile it embeds.
+    files: BTreeMap<(usize, bool), FilePreviews>,
+    /// How many `files` there are when the closed ones are next left out.
+    most_files: usize,
+    /// How many document copies have begun.
+    copies: u64,
+    /// The previews kept for document copies, keyed by the address of their bytes. Holding a preview
+    /// keeps that address from being reused. Previews of earlier copies make room when space runs out.
+    kept: BTreeMap<usize, KeptPreview>,
+    /// The size of the `kept` ones together.
+    kept_bytes: usize,
+}
+
+/// A preview kept in memory, with the file it was made of, which this does not keep.
+struct KeptPreview {
+    of: Weak<Vec<u8>>,
+    preview: Arc<Vec<u8>>,
+    /// The number of the last copy that stored this preview.
+    copy: u64,
+}
+
+/// The previews made of one file, its inks shown one way. This keeps neither the file nor a preview in
+/// memory.
+struct FilePreviews {
+    of: Weak<Vec<u8>>,
+    /// Each with the color settings it was made in.
+    made: Vec<(ColorsShown, Weak<Vec<u8>>)>,
+}
+
+impl InkPreviews {
+    /// The most bytes of previews kept for copies of documents.
+    const MOST_BYTES: usize = 64 << 20;
+    /// The fewest files among which closed ones are looked for.
+    const FEWEST_FILES: usize = 64;
+
+    const fn new() -> Self {
+        Self { files: BTreeMap::new(), most_files: Self::FEWEST_FILES, copies: 0, kept: BTreeMap::new(), kept_bytes: 0 }
+    }
+
+    /// Begins a copy of a document: the previews it does not store make room for those it does.
+    fn begin_copy(&mut self) {
+        self.copies += 1;
+    }
+
+    /// The key in `files` of a file's bytes, with whether its inks show through the profile it embeds.
+    /// No other file can have the address while the entry is there.
+    fn key((bytes, own): (&Arc<Vec<u8>>, bool)) -> (usize, bool) {
+        (Arc::as_ptr(bytes) as usize, own)
+    }
+
+    /// The preview made of `file` in `colors`, while it is in memory.
+    fn find(&self, file: (&Arc<Vec<u8>>, bool), colors: &ColorsShown) -> Option<Arc<Vec<u8>>> {
+        let made = &self.files.get(&Self::key(file))?.made;
+        made.iter().find(|(of, _)| of == colors).and_then(|(_, preview)| preview.upgrade())
+    }
+
+    /// Finds the preview for this copy and marks it as used if it is kept.
+    fn reuse(&mut self, file: (&Arc<Vec<u8>>, bool), colors: &ColorsShown) -> Option<Arc<Vec<u8>>> {
+        let preview = self.find(file, colors)?;
+        if let Some(kept) = self.kept.get_mut(&(Arc::as_ptr(&preview) as usize)) {
+            kept.copy = self.copies;
+        }
+        Some(preview)
+    }
+
+    /// Remembers that `preview` was made of `file` in `colors`.
+    fn note(&mut self, file: (&Arc<Vec<u8>>, bool), colors: ColorsShown, preview: &Arc<Vec<u8>>) {
+        if self.files.len() >= self.most_files {
+            self.leave_out_closed();
+        }
+        let made = &mut self.files.entry(Self::key(file)).or_insert_with(|| FilePreviews { of: Arc::downgrade(file.0), made: vec![] }).made;
+        made.retain(|(of, preview)| *of != colors && preview.strong_count() > 0);
+        made.push((colors, Arc::downgrade(preview)));
+    }
+
+    /// Leaves out the files that are no longer in memory, with the previews kept of them.
+    fn leave_out_closed(&mut self) {
+        self.files.retain(|_, previews| previews.of.strong_count() > 0);
+        self.most_files = (self.files.len() * 2).max(Self::FEWEST_FILES);
+        self.kept.retain(|_, kept| kept.of.strong_count() > 0);
+        self.kept_bytes = self.kept.values().map(|kept| kept.preview.len()).sum();
+    }
+
+    /// Keeps `preview`, made of the file `bytes` for a copy of a document, if it fits within `most`
+    /// bytes. Previews of earlier copies make room first. If the document's previews exceed the
+    /// limit, the next copy can reuse the same ones and remake only those that did not fit.
+    fn keep(&mut self, bytes: &Arc<Vec<u8>>, preview: &Arc<Vec<u8>>, most: usize) {
+        if self.kept_bytes.saturating_add(preview.len()) > most {
+            self.kept.retain(|_, kept| kept.copy == self.copies);
+            self.kept_bytes = self.kept.values().map(|kept| kept.preview.len()).sum();
+        }
+        if preview.len() > most.saturating_sub(self.kept_bytes) {
+            return;
+        }
+        self.kept.insert(Arc::as_ptr(preview) as usize, KeptPreview { of: Arc::downgrade(bytes), preview: Arc::clone(preview), copy: self.copies });
+        self.kept_bytes += preview.len();
+    }
+}
+
+static INK_PREVIEWS: Mutex<InkPreviews> = Mutex::new(InkPreviews::new());
+
+fn ink_previews() -> MutexGuard<'static, InkPreviews> {
+    INK_PREVIEWS.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many previews this thread made of inks ([`ShownInks::previewed`]).
+    static INK_PREVIEWS_MADE: Cell<usize> = const { Cell::new(0) };
+}
+
 /// `d` as a file that stores only the previews of its linked images holds it: its placed documents
-/// with previews in its color settings ([`super::place::document::with_current_previews`]), and a
-/// preview for each way its objects show a linked image ([`with_image_previews_apart`]).
+/// with previews in its color settings ([`super::place::document::with_current_previews`]), and its
+/// linked CMYK images with one in the colors they show in, for each way its objects show them
+/// ([`with_image_previews_apart`]).
 pub(crate) fn with_previews_apart(d: &Document) -> Cow<'_, Document> {
     let current = match super::place::document::with_current_previews(d) {
         Cow::Borrowed(d) => return with_image_previews_apart(d),
@@ -2620,109 +2989,72 @@ pub(crate) fn with_previews_apart(d: &Document) -> Cow<'_, Document> {
     Cow::Owned(apart.unwrap_or(current))
 }
 
-/// The two previews that [`previews_through_both`] made of an image.
-struct PreviewPair {
-    /// The file they were made of, which this does not keep in memory.
-    of: Weak<Vec<u8>>,
-    colors: super::place::document::ColorsShown,
-    /// Through the document's profile, and through the one the file embeds.
-    previews: [Arc<Vec<u8>>; 2],
-}
-
-/// The pairs kept for the next copy of a document: Data Recovery makes one at every interval.
-static PREVIEW_PAIRS: Mutex<VecDeque<PreviewPair>> = Mutex::new(VecDeque::new());
-
-/// The most pairs [`PREVIEW_PAIRS`] holds. A preview is at most [`PROXY_SIZE`] pixels on a side.
-const MAX_PREVIEW_PAIRS: usize = 64;
-
-#[cfg(test)]
-thread_local! {
-    /// How many times this thread made the two previews of an image ([`previews_through_both`]).
-    static PAIRS_MADE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
-/// Linked CMYK image `blob` of `d` with the preview it has through the document's profile, and with
-/// the one it has through the profile its file embeds. One that can't be made is missing. Both are
-/// made once for the same file and color settings.
-fn previews_through_both(d: &Document, blob: &ImageBlob) -> [ImageBlob; 2] {
-    let colors = super::place::document::ColorsShown::of(&super::colormgmt::doc_cms(d));
-    let kept = {
-        let mut pairs = PREVIEW_PAIRS.lock().unwrap_or_else(PoisonError::into_inner);
-        pairs.retain(|pair| pair.of.strong_count() > 0);
-        let at = pairs.iter().position(|pair| std::ptr::eq(pair.of.as_ptr(), Arc::as_ptr(&blob.bytes)) && pair.colors == colors);
-        at.and_then(|at| pairs.remove(at)).map(|pair| {
-            let previews = pair.previews.clone();
-            pairs.push_back(pair);
-            previews
-        })
-    };
-    if let Some(previews) = kept {
-        return previews.map(|preview| ImageBlob { proxy: Some(preview), ..blob.clone() });
-    }
-    #[cfg(test)]
-    PAIRS_MADE.set(PAIRS_MADE.get() + 1);
-    let made = [false, true].map(|own| fileio::preview_with_clip(ShownInks::in_document(d, own).preview(ImageBlob { proxy: None, ..blob.clone() })));
-    if let [Some(plain), Some(own)] = made.each_ref().map(|image| image.proxy.clone()) {
-        let mut pairs = PREVIEW_PAIRS.lock().unwrap_or_else(PoisonError::into_inner);
-        while pairs.len() >= MAX_PREVIEW_PAIRS {
-            pairs.pop_front();
-        }
-        pairs.push_back(PreviewPair { of: Arc::downgrade(&blob.bytes), colors, previews: [plain, own] });
-    }
-    made
-}
-
-/// `d` with an image for each way its objects show one. Where linked objects show one CMYK image both
-/// through the document's profile and through the one its file embeds, each way of showing it has an
-/// image with a preview of its own: the objects that show it through the embedded profile get a copy
-/// of the image, its key with a copy number ([`matches_image_key`]).
-/// An image whose pixels `d` does not have stays as it is, and one whose previews can't both be made,
-/// such as for lack of memory, is stored whole.
+/// `d` with the preview each of its linked CMYK images has in its colors
+/// ([`ShownInks::stored_preview`]), and with an image for each way its objects show one
+/// ([`store_both_ways`]). An image whose pixels `d` does not have stays as it is, and so does one that is
+/// shown one way and whose preview can't be made.
 fn with_image_previews_apart(d: &Document) -> Cow<'_, Document> {
-    if d.color_mode == ColorMode::Cmyk || d.images.values().all(|b| b.proxy.is_none()) {
+    let previewed = |b: &ImageBlob| b.proxy.is_some() && !b.is_proxy() && shows_inks(b);
+    let inked: BTreeMap<&str, &ImageBlob> = d.images.iter().filter(|(_, b)| previewed(b)).map(|(key, b)| (key.as_str(), b)).collect();
+    if inked.is_empty() {
         return Cow::Borrowed(d);
     }
+    ink_previews().begin_copy();
     let stored = with_brush_art(d);
     // By key: whether an object shows the image through the document's profile, and through its own.
     let mut shown: BTreeMap<&str, [bool; 2]> = BTreeMap::new();
     stored.visit_images(|n, im| {
-        shown.entry(im.key.as_str()).or_default()[usize::from(n.extras().embedded_profile)] = true;
+        let own = n.extras().embedded_profile && d.color_mode != ColorMode::Cmyk;
+        shown.entry(im.key.as_str()).or_default()[usize::from(own)] = true;
     });
-    shown.retain(|_, ways| *ways == [true; 2]);
-    if shown.is_empty() {
-        return Cow::Borrowed(d);
-    }
     let linked = stored.linked_only_images();
+    let inks = [false, true].map(|own| ShownInks::in_document(d, own));
     let mut out: Option<Document> = None;
-    for key in shown.into_keys().filter(|key| linked.contains(*key)) {
-        let Some(blob) = d.images.get(key).filter(|b| b.proxy.is_some() && !b.is_proxy() && shows_inks(b)) else { continue };
-        let [plain, own] = previews_through_both(d, blob);
-        if plain.proxy == own.proxy && plain.proxy.is_some() {
-            if plain.proxy != blob.proxy {
-                out.get_or_insert_with(|| d.clone()).images.insert(key.to_owned(), plain);
-            }
-            continue;
+    for (key, [plain, own]) in shown.into_iter().filter(|(key, _)| linked.contains(*key)) {
+        let Some(&blob) = inked.get(key) else { continue };
+        if plain && own {
+            store_both_ways(&mut out, d, (key, blob), &inks);
+        } else if let Some(preview) = inks[usize::from(own)].stored_preview(blob)
+            && blob.proxy.as_ref() != Some(&preview)
+        {
+            let blob = ImageBlob { proxy: Some(preview), ..blob.clone() };
+            out.get_or_insert_with(|| d.clone()).images.insert(key.to_owned(), blob);
         }
-        let out = out.get_or_insert_with(|| d.clone());
-        if plain.proxy.is_none() || own.proxy.is_none() {
-            out.images.insert(key.to_owned(), ImageBlob { proxy: None, ..blob.clone() });
-            continue;
-        }
-        let Some(copy) = (2..).map(|n: u32| format!("{key} {n}")).find(|copy| !out.images.contains_key(copy)) else { continue };
-        out.images.insert(key.to_owned(), plain);
-        out.images.insert(copy.clone(), own);
-        editing_brush_art(out, |d| {
-            d.edit_nodes_where(
-                |n| matches!(&n.kind, NodeKind::Image(im) if im.key == key) && n.extras().embedded_profile,
-                |n| {
-                    if let NodeKind::Image(im) = &mut n.kind {
-                        im.key.clone_from(&copy);
-                    }
-                },
-            );
-        });
     }
     out.map_or(Cow::Borrowed(d), Cow::Owned)
+}
+
+/// Stores `blob`, CMYK image `key` of `d` that linked objects show both through the document's profile
+/// and through the one its file embeds (`inks`, in that order), in `out`, the copy of `d`, with a
+/// preview for each: the objects that show it through the embedded profile get a copy of the image, its
+/// key with a copy number ([`matches_image_key`]). One whose previews are the same is stored once, and
+/// one whose previews can't both be made, such as for lack of memory, is stored whole.
+fn store_both_ways(out: &mut Option<Document>, d: &Document, (key, blob): (&str, &ImageBlob), inks: &[ShownInks; 2]) {
+    let [plain, own] = inks.each_ref().map(|inks| ImageBlob { proxy: inks.stored_preview(blob), ..blob.clone() });
+    if plain.proxy == own.proxy && plain.proxy.is_some() {
+        if plain.proxy != blob.proxy {
+            out.get_or_insert_with(|| d.clone()).images.insert(key.to_owned(), plain);
+        }
+        return;
+    }
+    let out = out.get_or_insert_with(|| d.clone());
+    if plain.proxy.is_none() || own.proxy.is_none() {
+        out.images.insert(key.to_owned(), ImageBlob { proxy: None, ..blob.clone() });
+        return;
+    }
+    let Some(copy) = (2..).map(|n: u32| format!("{key} {n}")).find(|copy| !out.images.contains_key(copy)) else { return };
+    out.images.insert(key.to_owned(), plain);
+    out.images.insert(copy.clone(), own);
+    editing_brush_art(out, |d| {
+        d.edit_nodes_where(
+            |n| matches!(&n.kind, NodeKind::Image(im) if im.key == key) && n.extras().embedded_profile,
+            |n| {
+                if let NodeKind::Image(im) = &mut n.kind {
+                    im.key.clone_from(&copy);
+                }
+            },
+        );
+    });
 }
 
 /// The linked image file `bytes` (read from `path`, when there is one): a DCS file's plates, else its
@@ -2803,7 +3135,7 @@ type ImageReads = BTreeMap<(String, Option<bool>, LinkedPixels), (String, Raster
 /// the same file content), its preview made as `inks` shows it ([`linked_image`]).
 fn read_image(f: &mut Found, base: &LinkInfo, inks: Option<&ShownInks>, reads: &mut ImageReads) -> Result<FileRead> {
     let bytes = f.read()?;
-    let hash = hash_bytes(&bytes);
+    let hash = f.bytes_hash(&bytes);
     let read_as = (f.path.clone(), inks.map(|inks| inks.own), base.pixels.clone());
     let img = match reads.get(&read_as) {
         Some((h, img)) if *h == hash => img.clone(),
@@ -2906,8 +3238,9 @@ fn read_page(f: &mut Found, g: &Group, cmd: &str) -> Result<Option<Read>> {
         return Ok(None);
     }
     let page = g.link.page.unwrap_or(1);
-    let src = super::place::document::source(&f.path, &bytes, Some(&f.path), page, bounding, page_box, cmd)?;
-    let mut link = f.link(&bytes, &g.link);
+    let hash = f.bytes_hash(&bytes);
+    let src = super::place::document::source_hashed(&f.path, &bytes, &hash, Some(&f.path), (page, bounding, page_box), cmd)?;
+    let mut link = f.link_hashed(hash, bytes.len() as u64, &g.link);
     if g.document.is_none() {
         link.page = Some(page);
     }
@@ -3667,6 +4000,11 @@ pub(crate) struct ProfileNotes {
     /// Each file's path and note.
     notes: Vec<(String, String)>,
     files: fileio::KnownFiles,
+    /// The bytes of the images that the notes are about, by the place of the note, or `None` for a file noted
+    /// under another path that can't be told.
+    images: BTreeMap<Option<usize>, Vec<Arc<Vec<u8>>>>,
+    /// The image objects whose files were read without a note.
+    unaffected: BTreeSet<NodeId>,
 }
 
 impl ProfileNotes {
@@ -3677,6 +4015,30 @@ impl ProfileNotes {
             self.files.add(path);
             self.notes.push((path.to_owned(), note));
         }
+    }
+
+    /// Remember that the note of the file at `path`, added before, maybe under another name of the file, is
+    /// about images that show `bytes`.
+    fn add_image(&mut self, path: &str, bytes: &Arc<Vec<u8>>) {
+        let noted = |same: &dyn Fn(&str) -> bool| self.notes.iter().position(|(known, _)| same(known));
+        let note = noted(&|known| known == path).or_else(|| noted(&|known| fileio::same_file(known, path)));
+        let images = self.images.entry(note).or_default();
+        if !images.iter().any(|known| Arc::ptr_eq(known, bytes)) {
+            images.push(bytes.clone());
+        }
+    }
+
+    /// The bytes of the images that each of [`Self::warnings`] is about. Those of a file whose note can't be
+    /// told count for every warning.
+    fn images_by_warning(&self) -> vectorcraft_doc::placed_document::ImageNotes {
+        let mut images_of = vectorcraft_doc::placed_document::ImageNotes::new();
+        for (note, warning) in self.warnings().into_iter().enumerate() {
+            let images = [Some(note), None].into_iter().filter_map(|at| self.images.get(&at));
+            images_of.entry(warning).or_default().extend(images.flatten().cloned());
+        }
+        // A note without a known image is not tied to any.
+        images_of.retain(|_, images| !images.is_empty());
+        images_of
     }
 
     /// The warnings for a reply: each file's name and its note. Files of one name in different
@@ -4869,6 +5231,7 @@ fn read_lost_document(d: &mut Document, f: &mut Found, g: &Group, update: bool, 
 /// before it can change the document or add an update row or profile warning. The files read share one size
 /// limit ([`ReadRoom`]): one past it stays unread, with a warning that names it.
 fn resolve_links(d: &mut Document, base: LinkBase, update: bool, low_res_proxy_eps: bool, first: Option<&Document>) -> Resolved {
+    let _probes = ProbeReads::begin();
     let mut out = Resolved::default();
     let first_groups = first.map(|doc| groups(doc, None).into_iter().filter(|g| !stale(doc, g)).collect::<Vec<_>>());
     let first_links: BTreeMap<_, _> = first_groups.iter().flatten().flat_map(|g| g.ids.iter().map(move |id| (*id, g))).collect();
@@ -4907,22 +5270,27 @@ fn resolve_links(d: &mut Document, base: LinkBase, update: bool, low_res_proxy_e
                 leave_unread(&g, &f, shows_it, was_read && !shows_it, row, &mut out, &mut reads.room);
                 continue;
             }
-            Some(f) => compare_file(&g, f, None),
+            Some(f) => {
+                let keep = (update || stale(d, &g)) && reads.room.admits(&g, &f);
+                compare_file(&g, f, None, keep)
+            }
             None => (Status::Missing, None),
         };
         if let Some(f) = &mut found
             && let Some(first) = g.ids.iter().find_map(|id| first_links.get(id))
-            && replaced_missing_file(&first.link, &f.path, base.doc, || {
+        {
+            let found_path = f.path.clone();
+            if replaced_missing_file(&first.link, &found_path, base.doc, || {
                 // Held, so that what is shown of the file is what was compared.
                 if f.bytes.is_none() {
-                    f.bytes = read_file(&f.path).ok().map(fileio::share_file);
+                    f.bytes = f.read().ok();
                 }
-                !first.link.hash.as_ref().zip(f.bytes.as_deref()).is_some_and(|(hash, bytes)| *hash == hash_bytes(bytes))
+                !first.link.hash.as_ref().zip(f.bytes.as_deref()).is_some_and(|(hash, bytes)| *hash == f.bytes_hash(bytes))
                     || compare_plate_files(&first.plate_files, &f.path, true) != PlateComparison::Unchanged
-            })
-        {
-            out.missing.extend(row);
-            continue;
+            }) {
+                out.missing.extend(row);
+                continue;
+            }
         }
         match (status, found) {
             (Status::Missing, _) => out.missing.extend(row),
@@ -4987,7 +5355,7 @@ fn resolve_links(d: &mut Document, base: LinkBase, update: bool, low_res_proxy_e
                     add_image_note(&mut out.warnings, &g.link, &img);
                     reads.room.count(&g, &f.path, &img.blob);
                     let blob = img.blob;
-                    read_images.insert(read_as, (blob.clone(), hash_bytes(b), b.len() as u64));
+                    read_images.insert(read_as, (blob.clone(), f.bytes_hash(b), b.len() as u64));
                     let Ok(blob) = apply_plate_names(blob, &g.link) else {
                         out.missing.extend(row);
                         continue;
@@ -5734,6 +6102,7 @@ pub(crate) fn with_hidden_paths_named<'a>(d: &'a Document, base: LinkBase) -> Co
 fn check(s: &mut Session, p: &Value) -> Result<Value> {
     let st = s.doc()?;
     let ids = ids_param(p, "ids", "links.check")?;
+    let _probes = ProbeReads::begin();
     let (mut missing, mut modified) = (0, 0);
     let mut links = vec![];
     for g in groups_by_file(&st.doc, ids.as_deref(), LinkBase::of(st), |_| true).iter().filter(|g| !g.ids.is_empty()) {
@@ -5810,6 +6179,7 @@ fn update_where(
     let mut warnings = vec![];
     let mut read_notes = LinkReadNotes::default();
     let mut image_reads = ImageReads::new();
+    let _probes = ProbeReads::begin();
     let asked = ids.is_some() || path.is_some();
     let policies = fileio::ImagePolicies::of(&st.doc);
     let left_out = ahead.as_ref().map(UpdateRead::left_out).unwrap_or_default();
@@ -8226,6 +8596,186 @@ mod tests {
     use super::*;
     use crate::tests::links::{Folder, RED, png, session, write};
 
+    /// Check, update (including a worker's read ahead), and reopen each compare/read one physical
+    /// file for its differently keyed pages, without a scope supplied by the test.
+    #[test]
+    fn link_operations_share_the_read_of_changed_pdf_pages() {
+        let dir = Folder::new("shared-page-reads");
+        let path = dir.file("pages.pdf");
+        let pages = |ink| pdf(&[PdfPage::new(100.0, 50.0, ink), PdfPage::new(120.0, 50.0, ink)], None);
+        let old = pages("0 g 0 0 10 10 re f");
+        let new = pages("1 g 0 0 10 10 re f");
+        assert_eq!(old.len(), new.len(), "a size comparison alone must not tell of the change");
+        write(&path, &old);
+        set_time(&path, 1_000_000_000, 0);
+        let mut s = session();
+        let mut place = |page| {
+            let placed = s.execute("file.place", &json!({"path": path, "link": true, "page": page})).unwrap();
+            NodeId(placed["ids"][0].as_u64().unwrap())
+        };
+        let ids = [place(1), place(2)];
+        // The second page has an old stored path and finds the same file beside the document.
+        let doc_path = dir.file("doc.vectorcraft");
+        let st = s.doc_mut().unwrap();
+        st.path = Some(doc_path.clone());
+        let NodeKind::PlacedDocument(placed) = &mut Arc::make_mut(&mut st.doc).node_mut(ids[1]).unwrap().kind else {
+            panic!("a placed page");
+        };
+        placed.link.path = dir.file("gone/pages.pdf");
+        placed.link.relative = None;
+        let original = Document::clone(&st.doc);
+        assert_eq!(groups(&original, None).len(), 2);
+        write(&path, &new);
+        set_time(&path, 1_000_000_010, 0);
+
+        let read_once = |operation: &str| assert_eq!(PROBE_READS.replace(0), 1, "{operation} must read one file");
+        PROBE_READS.set(0);
+        for _ in 0..2 {
+            let check = s.execute("links.check", &json!({})).unwrap();
+            assert_eq!((check["modified"].as_u64(), check["missing"].as_u64()), (Some(2), Some(0)), "{check}");
+            read_once("Check Links");
+        }
+        let check_pages = |doc: &Document| {
+            for (index, id) in ids.iter().enumerate() {
+                let (link, key, _) = linked(doc.node(*id).unwrap()).unwrap();
+                assert_eq!(link.page, Some(index as u32 + 1));
+                assert_eq!(link.hash.as_deref(), Some(hash_bytes(&new).as_str()));
+                assert_eq!(doc.images[key].bytes.as_slice(), new.as_slice());
+            }
+        };
+
+        // Worker read-ahead has its own thread-local scope; the update consumes those results.
+        let job = s.prepare_update(&json!({})).unwrap();
+        let read = std::thread::spawn(move || {
+            PROBE_READS.set(0);
+            let read = job.read().unwrap();
+            assert_eq!(PROBE_READS.get(), 1, "worker must read one file");
+            read
+        })
+        .join()
+        .unwrap();
+        s.hand_in_update(Some(read));
+        let updated = s.execute("links.update", &json!({})).unwrap();
+        assert_eq!(updated["updated"].as_array().unwrap().len(), 2, "{updated}");
+        assert_eq!(PROBE_READS.get(), 0, "update must consume the read-ahead");
+        check_pages(&s.doc().unwrap().doc);
+
+        // Exercise the command itself with no read-ahead or caller-created scope.
+        s.doc_mut().unwrap().doc = Arc::new(original.clone());
+        let updated = s.execute("links.update", &json!({})).unwrap();
+        assert_eq!(updated["updated"].as_array().unwrap().len(), 2, "{updated}");
+        read_once("Update Links");
+        check_pages(&s.doc().unwrap().doc);
+
+        // The resolve step used when opening a document must also share the reads.
+        let mut reopened = original;
+        let resolved = resolve(&mut reopened, LinkBase::file(Some(&doc_path)), true, false);
+        assert_eq!((resolved.updated.len(), resolved.missing.len()), (2, 0), "resolve both pages");
+        read_once("Resolve Links");
+        check_pages(&reopened);
+    }
+
+    /// An interleaved update of unchanged pages does not read their files again when a later group
+    /// has evicted the temporary bytes but the operation still knows the fingerprints.
+    #[test]
+    fn updating_interleaved_unchanged_pages_reads_each_file_once() {
+        let dir = Folder::new("interleaved-page-reads");
+        let paths = [dir.file("one.pdf"), dir.file("two.pdf")];
+        for (path, ink) in paths.iter().zip(["0 g 0 0 10 10 re f", "1 g 0 0 10 10 re f"]) {
+            write(path, &pdf(&[PdfPage::new(100.0, 50.0, ink), PdfPage::new(120.0, 50.0, ink)], None));
+            set_time(path, 1_000_000_000, 0);
+        }
+        let mut s = session();
+        for page in [1, 2] {
+            for path in &paths {
+                s.execute("file.place", &json!({"path": path, "link": true, "page": page})).unwrap();
+            }
+        }
+        let groups = groups(&s.doc().unwrap().doc, None);
+        assert_eq!(groups.len(), 4);
+        assert_eq!(groups[0].link.path, groups[2].link.path);
+        assert_eq!(groups[1].link.path, groups[3].link.path);
+        assert_ne!(groups[0].link.path, groups[1].link.path);
+        for path in &paths {
+            // A new time but identical content makes each group's comparison use the file hash.
+            set_time(path, 1_000_000_010, 0);
+        }
+        PROBE_READS.set(0);
+        let updated = s.execute("links.update", &json!({})).unwrap();
+        assert_eq!(updated["updated"], json!([]), "{updated}");
+        assert_eq!(updated["missing"], json!([]), "{updated}");
+        assert_eq!(PROBE_READS.get(), 2, "each of the two files is read once, not once per page");
+    }
+
+    /// A hash-only comparison of an unchanged file refreshes both pages' metadata, including one
+    /// found by its name beside the document rather than at its original path.
+    #[test]
+    fn unchanged_linked_pages_refresh_both_stamps_from_one_fingerprint() {
+        let dir = Folder::new("shared-page-stamps");
+        let path = dir.file("pages.pdf");
+        let bytes = pdf(&[PdfPage::new(100.0, 50.0, "0 g 0 0 10 10 re f"), PdfPage::new(120.0, 50.0, "0 g 0 0 10 10 re f")], None);
+        write(&path, &bytes);
+        set_time(&path, 1_000_000_000, 0);
+        let mut s = session();
+        let mut place = |page| {
+            let placed = s.execute("file.place", &json!({"path": path, "link": true, "page": page})).unwrap();
+            NodeId(placed["ids"][0].as_u64().unwrap())
+        };
+        let ids = [place(1), place(2)];
+        let doc_path = dir.file("doc.vectorcraft");
+        let mut doc = Document::clone(&s.doc().unwrap().doc);
+        for (i, id) in ids.iter().enumerate() {
+            let NodeKind::PlacedDocument(p) = &mut doc.node_mut(*id).unwrap().kind else { panic!("a placed page") };
+            p.link.modified = None;
+            p.link.size = None;
+            if i == 1 {
+                p.link.path = dir.file("gone/pages.pdf");
+                p.link.relative = None;
+            }
+        }
+        let expected = found_at(path.clone()).unwrap();
+        assert!(expected.settled.is_some());
+        PROBE_READS.set(0);
+        let resolved = resolve(&mut doc, LinkBase::file(Some(&doc_path)), false, false);
+        assert!(resolved.updated.is_empty() && resolved.missing.is_empty() && resolved.modified.is_empty());
+        assert_eq!(PROBE_READS.get(), 1, "both unchanged pages take one streamed fingerprint");
+        for id in ids {
+            let (link, _, _) = linked(doc.node(id).unwrap()).unwrap();
+            assert_eq!((link.size, link.modified, link.hash.as_deref()), (Some(expected.size), expected.settled, Some(hash_bytes(&bytes).as_str())));
+            assert_eq!(link.path, expected.path);
+        }
+    }
+
+    #[test]
+    fn a_probe_scope_does_not_reuse_reads_under_a_tighter_limit_or_after_replacement() {
+        let dir = Folder::new("probe-stamp");
+        let path = dir.file("page.pdf");
+        write(&path, b"first");
+        set_time(&path, 1_000_000_000, 0);
+        let link = link_info(&path, b"first");
+        let _outer = ProbeReads::begin();
+        let mut first = found_at(path.clone()).unwrap();
+        assert_eq!(first.read().unwrap().as_slice(), b"first");
+        assert_eq!(first.has_contents_of(&link), Some(true));
+        fileio::with_read_limit(4, || {
+            let _nested = ProbeReads::begin();
+            let mut limited = found_at(path.clone()).unwrap();
+            assert!(limited.read().is_err());
+            assert_eq!(limited.has_contents_of(&link), None);
+        });
+        // Dropping the nested scope leaves the outer scope's fingerprint of the original file.
+        PROBE_READS.set(0);
+        let mut again = found_at(path.clone()).unwrap();
+        assert_eq!(again.has_contents_of(&link), Some(true));
+        assert_eq!(PROBE_READS.get(), 0, "the original fingerprint is still cached");
+        // A new file with the same size (but a different exact timestamp) is not the cached one.
+        write(&path, b"other");
+        set_time(&path, 1_000_000_010, 0);
+        let mut next = found_at(path.clone()).unwrap();
+        assert_eq!(next.has_contents_of(&link), Some(false));
+        assert_eq!(next.read().unwrap().as_slice(), b"other");
+    }
+
     /// A caller that may read no file sees a linked script by its file name, also where the path starts with a disk's
     /// name, and with no document open. A URL stays as it is.
     #[test]
@@ -8642,6 +9192,207 @@ mod tests {
         let mut small = hashed();
         small.size = 5;
         assert_eq!(with_free(Some(0), None, || small.holds_what_was_hashed()), Some(true));
+    }
+
+    /// The timestamp-only comparison of a previous file leaves a temporary buffer in the cache.
+    /// Neither admission check for the next file should measure free memory while that buffer is held.
+    #[test]
+    fn an_unchanged_file_releases_its_temporary_bytes_before_admitting_the_next_link() {
+        use super::super::place::document::MAX_FILE;
+        use vectorcraft_doc::source::{SPARE_MEMORY, with_free};
+
+        let dir = Folder::new("link-probe-room");
+        let paths = [dir.file("first.pdf"), dir.file("second.pdf")];
+        let page = |ink| pdf(&[PdfPage::new(100.0, 50.0, ink)], None);
+        let old = page("0 g 0 0 10 10 re f");
+        let new = page("1 g 0 0 10 10 re f");
+        let mut s = session();
+        for path in &paths {
+            write(path, &old);
+            set_time(path, 1_000_000_000, 0);
+            s.execute("file.place", &json!({"path": path, "link": true})).unwrap();
+        }
+        set_time(&paths[0], 1_000_000_010, 0);
+        write(&paths[1], &new);
+        set_time(&paths[1], 1_000_000_010, 0);
+        let doc = &s.doc().unwrap().doc;
+        let groups = groups(doc, None);
+        let first = groups.iter().find(|g| g.link.path == paths[0]).unwrap();
+        let second = groups.iter().find(|g| g.link.path == paths[1]).unwrap();
+        let scope = ProbeReads::begin();
+        let retain_first = || {
+            let (status, found) = probe_with_bytes(first, LinkBase::default(), true);
+            assert!(status == Status::Ok, "the first file has not changed its contents");
+            let retained = Arc::downgrade(&found.unwrap().bytes.unwrap());
+            assert!(retained.upgrade().is_some(), "only the cache now holds the temporary read");
+            retained
+        };
+        // Simulate the next file being past the ordinary size limit, without allocating hundreds
+        // of megabytes. The free-memory budget fits just this file and the normal reserve.
+        let mut large = found_at(paths[1].clone()).unwrap();
+        large.size = MAX_FILE as u64 + 1;
+        let free = Some(SPARE_MEMORY + large.size);
+
+        let prior = retain_first();
+        assert!(with_free(free, None, || large.has_room()));
+        assert!(prior.upgrade().is_none(), "the placed-document room check must release the previous buffer before reading");
+        assert!(ProbeReads::hash(ProbeReads::key(&found_at(paths[0].clone()).unwrap()).as_ref()).is_some());
+
+        // The other admission path needs a fresh temporary read, not the fingerprint retained
+        // by the first scope's successful comparison.
+        drop(scope);
+        let _scope = ProbeReads::begin();
+        let prior = retain_first();
+        let room = ReadRoom::of(doc, &groups);
+        assert!(with_limit(0, || with_free(free, None, || room.admits(second, &large))));
+        assert!(prior.upgrade().is_none(), "the document-open room check must also release that buffer");
+
+        // Both checks have dropped the transient bytes, not the first file's remembered fingerprint.
+        assert!(ProbeReads::hash(ProbeReads::key(&found_at(paths[0].clone()).unwrap()).as_ref()).is_some());
+        let id = second.ids[0];
+        let updated = s.execute("links.update", &json!({})).unwrap();
+        assert_eq!(updated["updated"], json!([id.0]), "{updated}");
+        let (link, _, _) = linked(s.doc().unwrap().doc.node(id).unwrap()).unwrap();
+        assert_eq!(link.hash.as_deref(), Some(hash_bytes(&new).as_str()));
+    }
+
+    /// Failing the speculative full-buffer read must preserve the streamed comparison and
+    /// the actual update's read error rather than marking an unchanged link as missing.
+    #[test]
+    fn a_failed_early_buffer_read_still_compares_the_placed_file_on_disk() {
+        let dir = Folder::new("link-buffer-failure");
+        let path = dir.file("page.pdf");
+        let page = |ink| pdf(&[PdfPage::new(100.0, 50.0, ink)], None);
+        let old = page("0 g 0 0 10 10 re f");
+        let new = page("1 g 0 0 10 10 re f");
+        assert_eq!(old.len(), new.len());
+        write(&path, &old);
+        set_time(&path, 1_000_000_000, 0);
+        let mut s = session();
+        let placed = s.execute("file.place", &json!({"path": path, "link": true})).unwrap();
+        let id = placed["ids"][0].as_u64().unwrap();
+        set_time(&path, 1_000_000_010, 0);
+
+        struct Restore;
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                FAILED_BUFFER_READS.set(None);
+            }
+        }
+        FAILED_BUFFER_READS.set(Some(0));
+        let _restore = Restore;
+        let mut doc = Document::clone(&s.doc().unwrap().doc);
+        let resolved = resolve(&mut doc, LinkBase::default(), true, false);
+        assert_eq!((resolved.missing.len(), resolved.modified.len(), resolved.updated.len()), (0, 0, 0));
+        let unchanged = s.execute("links.update", &json!({})).unwrap();
+        assert_eq!(unchanged, json!({"updated": [], "missing": []}));
+        assert_eq!(FAILED_BUFFER_READS.get(), Some(2), "both routes tried the early full-buffer read");
+
+        // A changed file still reaches the actual update read, whose error must be available to
+        // the caller. Merely returning Missing from the early comparison would lose this reason.
+        write(&path, &new);
+        set_time(&path, 1_000_000_020, 0);
+        let mut unreadable = vec![];
+        let changed = update_where(&mut s, None, None, None, None, &mut unreadable).unwrap();
+        assert_eq!(changed["missing"], json!([id]));
+        assert_eq!(changed["updated"], json!([]));
+        assert_eq!(unreadable.len(), 1);
+        assert!(unreadable[0].contains(&SourceError::Memory.to_string()), "{unreadable:?}");
+        assert_eq!(FAILED_BUFFER_READS.get(), Some(4), "comparison and actual read each failed");
+    }
+
+    /// Each placed page keeps its preview, but shared file bytes must not exhaust the read room.
+    #[test]
+    fn read_room_counts_shared_source_once_and_each_page_preview() {
+        let dir = Folder::new("link-shared-room");
+        let path = dir.file("pages.pdf");
+        let next = dir.file("next.pdf");
+        let page = || PdfPage::new(100.0, 50.0, "0 g 0 0 10 10 re f");
+        write(&path, &pdf(&[page(), page()], None));
+        write(&next, &pdf(&[page()], None));
+        let mut s = session();
+        for (file, page) in [(&path, 1), (&path, 2), (&next, 1)] {
+            s.execute("file.place", &json!({"path": file, "link": true, "page": page})).unwrap();
+        }
+        let doc = &s.doc().unwrap().doc;
+        let groups = groups(doc, None);
+        let pages: Vec<_> = groups.iter().filter(|g| g.link.path == path).collect();
+        assert_eq!(pages.len(), 2);
+        let next_group = groups.iter().find(|g| g.link.path == next).unwrap();
+        let file = found_at(next.clone()).unwrap();
+
+        let mut first = doc.images[&pages[0].key].clone();
+        first.proxy = Some(Arc::new(vec![0; 17]));
+        let mut second = first.clone();
+        second.proxy = Some(Arc::new(vec![0; 19]));
+        assert!(Arc::ptr_eq(&first.bytes, &second.bytes));
+
+        let mut room = ReadRoom::of(doc, &groups);
+        room.count(pages[0], &path, &first);
+        room.count(pages[1], &path, &second);
+        let exactly = first.bytes.len() as u64 + 17 + 19 + file.size;
+        // With no extra free memory, the remaining read fits exactly only if the source is
+        // charged once and both previews are charged.
+        with_limit(exactly, || assert!(room.admits(next_group, &file)));
+        with_limit(exactly - 1, || assert!(!room.admits(next_group, &file)));
+
+        // Equal contents in a different allocation still occupy additional memory.
+        second.bytes = Arc::new(first.bytes.as_ref().clone());
+        let mut room = ReadRoom::of(doc, &groups);
+        room.count(pages[0], &path, &first);
+        room.count(pages[1], &path, &second);
+        with_limit(exactly, || assert!(!room.admits(next_group, &file)));
+        with_limit(exactly + first.bytes.len() as u64, || assert!(room.admits(next_group, &file)));
+    }
+
+    /// The cache already holds the file of the unchanged page; the modified page can reuse that
+    /// buffer even when the shared read limit is exhausted and only the reserve remains free.
+    #[test]
+    fn opening_a_document_reuses_retained_bytes_when_only_the_memory_reserve_remains() {
+        use vectorcraft_doc::source::{SPARE_MEMORY, with_free};
+
+        let dir = Folder::new("link-cached-room");
+        let path = dir.file("pages.pdf");
+        let pages = |ink| pdf(&[PdfPage::new(100.0, 50.0, ink), PdfPage::new(120.0, 50.0, ink)], None);
+        let old = pages("0 g 0 0 10 10 re f");
+        let new = pages("1 g 0 0 10 10 re f");
+        write(&path, &old);
+        set_time(&path, 1_000_000_000, 0);
+        let mut s = session();
+        let modified = s.execute("file.place", &json!({"path": path, "link": true, "page": 2})).unwrap();
+        let modified_id = NodeId(modified["ids"][0].as_u64().unwrap());
+        write(&path, &new);
+        set_time(&path, 1_000_000_010, 0);
+        let unchanged = s.execute("file.place", &json!({"path": path, "link": true, "page": 1})).unwrap();
+        let unchanged_id = NodeId(unchanged["ids"][0].as_u64().unwrap());
+        // Both links must compare their contents, not take the timestamp fast path.
+        set_time(&path, 1_000_000_020, 0);
+
+        let mut doc = Document::clone(&s.doc().unwrap().doc);
+        let groups = groups(&doc, None);
+        let matching = groups.iter().find(|g| g.ids.contains(&unchanged_id)).unwrap();
+        let changed = groups.iter().find(|g| g.ids.contains(&modified_id)).unwrap();
+        let _scope = ProbeReads::begin();
+        // Simulate the first page's timestamp-only comparison before the remaining free memory
+        // falls to the reserve. Only the cache retains the source buffer from this read.
+        let (status, found) = probe_with_bytes(matching, LinkBase::default(), true);
+        assert!(status == Status::Ok);
+        let retained = Arc::downgrade(&found.unwrap().bytes.unwrap());
+        assert!(retained.upgrade().is_some());
+
+        let room = ReadRoom::of(&doc, &groups);
+        let file = found_at(path.clone()).unwrap();
+        with_limit(0, || {
+            assert!(!with_free(Some(SPARE_MEMORY - 1), None, || room.admits(changed, &file)), "the reserve must still be respected");
+            assert!(with_free(Some(SPARE_MEMORY), None, || room.admits(changed, &file)), "cached source needs no additional file buffer");
+            PROBE_READS.set(0);
+            let resolved = with_free(Some(SPARE_MEMORY), None, || resolve(&mut doc, LinkBase::default(), true, false));
+            assert_eq!((resolved.updated.len(), resolved.modified.len(), resolved.missing.len()), (1, 0, 0));
+            assert_eq!(PROBE_READS.get(), 0, "opening uses the buffer already compared");
+        });
+        let (link, key, _) = linked(doc.node(modified_id).unwrap()).unwrap();
+        assert_eq!(link.hash.as_deref(), Some(hash_bytes(&new).as_str()));
+        assert_eq!(doc.images[key].bytes.as_slice(), new.as_slice());
     }
 
     /// Placement keeps a settled time while the file matches the read stamp.
@@ -9676,25 +10427,24 @@ mod tests {
         assert_eq!(named.source[0].name.as_deref(), Some("Card"));
     }
 
-    /// A CMYK image linked through the document's profile and through its own gets its two previews
-    /// once for all copies of the document, and new ones when the document's profile changes. A copy
-    /// made from the kept previews is the same as the first.
-    #[test]
-    fn copies_of_a_document_share_the_two_previews_of_a_linked_image() {
+    /// A document assigned a CMYK profile with an object for each of `through_own`, which all link to one
+    /// file of `ink`. The file embeds an uncoated CMYK profile, and `through_own` says whether the
+    /// object shows the ink through that profile. The image has a preview through `document_profile`.
+    fn linked_ink(through_own: &[bool], ink: [u8; 4], document_profile: &str) -> Document {
         use vectorcraft_render::encode::tiff::{ByteOrder, Compression, Image, Layout, Photometric, write};
 
-        let side = PROXY_SIZE + 1;
-        let data = [0u8, 255, 0, 0].repeat((side * side) as usize);
+        let side = vectorcraft_doc::links::PROXY_SIZE + 1;
+        let data = ink.repeat((side * side) as usize);
         let image = Image { width: side, height: side, data: &data, photometric: Photometric::Separated, samples: 4, bits: 8, alpha: false };
         let icc = cms::icc_bytes(cms::FOGRA52_CMYK).unwrap();
         let layout = Layout { byte_order: ByteOrder::Little, compression: Compression::None, ppi: 72.0, icc: Some(&icc), xmp: None };
         let blob = ImageBlob::new("image/tiff", write(&image, &layout).unwrap());
 
         let mut d = Document::new(300.0, 300.0);
-        d.color_profiles.cmyk = Some(cms::FOGRA51_CMYK.into());
+        d.color_profiles.cmyk = Some(document_profile.into());
         let blob = ShownInks::in_document(&d, false).preview(blob);
         d.images.insert("inks".into(), blob);
-        for through_own in [false, true] {
+        for &through_own in through_own {
             let object = ImageObject {
                 key: "inks".into(),
                 width: side,
@@ -9708,20 +10458,153 @@ mod tests {
             n.extras_mut().embedded_profile = through_own;
             d.insert(Some(d.layers[0].id), 0, n).unwrap();
         }
-        let made = |d: &Document| {
-            let before = PAIRS_MADE.get();
-            let previews: Vec<_> = with_previews_apart(d).images.values().map(|b| b.proxy.clone().expect("a preview")).collect();
-            (previews, PAIRS_MADE.get() - before)
-        };
-        let (first, count) = made(&d);
-        assert_eq!((first.len(), count), (2, 1), "one preview through each profile");
+        d
+    }
+
+    /// The previews a copy of `d` stores, and how many of them were made for the copy.
+    fn stored_previews(d: &Document) -> (Vec<Arc<Vec<u8>>>, usize) {
+        let before = INK_PREVIEWS_MADE.get();
+        let previews = with_previews_apart(d).images.values().map(|b| b.proxy.clone().expect("a preview")).collect();
+        (previews, INK_PREVIEWS_MADE.get() - before)
+    }
+
+    /// A CMYK image linked through the document's profile and through its own gets its two previews
+    /// once for all copies of the document, and new ones when the document's profile changes. A copy
+    /// made from the kept previews is the same as the first.
+    #[test]
+    fn copies_of_a_document_share_the_two_previews_of_a_linked_image() {
+        let mut d = linked_ink(&[false, true], [0, 255, 0, 0], cms::FOGRA51_CMYK);
+        let (first, made) = stored_previews(&d);
+        assert_eq!((first.len(), made), (2, 1), "the one the file was read with, and one through its own profile");
         assert_ne!(first[0], first[1], "the profiles show the ink in different colors");
-        assert_eq!(made(&d), (first.clone(), 0), "the next copy");
+        assert_eq!(stored_previews(&d), (first.clone(), 0), "the next copy");
 
         d.color_profiles.cmyk = Some(cms::DEVICE_CMYK.into());
-        let (other, count) = made(&d);
-        assert_eq!((other.len(), count), (2, 1), "another profile of the document");
+        let (other, made) = stored_previews(&d);
+        assert_eq!((other.len(), made), (2, 2), "another profile of the document");
         assert_ne!(other, first);
+    }
+
+    /// An image that objects show both through the document's profile and through its own is stored whole
+    /// when one of its two previews can't be made, here for lack of memory.
+    #[test]
+    fn a_copy_keeps_full_inks_when_only_one_of_two_previews_is_available() {
+        let d = linked_ink(&[false, true], [0, 255, 0, 0], cms::FOGRA51_CMYK);
+        let blob = &d.images["inks"];
+        let open = blob.proxy.as_ref().expect("a preview through the document's profile");
+        let copy = vectorcraft_doc::cmyk::with_image_room(1024, || {
+            assert_eq!(ShownInks::in_document(&d, false).stored_preview(blob).as_ref(), Some(open));
+            assert_eq!(ShownInks::in_document(&d, true).stored_preview(blob), None);
+            with_previews_apart(&d)
+        });
+        assert_eq!(copy.images.len(), 1);
+        assert_eq!(copy.images["inks"].proxy, None);
+        assert_eq!(copy.images["inks"].bytes, blob.bytes);
+        let mut keys = Vec::new();
+        copy.visit_images(|_, im| keys.push(im.key.as_str()));
+        assert_eq!(keys, ["inks", "inks"]);
+    }
+
+    /// An image whose two previews are the same, here one without ink, is stored once with that preview.
+    #[test]
+    fn a_copy_shares_one_image_when_both_ink_previews_are_identical() {
+        let mut d = linked_ink(&[false, true], [0; 4], cms::FOGRA52_CMYK);
+        let blob = &d.images["inks"];
+        let open = blob.proxy.as_ref().expect("a preview through the document's profile");
+        assert_eq!(ShownInks::in_document(&d, true).stored_preview(blob).as_ref(), Some(open));
+        let copy = with_previews_apart(&d);
+        assert_eq!(copy.images.len(), 1);
+        assert_eq!(copy.images["inks"].proxy.as_ref(), Some(open));
+        let mut keys = Vec::new();
+        copy.visit_images(|_, im| keys.push(im.key.as_str()));
+        assert_eq!(keys, ["inks", "inks"]);
+
+        let open = Arc::clone(open);
+        d.images.get_mut("inks").unwrap().proxy = Some(Arc::new(b"other colors".to_vec()));
+        let copy = with_previews_apart(&d);
+        assert_eq!(copy.images.len(), 1);
+        assert_eq!(copy.images["inks"].proxy.as_ref(), Some(&open));
+        let mut keys = Vec::new();
+        copy.visit_images(|_, im| keys.push(im.key.as_str()));
+        assert_eq!(keys, ["inks", "inks"]);
+    }
+
+    /// A copy of a document stores a linked CMYK image with a preview in the colors its ink shows in the
+    /// document: the one the file was read with, or one made once for all copies after another profile is
+    /// assigned, the object shows the ink through the file's own profile or the document becomes a CMYK
+    /// one. The open document keeps the preview it has.
+    #[test]
+    fn a_copy_of_a_document_stores_a_linked_preview_in_its_present_colors() {
+        let mut d = linked_ink(&[false], [0, 255, 0, 0], cms::FOGRA51_CMYK);
+        let id = d.layers[0].children().unwrap()[0].id;
+        let open = d.images["inks"].proxy.clone();
+        let check = |d: &Document, profile: &str, made: usize, case: &str| {
+            let (previews, count) = stored_previews(d);
+            assert_eq!((previews.len(), count), (1, made), "{case}");
+            let got = ::image::load_from_memory(&previews[0]).unwrap().to_rgb8().get_pixel(9, 9).0;
+            let want = cms::for_document(None, Some(profile)).cmyk_to_srgb([0.0, 1.0, 0.0, 0.0], false).map(|v| v * 255.0);
+            let near = got.iter().zip(want).all(|(got, want)| (f32::from(*got) - want).abs() <= 3.0);
+            assert!(near, "{case}: {got:?}, not {want:?}");
+            assert_eq!(stored_previews(d), (previews, 0), "{case}: the next copy");
+            assert!(d.images["inks"].proxy == open, "{case}: the open document's");
+        };
+        check(&d, cms::FOGRA51_CMYK, 0, "as the file was read");
+        d.color_profiles.cmyk = Some(cms::DEVICE_CMYK.into());
+        check(&d, cms::DEVICE_CMYK, 1, "another profile assigned");
+        d.node_mut(id).unwrap().extras_mut().embedded_profile = true;
+        check(&d, cms::FOGRA52_CMYK, 1, "through the file's own profile");
+        d.color_mode = ColorMode::Cmyk;
+        check(&d, cms::DEVICE_CMYK, 0, "a CMYK document, which shows it through its own");
+
+        // An ink that can't be read, here for lack of memory, leaves a copy the preview of the document.
+        d.color_profiles.cmyk = Some(cms::GENERIC_CMYK.into());
+        let unread = vectorcraft_doc::cmyk::with_image_room(1024, || stored_previews(&d));
+        assert_eq!(unread, (vec![open.clone().unwrap()], 0));
+        check(&d, cms::GENERIC_CMYK, 1, "the ink read again");
+    }
+
+    /// Repeated copies reuse the previews that fit. The previews of earlier copies make room for
+    /// another document. A preview an open document holds is found whatever is kept, and closed files
+    /// are pruned.
+    #[test]
+    fn previews_kept_for_copies_have_a_limit() {
+        let colors = ColorsShown::of_inks(&Cms::default());
+        let file = || Arc::new(Vec::new());
+        let preview = || Arc::new(vec![0; 40]);
+        let mut previews = InkPreviews::new();
+        let (open_file, open_preview) = (file(), preview());
+        previews.note((&open_file, false), colors.clone(), &open_preview);
+        let (first, second) = ([file(), file(), file()], [file(), file(), file()]);
+        let copy = |previews: &mut InkPreviews, files: &[Arc<Vec<u8>>; 3]| -> [bool; 3] {
+            previews.begin_copy();
+            let found = files.each_ref().map(|bytes| {
+                if previews.reuse((bytes, false), &colors).is_some() {
+                    return true;
+                }
+                let made = preview();
+                previews.note((bytes, false), colors.clone(), &made);
+                previews.keep(bytes, &made, 100);
+                false
+            });
+            assert_eq!(previews.kept_bytes, 80);
+            found
+        };
+        assert_eq!(copy(&mut previews, &first), [false; 3]);
+        assert_eq!(copy(&mut previews, &first), [true, true, false]);
+        assert_eq!(copy(&mut previews, &second), [false; 3]);
+        assert_eq!(copy(&mut previews, &second), [true, true, false]);
+        assert_eq!(copy(&mut previews, &first), [false; 3]);
+        assert_eq!(previews.reuse((&open_file, false), &colors).as_ref(), Some(&open_preview));
+        assert!(previews.reuse((&open_file, true), &colors).is_none(), "its inks through the file's own profile");
+
+        for _ in 0..1000 {
+            let (bytes, made) = (file(), preview());
+            previews.note((&bytes, false), colors.clone(), &made);
+            previews.keep(&bytes, &made, usize::MAX);
+        }
+        assert!(previews.files.len() <= InkPreviews::FEWEST_FILES && previews.kept.len() <= InkPreviews::FEWEST_FILES);
+        assert_eq!(previews.kept_bytes, previews.kept.values().map(|kept| kept.preview.len()).sum::<usize>());
+        assert_eq!(previews.reuse((&open_file, false), &colors).as_ref(), Some(&open_preview));
     }
 
     /// A clipping path mapped through a distorted image's corners keeps the points that lie on or

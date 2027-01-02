@@ -6,6 +6,7 @@
 //! shows one, `number_field(ui, caption, …)`, or makes one that is shown, `whole_number(caption, …).show(ui)`. A
 //! colon at the end of one of the two captions makes no difference. The control can also go into a local first
 //! (`let field = TextField::new(caption, …);`), when that statement shows the local or one that is made from it.
+//! A closure that a `let` stores and nothing calls is no use of the `ui`.
 //!
 //! A caption that is a cell of its own in a `Grid` is none, because the grid lines it up.
 //! The rule goes by the names `Text` and `Grid` and does not follow imports that rename them. It takes every
@@ -19,11 +20,11 @@
 //! When a statement gives a local another value and shows it, the rule uses the value from before the statement.
 
 use super::double_borrow::has_left;
-use super::flow::{arguments, arm_arrow, path_start, plain_let, receiver, unborrowed};
+use super::flow::{arguments, arm_arrow, bare, closure_body, path_start, plain_let, receiver, unborrowed};
 use super::os_paths::grouping_paren;
 use super::{
-    block_statement_close, closure_body_end, closure_body_start, closure_params_end, enclosing_block, enclosing_open, is_assignment, is_ident,
-    let_pattern_end, matching, name_at, name_scopes, norm, norm_words, pattern_binds, shadow_binding, skip_turbofish, skip_ws, split_args,
+    block_close, block_statement_close, closure_body_end, closure_body_start, closure_params_end, enclosing_block, enclosing_open, is_assignment,
+    is_ident, let_pattern_end, matching, name_at, name_scopes, norm, norm_words, pattern_binds, shadow_binding, skip_turbofish, skip_ws, split_args,
     stamp_after_attrs, statement_end, turbofish_head, words,
 };
 
@@ -114,7 +115,9 @@ fn names_next_control(m: &[u8], src: &[u8], end: usize) -> Option<bool> {
             return Some(false);
         }
         let to = block_statement_close(code, from).unwrap_or_else(|| statement_end(code, from));
-        if !words(code, ui.as_bytes(), from, to).is_empty() {
+        // A closure that nothing calls draws nothing.
+        let stored = stored_closures(code, (from, to));
+        if words(code, ui.as_bytes(), from, to).into_iter().any(|at| !is_inside(&stored, at)) {
             return Some(caption.is_given_in((from, to)) || controls.iter().any(|control| control.is_shown(&caption, (from, to))));
         }
         let has_cfg = !words(code, b"cfg", attributes, from).is_empty();
@@ -294,7 +297,7 @@ fn function_start(m: &[u8], open: usize) -> Option<usize> {
 /// `whole_number(unit("px"), caption)`.
 fn has_text(m: &[u8], args: &[(usize, usize)]) -> bool {
     args.iter().any(|&arg| {
-        let (from, to) = unborrowed(m, arg);
+        let (from, to) = bare(m, arg);
         let text = &m[from..to];
         text.starts_with(b"\"")
             || text.starts_with(b"tl!")
@@ -308,8 +311,19 @@ fn trimmed(m: &[u8], (from, to): (usize, usize)) -> (usize, usize) {
     (from, from + m[from..to].trim_ascii_end().len())
 }
 
-/// The spans in `m[from..to]` that are only measured: `field.measure_in(ui, …)` and other methods whose name starts
-/// with `measure`, with the value they are called on and the code in their arguments.
+/// The closures in `m[from..to]` that a `let` stores (`let draw = || field.show(ui);`) and the code after it in the
+/// block does not use, so that they do not run.
+fn stored_closures(m: &[u8], (from, to): (usize, usize)) -> Vec<(usize, usize)> {
+    let stored = |at: usize| {
+        let (name, value) = plain_let(m, at)?;
+        closure_body(m, value).filter(|_| words(m, name.as_bytes(), value.1, block_close(m, at).max(value.1)).is_empty()).map(|_| value)
+    };
+    words(m, b"let", from, to).into_iter().filter_map(stored).collect()
+}
+
+/// The spans in `m[from..to]` that draw nothing: the [`stored_closures`], and what is only measured, as in
+/// `field.measure_in(ui, …)` and other methods whose name starts with `measure`, with the value they are called on and
+/// the code in their arguments.
 fn measured_spans(m: &[u8], (from, to): (usize, usize)) -> Vec<(usize, usize)> {
     let measured = |open: usize| {
         let head = turbofish_head(m[..open].trim_ascii_end());
@@ -317,7 +331,7 @@ fn measured_spans(m: &[u8], (from, to): (usize, usize)) -> Vec<(usize, usize)> {
         let is_method = m[..name].trim_ascii_end().ends_with(b".");
         (is_method && head[name..].starts_with(b"measure")).then(|| (receiver(m, name).0, matching(m, open).unwrap_or(to)))
     };
-    (from..to).filter(|&open| m[open] == b'(').filter_map(measured).collect()
+    (from..to).filter(|&open| m[open] == b'(').filter_map(measured).chain(stored_closures(m, (from, to))).collect()
 }
 
 /// Whether `at` is inside one of the `spans`.
@@ -379,13 +393,15 @@ fn assigns(caption: &Caption<'_>, (from, to): (usize, usize), control: &Control)
 
 /// Whether a call in the statement `m[from..to]` puts the local `control` on `ui`: `control.show(ui)`,
 /// `off_for(control, on).show(ui)`, `show_field(ui, control)` or `ui.add(control)`. `control.measure_in(ui, …)` and
-/// other methods whose name starts with `measure` draw nothing, and neither does the code in their arguments.
+/// other methods whose name starts with `measure` draw nothing, and neither does the code in their arguments or in one
+/// of the [`stored_closures`].
 fn shows(m: &[u8], (from, to): (usize, usize), ui: &str, control: &str) -> bool {
     let mut measured = from;
+    let stored = stored_closures(m, (from, to));
     (from..to).filter(|&open| m[open] == b'(').any(|open| {
         let head = turbofish_head(m[..open].trim_ascii_end());
         let name = head.len() - head.iter().rev().take_while(|&&c| is_ident(c)).count();
-        if name == head.len() || open < measured {
+        if name == head.len() || open < measured || is_inside(&stored, open) {
             return false;
         }
         if head[name..].starts_with(b"measure") {
@@ -616,6 +632,10 @@ mod tests {
             "let field = TextField::new(b, bind).label(a);\nfield.show(ui);",
             "let field = TextField::new(a, bind).label(a);\nfield.show(ui);",
             "#[cfg(windows)]\nlet field = TextField::new(a, bind);\n#[cfg(not(windows))]\nlet field = TextField::new(b, bind);\nfield.show(ui);",
+            // A closure that nothing calls comes before the control.
+            "let _draw = || TextField::new(a, bind).show(ui);\nTextField::new(a, bind).show(ui);",
+            "let _draw = || ui.separator();\nTextField::new(a, bind).show(ui);",
+            "let field = TextField::new(a, bind);\nlet _draw = || other.show(ui);\nfield.show(ui);",
         ] {
             assert_eq!(lines(&format!("Text::new(a).show(ui);\n{after}")), [1], "{after}");
         }
@@ -626,6 +646,8 @@ mod tests {
         for after in [
             "let field = TextField::new(b, bind);\nfield.show(ui);",
             "let field = TextField::new(a, bind);\nui.separator();\nfield.show(ui);",
+            "let _draw = || TextField::new(a, bind).show(ui);\nTextField::new(b, bind).show(ui);",
+            "let draw = || ui.separator();\ndraw();\nTextField::new(a, bind).show(ui);",
             "let field = TextField::new(a, bind);\nkeep(field);\nother.field.show(ui);",
             "let field = TextField::new(a, bind);\nlet field = TextField::new(b, bind);\nfield.show(ui);",
             "let field = TextField::new(a, bind);\nlet Some((field, _)) = other() else { return };\nfield.show(ui);",
@@ -655,6 +677,8 @@ mod tests {
         for after in [
             "let field = whole(units, a, value).show(ui);",
             "whole(unit(\"px\"), a, value).show(ui);",
+            "whole((\"px\", scale), a, value).show(ui);",
+            "whole((\"px\",), a, value).show(ui);",
             "rows::whole::<u8>(&a, value)?.enabled(on).show(&mut *ui);",
             "Self::whole(units, a, value).show(ui);",
             "let field = Self::whole(units, a, value);\nfield.show(ui);",
@@ -662,6 +686,8 @@ mod tests {
             "if let Some(n) = off_for(whole(a, value), on).show(ui).value() { save(n); }",
             "if (whole(a, value)).show(ui).changed() { save(); }",
             "Row::new().show(ui, |ui, _| { whole(a, value).show(ui); });",
+            "ui.scope(|ui| { let draw = |ui| whole(a, value).show(ui); draw(ui); });",
+            "let draw = || whole(a, value).show(ui);\ndraw();",
             "ui.add(whole(a, value).enabled(on));",
             "let field = (whole(a, value));\n(field).show(ui);",
             "let field = whole(a, value).enabled(on);\nfield.show(ui);",
@@ -687,7 +713,14 @@ mod tests {
             "button_with_tip(r\"Apply\", a).show(ui);",
             "button_with_tip(r#\"Apply\"#, a).show(ui);",
             "button_with_tip(tl!(name), a).show(ui);",
+            "button_with_tip((\"Apply\"), a).show(ui);",
+            "button_with_tip(&(tl!(name)), a).show(ui);",
             "button_with_tip(\"Apply\", make_tip(a)).show(ui);",
+            // The closure is stored, and the statement does not run it.
+            "let draw = || whole(a, value).show(ui);",
+            "let mut draw = move || { TextField::new(a, bind).show(ui); };",
+            "let field = whole(a, value);\nlet draw = || field.show(ui);",
+            "let field = TextField::new(a, bind);\nlet draw = || field.show(ui);",
             "let tip = make_tip(a);\nbutton_with_tip(tl!(name), tip).show(ui);",
             "whole(a, value).label(b).show(ui);",
             "whole(a, value).label(a).label(b).show(ui);",

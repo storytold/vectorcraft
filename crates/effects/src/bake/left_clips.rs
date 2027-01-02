@@ -5,8 +5,8 @@
 //! find the region that the path clips to. That would make the copies that did not fit, outside the
 //! limit and once for each clip group. So those clipping paths clip without the effects that make copies.
 //!
-//! Baking leaves the art of a placed file live, and measuring a document evaluates its clipping paths before
-//! any limit has counted them. For these the copies are counted without making them.
+//! What is baked around a placed file takes in its art while that is live, and measuring a document evaluates
+//! its clipping paths before any limit has counted them. For these the copies are counted without making them.
 
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
@@ -24,7 +24,7 @@ use vectorcraft_doc::{
     Appearance, AppearanceItem, BlendSpec, Document, Effect, MAX_SYMBOL_NODES, Node, NodeKind, PlacedDocument, RepeatKind, RepeatSpec, SymbolBoxes,
 };
 
-use super::{ClipLimit, item_effects, makes_copies};
+use super::{ClipLimit, has_empty_frame, item_effects, makes_copies};
 use crate::reshape::{geometry_copies, geometry_makes_copies};
 
 thread_local! {
@@ -1062,7 +1062,7 @@ impl<'a, 'tiles> ClipCopies<'a, 'tiles> {
             return 0;
         }
         // A placement with an empty frame draws nothing.
-        if self.written.is_some() && self.d.mounted_placement(p).is_some_and(|read| p.art_xf(read.frame).is_none()) {
+        if self.written.is_some() && has_empty_frame(self.d, p) {
             return 0;
         }
         if let Some(copies) = self.reuse(self.files.get(&p.key).and_then(|counts| counts.at(self.level))) {

@@ -968,6 +968,12 @@ fn a_const_statement_declares_a_script_name_as_var_does_and_makes_it_read_only()
              with (o) { const a = 1; } var one = o.a; o.a = 2; [one, o.a].join()",
             "1,2",
         ),
+        // So does such a setter of the object's prototype.
+        (
+            "var o = Object.create({set a(n) { Object.defineProperty(this, 'a', {value: n, writable: true, configurable: true}); }}); \
+             with (o) { const a = 1; } var one = o.a; o.a = 2; [one, o.a].join()",
+            "1,2",
+        ),
         // An array's length is assigned and stays writable.
         ("var l = [1, 2]; with (l) { const length = 1; } var one = l.length; l.length = 0; one + ',' + l.length", "1,0"),
         // An accessor still uses its setter for the declaration and later assignments.

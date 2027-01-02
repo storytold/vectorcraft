@@ -318,18 +318,19 @@ fn gradient_pixels(mode: ColorMode, g: &Gradient, shown: &Gradient, geom: Gradie
     let gray_black = |color| matches!(color, Color::Gray { k } if k >= 1.0);
     let has_gray_black = mode == ColorMode::Cmyk && g.stops.iter().any(|stop| gray_black(stop.color));
     let original = has_gray_black.then(|| g.sampler_keep_model());
-    let last = g.stops.last();
+    // The last stop shows past the offsets of all the stops before it, which can lie after its own.
+    let last = g.stops.split_last().map(|(stop, before)| (stop, before.iter().map(|s| s.offset).fold(f32::NEG_INFINITY, f32::max)));
     let (cw, ch) = (area.width() / f64::from(cols), area.height() / f64::from(rows));
     (0..usize::from(rows) * usize::from(cols))
         .flat_map(|i| {
             let (x, y) = (i % usize::from(cols), i / usize::from(cols));
             let p = Point::new(area.x0 + (x as f64 + 0.5) * cw, area.y0 + (y as f64 + 0.5) * ch);
             let t = spread(geom.param_at(g.kind, enlarged(p)));
-            let t = if t.is_finite() { t.clamp(0.0, 1.0) as f32 } else { 0.0 };
+            let t = if t.is_finite() { t as f32 } else { 0.0 };
             let (color, opacity) = sample(t);
             if original.as_ref().is_some_and(|sample| {
                 // Mixing two models can lose the last stop's Gray even at its exact offset.
-                let color = last.filter(|stop| t >= stop.offset).map_or_else(|| sample(t).0, |stop| stop.color);
+                let color = last.filter(|(stop, before)| t >= stop.offset && t > *before).map_or_else(|| sample(t).0, |(stop, _)| stop.color);
                 gray_black(color)
             }) {
                 return [0, 0, 0, q(opacity)];
@@ -618,8 +619,9 @@ impl<'a> Scene<'a> {
         if !matches!(n.kind, NodeKind::Layer { clip: false, .. }) && !self.whole_tiles {
             match n.visual_bounds_with(&self.symbols) {
                 Some(b) if !overlaps(b, self.region) => {
-                    // Off the region, an object is still written when its type, or the brush art along
-                    // its strokes or those of the objects in it, can paint past its box onto the region.
+                    // Off the region, an object is still written when its type, the art of a file placed in
+                    // it, or the brush art along its strokes or those of the objects in it can paint past
+                    // its box onto the region.
                     off = true;
                     let reach = vectorcraft_effects::type_reach_within(&self.symbols, n);
                     if !overlaps(b.inflate(reach, reach), self.region) && !self.brush_art_reaches_region(n) {
@@ -1581,7 +1583,9 @@ fn cropped(img: &Image, xf: Affine, clip: Rect) -> Option<(Image, u32, u32)> {
 fn tiles_apart(def: &vectorcraft_doc::PatternDef) -> bool {
     use vectorcraft_doc::TileType;
     let tiling = matches!(def.tile_type, TileType::Grid | TileType::BrickByRow { .. } | TileType::BrickByColumn { .. });
-    let inside = shown_art(def).all(|a| painted_bounds(a).is_some_and(|b| def.tile.inflate(INSIDE_TOL, INSIDE_TOL).contains_rect(b)));
+    let tile = def.tile.inflate(INSIDE_TOL, INSIDE_TOL);
+    let inside =
+        def.file_art.is_none_or(|b| tile.contains_rect(b)) && shown_art(def).all(|a| painted_bounds(a).is_some_and(|b| tile.contains_rect(b)));
     tiling && shown_art(def).next().is_some() && inside
 }
 

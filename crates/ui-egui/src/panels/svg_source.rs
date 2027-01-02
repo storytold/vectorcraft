@@ -1,12 +1,15 @@
 //! The dockable live SVG editor.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use craft::ui::buttons::Button;
 use craft::ui::contract::{Bind, Props as _, Show as _, Sizing};
 use craft::ui::display::Text;
 use craft::ui::text::TextField;
 use serde_json::json;
+use vectorcraft_doc::Document;
+use vectorcraft_engine::DocState;
 
 use crate::VectorcraftApp;
 
@@ -47,6 +50,10 @@ impl Editor {
         if self.current.key.is_some_and(|(owner, _)| owner == uid) { Some(&self.current) } else { self.parked.get(&uid) }
     }
 
+    fn draft_for_mut(&mut self, uid: u64) -> Option<&mut Draft> {
+        if self.current.key.is_some_and(|(owner, _)| owner == uid) { Some(&mut self.current) } else { self.parked.get_mut(&uid) }
+    }
+
     pub(crate) fn dirty_for(&self, uid: u64) -> bool {
         self.draft_for(uid).is_some_and(Draft::dirty)
     }
@@ -70,6 +77,29 @@ impl Editor {
             && let Some((previous, _)) = leaving.key
         {
             self.parked.insert(previous, leaving);
+        }
+    }
+}
+
+/// The documents held by a plug-in run whose draft matched them when the run started, each as it then was. Taken before
+/// the run ends, for [`keep_drafts`].
+pub(crate) fn drafts_before_run(app: &VectorcraftApp) -> Vec<(u64, Arc<Document>)> {
+    let matches = |st: &&DocState| {
+        let draft = app.ui.svg_source_editor.draft_for(st.uid);
+        draft.is_some_and(|draft| st.svg_source_draft_identity().as_ref() == Some(&draft.identity))
+    };
+    app.session.plugin_calls_start().iter().filter(matches).map(|st| (st.uid, Arc::clone(&st.doc))).collect()
+}
+
+/// Lets the drafts of `held` ([`drafts_before_run`]) apply again to the documents that the end of the run put back. A
+/// draft still applies only while its source is that of the document.
+pub(crate) fn keep_drafts(app: &mut VectorcraftApp, held: Vec<(u64, Arc<Document>)>) {
+    for (uid, before) in held {
+        let restored = app.session.documents().iter().find(|st| st.uid == uid && Arc::ptr_eq(&st.doc, &before));
+        if let Some(identity) = restored.and_then(DocState::svg_source_draft_identity)
+            && let Some(draft) = app.ui.svg_source_editor.draft_for_mut(uid)
+        {
+            draft.identity = identity;
         }
     }
 }
@@ -211,6 +241,7 @@ mod tests {
 
     use craft::ui::contract::Role;
     use vectorcraft_engine::Session;
+    use vectorcraft_engine::cmd::plugin::FilterRun;
 
     use super::*;
     use crate::tests::panel_harness::Panel;
@@ -765,6 +796,47 @@ mod tests {
                 assert_eq!(reply["format"], "template");
                 assert!(template.exists());
             }
+        }
+    }
+
+    /// The end of a plug-in run keeps a draft only when it matched the document at the start of the run and the document
+    /// is back as it was then.
+    #[test]
+    fn a_canceled_run_keeps_only_a_draft_of_the_document_that_it_puts_back() {
+        use crate::tests::plugin_runs::{TRIANGLE, install_calling};
+
+        let id = "test.ui.svgsource.rebind";
+        let rect = json!({"x": 10, "y": 30, "width": 20, "height": 20});
+        for (stale_before, changed_after, kept) in [(false, false, true), (true, false, false), (false, true, false)] {
+            let case = format!("stale before: {stale_before}, changed after: {changed_after}");
+            let mut app = VectorcraftApp::new(Session::new(), crate::Services::default());
+            app.run("file.new", json!({"width": 120, "height": 100})).unwrap();
+            app.run("path.create", json!({"d": "M10 10 L50 10"})).unwrap();
+            stage_draft_for_test(&mut app, |source| source.replace("L50 10", "L70 10"));
+            if stale_before {
+                app.session.begin_interaction("Draw").unwrap();
+                app.session.doc_mut().unwrap().interaction.as_mut().unwrap().dialog_preview = true;
+                app.session.preview("shape.rectangle", &rect).unwrap();
+                app.session.discard_dialog_preview().unwrap();
+            }
+            let matches = |app: &VectorcraftApp| {
+                let identity = app.session.doc().unwrap().svg_source_draft_identity().unwrap();
+                app.ui.svg_source_editor.current.identity == identity
+            };
+            assert_eq!(matches(&app), !stale_before, "{case}: at the start");
+
+            app.session.allow_plugin_grants_from_requests();
+            install_calling(&mut app, id, "shape.rectangle", "{}", TRIANGLE);
+            FilterRun::begin_calls(&mut app.session, "plugin.run", &json!({"id": id})).unwrap();
+            app.session.plugin_call("shape.rectangle", &rect).unwrap();
+            let held = drafts_before_run(&app);
+            app.session.end_plugin_calls();
+            assert!(!matches(&app), "{case}: the document went back");
+            if changed_after {
+                app.run("shape.rectangle", rect.clone()).unwrap();
+            }
+            keep_drafts(&mut app, held);
+            assert_eq!(matches(&app), kept, "{case}");
         }
     }
 

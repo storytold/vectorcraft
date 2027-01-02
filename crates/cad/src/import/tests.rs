@@ -1275,6 +1275,24 @@ fn a_caret_line_feed_keeps_mtext_paragraphs_separate() {
     assert_eq!(t.plain_text(), "First\nSecond\n\nFourth");
 }
 
+/// An empty last paragraph takes a line: text attached by its middle or bottom starts as high as with words
+/// in that line.
+#[test]
+fn an_empty_last_paragraph_counts_in_the_height_of_mtext() {
+    let leading = 3.5 * 5.0 / 3.0;
+    for (attach, up) in [("1", -3.5), ("4", (leading - 3.5) / 2.0), ("7", leading)] {
+        for (words, want) in [("First^J", "First\n"), ("First^JSecond", "First\nSecond")] {
+            let e = [(0, "MTEXT"), (10, "100"), (20, "100"), (40, "3.5"), (71, attach), (1, words)];
+            let doc = open(&entities(&e), &points()).document;
+            let [node] = &leaves(&doc)[..] else { panic!("expected a single text object") };
+            let t = text_of(node);
+            assert_eq!(t.plain_text(), want);
+            let at = t.xf * Point::ZERO;
+            assert!(at.distance(Point::new(100.0, height(&doc) - 100.0 - up)) < 1e-9, "{words}, attached at {attach}: {at:?}");
+        }
+    }
+}
+
 #[test]
 fn multiline_text_with_a_tab_is_measured_at_its_own_size() {
     // At about 5 pt (capitals 3.5 high), the 36 pt tab stop alone exceeds 30 units. At 10 pt scaled

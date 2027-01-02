@@ -366,6 +366,29 @@ fn css_gradient_swatches_draw_their_midpoints_and_curves() {
     check("mirrored conic", conic, &|p| 1.0 - p);
 }
 
+/// Where an offset lies before the one ahead of it, a mirrored conic swatch has the opacities of the same
+/// stops in their own order.
+#[test]
+fn css_mirrored_conic_swatches_keep_the_order_of_descending_offsets() {
+    let stops = [(0.0, Color::BLACK, 1.0), (0.6, Color::WHITE, 0.0), (0.2, Color::BLACK, 1.0), (1.0, Color::WHITE, 0.0)];
+    let stops = stops.map(|(offset, color, opacity)| GradientStop { opacity, ..GradientStop::new(offset, color) }).to_vec();
+    let mut conic = GradientPaint::new(Gradient { kind: GradientKind::Conic, stops, ..Gradient::default() });
+    for aspect in [1.0, -1.0] {
+        conic.geom = Some(crate::GradientGeom { start: kurbo::Point::ZERO, end: kurbo::Point::new(0.0, -10.0), aspect, focal: None });
+        let swatch = Swatch { name: "x".into(), paint: Paint::Gradient(Box::new(conic.clone())), global: false, spot: false };
+        let text = written(&SwatchLibrary { name: "x".into(), swatches: vec![swatch], groups: vec![] }, PaletteFormat::Css);
+        let value = text.lines().find_map(|l| l.trim().strip_prefix("--x: ")).unwrap().trim_end_matches(';');
+        for i in 0..64 {
+            let p = (f64::from(i) + 0.5) / 64.0;
+            let t = if aspect < 0.0 { 1.0 - p } else { p };
+            // The third stop is drawn at the offset of the second.
+            let want = if t < 0.6 { 1.0 - t / 0.6 } else { 1.0 - (t - 0.6) / 0.4 };
+            let (_, opacity) = css_gradient_at(value, p);
+            assert!((opacity - want).abs() < 2.0 / 255.0, "aspect {aspect} at {p}: {opacity}, expected {want}: {value}");
+        }
+    }
+}
+
 /// A gradient swatch whose curve would need more than `MAX_SPREAD_STOPS` stops is written with its
 /// own stops.
 #[test]

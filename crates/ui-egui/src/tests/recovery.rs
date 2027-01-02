@@ -217,6 +217,35 @@ fn restore_keeps_each_documents_notes_and_asks_about_its_links_in_turn() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The question about the next restored document's missing file waits while a plug-in run holds the documents, and the
+/// document that the run works on stays the current one.
+#[test]
+fn the_next_documents_link_question_waits_while_a_plugin_run_holds_the_documents() {
+    use vectorcraft_engine::cmd::plugin::FilterRun;
+
+    let dir = scratch("restore-held");
+    let store = crashed_with_lost_images(&dir, 2);
+    let (mut app, titles) = launched(&store);
+    let id = "test.ui.recovery.held";
+    app.session.allow_plugin_grants_from_requests();
+    super::plugin_runs::install_calling(&mut app, id, "select.all", "{}", r#"{"objects":[]}"#);
+    answer_each(&mut app, None);
+    frame(&mut app);
+    assert!(is_open::<MissingLinksDialog>(&app), "the first document's question");
+    FilterRun::begin_calls(&mut app.session, "plugin.run", &json!({"id": id})).unwrap();
+    answer::<MissingLinksDialog>(&mut app, Some("ignore"));
+    frame(&mut app);
+    assert!(!is_open::<MissingLinksDialog>(&app), "the second document's question waits");
+    assert_eq!(app.session.doc().unwrap().title(), titles[0]);
+
+    app.session.end_plugin_calls();
+    frame(&mut app);
+    assert!(is_open::<MissingLinksDialog>(&app), "the second document's question");
+    assert_eq!(app.session.doc().unwrap().title(), titles[1]);
+    app.run("plugin.remove", json!({"id": id})).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// With one document restored, its notes are not named with its title.
 #[test]
 fn restoring_one_document_shows_its_notes_after_the_count() {

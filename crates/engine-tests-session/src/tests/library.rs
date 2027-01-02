@@ -2446,6 +2446,34 @@ fn art_that_goes_together_warns_of_a_wrap_object_that_type_of_two_layers_would_f
     }
 }
 
+/// A script and a batch that go on after a refused brush get no warning of the art that the brush would have
+/// held. When the brush is made, the command's result in the script and the batch's reply have the warning.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_refused_brush_in_a_script_gives_no_warning_of_its_art() {
+    for (method, made) in [("none", true), ("unknown", false)] {
+        let mut s = session();
+        let below = square_of_type(&mut s, 0.0, 100);
+        run(&mut s, "layer.new", json!({"name": "Art"}));
+        let own = square_of_type(&mut s, 0.0, 100);
+        let ids = json!([below, own, wrap_square(&mut s)]);
+        let params = json!({"type": "scatter", "name": "Together", "ids": ids, "params": {"colorization": {"method": method}}});
+        let source = format!("try {{ vc.log('made: ' + vc.run('brush.new', {params}).warning); }} catch (e) {{ vc.log(e.message); }}");
+        let reply = run(&mut s, "script.run", json!({"source": source, "name": "t.js"}));
+        let line = reply["log"][0].as_str().unwrap();
+        let expected = if made { "made: " } else { "invalid brush" };
+        assert!(line.contains(expected), "{method}: {reply}");
+        assert_eq!(line.contains("on another layer"), made, "{method}: {reply}");
+        assert!(!warns_of_another_layer(&reply), "{method}: {reply}");
+
+        run(&mut s, "dataset.new", json!({"name": "First"}));
+        let batch = json!({"source": "datasets", "commands": [{"command": "brush.new", "params": params}], "stopOnError": false});
+        let reply = run(&mut s, "action.batch", batch);
+        assert_eq!(reply["failed"], usize::from(!made), "{method}: {reply}");
+        assert_eq!(warns_of_another_layer(&reply), made, "{method}: {reply}");
+    }
+}
+
 /// A linked file gives that warning when it is placed and again when its link is broken. It gives none when
 /// the wrap object loses its options because only type of the other layer would flow around it.
 #[test]

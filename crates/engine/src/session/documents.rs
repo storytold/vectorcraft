@@ -554,10 +554,15 @@ impl Session {
         }
     }
 
+    /// Makes the document in tab `index` the current one → whether it is the current one now. It is not when no tab has
+    /// that index, nor while a plug-in run holds the documents ([`Session::plugin_calls_open`]) and another one is current.
     pub fn set_active(&mut self, index: usize) -> bool {
         if index < self.docs.len() {
             let switched = self.active != Some(index);
             if switched {
+                if self.plugin_calls_open() {
+                    return false;
+                }
                 self.reset_tool_for_doc_switch();
                 self.stamp_activated(index);
             }
@@ -1014,6 +1019,19 @@ impl Session {
     pub fn take_type_wrap_warning(&mut self) -> Option<&'static str> {
         let key = document_of(self.active()?);
         self.type_wrap_warnings.remove(&key)
+    }
+
+    /// Keeps `warnings` of [`cmd::fonts::measure_again`] about the active document, which the reply of a
+    /// command can't give. They wait for the window's status bar or the reply of a later edit.
+    pub(crate) fn keep_reflow_warnings(&mut self, warnings: &[&'static str]) {
+        let Some(key) = self.active().map(document_of) else { return };
+        for &warning in warnings {
+            if warning == cmd::FONT_REFLOW_SELECTION_WARNING {
+                self.font_reflow_selection_lost.insert(key.0);
+            } else {
+                self.type_wrap_warnings.insert(key, warning);
+            }
+        }
     }
 
     /// [`Session::poll_fonts`] without telling the active tool → (whether the type of the

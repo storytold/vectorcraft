@@ -47,7 +47,8 @@
 //!   endnotes its endnotes. The order and which ones are placed are VectorCraft's own. Those that no
 //!   page shows, and those in notes or in other headers and footers, are left out with a warning.
 //! - Tracked changes: deleted text (`\deleted`) is left out with its notes, and so is a deleted table
-//!   cell (`\cldel`, [`merged`]); inserted text (`\revised`) is kept. There is a warning. The number or
+//!   cell (`\cldel`, [`merged`]); inserted text (`\revised`) is kept. There is a warning. A deleted cell in a
+//!   row with more or fewer cells than definitions is placed, with a warning of its own. The number or
 //!   bullet of a list item is left out with an item whose text and paragraph mark are hidden or deleted,
 //!   and so is that of a paragraph that goes on from one whose mark is. The headers and footers of a
 //!   section whose text is hidden or deleted are placed like those of any other.
@@ -414,6 +415,11 @@ struct Flow {
     cell_depth: usize,
     /// The cell being read has placed text or an end of a paragraph.
     cell_text: bool,
+    /// How deep in tables the last text or note placed in the cell being read is. None: there is none.
+    content: Option<usize>,
+    /// Where text, notes and cells were placed, as the count of ends read before each ([`merged`]) and how
+    /// deep in tables it is: the last place of all, and before it the last one of each greater depth.
+    placed: Vec<(usize, usize)>,
     /// The formatting of the text around the last note in the cell being read, for a cell without text.
     cell_note: Option<Chars>,
     /// The formatting at the end of the last cell that isn't covered, for the tab to a blank one. A cell
@@ -481,8 +487,10 @@ struct Note {
     /// the note.
     main: Flow,
     older: lists::Older,
-    /// The tables around it, which go on after the note.
-    tables: Vec<merged::Table>,
+    /// The tables around it, and whether deleted cells were placed there, which go on after the note.
+    around: merged::Around,
+    /// How deep in tables the paragraph around it is.
+    table_depth: usize,
 }
 
 /// The character set a font table entry names for the 8-bit text set in its font.
@@ -908,8 +916,10 @@ impl Reader {
         }
         // The end of a paragraph before the table isn't in a cell.
         self.flow.cell_text = c != '\n' || self.flow.last.table;
-        if !self.flow.cell_text {
-            self.flow.cell_note = None;
+        if self.flow.cell_text {
+            self.place_content(self.table_depth());
+        } else {
+            (self.flow.cell_note, self.flow.content) = (None, None);
         }
     }
 
@@ -1001,6 +1011,7 @@ impl Reader {
             return;
         }
         let around = std::mem::take(&mut self.group.chars);
+        let table_depth = self.table_depth();
         self.group.para = Para::default();
         // The note is part of its line, whose number or bullet is placed though it has no other text.
         if !covered {
@@ -1014,7 +1025,8 @@ impl Reader {
             number: None,
             main: std::mem::take(&mut self.flow),
             older: self.lists.start_note(),
-            tables: self.cells.start_note(),
+            around: self.cells.start_note(),
+            table_depth,
         });
     }
 
@@ -1041,6 +1053,7 @@ impl Reader {
         self.begin_line();
         let at = self.span().map(|s| s.len());
         self.flow.cell_text = true;
+        self.place_content(self.table_depth());
         self.reference = self.flow.spans.len().checked_sub(1).zip(at);
     }
 
@@ -1085,11 +1098,13 @@ impl Reader {
         }
         let Some(note) = self.note.take() else { return };
         self.lists.end_note(note.older);
-        self.cells.end_note(note.tables);
         let mut text = std::mem::replace(&mut self.flow, note.main);
-        if text.end() {
+        let blank = text.end();
+        self.cells.end_note(note.around, blank);
+        if blank {
             return;
         }
+        self.place_content(note.table_depth);
         if let Some(notes) = self.notes.get_mut(note.kind) {
             notes.append(text);
         }
@@ -1445,6 +1460,9 @@ impl Reader {
         let mut warnings = self.lists.warnings();
         if self.revisions {
             warnings.push("the RTF file's tracked changes were accepted: deleted text was left out and inserted text kept".to_string());
+        }
+        if self.cells.kept_deleted || self.cells.kept_in_notes {
+            warnings.push("the RTF file's deleted table cells were placed in rows with more or fewer cells than their definitions".to_string());
         }
         for (kind, name) in NOTE_NAMES.iter().enumerate() {
             if self.own_numbering.get(kind) == Some(&true) && self.counts.get(kind).is_some_and(|n| *n > 0) {

@@ -29,7 +29,7 @@ pub use images::{
     forget_closed_images, image_cached, image_decodable, image_known_decodable, keep_decoded_image, physical_memory, undecodable_images_noted,
 };
 mod ink;
-pub use ink::{CmykProfiles, cmyk_rgba, display_inks, keep_cmyk_profiles};
+pub use ink::{CmykProfiles, cmyk_rgba, display_inks, keep_cmyk_profiles, with_ink_preview};
 mod kept_renderer;
 pub use kept_renderer::{KeptRenderer, release_kept_renderers};
 pub use renderer::{RegionCoverage, RegionSample};
@@ -765,8 +765,8 @@ pub use bounds::{
     drawn_bounds_with_brush_art_apart, drawn_bounds_with_brush_art_each, drawn_bounds_without_guides_with, drawn_outline, drawn_outline_on_pixels,
     drawn_outline_with, drawn_outlines, effect_bounds, effect_bounds_without_brush_art, effect_source_bounds, evaluated_within_limit, export_bounds,
     export_bounds_each, export_bounds_without_brush_art_each, measured_within_limit, output_bounds, output_bounds_each, painted_bounds,
-    painted_bounds_with, painted_bounds_within_limit, painted_extent, painted_extent_with, rasterize_bounds, rasterize_bounds_with, rasterize_stage,
-    rasterizes_in,
+    painted_bounds_past_limit, painted_bounds_with, painted_bounds_within_limit, painted_extent, painted_extent_with, rasterize_bounds,
+    rasterize_bounds_with, rasterize_stage, rasterizes_in,
 };
 pub use frame::FrameStats;
 use frame::{

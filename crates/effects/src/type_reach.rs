@@ -1,7 +1,8 @@
 //! How far type can paint past its visual bounds ([`Node::visual_bounds_with`]), which hold the
 //! weight of its characters' strokes but not their miter spikes, nor the glyphs outside a type area
 //! or off a type path, nor the underline and strikethrough bars outside its lines. The canvas and
-//! the exporters leave this room around an object before they decide that none of it shows.
+//! the exporters leave this room around an object before they decide that none of it shows. For the
+//! exporters it holds what the art of placed files paints past their boxes too.
 
 use std::borrow::Cow;
 use std::sync::Arc;
@@ -41,8 +42,9 @@ struct Counting {
     projected: ProjectedBounds,
     /// The full reach of character paint, as in a Repeater ([`placed_type_reach`]).
     paint: bool,
-    /// Of a clip group, only the clipping path, and of a compound shape, what its area shows
-    /// ([`united_type`]).
+    /// As an exporter counts: of a clip group, only the clipping path, of a compound shape, what its area
+    /// shows ([`united_type`]), and the art that placed files paint past their boxes
+    /// ([`crate::file_art_box`]).
     clips: bool,
     /// In an envelope, which can make shapes of the paint in a compound shape ([`united_type`]).
     bent: bool,
@@ -713,6 +715,8 @@ fn placed_type_reach_inner(symbols: &SymbolBoxes, n: &Node, counting: Counting) 
             let counting = Counting { clipping: !joined, ..counting };
             member_type_reach(symbols, &clipping_type_in(c, joined), counting)
         }),
+        // The art of a placed file stretches with the objects around it, as letters do.
+        NodeKind::PlacedDocument(p) if clips => crate::file_reach::file_reach(symbols, p),
         _ if clips && !stretched && n.is_compound_shape() => members(counted_children(&united_type(symbols.document(), n, bent), clips)),
         _ => members(counted_children(n, clips)),
     }
@@ -730,15 +734,17 @@ fn only_moves_art(symbols: &SymbolBoxes, n: &Node) -> bool {
         && symbols.slice_map(symbol, *xf).is_none()
 }
 
-/// How far type in `n` can paint past the visual bounds of `n`, for an exporter that leaves out
-/// what does not reach its page: that of type itself ([`type_reach_past`]), of type in symbol art
-/// and live objects as `n` places it ([`placed_type_reach`]), and the largest of the members of
-/// other objects. An instance that only moves its symbol's art has the visual box of the art
-/// ([`only_moves_art`]), so its type counts as in the art itself. Of a group or layer with a
-/// clipping path, in symbol art and live objects too, only the clipping path counts, as the clip
-/// keeps its members' type inside it. That holds for a format without clipping too: a clip group
-/// whose clipping path is off the page shows nothing on it. The character strokes of the type in a
-/// compound shape do not count where its area leaves them out ([`united_type`]).
+/// How far type in `n`, and the art of the files placed in it, can paint past the visual bounds of `n`,
+/// for an exporter that leaves out what does not reach its page: that of type itself
+/// ([`type_reach_past`]), of type in symbol art and live objects as `n` places it
+/// ([`placed_type_reach`]), and the largest of the members of other objects. An instance that only
+/// moves its symbol's art has the visual box of the art ([`only_moves_art`]), so its type counts as in
+/// the art itself. Of a group or layer with a clipping path, in symbol art and live objects too, only
+/// the clipping path counts, as the clip keeps its members' type inside it. That holds for a format
+/// without clipping too: a clip group whose clipping path is off the page shows nothing on it. The
+/// character strokes of the type in a compound shape do not count where its area leaves them out
+/// ([`united_type`]). A placed file counts when its art paints past the box that the file is placed by
+/// ([`crate::file_art_box`]), in a document that has it mounted.
 pub fn type_reach_within(symbols: &SymbolBoxes, n: &Node) -> f64 {
     reach_within(symbols, n, Counting::new(OUTLINED, true))
 }

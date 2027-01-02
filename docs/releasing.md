@@ -310,7 +310,9 @@ packages only; the 32-bit ones are built by hand with `-Arch x86`.
   `VectorCraftData\` next to the exe instead of `%APPDATA%\VectorCraft`. When `VectorCraftData`
   is created or has nothing saved in it yet, the settings already in `%APPDATA%\VectorCraft` are
   copied into it (the originals stay), so someone updating a portable zip from before the marker
-  keeps their settings. Without a `config.toml` in the settings folder, the app reads the settings
+  keeps their settings. The copy leaves out what belongs to an app that is running with those
+  settings: `instance.json`, `instance.lock` and the Data Recovery copies of its open documents.
+  Without a `config.toml` in the settings folder, the app reads the settings
   once from the `ui.json` that older versions wrote there. The log gives the number of skipped entries and the first reason. Files
   that may copy later, for example after another program closes a file or disk space is freed,
   are listed in `VectorCraftData\.settings-copy\pending.json`. Each later start on that user

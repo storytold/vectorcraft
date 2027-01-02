@@ -10,8 +10,8 @@ use vectorcraft_doc::{ColorMode, Document, NodeId};
 
 use super::super::{EngineError, Result, Session, fileio, ids_param};
 use super::{
-    EmbedLinks, FileOf, Found, Group, ImageReads, LinkBase, LinkPaths, LinkPlace, Places, Read, ShownInks, Status, groups, groups_apart,
-    groups_to_read, link_place, places_of, probe, read_image, read_page, split_images, stale, with_brush_art, with_other_relatives,
+    EmbedLinks, FileOf, Found, Group, ImageReads, LinkBase, LinkPaths, LinkPlace, Places, ProbeReads, Read, ShownInks, Status, groups, groups_apart,
+    groups_to_read, link_place, places_of, probe_with_bytes, read_image, read_page, split_images, stale, with_brush_art, with_other_relatives,
 };
 
 pub(super) const CMD: &str = "links.update";
@@ -92,7 +92,7 @@ impl FileToUpdate {
     /// their parts ([`Self::parts`]).
     pub(super) fn read(&self, base: LinkBase, asked: bool, reads: &mut ImageReads) -> Result<Vec<Updated>> {
         vectorcraft_doc::cancel::check()?;
-        let mut found = match probe(&self.group, base) {
+        let mut found = match probe_with_bytes(&self.group, base, true) {
             (Status::Missing, _) | (_, None) => return Ok(vec![Updated::Missing]),
             (Status::Ok, Some(_)) if !asked && !self.stale => return Ok(vec![Updated::Unchanged]),
             (_, Some(found)) => found,
@@ -184,6 +184,7 @@ impl UpdateJob {
 
     /// Finds, reads and decodes the files. The command reports those that are missing.
     pub fn read(self) -> Result<UpdateRead> {
+        let _probes = ProbeReads::begin();
         let Self { ids, links, doc, paths, policies } = self;
         let links = links.or_else(|| ids.as_ref().map(|ids| EmbedLinks::of(&with_brush_art(&doc), ids.iter().copied())));
         let (places, files) = cms::with_active(Arc::clone(policies.color_settings()), || {

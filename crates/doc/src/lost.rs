@@ -82,6 +82,17 @@ pub fn counting<T>(read: impl FnOnce() -> T) -> (T, Lost) {
     (out, LOST.get().unwrap_or_default())
 }
 
+/// Run `read`, which reads an object with serde. What a read that fails lost is not counted, since nothing
+/// of the object opens.
+pub fn counting_if_read<T, E>(read: impl FnOnce() -> Result<T, E>) -> Result<T, E> {
+    let before = LOST.get();
+    let out = read();
+    if out.is_err() {
+        LOST.set(before);
+    }
+    out
+}
+
 /// What [`counting`] has counted on this thread, `None` outside it ([`crate::depth::with_deep_stack`]).
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn counted() -> Option<Lost> {
@@ -104,7 +115,7 @@ pub(crate) fn count(add: impl FnOnce(&mut Lost)) {
 
 #[cfg(test)]
 mod tests {
-    use super::{Lost, count, counting, is_note};
+    use super::{Lost, count, counting, counting_if_read, is_note};
 
     #[test]
     fn the_losses_of_two_reads_add_up_by_kind() {
@@ -139,5 +150,23 @@ mod tests {
         });
         assert_eq!(outer, Lost { blends: 2, ..Lost::default() });
         assert_eq!(counting(|| ()).1, Lost::default());
+    }
+
+    #[test]
+    fn a_read_that_fails_counts_nothing() {
+        let blend = || count(|lost| lost.blends += 1);
+        let (results, lost) = counting(|| {
+            blend();
+            let failed = counting_if_read(|| {
+                blend();
+                Err::<(), _>("no object")
+            });
+            let read = counting_if_read(|| {
+                blend();
+                Ok::<_, &str>(7)
+            });
+            (failed, read)
+        });
+        assert_eq!((results, lost), ((Err("no object"), Ok(7)), Lost { blends: 2, ..Lost::default() }));
     }
 }

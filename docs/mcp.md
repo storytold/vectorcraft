@@ -2207,14 +2207,26 @@ the filter runs still pending on the connected UI. Each entry has `plugin` (the
 module ID), `label`, `progress` (0–1, or null while unknown), `hidden`,
 `cancelRequested`, `holdsDocuments`, and `waitsForFonts`, which is true while the
 run waits to start. It starts once the document is laid out in the available
-fonts and no open dialog, running script or tool press delays it. While the app
-first reads the installed fonts and an open document has type, `ui.inspect` waits
-for the fonts like other requests. Reading the list does not poll workers or
-apply their output. Several runs of the same module have separate entries;
-the module ID is not a job handle. A cancellation request is not a terminal
-state, and retired runs leave the list. The existing global `plugin.cancelRuns`
-and `plugin.hideRuns` commands keep their behavior. `plugin.cancelRuns` does not
-wait for the fonts, but it runs after the requests that were sent before it.
+fonts and no open dialog, running script, tool press, or other run holding the
+documents delays it. If another document comes to the front first, or the
+document, its selection, or the plug-in changes, the run leaves the list without
+starting, and the status bar says to run it again. Laying type out in other fonts
+is no such change, unless it moves the Type tool's caret out of the filter's
+`inputScope`. A hidden waiting run is shown again when it starts to hold the
+documents. While the app first reads the installed fonts and an open document has
+type, `ui.inspect` waits for the fonts like other requests.
+Reading the list does not poll workers or apply their output.
+Several runs of the same module have separate entries;
+the module ID is not a job handle. After Cancel, runs on desktop threads without
+chosen files or command calls stay listed with `cancelRequested: true` until their
+threads end. Runs with chosen files, runs that call commands, runs waiting for
+fonts, and runs in a Web Worker leave the list at once. A canceled run with chosen
+files frees its slot immediately if it was waiting for fonts. If it started, it
+counts toward the limit of four simultaneous runs until its thread exits. A
+pending read can keep the thread open until the system answers.
+See [Chosen files](plugins.md#chosen-files-api-level-8).
+`plugin.cancelRuns` does not wait for the fonts, but it runs after the requests
+that were sent before it.
 
 Every tool declares read-only, destructive, idempotent and open-world hints. File-writing
 `screenshot`, `save_file` and `export` are conservatively marked as mutations. Unknown top-level
@@ -2340,8 +2352,8 @@ alpha channel takes only a spot color, black or white; a process color is refuse
 A colorized image whose link is missing shows the placeholder, and a color set on it replaces its colorize color. A
 process color is refused there when the image is colorized with a spot color, black or white. On the first read, a file
 with black-and-white or gray pixels takes the color. A color file keeps its own colors. A gray file with an alpha channel
-leaves off a process color with a warning. It falls back to black when its white is see-through, and keeps its own look
-when its white is solid. Files with a palette of grays and gray PSDs have pixels
+takes only a spot color, black or white. It leaves off any other color with a warning, and is then black when its white is
+see-through and keeps its own look when its white is solid. Files with a palette of grays and gray PSDs have pixels
 stored in RGB. They keep their own look, with a warning when see-through white, a spot color, or a color other than
 black is left off.
 For `draw_shape` and `draw_path`, omitted paint fields inherit the current [new-art appearance](#new-art).
@@ -5391,9 +5403,13 @@ preferences (the folder the desktop app uses, so both see the same ones; `VECTOR
   as the file has them, the document is not assigned the profile, and the choice is saved with the image.
   `document.open`, `file.newFromTemplate`, `file.place`, `clipboard.importImage`, `links.replaceEmbedded`,
   `links.relink`, `links.embed` and a data set's image make the choice, linked images included; `links.update` keeps
-  the one the image has. The preview kept of a linked image, which shows while its file is missing, has the colors of the
-  choice its file was last read with. An embedded CMYK profile that can't convert leaves the document's CMYK profile in
-  use, with a warning. `links.embed`, `links.update`, and `document.open` and `file.recovery.restore` with automatic
+  the one the image has. The preview kept of a linked image shows while its file is missing. A save, a package and a
+  Data Recovery copy store the preview of a linked CMYK image in the colors that the document shows its inks in, also
+  after `edit.assignProfile` or `edit.colorSettings` has changed them. A save with `includeLinked` stores the image
+  itself in place of its preview. An image whose file is missing or whose inks can't be read, and a linked DCS file, keep
+  the preview they have. An image that objects show both through the document's profile and through the one its file
+  embeds is stored with a preview for each, or whole when one of the two can't be made. An embedded CMYK profile that
+  can't convert leaves the document's CMYK profile in use, with a warning. `links.embed`, `links.update`, and `document.open` and `file.recovery.restore` with automatic
   link updates name each linked file they warn about. Under `preserveEmbedded`, a profile whose header doesn't say that it is one of CMYK colors, such
   as an RGB profile in a CMYK TIFF, leaves the document's in use too, without a warning. So do `off` and
   `preserveNumbers`, whatever the image embeds. `convert` converts the inks into the document's profile (below), and warns of a profile that
@@ -5517,13 +5533,15 @@ preferences (the folder the desktop app uses, so both see the same ones; `VECTOR
   or HEIC file keeps the RGB ICC profile it embeds with its own color numbers, and the policies act on it as on any RGB
   image. When the profile can be read but an image can't be tagged with it (for example, its length is not the size its header declares), the colors
   are converted to sRGB through it and the image is stored without a profile. A gray or CMYK JPEG 2000 file is converted
-  to sRGB through its own ICC profile when it is read, and stored without a profile. A HEIC file whose ICC profile can't be read, is not of RGB
-  colors or can't convert its pixels is read as sRGB. One without an ICC profile is converted when its `nclx` color
-  description names the Display P3 primaries with the sRGB curve, and its numbers are read as sRGB with any other description. A JPEG 2000 file whose ICC profile
-  can't be read or can't convert its pixels is refused with an error. In one without an ICC profile, RGB and gray
-  numbers are read as sRGB, and inks are converted through the color settings. An AVIF file is converted to sRGB when it
-  is read, through its RGB ICC profile or else its `nclx` color description, and stored without a profile.
-  A PQ or HLG AVIF file is converted through its color description, also when it has an ICC profile, and clipped to
+  to sRGB through its own ICC profile when it is read, and stored without a profile. A HEIC file without an ICC profile,
+  or with one that can't be read, is not of RGB colors or can't convert its pixels, is converted when its `nclx` color
+  description, or else that of its video stream, names the Display P3 primaries with the sRGB curve, and its numbers are
+  read as sRGB with any other description. Colors and images that convert from an RGB or gray ICC profile that has lookup
+  tables, but none for the intent in use, use its perceptual table, or without one its colorants and curves. A JPEG 2000
+  file whose ICC profile can't be read or can't convert its pixels is refused with an error. In one without an ICC
+  profile, RGB and gray numbers are read as sRGB, and inks are converted through the color settings. An AVIF file is
+  converted to sRGB when it is read, through its RGB ICC profile or else its `nclx` color description, and stored
+  without a profile. A PQ or HLG AVIF file is converted through its color description, also when it has an ICC profile, and clipped to
   the SDR range. The policies leave the images that these readers store without a profile as they are, and also the images inside a
   vector file or a Word document that is opened or placed. A bitmap `clipboard.importImage` loaded follows them for the document it
   is pasted into. The policies in force also decide the colors of an image that `file.place`, `links.relink` or a data
@@ -5988,11 +6006,19 @@ the pixels as the image's file stores them, gray or color at 8 or 16 bits a samp
 resolution and an ICC profile whose color space matches the output samples. A pixel-grid crop without rotation or
 skew resampled to a `ppi` keeps a compatible profile and gray at 8 bits a sample. Crops that require drawing (CMYK
 images, a `rect` between pixels, or a turn or skew that prevents a straight cut), with or without `ppi`, produce
-8-bit RGBA without the source profile. Trimming a CMYK image leaves it unchanged.
+8-bit RGBA without the source profile. A crop that is drawn or resampled declares the resolution it is made at, so
+`file.place` with `replace: true` sizes the new art by that resolution. One below 1 or above 100,000 pixels per inch on
+either axis counts as no resolution, as in any image. With `ppi`, the resolution is that of the crop's whole pixels
+across and down the crop box (`rect`, or the artboard without one, cut to the box around the image): a `ppi` of 30 over
+4 × 8 pt makes 2 × 3 pixels, which are 36 × 27 pixels per inch. Without `ppi`, a drawn crop has square pixels at the
+density that the image's pixels have over the box around it, along its denser side. It starts at the top left corner of the crop box, and its width and
+height are rounded to whole pixels, at least one each: 4.4 pt at 72 pixels per inch make 4 pixels, which are 4 pt.
+Trimming a CMYK image leaves it unchanged.
 
 `object.cropImage {ppi}` sets the cropped image's resolution in pixels per inch: the cut pixels are resampled to it,
 and the image keeps the size of the crop box. A `rect` over the whole image with a new `ppi` only resamples the image.
-An image scaled differently across and down is resampled on both sides, so its pixels come out square at `ppi`.
+An image scaled differently across and down is resampled on both sides, making its pixels as close to square at `ppi`
+as whole pixels over the crop box allow.
 When a turned or skewed image requires drawing, it is drawn at the `ppi` given, even its own, and over the whole box
 around it as well; without `ppi` it is drawn at the density of that box. The Crop Image tool's Apply sends such an
 image's own resolution when no other is set and the image can be cropped to it, and crops it over the whole box only
@@ -14242,6 +14268,7 @@ of a type path are converted with its type. These rules are VectorCraft's own:
 
 `edit.colors.toIndexed` (Edit › Edit Colors › Convert to Indexed Color…) stores each embedded image in the selection (or
 `ids`), in groups too, as an indexed-color PNG: a palette of at most 256 RGB colors, with each pixel the index of one.
+A CMYK image converts at any sample depth that the app reads.
 `reduction` chooses the palette: `selective` (the default), `perceptual`, `adaptive`, `web`, `gray` and `blackWhite`
 choose it as a PNG-8 export does; `uniform` takes evenly spaced levels of red, green and blue (2 to 6 levels, the most
 whose cube fits in `colors` with one entry left for transparency); `document` takes the colors of the document's
@@ -16222,29 +16249,36 @@ instances or of those in other objects, and an object whose masks do not fit the
 symbol instance in the art of another, the outer instance can still be written with its own effects. The Repeaters in the enabled opacity
 masks that the file holds (SVG other than SVG Tiny, PDF and print) count with the object that has the mask, for each
 object with that mask, and formats without masks do not count them. Those in the pattern tiles that its art uses (SVG,
-PDF, print, EPS and EMF) count after those in the layers. Print as Bitmap draws each Repeater with its distortion and
-effects, so it gives no such warning. A legacy
-`.ai` file (`aiVersion: "7"`) holds each distorted Repeater in the art of a linked placed document undistorted, with the
-same warning. It also holds those in the pattern tiles it writes that way, even when they fit. In the other files, a Repeater in the art of a
+PDF, print, EPS, EMF and legacy `.ai`) count after those in the layers. Print as Bitmap draws each Repeater with its distortion and
+effects, so it gives no such warning. A Repeater in the art of a
 linked placed document keeps its distortion within the same limit, which counts it before the document's own Repeaters,
-and once however often the file is placed, also when the file is only in an opacity mask of the document. The Repeaters of
+and once however often the file is placed, also when the file is only in an opacity mask, a pattern tile or the art of a
+brush of the document. The Repeaters of
 a file that does not draw count after the document's own: one placed only at 0% opacity, only with an empty frame,
 only among the original shapes of a Shaper group, only in a Repeater without copies or among the sources of a Template
-Repeater that no area draws, or only in opacity masks when the export leaves those out, as SVG Tiny 1.2, EPS, DXF, EMF, WMF, PICT and HP-GL do. A file at 0% opacity that a visible blend
+Repeater that no area draws, only in the art of brushes whose strokes do not paint, or only in opacity masks or pattern tiles that the export leaves out. SVG Tiny 1.2, EPS, DXF, DWG, EMF,
+WMF, PICT, CMX, HP-GL and legacy `.ai` leave out the masks, DXF, DWG, WMF, PICT, CMX and HP-GL leave out the tiles, and
+every export leaves out a tile inside four others. A file at 0% opacity that a visible blend
 of two or more keys can show in its steps counts as one that draws. So does one in an inline graphic that fits in its type,
 also where the export leaves the graphic out, as HP-GL does in type without geometry effects and PDF does for graphics
-more than four deep in one another. A Repeater in an opacity mask or a pattern tile of the
-placed art is written undistorted, with the warning, when the export writes that mask or tile. An export that leaves the
-mask or tile out does not write the Repeater and gives no warning about it. A file that is placed only in pattern tiles
-of the document is written undistorted too. Where a PDF file or print job has no room left
-for the distorted copies of a file, it writes the art as the file holds it, without live geometry effects, when that art
+more than four deep in one another. The Repeaters in a pattern tile of the placed art, and those of a file that has them
+only in opacity masks, count after those in the layers of the document. An export that leaves the
+mask or tile out does not write the Repeater and gives no warning about it. The editing data of an `.ai` file or an editable
+EPS holds a Repeater in an opacity mask of the placed art undistorted, with the warning, even when it fits.
+Exports apply the geometry effects and color adjustments in the art of a linked placed document at the size of the file,
+and then scale and turn the result with the placed document. An HP-GL plot applies them to the placed art instead, except
+those of a file with a distorted Repeater. They count toward the same limits as those of the document. When the placed
+document is scaled by different amounts in width and height, a distance such as that of Offset Path stretches with it,
+and can look different from the canvas, which scales it by the mean of the two. Where a PDF file or print job has no room left
+for the art of a file with its effects applied, it writes the art as the file holds it, without live geometry effects, when that art
 fits in what is left, and leaves out the copies of a Repeater that do not fit either. When that art does not fit, the
 placed document is left out. In both cases a warning says that the placed artwork exceeded the limit. Every other export,
 and every expansion of a Repeat, blend, envelope or placed document into its art, may also make 4,000,000 objects. If the art
-does not fit, the placed files with the most objects once distorted are written with the art as they hold it until the rest fits. When
+does not fit, the placed files that have the most objects with their effects applied are written with the art as they hold it until the rest fits. When
 eight such tries are not enough, all of them are. When nothing fits, the export writes the try in which the limit leaves
-out the fewest objects, and the earlier one, with more distortion, where that is equal. A placed document that is left out
-counts with the art its file holds, without the copies that a Repeater or distortion in it makes. `warnings` says when a Repeater was written without its distortion.
+out the fewest objects, and the earlier one, with the effects of more files, where that is equal. A placed document that is left out
+counts with the art its file holds, without the copies that a Repeater or distortion in it makes. `warnings` says when a Repeater was
+written without its distortion, and when other files were written without their effects.
 When a file whose art holds a distorted Repeater is placed in another placed file, the distances of effects such as Roughen
 in it do not follow the Transform effects around it. Outside placed documents, the
 art of an EPS file keeps the distortion, as an image when the Repeater does not fit. Print as Bitmap and flattened transparency draw such a Repeater. The exception is a Repeater
@@ -17607,6 +17641,17 @@ holds brushed objects by the largest such room among them (of a clip group, only
 Ignore Artboards frames the page around the art with the same room for brushed objects and for instances whose art holds
 brushed strokes, and warns when the page may cut off live effects in brush art that can't be measured. The SVG of an
 artboard also keeps an object whose effects paint onto the artboard, and an object that holds an instance when the effects in the symbol's art, or the instance's own, paint onto it.
+Exports and printing also count the art that an effect in the file of a linked placed document moves past the document's box. For
+such a document, Skip Blank Artboards looks at where the art is and not at the box, and the page of Ignore Artboards holds both.
+Both also count letters that reach past the box of the text object, symbol instance, live object or linked placed document they
+are in. Letters and brush art in an object with too much art to measure (more than 100,000 objects and anchors in it, or
+2,000,000 in all such objects) count with the room that they can take on each side of it. So do the letters of a placed
+document in an inline graphic. Skip Blank Artboards then also prints an artboard that only this room reaches.
+Printing and the exports that write pattern tiles also draw copies of a tile whose placed files, or the letters in those files,
+paint into the filled area or the next tile. They leave out the copies that only such art reaches from when the fill would need
+more than 250,000 tile positions with them. That count includes a few positions on each side of the filled area where no copy
+draws, so these copies can be left out when fewer than 250,000 copies would draw. The canvas, image exports, Print as Bitmap and
+envelopes with Distort Pattern Fills leave out all the copies that only such art reaches from.
 
 ## Expand
 
@@ -20985,7 +21030,10 @@ that loses a lobe is measured by its outlined area, including painted type paths
 groups or symbol instances. A brushed stroke is measured by its width together with the art that its brush draws,
 with the shadows and other effects in that art, also in groups, symbol instances, blends, envelopes and repeats.
 The random values of a brush change when its path moves, so a bristle brush and a brush with Random values count as
-far as they can paint past the path, and the box keeps its size when the object moves.
+far as they can paint past the path, and the box keeps its size when the object moves. A scatter brush that turns
+its copies by random or pen-driven angles or with the path is measured by the copies that it draws, so that its box can
+change size, when its art has a 3D effect, a Radial Blur, an SVG filter or an effect that changes shapes, other than a
+Transform that only moves them.
 One measurement makes at most 100,000 objects and anchors of brush art, counts them again for each other angle or
 scale it measures them at, and looks at up to 400,000 objects for them. The brushed strokes past that, and those in
 an object with a 3D effect or Vector Halftone or in type measured by its glyphs, are measured by their width. Past
@@ -23866,6 +23914,11 @@ effects of its members, and the PDF or SVG export gives a warning about them, wh
 - it is a blend in a symbol or pattern with Smooth Color or Specified Distance spacing;
 - a member has an opacity mask with both raster effects and effects that make copies.
 
+The images that `object.rasterize`, Expand Appearance and Flatten Transparency draw declare the resolution they are
+drawn at (a PNG rounds it to whole pixels per meter), and so do their opacity masks. `file.place` with `replace: true`
+on such an image sizes the new art by that resolution. One below 1 pixel per inch counts as no resolution, as in any
+image.
+
 When an image in the art can't be decoded, `object.rasterize` and `object.cropImage` (without `trim`) make their image
 without it, and their results carry the `warning` that Flatten Transparency gives. In both,
 `warningDetails` lists the same warnings as separate strings whenever `warning` is present. `object.rasterize` takes
@@ -24431,7 +24484,9 @@ of the merged cells, the next one in its row gives its own text, as in a Word do
 holds is left out without a warning, its notes included, and neither its paragraphs count in lists nor its notes in the
 numbers of the others. Some cells keep their text although the file marks them as merged: one that follows no merged
 cell, those of a row that has more or fewer cells than definitions (`\cellx`) or that the file doesn't end, a row's
-cells past the first 1,024, and those of tables nested more than 64 deep. The two limits are VectorCraft's own.
+cells past the first 1,024, and those of tables nested more than 64 deep. The two limits are VectorCraft's own. A
+deleted cell in a row with more or fewer cells than definitions keeps its text too, with a warning when the row places
+any text, note or cell. A note, header or footer without text is left out, and its rows give no such warning.
 The file's 8-bit text (its bytes and `\'hh` escapes) is read in the code page of the font it is set in, which
 the font table names with `\cpg` or `\fcharset`, or else in the document's (`\ansicpg`, or the page of `\ansi`, `\mac`,
 `\pc` or `\pca`). The code pages read are 874 and 1250 to 1258 (Windows), 437, 737, 850, 852, 857 and 866 (DOS), 10000
@@ -26036,9 +26091,17 @@ dialog previews its values, the copy holds the document without the preview, and
 change. A copy also records the document's own file and the files it was read from. When a save changes those while
 edits stay unsaved, such as a `file.saveCopy` over an opened template, the next round writes the copy again. A copy
 goes when its document is saved, reverted or closed, so copies still there after the app quits were left
-by a crash, with one exception. On macOS and Linux, when the folder of a saved file does not answer within two seconds,
-the save succeeds and the copy that the document has stays until that folder has been flushed to the disk, also after the
-document is closed or the app quits. The save does not make a copy: a document that was saved before the app started its
+by a crash, with two exceptions. When Windows ends the session while the app runs (a sign-out, a restart or a shutdown),
+the app writes copies of the changes made since the last ones, with a valid SVG Source draft applied, and closes without
+asking, and the next start offers them; without unsaved changes it leaves none. It waits about two seconds at most for a
+copy that is still being written. When that is not enough, or when a copy can't be written, the app closes anyway, and the
+next start offers the last earlier copy, if there is one. When an installer asks the app to close,
+the app writes the copies in the same way, which makes a valid SVG Source draft an undo step, and asks as usual when its
+window is closed. In both cases a plug-in that is changing the documents through commands is canceled first, and what it
+changed is taken back. On Windows the app can't write copies while the printer driver's dialog (`print.printerSetup`) is
+open, so while `autosaveRecovery` is on it writes them before the dialog opens, without SVG Source drafts. On macOS and Linux, when the folder of a saved file
+does not answer within two seconds, the save succeeds and the copy that the document has stays until that folder has been
+flushed to the disk, also after the document is closed or the app quits. The save does not make a copy: a document that was saved before the app started its
 first copy has none to keep. Changes made after such a save go into another copy beside the kept one. That copy goes when
 the document is reverted or closed without saving the changes, and the kept one stays. When no copy has been kept for the
 last save, the copy of the later changes is kept instead. A document that was changed while the save ran still needs its
@@ -26123,8 +26186,8 @@ or in `options` (`file.formatOptions {format}` lists them with their values):
 
 - `separateArtboards: true` also writes each artboard of `range` (`"1-3, 5"`, default `"all"`) to
   `<name>-<artboard>.<ext>` beside the file: that artboard and the art touching it, also where geometry effects such as
-  Transform draw it. A layer whose own geometry effects draw on the artboard is kept whole. A frame of a threaded
-  story whose other frames are on other artboards is kept as other type is, with the text it shows.
+  Transform draw it and where a linked placed document draws past its box. A layer whose own geometry effects draw on the
+  artboard is kept whole. A frame of a threaded story whose other frames are on other artboards is kept as other type is, with the text it shows.
   The result's `files` lists every file written, the master file first (without a path: `files: [{name, dataBase64}]`).
   3 artboards give 4 files.
   `warnings` includes those that only the artboards' files give, naming up to three artboards
@@ -26531,9 +26594,9 @@ frame is painted, and a clipping path only when it plots. The art of a symbol in
 as one object. The art under the clipping mask of a group or layer also counts as one object, and the box of the mask
 decides whether it is off the artboard. Such an object off the artboard is named only when something in it has a visible
 fill or stroke, except a placed file, which is always named. A blend with a paint that does not show can still be named,
-and so can a Repeater whose copies take their color from the backdrop. A symbol instance or placed file off every artboard whose art has effects that change its shape is not named when
-other art is plotted, and in a very large document the search for art off every artboard stops early, so the warning
-can be missing. The search of symbol instances with a stain or other changes of their own stops after 100,000 objects
+and so can a Repeater whose copies take their color from the backdrop. A symbol instance, live object or placed file
+whose art has effects that change its shape is off every artboard when none of the art in it that would plot lies on one.
+In a very large document the search for art off every artboard stops early, so the warning can be missing. The search of symbol instances with a stain or other changes of their own stops after 100,000 objects
 of their symbols' art.
 
 Coordinates are plotter units (1016 to the inch, y up) from the artboard's bottom-left corner, or its
@@ -32050,6 +32113,8 @@ A parameter of type `file` (API level 8, permission `files.read`) takes only `[]
 plug-in's dialog, so `plugin.run` and plug-in commands sent here read none. In the dialog that `plugin.dialog {id}` opens,
 `ui.dialog.set` clears such a field with `[]` and refuses any other value, and a confirm or injected input can neither
 choose files nor press OK while a field that is shown has files ([plug-ins](plugins.md#chosen-files-api-level-8)).
+The run that a person's OK starts with chosen files goes on in the background, also when the filter calls commands:
+`pluginRuns` in `ui_inspect` lists it, and `plugin.cancelRuns` ends it at once, also while the system holds up a read.
 `plugin.capabilities {}` gives each host import's lowest API level as `minApi`.
 Older saved steps without target IDs and saved steps with `ids: null` use the current selection. A newly recorded broad run keeps its scope.
 Every scope excludes artwork on locked artboards. A selection run, including one with explicit IDs, can include newly drawn artwork
@@ -32286,7 +32351,8 @@ the same parameters and without a dialog, and returns `plugin.run`'s result, or 
 filter that runs in the background. For a filter with a `file` parameter it opens the dialog, as `plugin.lastFilter` does, and returns `null`. `plugin.lastFilter {}` (Last Filter…) opens its dialog with those parameters
 and filters the current selection. Switching to a different document closes the dialog. Both return an error with no document open, before a filter ran and once that filter was removed, installed
 again (the same module too) or no longer takes the parameters as they are; `plugin.dialog {id}` opens a filter's dialog with the
-parameters it last ran with. Switching documents closes a layer- or document-scoped filter dialog. A dialog with parameters other than files also has the field `preset`: the name of the saved preset its
+parameters it last ran with. With `params`, an object, it runs the filter at once; `{}` gives each parameter its default,
+and any other value is an error. Switching documents closes a layer- or document-scoped filter dialog. A dialog with parameters other than files also has the field `preset`: the name of the saved preset its
 values equal, else null. Setting it to a saved name applies that preset; an unknown name, or a preset whose values the
 plug-in no longer accepts, is an error. A parameter the plug-in itself names `preset` keeps the field.
 A filter a script ran, a plug-in's own commands and live effects don't change what they run or the parameters `plugin.dialog` opens with. A plug-in that
@@ -33246,8 +33312,9 @@ and EPS previews draw the envelope as the canvas does. Legacy version 7 `.ai` fi
 art when Distort Appearance is on. The art of PDF, `.ai`, SVG, EPS, EMF, WMF, PICT, CMX, DXF, DWG and HP-GL files,
 printing and Flatten Transparency also draw envelopes, blends and repeats as the canvas does when their contents have
 geometry effects. They write such an object as a group of the art it draws, also in the editing data of `.ai` files,
-where the reply's `warnings` reports it. Flatten Transparency does so only for objects it flattens and keeps the others
-as they are. The objects made this way in the art of one export, with the copies of distorted Repeaters, can number
+where the reply's `warnings` reports it. In the art of an export that writes opacity masks, a repeat, or an envelope
+without Distort Appearance, is such a group too when only the art of the masks in it has geometry effects. Flatten
+Transparency makes groups only of the objects it flattens and keeps the others as they are. The objects made this way in the art of one export, with the copies of distorted Repeaters, can number
 4,000,000 at most. Past that limit, which is VectorCraft's own, the geometry effects of the contents apply first, and
 the envelope, blend or repeat is then made from the result. An envelope, blend or repeat used as a clipping path
 whose contents have geometry effects is written as the region that the canvas clips to. Separations also print a blend between different spot colors, and a live object that holds

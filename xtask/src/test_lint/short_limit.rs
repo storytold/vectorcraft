@@ -927,11 +927,7 @@ fn fails_in_time(m: &[u8], (from, to): Span) -> bool {
 
 /// The comma that ends the arm whose body starts at `from`, or `close`.
 fn arm_end(m: &[u8], from: usize, close: usize) -> usize {
-    let mut at = from;
-    while at < close && m[at] != b',' {
-        at = matching(m, at).unwrap_or(at) + 1;
-    }
-    at.min(close)
+    super::arm_end(m, from).min(close)
 }
 
 /// Whether the other operand of the `assert_eq!` than the one at `start` is a success, or an error that says nothing of
@@ -962,7 +958,14 @@ fn pattern_names(m: &[u8], (from, to): Span) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::super::{Ctx, Hit, Origin, asserting_helpers, base_hits, counts_unchanged, finish, lint_file, was_reported};
-    use super::limits;
+    use super::{arm_end, limits};
+
+    #[test]
+    fn an_arm_ends_after_the_parameters_of_its_closure() {
+        for (arm, end) in [("|a, b| a + b, _ => c", 12), ("f::<A, B>(a, b), _ => c", 15), ("a, _ => c", 1), ("a | b", 5)] {
+            assert_eq!(arm_end(arm.as_bytes(), 0, arm.len()), end, "{arm}");
+        }
+    }
 
     const RULE: &str = "short-limit";
     /// The lines around the statements of a test with a real socket.

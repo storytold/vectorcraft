@@ -1226,7 +1226,8 @@ fn text_warnings(cmd: &str, doc: &Document, p: &Value) -> Result<Vec<String>> {
     let opts = options(cmd, doc, p)?;
     let areas = vectorcraft_pdf::page_art_areas(doc, &opts).map_err(|e| pdf_error(cmd, e))?;
     let hidden = hidden_artwork(cmd, doc, &opts)?;
-    Ok(crate::cmd::fonts::export_text_warnings_in(doc, &pdf_art(doc, &opts.settings).layers, Some(&areas), hidden))
+    let held = (super::HeldArt::with_hidden(hidden), crate::cmd::fonts::EffectImages::RasterEffects);
+    Ok(crate::cmd::fonts::export_text_warnings_in(doc, &pdf_art(doc, &opts.settings).layers, Some(&areas), held))
 }
 
 /// Those of the warnings `all` about previews of linked files

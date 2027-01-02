@@ -56,9 +56,13 @@ pub(super) fn hits(file: &File, module_cfgs: &[String]) -> Vec<Hit> {
 fn makes_given_field(m: &[u8], at: usize, name: &str) -> bool {
     match name {
         "new" | "length" | "named" => {
-            norm(&m[path_start(m, at)..at]).ends_with("NumberField::")
+            // Without generic arguments: `NumberField::<'_>::length`.
+            let owner = |m: &[u8], at: usize| super::flow::path_before(m, at).1;
+            owner(m, at).ends_with("NumberField::")
                 && arguments(m, at).into_iter().any(|(from, to)| {
-                    norm(&m[from..to]).split_once('(').is_some_and(|(path, _)| path == "Bind::given" || path.ends_with("::Bind::given"))
+                    let argument = norm(&m[from..to]);
+                    let bind = argument.split_once('(').and_then(|(path, _)| path.strip_suffix("given"));
+                    bind.is_some_and(|bind| owner(bind.as_bytes(), bind.len()).rsplit("::").nth(1) == Some("Bind"))
                 })
         }
         "size_field" => norm(&m[path_start(m, at)..at]).ends_with("fields::"),
@@ -111,6 +115,8 @@ mod tests {
             "NumberField::new(tl!(\"Angle\"), Bind::given(angle)).unit(\"°\")",
             "craft::ui::text::NumberField::new(\n            tl!(\"Angle\"),\n            Bind::given(angle),\n        )",
             "NumberField::named(tl!(\"Angle\"), Bind::given(angle))",
+            "NumberField::<'_>::length(tl!(\"W\"), Bind::given(w), lengths)",
+            "text::NumberField :: <'_, Vec<u8>> :: new(tl!(\"Angle\"), Bind::<'_, f64>::given(angle))",
             "NumberField::new(tl!(\"Angle\"), craft::ui::contract::Bind::given(angle))",
             "fields::size_field(ui, tl!(\"Corner Radius\"), Some(r), lengths)",
         ] {
@@ -144,6 +150,8 @@ mod tests {
         for field in [
             format!("{LENGTH}.edit_target(target)"),
             "NumberField::new(tl!(\"Angle\"), Bind::bound(&mut angle))".to_owned(),
+            "NumberField::<'_>::new(tl!(\"Angle\"), Bind::<'_, f64>::bound(&mut angle))".to_owned(),
+            "Slider::<NumberField<'_>>::new(tl!(\"Angle\"), Bind::given(angle))".to_owned(),
             "Slider::new(Bind::given(angle), 0.0..=9.0)".to_owned(),
             "size_field(app, ui)".to_owned(),
         ] {

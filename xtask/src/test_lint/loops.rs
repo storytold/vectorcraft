@@ -2,8 +2,8 @@
 
 use super::flow::Span;
 use super::{
-    File, after_let, blank, bound_at, cfg_expr_value, cfg_spans_of, is_ident, is_test_file, let_binding, let_pattern_end, loop_open, matching, norm,
-    norm_words, pattern_names, skip_ws, statement_end, words,
+    File, after_let, blank, bound_at, cfg_expr_value, cfg_spans_of, enclosing_open, int_literal, is_ident, is_test_file, let_binding,
+    let_pattern_end, loop_open, matching, norm, norm_words, pattern_names, skip_ws, split_args, statement_end, words,
 };
 
 /// A `for`, `while` or `loop`.
@@ -64,9 +64,7 @@ impl Loop {
 
     /// The label in front of the loop: `rows` of `'rows: for row in rows {`.
     pub(super) fn label<'a>(&self, m: &'a [u8]) -> Option<&'a [u8]> {
-        let before = m[..self.start].trim_ascii_end().strip_suffix(b":")?.trim_ascii_end();
-        let from = before.len() - before.iter().rev().take_while(|&&c| is_ident(c)).count();
-        before[..from].ends_with(b"'").then(|| &before[from..])
+        label_before(m, self.start)
     }
 
     /// Just past the `in` of a `for`.
@@ -89,6 +87,32 @@ impl Loop {
             return matching(over.as_bytes(), 0) == Some(over.len() - 1);
         }
         over.split_once("..").map_or_else(|| constant(over), |(from, to)| constant(from) && constant(to.trim_start_matches('=')))
+    }
+
+    /// Whether the code says that the loop has no second pass: a `for` over `0..1`, `[first]`, `[0; 1]` or
+    /// `rows.iter().take(1)`.
+    pub(super) fn is_single(&self, m: &[u8]) -> bool {
+        let Some(over) = self.over(m) else { return false };
+        let over = norm(&m[over..self.open]);
+        let mut over = over.trim_start_matches('&');
+        while let Some(list) = SAME_LENGTH.iter().find_map(|method| over.strip_suffix(method)) {
+            over = list;
+        }
+        let at_most_one = |count: &str| int_literal(count).is_some_and(|count| count <= 1);
+        if over.strip_suffix(')').and_then(|head| head.rsplit_once(".take(")).is_some_and(|(_, count)| at_most_one(count)) {
+            return true;
+        }
+        let over = over.strip_prefix('(').and_then(|o| o.strip_suffix(')')).unwrap_or(over);
+        let list = over.as_bytes();
+        if over.starts_with('[') {
+            let Some(close) = matching(list, 0).filter(|&close| close == list.len() - 1) else { return false };
+            let count = (1..close).rfind(|&at| list[at] == b';' && enclosing_open(list, at) == Some(0));
+            return count.map_or_else(|| split_args(list, 1, close).len() <= 1, |at| at_most_one(&over[at + 1..close]));
+        }
+        let Some((from, to)) = over.split_once("..") else { return false };
+        // `0..=0` has one pass, as `0..1` has.
+        let (to, most) = to.strip_prefix('=').map_or((to, 1), |to| (to, 0));
+        int_literal(from).zip(int_literal(to)).is_some_and(|(from, to)| to.saturating_sub(from) <= most)
     }
 }
 
@@ -216,9 +240,28 @@ pub(super) fn label(m: &[u8], at: usize) -> Option<&[u8]> {
     Some(&name[..name.iter().take_while(|&&c| is_ident(c)).count()])
 }
 
+/// The label in front of the loop or the block at `start`.
+fn label_before(m: &[u8], start: usize) -> Option<&[u8]> {
+    let before = m[..start].trim_ascii_end().strip_suffix(b":")?.trim_ascii_end();
+    let from = before.len() - before.iter().rev().take_while(|&&c| is_ident(c)).count();
+    before[..from].ends_with(b"'").then(|| &before[from..])
+}
+
+/// The braces of the loop or of the block with a label that the `break` or the `continue` at `at` is for.
+pub(super) fn jump_target(m: &[u8], at: usize) -> Option<Span> {
+    let word = m[at..].iter().take_while(|&&c| is_ident(c)).count();
+    let name = label(m, skip_ws(m, at + word));
+    let around = loops(m).into_iter().filter(|l| l.open < at && at < l.close && (name.is_none() || l.label(m) == name)).map(|l| l.open).max();
+    let mut blocks = std::iter::successors(enclosing_open(m, at), |&open| enclosing_open(m, open));
+    let block = blocks.find(|&open| name.is_some() && label_before(m, open) == name);
+    // An inner label hides an outer one of the same name.
+    let open = around.max(block)?;
+    Some((open, matching(m, open)?))
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{Loop, goes_on, loops};
+    use super::{Loop, goes_on, jump_target, loops};
 
     fn only(src: &str) -> (Loop, &[u8]) {
         let found = loops(src.as_bytes());
@@ -288,6 +331,34 @@ mod tests {
     }
 
     #[test]
+    fn a_loop_that_the_code_limits_to_one_pass_is_single() {
+        for (head, single) in [
+            ("for i in 0..1", true),
+            ("for i in (3..=3).rev()", true),
+            ("for i in 2..1", true),
+            ("for x in &[first]", true),
+            ("for x in [[1, 2]].iter()", true),
+            ("for x in [0u8; 1]", true),
+            ("for x in rows.iter().take(1).enumerate()", true),
+            ("for i in 0..2", false),
+            ("for i in 0..=1", false),
+            ("for i in 0..n", false),
+            ("for x in [1, 2]", false),
+            ("for x in [0u8; 2]", false),
+            ("for x in [0u8; COUNT]", false),
+            ("for x in [first].into_iter().chain(rows)", false),
+            ("for x in rows.iter().take(2)", false),
+            ("for x in rows.iter().skip(1)", false),
+            ("while more()", false),
+            ("loop", false),
+        ] {
+            let src = format!("{head} {{}}");
+            let (one, m) = only(&src);
+            assert_eq!(one.is_single(m), single, "{head}");
+        }
+    }
+
+    #[test]
     fn a_loop_that_ends_after_the_statement_does_not_go_on() {
         // For each loop, the outer one first, whether it goes on after `add();`.
         for (after, goes) in [
@@ -303,6 +374,28 @@ mod tests {
             let found: Vec<bool> = all.iter().map(|l| goes_on(m, end, l, &all)).collect();
             assert_eq!(found, goes, "{after}");
         }
+    }
+
+    #[test]
+    fn a_jump_leaves_the_nearest_loop_or_the_one_with_its_label() {
+        for (jump, target) in [
+            ("break;", "{ JUMP }"),
+            ("continue;", "{ JUMP }"),
+            ("break 'rows;", "{ loop { JUMP } }"),
+            ("break 'all;", "{ 'rows: for r in rows { loop { JUMP } } }"),
+        ] {
+            let src = format!("'all: {{ 'rows: for r in rows {{ loop {{ {jump} }} }} }}");
+            let (open, close) = jump_target(src.as_bytes(), src.find(jump).unwrap()).unwrap();
+            assert_eq!(src[open..=close], target.replace("JUMP", jump), "{jump}");
+        }
+        // Of two with one label, the inner one counts.
+        for (src, target) in
+            [("'a: loop { 'a: { break 'a; } }", "{ break 'a; }"), ("'a: { 'a: loop { if b { break 'a; } } }", "{ if b { break 'a; } }")]
+        {
+            let (open, close) = jump_target(src.as_bytes(), src.find("break").unwrap()).unwrap();
+            assert_eq!(&src[open..=close], target, "{src}");
+        }
+        assert_eq!(jump_target(b"{ break; }", 2), None);
     }
 
     #[test]

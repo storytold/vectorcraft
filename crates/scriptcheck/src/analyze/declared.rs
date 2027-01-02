@@ -2,6 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 
+use super::features::ModuleStart;
 use super::{
     Acc, Brackets, COMPOUND, Lexer, LineBreaks, Read, Sig, T, Token, catalog, directives, ends_bare_declaration, exact_unquote, for_in,
     goes_on_after, goes_on_with, is, member_mark, unquote, var_statement, word,
@@ -59,7 +60,8 @@ impl std::ops::DerefMut for LoopSpans {
 /// 10.1.3). A `var` statement in the global code does not change a property the global object
 /// already has, such as the host's `alert` (sections 10.1.3, 10.1.5 and 10.2.1). The global code's
 /// `var` statements are not read here. A function declaration inside a block, which ECMAScript 3
-/// does not allow (sections 12.1 and 14), makes its name the script's own from where it stands.
+/// does not allow (sections 12.1 and 14), makes its name the script's own from where it stands. An
+/// `import engine.name` statement declares `name` as a `var` statement does.
 #[derive(Default)]
 pub(crate) struct Declared<'s> {
     /// For each function body, by the offset of its `{` in the text, the names it declares, in the
@@ -179,6 +181,8 @@ struct Declarations<'s, 'a, 'l> {
     /// The parameters of each entry of [`Declared::bodies`], which are the body's own variables
     /// (ECMA-262 3rd edition, section 10.1.3).
     body_params: HashMap<usize, Vec<&'s str>>,
+    /// How far a statement that shares names between script engines was read.
+    engine: ModuleStart,
     out: Declared<'s>,
 }
 
@@ -238,14 +242,20 @@ pub(crate) fn declarations<'s>(src: &'s str, acc: &mut Acc) -> Declared<'s> {
         names_full: HashSet::new(),
         params: None,
         body_params: HashMap::new(),
+        engine: ModuleStart::None,
         out: Declared::default(),
     };
     let mut breaks = LineBreaks::default();
-    for t in lexer.by_ref() {
+    while let Some(t) = lexer.next() {
         match breaks.read(&t) {
             Read::Skip => {}
             Read::Directive => d.directive(&t),
-            Read::Token(sig) => d.token(sig),
+            Read::Token(sig) => {
+                d.token(sig);
+                if d.engine.complete() {
+                    lexer.restrict();
+                }
+            }
         }
     }
     // A body the file does not close keeps its names assigned in a loop as well.
@@ -277,6 +287,19 @@ impl<'s> Declarations<'s, '_, '_> {
     }
 
     fn token(&mut self, t: Sig<'s>) {
+        let step = self.engine.step(&t, self.h[0], self.depth() == 0);
+        self.engine = step.next;
+        if step.imports {
+            self.import(t.text);
+        }
+        // The names in an engine statement's list are no references: as in [`Analyzer::token`], the
+        // list appears in the token history as a semicolon.
+        if step.listed {
+            self.h = [Some(Sig { kind: T::Punct, text: ";", ..t }), None, None];
+            self.h3 = None;
+            self.h4 = None;
+            return;
+        }
         let [h0, h1, h2] = self.h;
         self.unread_binding(&t);
         if !t.is("]")
@@ -847,20 +870,40 @@ impl<'s> Declarations<'s, '_, '_> {
         if !(var || function) || self.untracked.is_some() {
             return;
         }
-        if let Some(body) = self.bodies.last_mut() {
-            if (var || body.depth == depth) && !body.names.contains(t.text) {
-                if self.acc.room(body.names.len()) {
-                    body.names.insert(t.text);
-                    if let Some((_, names)) = self.out.bodies.get_mut(body.index) {
-                        names.push(t.text);
-                    }
-                } else {
-                    self.names_full.insert(body.index);
-                }
+        if let Some(body) = self.bodies.last() {
+            if var || body.depth == depth {
+                self.keep_in_body(t.text);
             }
         } else if function && depth == 0 && !self.out.global.contains(t.text) && self.acc.room(self.out.global.len()) {
             self.out.global.insert(t.text);
         }
+    }
+
+    /// Keeps `name` as declared by the innermost function body.
+    fn keep_in_body(&mut self, name: &'s str) {
+        let Some(body) = self.bodies.last_mut() else { return };
+        if body.names.contains(name) {
+            return;
+        }
+        if self.acc.room(body.names.len()) {
+            body.names.insert(name);
+            if let Some((_, names)) = self.out.bodies.get_mut(body.index) {
+                names.push(name);
+            }
+        } else {
+            self.names_full.insert(body.index);
+        }
+    }
+
+    /// `import engine.name`, which declares `name` as a `var` statement does and gives it a value.
+    fn import(&mut self, name: &'s str) {
+        if self.untracked.is_none() {
+            self.keep_in_body(name);
+        }
+        if !self.loops.is_empty() {
+            self.looped(name);
+        }
+        self.out.unsure |= name == catalog::FOLDER;
     }
 
     /// A preprocessor line ends the statement before it, as in [`Analyzer::directive`]. Inside a

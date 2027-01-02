@@ -2350,10 +2350,22 @@ pub(crate) fn scatter_can_place(sc: &Scatter, art_width: f64, bp: &BezPath, weig
     tracks(bp, TRACK_TOL).iter().any(|t| step / 2.0 <= t.len() + 1e-9)
 }
 
-/// The farthest a copy of scatter brush `sc` can paint past `bp` with any random values: the largest
-/// copy, turned any way, at the largest offset. `art_box` measures the brush's artwork with its
-/// effects, whose distances a smaller copy keeps. `None` when no value is random, when no copy can
-/// be placed and when the artwork has no box.
+/// The rotation in degrees that scatter brush `sc` gives each of its copies on the page. `None` when it
+/// turns them with the path or by different values, so that they can have different angles.
+pub(crate) fn one_rotation(sc: &Scatter) -> Option<f64> {
+    let ((first, second), [.., mode]) = (sc.rotation, sc.modes());
+    (!sc.rotation_relative_to_path && (mode == Variation::Fixed || first == second)).then_some(first)
+}
+
+/// The farthest a copy of scatter brush `sc` can paint past `bp` with any random values: how far the
+/// outlines of the largest copy reach, turned any way, at the largest offset, and how far its effects
+/// reach past them. `effects_past` gives that distance for a copy of the brush's artwork, the box of the
+/// artwork's outlines and the map from the artwork to the copy. It gets the smallest and the largest copy, as
+/// a distance that changes evenly with the size is the longest at one of them. Both are turned as the brush
+/// draws them when it turns every copy alike. When the copies can have different angles ([`one_rotation`]),
+/// it gets both upright and a quarter turn around, and an effect whose distance depends on the angle can
+/// reach farther at another one. `None` when no value is random, when no copy can be placed and when no copy
+/// has a distance.
 pub(crate) fn random_reach(
     sc: &Scatter,
     bp: &BezPath,
@@ -2361,7 +2373,7 @@ pub(crate) fn random_reach(
     stroke: &StrokeLayer,
     doc: Option<&Document>,
     mut left: Option<&mut usize>,
-    art_box: impl FnOnce(&Node) -> Option<Rect>,
+    effects_past: impl Fn(&Node, Rect, Affine) -> Option<f64>,
 ) -> Option<f64> {
     let modes = sc.modes();
     if !modes.contains(&Variation::Random) {
@@ -2386,14 +2398,29 @@ pub(crate) fn random_reach(
         return None;
     }
     let [size_mode, _, scatter_mode, _] = modes;
-    let most = |(first, second): (f64, f64), mode| if mode == Variation::Fixed { first.abs() } else { first.abs().max(second.abs()) };
-    let size = most(sc.size, size_mode).max(1.0) / 100.0 * weight;
-    let off = most(sc.scatter, scatter_mode) / 100.0 * b.height().max(1e-3) * size;
+    let ends = |(first, second): (f64, f64), mode| {
+        let (first, second) = (first.abs(), if mode == Variation::Fixed { first.abs() } else { second.abs() });
+        (first.min(second), first.max(second))
+    };
+    let (least, most) = ends(sc.size, size_mode);
+    let [least, size] = [least, most].map(|percent| percent.max(1.0) / 100.0 * weight);
+    let off = ends(sc.scatter, scatter_mode).1 / 100.0 * b.height().max(1e-3) * size;
     let (stroked, c) = (art.visual_bounds().map_or(b, |a| a.union(b)), b.center());
-    let shown = art_box(&art)?.union(stroked);
     let corner = (c.x - stroked.x0).max(stroked.x1 - c.x).hypot((c.y - stroked.y0).max(stroked.y1 - c.y));
-    let effects = (stroked.x0 - shown.x0).max(shown.x1 - stroked.x1).hypot((stroked.y0 - shown.y0).max(shown.y1 - stroked.y1));
-    Some(off + corner * size + effects * size.max(1.0))
+    let effects_at = |placed: Affine| {
+        let mut copy = Node::clone(&art);
+        copy.transform(placed, true);
+        effects_past(&copy, stroked, placed)
+    };
+    // Page rotation is counter-clockwise, as in `scatter`.
+    let turns = match one_rotation(sc) {
+        Some(angle) => [Some(craft_geom::rotate_deg(-angle)), None],
+        None => [Some(Affine::IDENTITY), Some(Affine::new([0.0, 1.0, -1.0, 0.0, 0.0, 0.0]))],
+    };
+    let sizes = [Some(size), Some(least).filter(|least| *least < size)];
+    let copies = sizes.into_iter().flatten().flat_map(|size| turns.into_iter().flatten().map(move |turn| turn * Affine::scale(size)));
+    let effects = copies.filter_map(effects_at).reduce(f64::max)?;
+    Some(off + corner * size + effects)
 }
 
 /// A scatter brush's copies along `bp`, taken off `room`. `anchors`: those of the stroke's art so

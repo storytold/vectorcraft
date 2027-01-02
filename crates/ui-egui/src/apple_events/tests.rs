@@ -1373,6 +1373,24 @@ fn events_that_arrive_together_give_up_together() {
     assert_eq!(later.try_recv().unwrap(), Ok(Some(text("VectorCraft"))));
 }
 
+/// Asserts that the events that open a document, close document `back` or write document `front` fail with `why`, and that
+/// the documents stay as they are.
+fn documents_stay(w: &mut Window, (back, front): (u64, u64), why: &EngineError) {
+    let no = (codes::SAVING_PARAM, Desc::Code(codes::NO));
+    let to = (codes::FILE_PARAM, w.file("out/half.svg"));
+    for (event, params) in [
+        (OPEN, vec![(codes::DIRECT, w.file("in/a.svg"))]),
+        (CLOSE, vec![(codes::DIRECT, by_id(back)), no]),
+        (SAVE, vec![(codes::DIRECT, by_id(front)), to.clone()]),
+        (EXPORT, vec![(codes::DIRECT, by_id(front)), to]),
+    ] {
+        let error = w.ask(event, params).unwrap_err();
+        assert_eq!(error.message, why.to_string());
+    }
+    assert_eq!((w.uids(), w.front()), (vec![back, front], Some(front)));
+    assert!(!w.folder.path().join("out/half.svg").exists());
+}
+
 #[test]
 fn documents_stay_as_they_are_while_a_script_sleeps() {
     let mut w = Window::new();
@@ -1382,22 +1400,27 @@ fn documents_stay_as_they_are_while_a_script_sleeps() {
     poll(&mut w.app, &w.ctx);
     crate::script_runs::poll(&mut w.app);
     assert!(w.app.session.script_running());
-    let no = (codes::SAVING_PARAM, Desc::Code(codes::NO));
-    let to = (codes::FILE_PARAM, w.file("out/half.svg"));
-    let file = w.file("in/a.svg");
-    for (event, params) in [
-        (OPEN, vec![(codes::DIRECT, file)]),
-        (CLOSE, vec![(codes::DIRECT, by_id(back)), no]),
-        (SAVE, vec![(codes::DIRECT, by_id(front)), to.clone()]),
-        (EXPORT, vec![(codes::DIRECT, by_id(front)), to]),
-    ] {
-        let error = w.ask(event, params).unwrap_err();
-        assert!(error.message.contains("a script is running"), "{error:?}");
-    }
-    assert_eq!((w.uids(), w.front()), (vec![back, front], Some(front)));
-    assert!(!w.folder.path().join("out/half.svg").exists());
+    documents_stay(&mut w, (back, front), &EngineError::Busy);
     assert_eq!(answer.try_recv(), Err(TryRecvError::Empty), "the script still runs");
     assert!(w.app.session.script_abandon());
+}
+
+/// The run of a filter that calls commands holds the documents, as a running script does.
+#[test]
+fn documents_stay_as_they_are_while_a_plugin_run_holds_them() {
+    use vectorcraft_engine::cmd::plugin::FilterRun;
+
+    let mut w = Window::new();
+    let back = w.drawn();
+    let front = w.open("in/b.svg");
+    let id = "test.ui.appleevents.held";
+    w.app.session.allow_plugin_grants_from_requests();
+    crate::tests::plugin_runs::install_calling(&mut w.app, id, "select.all", "{}", r#"{"objects":[]}"#);
+    FilterRun::begin_calls(&mut w.app.session, "plugin.run", &json!({"id": id})).unwrap();
+    documents_stay(&mut w, (back, front), &EngineError::PluginBusy);
+    assert!(w.app.session.plugin_calls_open() && w.app.session.in_interaction(), "the run goes on");
+    w.app.session.end_plugin_calls();
+    w.app.run("plugin.remove", json!({"id": id})).unwrap();
 }
 
 #[test]

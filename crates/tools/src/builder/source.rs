@@ -96,6 +96,18 @@ impl Weight {
         self.live_masks |= !is_plain_mask(mask);
     }
 
+    /// The weight of the layers' objects that hold the nested ones of `roots`. Finding out whether `roots` are
+    /// on a locked artboard measures them whole.
+    fn of_holders(doc: &Document, roots: &[NodeId]) -> Self {
+        let (mut weight, mut seen) = (Self::default(), HashSet::new());
+        for id in roots {
+            if let Some(n) = doc.layer_object(*id).filter(|n| n.id != *id && seen.insert(n.id)) {
+                weight.add(n, true);
+            }
+        }
+        weight
+    }
+
     fn is_heavy(&self) -> bool {
         self.segments > BACKGROUND_SEGMENTS || self.live_masks
     }
@@ -134,7 +146,8 @@ impl ArtSource {
         // Live Paint faces do not depend on the artboards.
         let locks = !live && doc.artboards.iter().any(|a| a.locked);
         let outside = (weight.live_masks || locks).then(outside_inputs);
-        Self { doc: doc.clone(), roots, live, open_filled_as_closed, heavy: weight.is_heavy(), outside }
+        let heavy = weight.is_heavy() || locks && Weight::of_holders(doc, &roots).is_heavy();
+        Self { doc: doc.clone(), roots, live, open_filled_as_closed, heavy, outside }
     }
 
     /// Does what this reads depend on the fonts, the plug-ins and the placed files too?

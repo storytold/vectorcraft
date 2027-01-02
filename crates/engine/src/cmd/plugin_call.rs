@@ -2,12 +2,13 @@
 //! plug-in may never call ([`denied`]), the call itself ([`call`]), and the run around the calls
 //! ([`transaction`]).
 //!
-//! A filter whose manifest's `commandAllowlist` names commands runs on the session's thread. Each
-//! call it makes runs that command on the document the run is for, through [`Session::execute`] with
-//! its params checked as any request's are, and sees the selection the calls before it left. The
-//! calls and the filter's output are one undo step, named after the plug-in or its command; a run
-//! that fails, traps, runs out of budget or is canceled, or makes a call that fails, leaves every
-//! document, its selection and its history as they were.
+//! A filter whose manifest's `commandAllowlist` names commands runs on the session's thread, or away
+//! from it while the session holds the run's undo step ([`super::plugin::FilterRun::begin_calls`]).
+//! Each call it makes runs that command in the session, on the document the run is for, through
+//! [`Session::execute`] with its params checked as any request's are, and sees the selection the
+//! calls before it left. The calls and the filter's output are one undo step, named after the plug-in
+//! or its command; a run that fails, traps, runs out of budget or is canceled, or makes a call that
+//! fails, leaves every document, its selection and its history as they were.
 //!
 //! A plug-in never calls a command that reads or writes a file or folder, uses the clipboard,
 //! changes preferences, runs a script, an action or a plug-in (a plug-in command, or an effect a
@@ -660,8 +661,8 @@ pub(crate) fn transaction(s: &mut Session, label: &str, f: impl FnOnce(&mut Sess
 }
 
 /// A [`transaction`] that stays open between calls: [`Transaction::begin`] starts it, and
-/// [`Transaction::end`] keeps or undoes what was done meanwhile. A run of a plug-in that calls
-/// commands from the web build's plug-in worker holds one while it waits for the worker.
+/// [`Transaction::end`] keeps or undoes what was done meanwhile. A run that
+/// [`super::plugin::FilterRun::begin_calls`] starts away from the session holds one until it ends.
 pub(crate) struct Transaction {
     own: bool,
     saved: Saved,
@@ -686,6 +687,11 @@ impl Transaction {
         let active = s.active;
         let trace = s.trace_hand_off.take();
         Ok(Transaction { own, saved, start, active, trace })
+    }
+
+    /// The open documents as they were when it began.
+    pub(crate) fn start(&self) -> &[crate::DocState] {
+        &self.start
     }
 
     /// Ends it with `r`, what was done in it: kept as one undo step when it succeeded, else every

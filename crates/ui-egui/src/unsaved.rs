@@ -200,9 +200,12 @@ fn access(app: &VectorcraftApp) -> (ScopeHandle, bool) {
     (ScopeHandle::capture(), app.automation_asked())
 }
 
-/// Nothing closes while a file dialog's sheet is on the window (macOS): what asked for it runs
-/// again when it answers. (Elsewhere the dialog is a window of its own, and closing goes on.)
-pub(crate) fn refuse_while_picking(app: &VectorcraftApp) -> Result<(), String> {
+/// Nothing closes while a plug-in run holds the documents, or while a file dialog's sheet is on the window (macOS): what
+/// asked for it runs again when it answers. (Elsewhere the dialog is a window of its own, and closing goes on.)
+pub(crate) fn refuse_while_busy(app: &VectorcraftApp) -> Result<(), String> {
+    if app.session.plugin_calls_open() {
+        return Err(vectorcraft_engine::EngineError::PluginBusy.to_string());
+    }
     if app.file_sheet_open() { Err(crate::file_asks::busy().into()) } else { Ok(()) }
 }
 
@@ -274,6 +277,24 @@ fn covered(app: &VectorcraftApp, subject: Subject, doc: Option<u64>) -> bool {
                 Then::Close => subject.1 == doc,
             }
     })
+}
+
+/// A person asks for the close `subject` again while that close still asks about unsaved changes, or waits for the
+/// Save As its Save answer opened (the window's close button pressed twice): the question and its answer stay → the reply
+/// to the second request. A close that a script began is the person's from now on.
+fn asked_again(app: &mut VectorcraftApp, subject: Subject, by: &By) -> Option<Value> {
+    if matches!(by, By::Other) {
+        return None;
+    }
+    let closing = app.closing.as_ref()?;
+    let same = closing.then == subject.0 && subject.1.is_none_or(|uid| closing.saving.as_ref().or(closing.guard.current()) == Some(&uid));
+    // The question can be gone without an answer, with a window's replaced graphics context: it is asked again.
+    let question = || app.dialogs().is_some_and(|d| d.with(|h| h.is_open::<HostedUnsavedChangesDialog>()));
+    if !same || !(closing.saving.is_some() || question()) {
+        return None;
+    }
+    join_closing(app, subject, by, true);
+    Some(json!({ "pending": KIND }))
 }
 
 /// Puts the close `subject` off while the files it follows, or the Save answer of a close before it,
@@ -377,9 +398,11 @@ fn subject(app: &VectorcraftApp) -> Option<Subject> {
 }
 
 /// Goes on with the closes that wait for files once those are written, and shows, reads and
-/// dismisses their prompt. It runs once per frame, also while the window is hidden.
+/// dismisses their prompt. It runs once per frame, also while the window is hidden. The closes and
+/// their prompt wait while a script runs, and while a plug-in run holds the documents
+/// ([`crate::plugin_runs::holds_documents`]): the prompt would hide that run's Cancel.
 pub(crate) fn pump_waiting(app: &mut VectorcraftApp, ctx: &egui::Context) {
-    if app.session.script_running() {
+    if app.session.script_running() || crate::plugin_runs::holds_documents(app) {
         return;
     }
     app.close_waits.finished = false;
@@ -424,7 +447,11 @@ pub(crate) fn pump_waiting(app: &mut VectorcraftApp, ctx: &egui::Context) {
 /// dialog that waited behind another one, such as the message about an export that failed under the
 /// prompt of a waiting close, counts too: it opens in the next frame drawn. The question whether to
 /// replace the files of a save or export counts until it is answered, also beside a script's palette.
+/// A close also waits while a plug-in run holds the documents.
 fn interrupted(app: &VectorcraftApp) -> bool {
+    if app.session.plugin_calls_open() {
+        return true;
+    }
     let dragging = app.canvas.grab.is_some() || app.session.active().is_some_and(|d| d.interaction.as_ref().is_some_and(|it| it.label != "Typing"));
     let queued = || app.dialogs().is_some_and(|d| d.with(|h| !h.is_empty() && h.open_dialogs().is_empty()));
     dragging || app.file_dialog_open() || app.asking_dialog_open() || !app.saves.replace_unanswered.is_empty() || queued()
@@ -561,23 +588,97 @@ pub(crate) fn close_unseen(app: &mut VectorcraftApp) {
 }
 
 fn quit_unseen(app: &mut VectorcraftApp) {
-    if !any_dirty(app) && app.background.idle() {
-        // Nothing unsaved is left: no recovery copies either.
-        vectorcraft_engine::cmd::recovery::forget_all(&mut app.session);
-    } else {
-        copy_changes(app);
-        background::wait_awaited_within(app, copy_wait());
-    }
+    keep_changes(app, false, |app| background::wait_awaited_within(app, copy_wait()));
     app.close_waits.quit_now = true;
     app.status("quit");
 }
 
-/// Writes recovery copies of the changes made since the last ones, before the app closes without a
+/// Keeps the unsaved changes in recovery copies and then gives work on the font store its time with `wait`, or drops the
+/// copies when nothing is unsaved. With `one_limit` all copies together wait for another writer for [`copy_wait`] at most,
+/// else those with the applied SVG Source drafts wait anew. A plug-in run that holds the documents ends first, and what
+/// it did to them is taken back.
+fn keep_changes(app: &mut VectorcraftApp, one_limit: bool, wait: impl FnOnce(&mut VectorcraftApp)) {
+    crate::plugin_runs::release_documents(app);
+    if !any_dirty(app) && app.background.idle() {
+        // Nothing unsaved is left: no recovery copies either.
+        vectorcraft_engine::cmd::recovery::forget_all(&mut app.session);
+        return;
+    }
+    copy_with_drafts(app, one_limit);
+    wait(app);
+}
+
+/// Writes recovery copies of the unsaved changes, with the valid SVG Source drafts applied. `one_limit` is as in
+/// [`keep_changes`].
+fn copy_with_drafts(app: &mut VectorcraftApp, one_limit: bool) {
+    // The copies come before the drafts, which can take long to apply, and once more with the applied drafts.
+    let mut left = copy_wait();
+    copy_changes(app, &mut left);
+    if apply_drafts(app) {
+        if !one_limit {
+            left = copy_wait();
+        }
+        copy_changes(app, &mut left);
+    }
+}
+
+/// Writes recovery copies of the unsaved changes before a system dialog opens that holds the app until it is closed. No
+/// frame runs meanwhile, so [`VectorcraftApp::session_ends`] can't write them when the session ends then. SVG Source
+/// drafts stay as they are and are not in the copies. With Data Recovery turned off in the preferences it writes none, as
+/// periodic saving does.
+pub(crate) fn copy_before_dialog(app: &mut VectorcraftApp) {
+    if app.session.prefs.autosave_recovery && any_dirty(app) {
+        copy_changes(app, &mut copy_wait());
+    }
+}
+
+/// Applies the SVG Source drafts, which a recovery copy does not hold, as a save does → whether there were any. A draft
+/// that is not valid can't be kept. The document in front stays in front.
+fn apply_drafts(app: &mut VectorcraftApp) -> bool {
+    let drafts: Vec<u64> = app.session.documents().iter().map(|d| d.uid).filter(|uid| app.ui.svg_source_editor.dirty_for(*uid)).collect();
+    let front = app.session.active().map(|d| d.uid);
+    for uid in &drafts {
+        // The draft is applied to the document in front.
+        if !position(app, *uid).is_some_and(|i| app.session.set_active(i)) {
+            continue;
+        }
+        match crate::panels::svg_source::prepare_for_save(app, |_| Ok(())) {
+            Ok(None) => {}
+            Ok(Some(_)) => log::warn!("an SVG Source draft that is not valid was left out of the recovery copies"),
+            Err(e) => log::warn!("an SVG Source draft was left out of the recovery copies: {e}"),
+        }
+    }
+    if let Some(i) = front.and_then(|uid| position(app, uid)) {
+        app.session.set_active(i);
+    }
+    !drafts.is_empty()
+}
+
+/// See [`VectorcraftApp::session_ends`]. An app that is only asked to close goes on with its copies, as with periodic
+/// ones, until the window is closed. A draft applied for them is an undo step, and the close asks about it.
+pub(crate) fn session_ends(app: &mut VectorcraftApp, closes: bool) {
+    if closes {
+        #[cfg(not(target_arch = "wasm32"))]
+        app.leave_pending_update();
+        // The system gives the app about five seconds in all. The copies and a font that is being written wait for
+        // [`copy_wait`] each, and a font that is not being written yet gets no time.
+        keep_changes(app, true, |app| background::wait_awaited_for(app, std::time::Duration::ZERO, copy_wait()));
+        app.close_waits.quit_now = true;
+        app.status("quit");
+    } else {
+        crate::plugin_runs::release_documents(app);
+        if any_dirty(app) {
+            copy_with_drafts(app, true);
+        }
+    }
+}
+
+/// Writes recovery copies of the changes made since the last ones, before the app can end without a
 /// question about them. A copy still being written in the background may never end: they wait for it
-/// for [`copy_wait`] at most.
-fn copy_changes(app: &mut VectorcraftApp) {
-    if let Err(e) = vectorcraft_engine::cmd::recovery::save_within(&mut app.session, copy_wait()) {
-        log::warn!("vectorcraft: no recovery copies before quitting: {e}");
+/// for `left` at most, and the time they waited comes off it.
+fn copy_changes(app: &mut VectorcraftApp, left: &mut std::time::Duration) {
+    if let Err(e) = vectorcraft_engine::cmd::recovery::save_within(&mut app.session, left) {
+        log::warn!("vectorcraft: not every unsaved change has a recovery copy: {e}");
     }
 }
 
@@ -604,10 +705,13 @@ fn closes_now(app: &mut VectorcraftApp, by: By) -> By {
 }
 
 fn close_by(app: &mut VectorcraftApp, i: usize, by: By) -> Result<Value, String> {
-    refuse_while_picking(app)?;
+    refuse_while_busy(app)?;
     let uid = app.session.documents().get(i).ok_or("no such document")?.uid;
     if let Some(waits) = put_off(app, (Then::Close, Some(uid)), &by) {
         return Ok(waits);
+    }
+    if let Some(asks) = asked_again(app, (Then::Close, Some(uid)), &by) {
+        return Ok(asks);
     }
     let by = closes_now(app, by);
     finish_tool_edit(app);
@@ -622,7 +726,7 @@ fn close_by(app: &mut VectorcraftApp, i: usize, by: By) -> Result<Value, String>
 /// cannot be written yet stays open. The closed document is not listed for reopening.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn close_discarding(app: &mut VectorcraftApp, i: usize) -> Result<Value, String> {
-    refuse_while_picking(app)?;
+    refuse_while_busy(app)?;
     let uid = app.session.documents().get(i).ok_or("no such document")?.uid;
     finish_pending_of(app, uid);
     if app.background.writes_for(uid) {
@@ -653,15 +757,18 @@ fn must_ask(app: &VectorcraftApp, d: &DocState, then: Then) -> bool {
 }
 
 fn close_all_then(app: &mut VectorcraftApp, then: Then, by: By) -> Result<Value, String> {
-    refuse_while_picking(app)?;
+    refuse_while_busy(app)?;
     if let Some(waits) = put_off(app, (then, None), &by) {
         return Ok(waits);
+    }
+    if let Some(asks) = asked_again(app, (then, None), &by) {
+        return Ok(asks);
     }
     finish_tool_edit(app);
     let by = closes_now(app, by).begin_all(app);
     // The save that is not waited for may never end.
     if then == Then::QuitNow {
-        copy_changes(app);
+        copy_changes(app, &mut copy_wait());
     }
     if let Some(i) = app.session.documents().iter().position(|d| must_ask(app, d, then)) {
         return ask(app, i, then, by);
@@ -726,6 +833,8 @@ fn show_question(app: &mut VectorcraftApp, guard: &CloseGuard<u64>, uid: u64) ->
     let dialogs = app.dialogs().ok_or("no window")?;
     dialogs.with(|h| {
         h.open(HostedUnsavedChangesDialog::new(UnsavedChangesDialog::new(scope, name).remaining(remaining)));
+        // A question that was open already ended with Cancel, which is no answer to this one.
+        let _ = h.take::<HostedUnsavedChangesDialog>();
     });
     Ok(())
 }
@@ -1001,6 +1110,7 @@ mod tests {
     use super::*;
     use crate::panels::svg_source::stage_draft_for_test;
     use crate::tests_picks::{Picker, poll, scripted};
+    use craft::ui::dialog::StackDialog as _;
     use vectorcraft_engine::Session;
 
     include!("tests/support/unsaved/tests.rs");
@@ -1422,6 +1532,57 @@ mod tests {
         answer(&mut app, &ctx, CloseAnswer::DontSave);
         assert_eq!((docs(&app), app.views.len()), (0, 0));
         assert!(app.closing.is_none());
+    }
+
+    /// The window's close button, Quit, Close All or Close pressed again while its question is open, and again while the
+    /// Save As of the Save answer is: the question stays as it was, and Save saves and closes.
+    #[test]
+    fn asking_to_close_twice_keeps_the_question_and_its_answer() {
+        for command in ["window close", "app.quit", "file.closeAll", "file.close"] {
+            let mut app = app();
+            new_doc(&mut app, true);
+            let (ctx, picker) = ready_with_picks(&mut app);
+            let request = |app: &mut VectorcraftApp| match command {
+                "window close" => assert_eq!(app.close_decision(), craft::ui::shell::embed::CloseDecision::Hold),
+                _ => assert_eq!(app.run(command, json!({})).unwrap(), json!({ "pending": KIND }), "{command}"),
+            };
+            request(&mut app);
+            app.dialogs().unwrap().with(|h| h.get_mut::<HostedUnsavedChangesDialog>().unwrap().set_answer(CloseAnswer::DontSave));
+            request(&mut app);
+            pump(&mut app, &ctx);
+            let chosen = app.dialogs().unwrap().with(|h| h.get::<HostedUnsavedChangesDialog>()?.json_fields()?.get("choice").cloned());
+            assert_eq!((pending(&app), chosen), (Some(0), Some(json!("dontSave"))), "{command}: the question stays with what was chosen");
+            answer(&mut app, &ctx, CloseAnswer::Save);
+            request(&mut app);
+            assert!(!question_open(&app), "{command}: nothing is asked while Save As is open");
+            save_as_out(&mut app, &ctx, &picker);
+            assert_eq!(picker.written(), ["out.vectorcraft"], "{command}");
+            let quits = matches!(command, "window close" | "app.quit");
+            assert_eq!((app.closing.is_none(), app.close_waits.quits()), (true, quits), "{command}");
+        }
+    }
+
+    /// Quit asked for while the question of Close is open replaces that question, and its own can be answered. So does a
+    /// request of a control client for the same close.
+    #[test]
+    fn a_question_that_replaces_an_open_one_can_be_answered() {
+        for by in [By::Person(None), By::Other] {
+            let (mut app, client) = (app(), matches!(by, By::Other));
+            new_doc(&mut app, true);
+            let (ctx, picker) = ready_with_picks(&mut app);
+            close(&mut app, 0).unwrap();
+            if client {
+                close_by(&mut app, 0, by).unwrap();
+            } else {
+                close_all_then(&mut app, Then::Quit, by).unwrap();
+            }
+            pump(&mut app, &ctx);
+            assert_eq!((pending(&app), question_open(&app)), (Some(0), true), "a client: {client}");
+            answer(&mut app, &ctx, CloseAnswer::Save);
+            save_as_out(&mut app, &ctx, &picker);
+            assert_eq!(picker.written(), ["out.vectorcraft"], "a client: {client}");
+            assert_eq!((app.closing.is_none(), app.close_waits.quits()), (true, !client), "a client: {client}");
+        }
     }
 
     #[test]

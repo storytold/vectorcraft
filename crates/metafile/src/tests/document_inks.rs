@@ -120,6 +120,35 @@ fn mixed_gradient_pads_with_plain_black() {
     assert_eq!(written, on_canvas(&d, &[(x, y)])[0]);
 }
 
+/// A last stop in Gray 100% colors only the part of a gradient past the stops before it, also when its own
+/// offset lies before theirs.
+#[test]
+fn a_last_black_stop_shows_only_past_the_stops_before_it() {
+    let red = Color::rgb(1.0, 0.0, 0.0);
+    // The offsets of the last two stops, the first color, where the gradient ends, and whether the pixel at
+    // 75.5 points shows the last stop.
+    for (offsets, first, end, black) in [
+        ([1.0, 0.5], Color::WHITE, 100.0, false),
+        ([1.0, 0.25], red, 100.0, false),
+        ([0.5, 0.5], red, 100.0, true),
+        ([0.5, 0.75], red, 100.0, true),
+        ([1.0, 0.5], Color::WHITE, 50.0, true),
+    ] {
+        let mut d = page(ColorMode::Cmyk);
+        let [second, last] = offsets;
+        let stops = vec![GradientStop::new(0.0, first), GradientStop::new(second, BLUE), GradientStop::new(last, Color::gray(1.0))];
+        let mut g = GradientPaint::new(Gradient { stops, ..Gradient::default() });
+        g.geom = Some(GradientGeom { start: Point::new(0.0, 50.0), end: Point::new(end, 50.0), focal: None, aspect: 1.0 });
+        add(&mut d, path(shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)), Paint::Gradient(Box::new(g)), Paint::None, 0.0));
+        let (x, y) = (75, 50);
+        let images = image_pixels(&d, Kind::Emf);
+        let written = [0, 1, 2].map(|i| images[0][y * 100 + x][i]);
+        let shown = on_canvas(&d, &[(x, y)])[0];
+        assert_eq!((written == [0; 3], shown == [0; 3]), (black, black), "stops at {offsets:?} to {end}: {written:?}, {shown:?}");
+        assert!(near(written, shown, 12), "stops at {offsets:?} to {end}: {written:?}, not {shown:?}");
+    }
+}
+
 /// Gray just below 100% follows the ink ramp even next to a plain-black stop.
 #[test]
 fn gray_gradient_near_black_has_the_color_the_canvas_shows() {

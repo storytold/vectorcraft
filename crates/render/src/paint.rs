@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use craft_geom::{Rect, Vec2};
 use craft_image_codecs::PngRestarts;
-use vectorcraft_color::{GradientKind, Paint};
+use vectorcraft_color::{Gradient, GradientKind, Paint};
 use vectorcraft_doc::ImageBlob;
 use vectorcraft_doc::cmyk::InkRows;
 use vectorcraft_doc::resample::{Resample, resized};
@@ -19,6 +19,19 @@ use super::{BlendMode, Compose, FillRule, Mix, vello_cpu};
 use crate::ink::InkLut;
 use crate::{Frame, Renderer};
 
+/// Is `g` painted as pixels whatever its dither: a diamond gradient, or a linear, radial or conic one with a
+/// stop whose offset is below that of the stop before it or outside 0 to 1? The renderer's own gradients
+/// draw the first color alone for such stops.
+fn sampled_as_pixels(g: &Gradient) -> bool {
+    match g.kind {
+        GradientKind::Diamond => true,
+        GradientKind::Linear | GradientKind::Radial | GradientKind::Conic => {
+            !(g.stops.iter().all(|s| (0.0..=1.0).contains(&s.offset)) && g.stops.is_sorted_by(|a, b| a.offset <= b.offset))
+        }
+        GradientKind::Freeform | GradientKind::Contour => false,
+    }
+}
+
 /// Set the context paint (colours as frame `f` paints them). Returns false if nothing should be
 /// drawn. `r` is charged for the work of a pattern's tile.
 pub(crate) fn set_paint(ctx: &mut RenderContext, p: &Paint, bounds: Rect, f: &Frame, r: &mut Renderer) -> bool {
@@ -29,9 +42,9 @@ pub(crate) fn set_paint(ctx: &mut RenderContext, p: &Paint, bounds: Rect, f: &Fr
             true
         }
         Paint::Gradient(g) if g.gradient.kind == GradientKind::Freeform => crate::freeform::set_freeform_paint(ctx, g, bounds, f.ink),
-        // Diamond gradients are painted as pixels. Every original stop appears in the expanded
-        // stops, so an empty source can be rejected here without preparing unused vector stops.
-        Paint::Gradient(g) if g.gradient.kind == GradientKind::Diamond => {
+        // Every original stop appears in the expanded stops, so an empty source can be rejected here
+        // without preparing unused vector stops.
+        Paint::Gradient(g) if sampled_as_pixels(&g.gradient) => {
             !g.gradient.stops.is_empty() && crate::dither::set_dithered_paint(ctx, g, bounds, bounds, f, false)
         }
         Paint::Gradient(g) => {
@@ -56,7 +69,7 @@ pub(crate) fn set_paint(ctx: &mut RenderContext, p: &Paint, bounds: Rect, f: &Fr
             }
             let grad = match g.gradient.kind {
                 GradientKind::Radial => {
-                    let r = geom.length().max(1e-6) as f32;
+                    let r = geom.drawn_radius() as f32;
                     // The aspect ratio squashes the circle across the gradient vector.
                     let squash = geom.radial_squash();
                     ctx.set_paint_transform(squash);
@@ -103,11 +116,11 @@ pub(crate) fn set_fill_paint(ctx: &mut RenderContext, p: &Paint, bounds: Rect, f
 }
 
 /// [`set_paint`] for a stroke whose outline (miters, caps and arrowheads included) fits the box
-/// `area` gives: a diamond gradient, drawn as pixels, is sampled over that box too, so the parts
-/// of the outline past `bounds` get the diamond's colors there. `area` runs only for a diamond.
+/// `area` gives: a gradient painted as pixels ([`sampled_as_pixels`]) is sampled over that box too, so the
+/// parts of the outline past `bounds` get the gradient's colors there. `area` runs only for such a gradient.
 pub(crate) fn set_stroke_paint(ctx: &mut RenderContext, p: &Paint, bounds: Rect, area: impl FnOnce() -> Rect, f: &Frame, r: &mut Renderer) -> bool {
     match p {
-        Paint::Gradient(g) if g.gradient.kind == GradientKind::Diamond && !g.gradient.stops.is_empty() => {
+        Paint::Gradient(g) if sampled_as_pixels(&g.gradient) && !g.gradient.stops.is_empty() => {
             crate::dither::set_dithered_paint(ctx, g, bounds, area(), f, false)
         }
         _ => set_paint(ctx, p, bounds, f, r),

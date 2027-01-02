@@ -550,6 +550,93 @@ fn a_change_after_a_background_save_wrote_the_file_is_asked_about() {
     assert_eq!(after, b"another app wrote this", "nothing is written before the answer");
 }
 
+/// An app that saves its document to `name` in `folder` again after another app wrote [`OTHER`] there. The question about
+/// that is open while a run of the filter `id` holds the documents → the app, the file's path and the question.
+fn asking_while_held(folder: &std::path::Path, name: &str, id: &str) -> (VectorcraftApp, String, craft::ui::dialog::DialogId) {
+    use vectorcraft_engine::cmd::plugin::FilterRun;
+    use vectorcraft_engine::file_access::check_write;
+
+    let path = folder.join(name).to_string_lossy().to_string();
+    let mut app = app();
+    app.services.write = Some(Box::new(|p: &str, b: &[u8]| {
+        check_write(p)?;
+        std::fs::write(p, b).map_err(|e| e.to_string())
+    }));
+    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    app.run("file.saveAs", json!({"path": path})).unwrap();
+    crate::background::wait_all(&mut app);
+    assert!(io::save::wait_for_contents(&app).is_some(), "the saved file's baseline is recorded");
+    rect(&mut app);
+    std::fs::write(&path, OTHER).unwrap();
+    app.session.allow_plugin_grants_from_requests();
+    super::plugin_runs::install_calling(&mut app, id, "select.all", "{}", r#"{"objects":[]}"#);
+    app.run("file.save", json!({})).unwrap();
+    io::save::wait_for_checks(&mut app);
+    let question = open_dialogs(&app).pop().expect("the changed-on-disk question is open").id;
+    FilterRun::begin_calls(&mut app.session, "plugin.run", &json!({"id": id})).unwrap();
+    (app, path, question)
+}
+
+/// Answers the changed-on-disk `question` with Replace.
+fn answer_replace(app: &mut VectorcraftApp, question: craft::ui::dialog::DialogId) {
+    answer_dialog(app, question, &[("choice", json!("proceed"))], true);
+}
+
+/// Replace allows the version of the file that was there as the question opened. One that another app writes while the
+/// answer waits for a plug-in run is asked about again, and the next Replace allows that one.
+#[test]
+fn a_version_written_while_the_answer_waits_is_asked_about_again() {
+    const LATER: &[u8] = b"another app wrote this later";
+
+    let folder = vectorcraft_testkit::TempDir::new("answer-waits-version");
+    let id = "test.ui.save.version";
+    let (mut app, path, question) = asking_while_held(&folder, "a.vectorcraft", id);
+    answer_replace(&mut app, question);
+    std::fs::write(&path, LATER).unwrap();
+
+    app.session.end_plugin_calls();
+    poll(&mut app);
+    io::save::wait_for_checks(&mut app);
+    crate::background::wait_all(&mut app);
+    assert_eq!(std::fs::read(&path).unwrap(), LATER, "the later version is still there");
+    let again = open_dialogs(&app).pop().expect("the later version is asked about").id;
+    answer_replace(&mut app, again);
+    crate::background::wait_all(&mut app);
+    assert_eq!(objects_in(&path), Some(objects(&app)), "{}", app.ui.status);
+    app.run("plugin.remove", json!({"id": id})).unwrap();
+}
+
+/// An answer about a changed file that waits for a plug-in run holds the save to the access of the caller that gave it,
+/// also when a pass of another caller comes before the run ends.
+#[test]
+fn a_waiting_answer_about_a_changed_file_keeps_the_access_of_the_caller_that_gave_it() {
+    use vectorcraft_engine::file_access::{AutomationRoots, confine};
+    use vectorcraft_testkit::TempDir;
+
+    let (folder, elsewhere) = (TempDir::new("answer-waits"), TempDir::new("answer-waits-elsewhere"));
+    let roots = AutomationRoots::new(&[elsewhere.as_path()], &[elsewhere.as_path()]).unwrap();
+    let id = "test.ui.save.access";
+    for by_client in [true, false] {
+        let (mut app, path, question) = asking_while_held(&folder, &format!("client-{by_client}.vectorcraft"), id);
+        if by_client {
+            confine(roots.as_ref(), || answer_replace(&mut app, question));
+            poll(&mut app);
+        } else {
+            answer_replace(&mut app, question);
+            confine(roots.as_ref(), || poll(&mut app));
+        }
+        assert_eq!(std::fs::read(&path).unwrap(), OTHER, "the answer waits");
+
+        app.session.end_plugin_calls();
+        poll(&mut app);
+        crate::background::wait_all(&mut app);
+        let refused = std::fs::read(&path).unwrap() == OTHER;
+        assert_eq!(refused, by_client, "a confined client answered: {by_client}, {}", app.ui.status);
+        assert_eq!(app.session.active().unwrap().is_dirty(), by_client, "a confined client answered: {by_client}");
+        app.run("plugin.remove", json!({"id": id})).unwrap();
+    }
+}
+
 /// Another app that puts back the same bytes a File › Save wrote, after the write and before the
 /// app takes the save's result, does not make the next File › Save ask: the save records the digest
 /// of the bytes it wrote.
@@ -877,6 +964,111 @@ fn a_comparison_waits_while_a_drag_goes_on_in_another_document() {
     assert!(written, "the save finishes once the drag ends");
 }
 
+/// Starts a run of filter `id`, which calls commands. Its undo step is labeled “Typing”, as an edit of the Type tool is.
+fn begin_filter_named_typing(app: &mut VectorcraftApp, id: &str) {
+    use vectorcraft_engine::cmd::plugin::FilterRun;
+    use vectorcraft_plugins::wat as tpl;
+
+    app.session.allow_plugin_grants_from_requests();
+    let grant = json!(["doc.read", "doc.write", "commands"]);
+    let manifest = json!({
+        "id": id,
+        "name": "Typing",
+        "kind": "filter",
+        "api": 2,
+        "permissions": grant,
+        "commandAllowlist": ["shape.rectangle"],
+    });
+    let wasm = wat::parse_str(tpl::returning(&manifest.to_string(), r#"{"objects":[]}"#)).unwrap();
+    app.run("plugin.install", json!({"dataBase64": vectorcraft_format::base64_encode(&wasm), "grant": grant})).unwrap();
+    FilterRun::begin_calls(&mut app.session, "plugin.run", &json!({"id": id})).unwrap();
+    assert_eq!(app.session.active().unwrap().interaction.as_ref().unwrap().label, "Typing");
+}
+
+/// A comparison that answers while a filter that calls commands runs waits for the run to end, so the file never holds
+/// what a run drew that ends without a result. The label of the run's undo step does not matter.
+#[test]
+fn a_comparison_waits_for_a_calling_filter_named_typing() {
+    let (d, path, mut app) = opened_then_put_back("compare-filter-typing", true);
+    let before = std::fs::read(&path).unwrap();
+    let uid = app.session.active().unwrap().uid;
+    assert_eq!(app.run("file.save", json!({})).unwrap()["pending"], "checkingFile");
+    let id = "test.ui.save.typing";
+    begin_filter_named_typing(&mut app, id);
+    let original = app.session.active().unwrap().doc.clone();
+    app.session.plugin_call("shape.rectangle", &json!({"x": 50, "y": 50, "width": 5, "height": 5})).unwrap();
+    assert_ne!(app.session.active().unwrap().doc, original);
+
+    let ctx = egui::Context::default();
+    io::save::wait_for_answers(&mut app);
+    io::save::pump(&mut app, &ctx);
+    assert!(io::save::checking(&app, uid));
+    assert!(!app.background.writes_for(uid));
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+
+    app.session.end_plugin_calls();
+    assert_eq!(app.session.active().unwrap().doc, original);
+    io::save::pump(&mut app, &ctx);
+    crate::background::wait_all(&mut app);
+    assert!(!io::save::checking(&app, uid));
+    assert_ne!(std::fs::read(&path).unwrap(), before);
+    let _ = std::fs::remove_dir_all(d);
+    app.run("plugin.remove", json!({"id": id})).unwrap();
+}
+
+/// The place picked in a save panel that was open before a filter that calls commands runs is used once the run has
+/// ended: the file is written then, and not while the run holds the document.
+#[test]
+fn a_picked_place_waits_for_a_calling_filter() {
+    let d = vectorcraft_testkit::TempDir::new("save-picked-filter");
+    let path = d.join("after-filter.vectorcraft").to_string_lossy().to_string();
+    let mut app = app();
+    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    rect(&mut app);
+    let picker = scripted(&mut app);
+    picks::asks(&mut app, "file.save");
+    let id = "test.ui.save.picked";
+    begin_filter_named_typing(&mut app, id);
+    picker.answer_saved(&path, None);
+
+    poll(&mut app);
+    assert!(picker.written().is_empty());
+    assert!(!std::path::Path::new(&path).exists());
+
+    app.session.end_plugin_calls();
+    poll(&mut app);
+    crate::background::wait_all(&mut app);
+    assert!(std::path::Path::new(&path).is_file());
+    assert_eq!(picker.written(), [path]);
+    app.run("plugin.remove", json!({"id": id})).unwrap();
+}
+
+/// A close that waited for a save closes the document once no run of a filter that calls commands holds it.
+#[test]
+fn a_close_with_a_finished_save_waits_for_a_calling_filter_named_typing() {
+    let (d, _path, mut app) = opened_then_put_back("compare-close-filter-typing", true);
+    let uid = app.session.active().unwrap().uid;
+    assert_eq!(app.run("file.save", json!({})).unwrap()["pending"], "checkingFile");
+    crate::unsaved::saving_for_test(&mut app, uid);
+    io::save::wait_for_checks(&mut app);
+    crate::background::wait_all(&mut app);
+    assert!(!app.session.active().unwrap().is_dirty());
+
+    let id = "test.ui.close.typing";
+    begin_filter_named_typing(&mut app, id);
+    let ctx = egui::Context::default();
+    crate::unsaved::pump(&mut app, &ctx);
+    assert!(app.closing.is_some());
+    assert_eq!(app.session.active().unwrap().uid, uid);
+
+    app.session.end_plugin_calls();
+    crate::unsaved::pump(&mut app, &ctx);
+    assert!(app.closing.is_none());
+    assert!(app.session.documents().is_empty());
+    let _ = std::fs::remove_dir_all(d);
+    app.run("plugin.remove", json!({"id": id})).unwrap();
+}
+
 /// A comparison's thread asks for a frame once it answers: a save started from the UI comes after
 /// that frame's repaint decision, and an idle app draws no other frame.
 #[test]
@@ -1025,7 +1217,7 @@ fn a_file_written_after_its_comparison_is_asked_about() {
     assert!(asked && dirty && kept, "asked {asked}, unsaved {dirty}, the other file kept {kept}: {}", app.ui.status);
 }
 
-/// What another app writes over the document's file while a save is under way.
+/// What another app writes over the document's file, before a save or while one is under way.
 const OTHER: &[u8] = b"another app wrote this meanwhile";
 
 /// A document saved as `name` in a fresh folder and changed since, in an app that writes its files on the worker with the
@@ -1069,7 +1261,7 @@ fn finish_saving(app: &mut VectorcraftApp) {
 /// Presses Replace in the changed-on-disk question and lets the save go on.
 fn replace_changed(app: &mut VectorcraftApp) {
     let question = open_dialogs(app).pop().expect("the changed-on-disk question").id;
-    answer_dialog(app, question, &[("choice", json!("proceed"))], true);
+    answer_replace(app, question);
     finish_saving(app);
 }
 

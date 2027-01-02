@@ -7,6 +7,7 @@ use super::*;
 mod clipfx;
 mod envelopefx;
 mod envelopeimages;
+mod filereach;
 mod imageoutline;
 mod loneanchor;
 mod maskart;

@@ -554,8 +554,12 @@ impl Rng {
     }
 }
 
-/// A stable seed for a path (FNV-1a over its coordinates' bits, quantised to 1/64 pt).
+/// A stable seed for a path (FNV-1a over its coordinates' bits, quantised to 1/64 pt). The coordinates
+/// are rounded to the nearest multiple of 2⁻³² pt first, so one halfway between two steps of 1/64 pt takes
+/// the same step after a transform and its inverse.
 pub fn seed_of(bp: &BezPath, salt: &str, origin: Vec2) -> u64 {
+    const FINE: f64 = 4_294_967_296.0;
+    let step = |v: f64| ((v * FINE).round() / FINE * 64.0).round() as i64 as u64;
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     let mut eat = |v: u64| {
         h ^= v;
@@ -572,8 +576,8 @@ pub fn seed_of(bp: &BezPath, salt: &str, origin: Vec2) -> u64 {
             PathEl::ClosePath => vec![],
         };
         for p in pts {
-            eat(((p.x + origin.x) * 64.0).round() as i64 as u64);
-            eat(((p.y + origin.y) * 64.0).round() as i64 as u64);
+            eat(step(p.x + origin.x));
+            eat(step(p.y + origin.y));
         }
     }
     h

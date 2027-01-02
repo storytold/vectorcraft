@@ -8,11 +8,13 @@
 //! As in Clippy, a `type` alias, a method of a trait's `impl` and an item with
 //! `#[allow(clippy::type_complexity)]` are left out. The `allow` can also be on the `mod` of the file or of one
 //! above it, or at the top of a file above it. A change that takes such an `allow` out of a file above gives no
-//! hit on a type that it leaves alone. The rule does not read the parameters of closures, and an `impl Trait`
-//! counts nothing.
+//! hit on a type that it leaves alone. The rule does not read the parameters of closures or code that no build
+//! has (`#[cfg(any())]`), and an `impl Trait` counts nothing.
 
+use super::flow::trait_end;
 use super::loaded::LintsOff;
-use super::types::{TYPE_COMPLEXITY, Type, declared, fields, name_len, turned_off, type_at};
+use super::shared_process::head_start;
+use super::types::{TYPE_COMPLEXITY, Type, declared, fields, name_len, plain_name, turned_off, type_at};
 use super::{File, Hit, Rule, angle_end, enclosing_open, matching, skip_ws, words};
 
 /// The highest score that Clippy accepts: the default of `type-complexity-threshold`.
@@ -23,7 +25,10 @@ pub(super) fn hits(file: &File, lints_off: &LintsOff) -> Vec<Hit> {
     let mut found: Vec<Type> = of_functions(m);
     found.extend(of_values(m));
     found.extend(declared(m).into_iter().filter_map(|(_, open)| fields(m, open)).flatten().map(|field| field.ty));
-    found.retain(|ty| ty.score > LIMIT && !turned_off(m, TYPE_COMPLEXITY, ty.at) && !lints_off.covers(file.path, m, TYPE_COMPLEXITY, ty.at));
+    found.retain(|ty| {
+        let off = || turned_off(m, TYPE_COMPLEXITY, ty.at) || lints_off.covers(file.path, m, TYPE_COMPLEXITY, ty.at);
+        ty.score > LIMIT && !off() && !file.is_never_built(ty.at)
+    });
     let hit = |ty: Type| {
         let note = format!("the type scores {} and Clippy accepts {LIMIT}", ty.score);
         let last = file.lines.of(ty.end.saturating_sub(1));
@@ -36,13 +41,13 @@ pub(super) fn hits(file: &File, lints_off: &LintsOff) -> Vec<Hit> {
 fn of_functions(m: &[u8]) -> Vec<Type> {
     let mut found = vec![];
     for at in words(m, b"fn", 0, m.len()) {
-        let name = skip_ws(m, at + "fn".len());
-        let mut open = skip_ws(m, name + name_len(m, name));
+        let (name, name_end) = plain_name(m, skip_ws(m, at + "fn".len()));
+        let mut open = skip_ws(m, name_end);
         if m.get(open) == Some(&b'<') {
             open = skip_ws(m, angle_end(m, open));
         }
         // `fn(u8)` is a type.
-        if open == name || m.get(open) != Some(&b'(') {
+        if name == name_end || m.get(open) != Some(&b'(') {
             continue;
         }
         let Some(close) = matching(m, open) else { continue };
@@ -81,7 +86,7 @@ fn of_values(m: &[u8]) -> Vec<Type> {
             let colon = if is_pattern {
                 annotation(m, from, m.len())
             } else {
-                Some(skip_ws(m, from + name_len(m, from))).filter(|&colon| m.get(colon) == Some(&b':'))
+                Some(skip_ws(m, plain_name(m, from).1)).filter(|&colon| m.get(colon) == Some(&b':'))
             };
             let Some(ty) = colon.and_then(|colon| type_at(m, colon + 1)) else { continue };
             // In a trait's `impl`, the trait gives the type of the constant.
@@ -112,9 +117,8 @@ fn annotation(m: &[u8], from: usize, to: usize) -> Option<usize> {
 /// Whether the item at `at` is in the `impl` of a trait.
 fn in_trait_impl(m: &[u8], at: usize) -> bool {
     let Some(open) = enclosing_open(m, at) else { return false };
-    let start = m[..open].iter().rposition(|&c| matches!(c, b';' | b'{' | b'}')).map_or(0, |end| end + 1);
-    !words(m, b"impl", start, open).is_empty()
-        && words(m, b"for", start, open).into_iter().any(|at| m.get(skip_ws(m, at + "for".len())) != Some(&b'<'))
+    let start = head_start(m, open);
+    !words(m, b"impl", start, open).is_empty() && trait_end(m, (start, open)).is_some()
 }
 
 #[cfg(test)]
@@ -146,6 +150,20 @@ mod tests {
             "fn f() {\n    let mut a: TYPE = None;\n}\n",
             "fn f() {\n    let Shape { a, .. }: TYPE = made();\n}\n",
             "#[cfg(test)]\nmod tests {\n    fn cases() -> TYPE {\n        None\n    }\n}\n",
+            // Raw names, and names with other letters.
+            "fn r#type() -> TYPE {\n    None\n}\n",
+            "fn größe<T>() -> TYPE {\n    None\n}\n",
+            "const r#MOD: TYPE = None;\n",
+            "struct r#Shape {\n    r#type: u8,\n    größe: TYPE,\n}\n",
+            "enum Shape {\n    r#Empty(u8),\n    r#Full { r#type: TYPE },\n}\n",
+            // The `;` and the braces in these heads end no item, and no trait is implemented.
+            "impl Shape<[u8; 4]> {\n    fn read(a: TYPE) {}\n}\n",
+            "struct Shape<T> where T: Row<{ 4 }> {\n    a: TYPE,\n}\n",
+            // An `allow` of the field or the variant before.
+            "struct Shape {\n    #[allow(clippy::type_complexity)]\n    a: u8,\n    b: TYPE,\n}\n",
+            "struct Shape {\n    #[allow(clippy::type_complexity)]\n    a: Row<{ 4 }, u8>,\n}\nfn read() -> TYPE {\n    None\n}\n",
+            "enum Shape {\n    #[allow(clippy::type_complexity)]\n    Empty,\n    Full(TYPE),\n}\n",
+            "#[cfg(windows)]\nfn read() -> TYPE {\n    None\n}\n",
         ] {
             assert_eq!(hits_in(&src.replace("TYPE", OVER)).len(), 1, "{src}");
             assert_eq!(hits_in(&src.replace("Mutex<TYPE>", "TYPE").replace("TYPE", AT_LIMIT)), [], "{src}");
@@ -163,8 +181,17 @@ mod tests {
             "impl<T: for<'a> Fn(&'a str)> Reads for Builder<T> {\n    fn read(a: TYPE) -> TYPE { a }\n}\n",
             "#[allow(clippy::type_complexity)]\nfn read() -> TYPE {\n    None\n}\n",
             "#![allow(clippy::type_complexity)]\nfn read() -> TYPE {\n    None\n}\n",
+            "impl Reads for [u8; 4] {\n    fn read(a: TYPE) {}\n}\n",
+            "impl Reads<[u8; 4]> for Shape {\n    fn read(a: TYPE) {}\n}\n",
+            "fn first() {}\nimpl<const N: usize> Reads for Row<{ 4 }, N> {\n    fn first() {}\n    fn read(a: TYPE) {}\n}\n",
+            "impl Reads for fn(u8) {\n    fn read(a: TYPE) {}\n}\n",
+            "#[allow(clippy::type_complexity)]\nstruct Shape<const N: usize = { 4 }> {\n    a: TYPE,\n}\n",
+            "#[allow(clippy::type_complexity)]\npub(crate) struct Shape<T, U> where T: Row<{ 4 }>, U: Copy {\n    a: TYPE,\n}\n",
+            "struct Shape {\n    #[allow(clippy::type_complexity)]\n    #[serde(default)]\n    pub a: TYPE,\n}\n",
+            "fn outer() {\n    #[allow(clippy::type_complexity)]\n    let a: TYPE = None;\n}\n",
             "// fn read() -> TYPE {}\nconst TEXT: &str = \"fn read() -> TYPE {}\";\n",
             "fn read(a: impl FnOnce(TYPE)) {}\n",
+            "#[cfg(any())]\nfn read() -> TYPE {\n    None\n}\n",
         ] {
             assert_eq!(hits_in(&src.replace("TYPE", OVER)), [], "{src}");
         }

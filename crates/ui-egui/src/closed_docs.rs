@@ -42,8 +42,8 @@ pub(crate) struct ClosedDocs {
     views: HashMap<u64, View>,
     /// The documents whose files are being read again.
     reading: Vec<Reading>,
-    /// The document the open question is about, and the folders its caller may read.
-    asking: Option<(u64, ScopeHandle)>,
+    /// The question about a changed file, while it is open or its answer waits.
+    asking: Option<Asking>,
 }
 
 impl ClosedDocs {
@@ -51,6 +51,16 @@ impl ClosedDocs {
     pub(crate) fn is_reading(&self, uid: u64) -> bool {
         self.reading.iter().any(|r| r.uid == uid)
     }
+}
+
+/// The question about the changed file of closed document `uid`.
+struct Asking {
+    uid: u64,
+    /// The folders that the caller that asked may read. Once there is an answer, only those that the caller that gave it
+    /// may read as well.
+    scope: ScopeHandle,
+    /// The version to open, and whether automation answered.
+    answer: Option<(PromptChoice, bool)>,
 }
 
 /// A closed document whose file is being read again.
@@ -154,14 +164,11 @@ pub(crate) fn run(app: &mut VectorcraftApp, id: &str, p: &Value) -> Result<Value
     }
     let id = position.and_then(|n| SLOTS.get(n - 1)).copied().unwrap_or(id);
     let uid = of_command(app, id).ok_or(NONE)?.uid();
-    // A running script, or a plug-in run that calls commands, works on the current document.
+    // A running script works on the current document.
     if app.session.script_running() {
         return Err(EngineError::Busy.to_string());
     }
-    if app.session.plugin_calls_open() {
-        return Err(EngineError::PluginBusy.to_string());
-    }
-    crate::unsaved::refuse_while_picking(app)?;
+    crate::unsaved::refuse_while_busy(app)?;
     // A dialog acts on the current document. The notice about an update does not, so automation passes it while no edit is
     // in progress.
     let passes = app.automation_is_acting() && crate::opening::may_switch_for_automation(app);
@@ -199,7 +206,7 @@ fn reopen(app: &mut VectorcraftApp, uid: u64) -> Result<Value, String> {
             .button(PromptChoice::Alternate, tl!("Open File"))
             .button(PromptChoice::Cancel, tl!("Cancel"));
         dialogs.with(|h| h.open(ChangedPrompt(prompt)));
-        app.closed_docs.asking = Some((uid, ScopeHandle::capture()));
+        app.closed_docs.asking = Some(Asking { uid, scope: ScopeHandle::capture(), answer: None });
         return Ok(json!({ "pending": CHANGED }));
     }
     let missing = !io::is_web(app) && !std::path::Path::new(&path).exists();
@@ -331,33 +338,50 @@ pub(crate) fn forget_canceled(app: &mut VectorcraftApp, _ctx: &egui::Context) {
     keep_reading(app, |app, r| io::being_opened(app, &r.path));
 }
 
-/// Each frame: acts on the answer about a changed file. Cancel leaves the document on the list.
+/// Each frame: takes the answer about a changed file and acts on it, which waits while a script or a plug-in run holds the
+/// documents. Cancel leaves the document on the list.
 pub(crate) fn pump(app: &mut VectorcraftApp, _ctx: &egui::Context) {
-    // A script holds the documents until it ends.
-    if app.closed_docs.asking.is_none() || app.session.script_running() {
+    take_answer(app);
+    if app.session.script_running() || app.session.plugin_calls_open() {
+        return;
+    }
+    let answered = app.closed_docs.asking.take_if(|asking| asking.answer.is_some());
+    let Some(Asking { uid, scope, answer: Some((choice, automated)) }) = answered else { return };
+    // A pass of automation's goes on as it is: the client that sent its input may wait for the result.
+    let after_reply = automated && !app.automation_is_acting();
+    if let Err(e) = scope.run(|| app.after_reply(after_reply, |app| open_version(app, uid, choice))) {
+        app.status(e);
+    }
+}
+
+/// Takes the answer about a changed file in the pass it is given in, with the access of the caller that gives it: the
+/// answer can wait, and a later pass can be another caller's.
+fn take_answer(app: &mut VectorcraftApp) {
+    if app.closed_docs.asking.as_ref().is_none_or(|asking| asking.answer.is_some()) {
         return;
     }
     let Some((result, open)) = app.dialogs().map(|d| d.with(|h| (h.take::<ChangedPrompt>(), h.is_open::<ChangedPrompt>()))) else { return };
     if result.is_none() && open {
         return;
     }
-    let Some((uid, scope)) = app.closed_docs.asking.take() else { return };
+    let automated = app.automation_is_acting();
+    let Some(Asking { uid, scope, .. }) = app.closed_docs.asking.take() else { return };
     let Some(DialogResult::Ok(answer)) = result else { return };
-    // Within the folders of the caller that asked and of the one that answered.
-    let r = scope.within_current().run(|| match answer.choice {
-        PromptChoice::Proceed | PromptChoice::Alternate => {
-            let path = find(app, uid).filter(|c| readable(c)).and_then(ClosedDocument::path).map(str::to_owned).ok_or(NONE)?;
-            // A request may have opened the file while the question was open.
-            match show_open(app, uid, &path)? {
-                Some(r) => Ok(r),
-                None if answer.choice == PromptChoice::Proceed => bring_back(app, uid),
-                None => read_again(app, uid, &path, false),
-            }
-        }
-        _ => Ok(Value::Null),
-    });
-    if let Err(e) = r {
-        app.status(e);
+    if matches!(answer.choice, PromptChoice::Proceed | PromptChoice::Alternate) {
+        // Within the folders of the caller that asked and of the one that answered.
+        app.closed_docs.asking = Some(Asking { uid, scope: scope.within_current(), answer: Some((answer.choice, automated)) });
+    }
+}
+
+/// Opens the version of closed document `uid` that the answer `choice` names: the one that closed, or its file as it is
+/// now.
+fn open_version(app: &mut VectorcraftApp, uid: u64, choice: PromptChoice) -> Result<Value, String> {
+    let path = find(app, uid).filter(|c| readable(c)).and_then(ClosedDocument::path).map(str::to_owned).ok_or(NONE)?;
+    // A request may have opened the file while the question was open.
+    match show_open(app, uid, &path)? {
+        Some(r) => Ok(r),
+        None if choice == PromptChoice::Proceed => bring_back(app, uid),
+        None => read_again(app, uid, &path, false),
     }
 }
 

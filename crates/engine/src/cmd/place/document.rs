@@ -45,6 +45,7 @@ use super::super::expand::{PaintScope, clear_own_paint, discard_own_paint};
 use super::super::fileio;
 use super::super::library::layers::{FLOWS_BETWEEN_LAYERS, join_layers};
 use super::super::links::{AlternatePaths, LinkBase, OutputSearch};
+use super::super::rasterfx::on_deep_stack_if;
 use super::super::{EngineError, NodeId, Result, bad};
 use super::PdfArtUse;
 use crate::file_access::ScopeHandle;
@@ -396,29 +397,62 @@ fn for_drawing(mut doc: Document, art: Node) -> (Document, Node) {
 /// `p`'s file (`bytes`) read as the art it shows: how the document model reads placed documents
 /// ([`vectorcraft_doc::placed_document::set_loader`]).
 /// `None` past the most placed documents read inside one another ([`Drawing`]): opening a file can
-/// draw the placed documents in it, whose files can place others.
+/// draw the placed documents in it, whose files can place others. Those inside another one are read on a
+/// thread with a deep stack: each level takes the stack of a read and of a drawing.
 pub(crate) fn read_document(p: &PlacedDocument, bytes: &Arc<Vec<u8>>) -> Option<(Document, Node, Rect)> {
+    let inside_another = Drawing::is_under_way();
     let _drawing = Drawing::enter()?;
     // The document model keeps what is read, its type as measured here: in the installed fonts.
     let _fonts = vectorcraft_text::FontWait::current().waiting().enter();
     #[cfg(test)]
     DOCUMENT_READS.with(|n| n.set(n.get() + 1));
-    let a = document_art(p.link.name(), bytes, Some(&p.link.path), p.page(), p.bounding, p.page_box, "draw").ok()?;
-    let (doc, art) = for_drawing(a.doc, group(a.nodes, a.clip));
-    let (doc, art) = doc.read_with_open_fills_hidden(art);
-    Some((doc, art, a.frame))
+    on_deep_stack_if(inside_another, || {
+        #[cfg(test)]
+        READ_ON.with_borrow_mut(|threads| threads.push(std::thread::current().id()));
+        let a = document_art(p.link.name(), bytes, Some(&p.link.path), p.page(), p.bounding, p.page_box, "draw").ok()?;
+        let (doc, art) = for_drawing(a.doc, group(a.nodes, a.clip));
+        let (doc, art) = doc.read_with_open_fills_hidden(art);
+        Some((doc, art, a.frame))
+    })
 }
 
 #[cfg(test)]
 std::thread_local! {
     /// Placed documents read for drawing on this thread, for tests that count work.
     pub(crate) static DOCUMENT_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The threads that the placed documents counted in [`DOCUMENT_READS`] were read on, in order.
+    pub(crate) static READ_ON: RefCell<Vec<std::thread::ThreadId>> = const { RefCell::new(Vec::new()) };
     /// The keys of the placed documents opened to prepare output on this thread, in order.
     pub(crate) static OUTPUT_LOADS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
     /// The paths where this thread looked for linked files ([`read_linked_file`]), in order.
     pub(crate) static LINKED_TRIES: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
     /// Runs once while this thread reads the next linked file ([`read_linked_file`]).
     static DURING_LINKED_READ: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+}
+
+/// What tests count of the files read on a thread, carried to the thread that goes on with the work
+/// ([`on_deep_stack_if`]) and read back when it ends.
+#[cfg(test)]
+#[derive(Clone)]
+pub(crate) struct ReadCounts {
+    documents: usize,
+    read_on: Vec<std::thread::ThreadId>,
+    included_eps: usize,
+}
+
+#[cfg(test)]
+impl ReadCounts {
+    /// The counts of this thread.
+    pub(crate) fn here() -> Self {
+        Self { documents: DOCUMENT_READS.get(), read_on: READ_ON.with_borrow(Clone::clone), included_eps: vectorcraft_eps::included_eps_reads() }
+    }
+
+    /// Puts these counts on this thread.
+    pub(crate) fn set(&self) {
+        DOCUMENT_READS.set(self.documents);
+        READ_ON.with_borrow_mut(|threads| threads.clone_from(&self.read_on));
+        vectorcraft_eps::set_included_eps_reads(self.included_eps);
+    }
 }
 
 /// Supplies a document with a small linked preview for output tests.
@@ -672,7 +706,19 @@ pub(crate) fn source<'a>(
     page_box: PageBox,
     cmd: &str,
 ) -> Result<Source> {
-    read_source(name, bytes.into(), None, path, (page, bounding, page_box), cmd)
+    read_source(name, bytes.into(), None, None, path, (page, bounding, page_box), cmd)
+}
+
+/// Like `source`, with the fingerprint already taken from these exact bytes by a link operation.
+pub(crate) fn source_hashed(
+    name: &str,
+    bytes: &Arc<Vec<u8>>,
+    hash: &str,
+    path: Option<&str>,
+    shown: (u32, bool, PageBox),
+    cmd: &str,
+) -> Result<Source> {
+    read_source(name, bytes.into(), None, Some(hash), path, shown, cmd)
 }
 
 /// A PDF (or PDF-compatible `.ai`) whose pages are read for placing linked, read once for them all.
@@ -697,7 +743,7 @@ pub(crate) fn shared_source(
     page_box: PageBox,
     cmd: &str,
 ) -> Result<Source> {
-    read_source(name, file.bytes.into(), Some(file), path, (page, bounding, page_box), cmd)
+    read_source(name, file.bytes.into(), Some(file), None, path, (page, bounding, page_box), cmd)
 }
 
 fn document_key(name: &str, bytes: &[u8], hash: String, page: u32, bounding: bool, page_box: PageBox) -> String {
@@ -716,13 +762,14 @@ fn read_source(
     name: &str,
     file: fileio::FileBytes<'_>,
     shared: Option<SharedFile<'_>>,
+    known_hash: Option<&str>,
     path: Option<&str>,
     shown: (u32, bool, PageBox),
     cmd: &str,
 ) -> Result<Source> {
     let bytes = file.bytes();
     let (page, bounding, page_box) = shown;
-    let hash = shared.map_or_else(|| hash_bytes(bytes), |f| f.hash.to_string());
+    let hash = known_hash.map(str::to_owned).or_else(|| shared.map(|f| f.hash.to_owned())).unwrap_or_else(|| hash_bytes(bytes));
     let opened = shared.map(|f| f.opened);
     let shared = shared.map(|f| f.bytes);
     let key = document_key(name, bytes, hash, page, bounding, page_box);
@@ -868,6 +915,13 @@ impl ColorsShown {
     /// Those of the color settings `cms`.
     pub(crate) fn of(cms: &cms::Cms) -> Self {
         let profiles = [ProfileKind::Rgb, ProfileKind::Cmyk].map(|kind| cms.source_profile_identity(kind));
+        Self { profiles, intent: cms.settings().intent, bpc: cms.settings().bpc }
+    }
+
+    /// Those of the color settings `cms` for the inks of a CMYK image, which show the same colors with
+    /// any RGB profile: without the identity of that profile.
+    pub(crate) fn of_inks(cms: &cms::Cms) -> Self {
+        let profiles = [None, cms.source_profile_identity(ProfileKind::Cmyk)];
         Self { profiles, intent: cms.settings().intent, bpc: cms.settings().bpc }
     }
 }
@@ -2056,6 +2110,7 @@ fn apply_placed_file(
     previews: &mut BTreeSet<String>,
 ) {
     let out = out.to_mut();
+    out.keep_image_notes(file.art.0.image_notes());
     out.keep_placed_read(p, file.blob.bytes.clone(), file.art);
     out.images.insert(p.key.clone(), file.blob);
     recovered.insert(p.key.clone(), file.link);

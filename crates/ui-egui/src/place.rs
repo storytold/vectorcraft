@@ -24,6 +24,7 @@ use craft_geom::Point;
 use egui::{Response, Vec2};
 use serde_json::{Value, json};
 use vectorcraft_doc::NodeKind;
+use vectorcraft_engine::EngineError;
 use vectorcraft_engine::cmd::fileio;
 use vectorcraft_engine::file_access::{self, ScopeHandle};
 
@@ -255,7 +256,7 @@ enum Read {
 fn place_file(app: &mut VectorcraftApp, p: &Value, mut read: Read) -> Result<Value, String> {
     // A file dropped on a canvas, and the OK of the import options its drop asked for, go to the
     // document it was dropped on, which becomes active again; not when that document has closed or
-    // been reverted since.
+    // been reverted since, nor while a plug-in run holds another document.
     if let Some(target) = p.get(DROPPED) {
         let field = |k: &str| target.get(k).and_then(Value::as_u64);
         let Some(i) = app.session.documents().iter().position(|st| Some(st.uid) == field("doc")) else {
@@ -264,7 +265,9 @@ fn place_file(app: &mut VectorcraftApp, p: &Value, mut read: Read) -> Result<Val
         if app.session.documents().get(i).is_some_and(|st| Some(st.reverts) != field("reverts")) {
             return Err("the document it was dropped on was reverted".into());
         }
-        app.session.set_active(i);
+        if !app.session.set_active(i) {
+            return Err(EngineError::PluginBusy.to_string());
+        }
         if let Read::ForUser { .. } = read {
             read = Read::ForUser { dropped: true };
         }
@@ -1246,8 +1249,13 @@ pub type DropFile = (String, Option<String>, Vec<u8>);
 /// Files) as its target says: the placed ones first, so the last document opened is the one
 /// shown. A file for a canvas goes to the document it was dropped on, which becomes active again;
 /// it isn't placed when that document has closed or been reverted since, and neither is it by the
-/// OK of an import options dialog the drop opened ([`DROPPED`]).
+/// OK of an import options dialog the drop opened ([`DROPPED`]). While a plug-in run holds the
+/// documents, no file is placed or opened, and the status bar says why.
 pub fn drop_files(app: &mut VectorcraftApp, mut files: Vec<(DropTarget, DropFile)>) {
+    if app.session.plugin_calls_open() {
+        app.status(EngineError::PluginBusy.to_string());
+        return;
+    }
     files.sort_by_key(|(target, _)| *target == DropTarget::Open);
     for (target, (name, path, bytes)) in files {
         if target == DropTarget::Open && import_fonts::takes(app, &name) {
