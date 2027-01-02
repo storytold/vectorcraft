@@ -138,11 +138,10 @@ impl StopMatcher {
     pub fn matches(&self, stops: &[GradientStop]) -> Vec<Option<usize>> {
         let mut out = vec![None; self.found.len()];
         let mut taken = vec![false; stops.len()];
-        let marks_here = self.found.iter().flat_map(StopTag::marks).filter(|mark| mark.among.places == self.among.places);
-        let known: HashSet<u64> = marks_here.map(|mark| mark.id).collect();
-        // The latest set in the same places for which one edit marked both lists.
-        let shared = stops.iter().flat_map(|stop| stop.selection_tag.marks()).filter(|mark| known.contains(&mark.id));
-        let together = shared.map(|mark| mark.among).max();
+        // The latest set in the same places for which one edit marked both lists. They can have no mark in common: the stops
+        // that went together may have been removed since.
+        let here = Among::of(stops, self.among.places);
+        let together = self.found.iter().flat_map(StopTag::marks).map(|mark| mark.among).filter(|among| here.contains(among)).max();
         // The marks of that set alone tell the partner of such a stop.
         let decided = |tag: &StopTag| together.is_some_and(|among| tag.mark_among(among).is_some());
         let ids = |tag: &StopTag, of_set: bool| -> Vec<u64> {
@@ -216,7 +215,7 @@ fn pair(found: &[Vec<u64>], others: &[Vec<u64>], out: &mut [Option<usize>], take
 mod tests {
     use super::*;
     use crate::Color;
-    use crate::gradient::{add_stop, move_stop};
+    use crate::gradient::{add_stop, move_stop, remove_stop};
 
     fn stops(offsets: &[f32]) -> Vec<GradientStop> {
         offsets.iter().map(|at| GradientStop::new(*at, Color::BLACK)).collect()
@@ -352,6 +351,19 @@ mod tests {
         assert_eq!(partners(&a, &stops(&[0.0, 1.0]), 2), [Some(0), Some(1), None]);
         assert_eq!(partners(&a, &stops(&[0.0, 1.0]), 1), [Some(0), Some(1), None], "as for a gradient that got new stops");
         assert_eq!(partners(&stops(&[0.0, 1.0]), &b, 1), [Some(0), Some(1)], "as for a shown gradient that got new stops");
+    }
+
+    /// Both stops that have a partner are removed from the gradient with four stops. The other one keeps its two stops. The
+    /// two that are left never went together with those, so they have no partner.
+    #[test]
+    fn stops_without_a_partner_have_none_after_the_last_pair_is_gone() {
+        let (mut a, mut b) = (stops(&[0.0, 1.0]), stops(&[0.0, 0.2, 0.4, 1.0]));
+        for _ in 0..2 {
+            edit_each(&mut [&mut b, &mut a], 1, 0, |stops, i| remove_stop(stops, i).unwrap_or_else(|| stops.to_vec()));
+        }
+        assert_eq!((a.len(), b.iter().map(|s| s.offset).collect::<Vec<_>>()), (2, vec![0.4, 1.0]));
+        assert_eq!(partners(&b, &a, 1), [None, None]);
+        assert_eq!(partners(&a, &b, 1), [None, None], "counted in the other gradient");
     }
 
     /// Two pairs of gradients were edited for the same objects, as two fills of each object are. A gradient of one pair and a

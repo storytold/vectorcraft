@@ -514,9 +514,35 @@ fn a_drag_that_leaves_a_stop_or_a_diamond_at_its_place_edits_no_gradient() {
         assert_eq!(t.pointer(&cx, &ev(PointerKind::Drag, outward)), [Action::Begin("Gradient".into()), no_edit.clone()], "{part}");
         let inward = t.pointer(&cx, &ev(PointerKind::Drag, Point::new(150.0, grabbed.y)));
         assert!((one_stop(preview(&inward), field).1 - 0.5).abs() < 1e-6, "{part} moves away from its place: {inward:?}");
-        assert_eq!(t.pointer(&cx, &ev(PointerKind::Drag, outward)), [no_edit.clone()], "{part}: back at its place");
+        assert_eq!(t.pointer(&cx, &ev(PointerKind::Drag, outward)), std::slice::from_ref(&no_edit), "{part}: back at its place");
         let end: Vec<Action> = [Action::Cancel].into_iter().chain(selected.map(GradientTool::select_stop)).collect();
         assert_eq!(t.pointer(&cx, &ev(PointerKind::Up, outward)), end, "{part}");
+    }
+}
+
+/// The same for a drag back to where the button went down. That can be beside the middle of the stop or of the
+/// diamond, and the place of a diamond between two stops is rounded.
+#[test]
+fn a_drag_back_to_its_start_edits_no_gradient() {
+    let mut stops = two();
+    (stops[0].offset, stops[0].midpoint, stops[1].offset) = (0.4, 0.3, 0.6);
+    let (d, s) = graded(stops);
+    let p = paint();
+    let cx = cx(&d, &s, &p);
+    let a = Annotator::of(&cx).unwrap();
+    let (stop, diamond) = (a.stop_point(&cx, 0).unwrap(), a.mid_point(&cx, 0).unwrap());
+    let no_edit = Action::Preview("command.batch".into(), json!({"commands": []}));
+    for (part, middle, field, away, selected) in [("the stop", stop, "offset", 0.55, Some(0)), ("the diamond", diamond, "midpoint", 0.75, None)] {
+        for beside in [0.0, 1.0] {
+            let pressed = middle + Vec2::new(beside, 0.0);
+            let mut t = GradientTool::default();
+            t.pointer(&cx, &ev(PointerKind::Down, pressed));
+            let moved = t.pointer(&cx, &ev(PointerKind::Drag, Point::new(155.0, pressed.y)));
+            assert!((one_stop(preview(&moved), field).1 - away).abs() < 1e-6, "{part} follows the pointer: {moved:?}");
+            assert_eq!(t.pointer(&cx, &ev(PointerKind::Drag, pressed)), std::slice::from_ref(&no_edit), "{part}, pressed {beside} beside its middle");
+            let end: Vec<Action> = [Action::Cancel].into_iter().chain(selected.map(GradientTool::select_stop)).collect();
+            assert_eq!(t.pointer(&cx, &ev(PointerKind::Up, pressed)), end, "{part}, pressed {beside} beside its middle");
+        }
     }
 }
 

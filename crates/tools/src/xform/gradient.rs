@@ -261,8 +261,8 @@ struct Gesture {
     /// Where a dragged stop ends up (selected on release): its index, or None while it is dragged
     /// off the bar.
     stop: Option<Option<usize>>,
-    /// Is the dragged stop or diamond at the place it had? The drag then edits no gradient, since the same
-    /// edit would move the matching stops of the other gradients there.
+    /// Is the dragged stop or diamond at the place it had, or the pointer where the press happened? The drag then
+    /// edits no gradient, since the same edit would move the matching stops of the other gradients there.
     in_place: bool,
 }
 
@@ -756,7 +756,7 @@ impl GradientTool {
                 } else if d.abs() > cx.tol(OFF_BAR) && remove_stop(stops, *index).is_some() {
                     (json!({ "action": "remove", "index": index }), None)
                 } else {
-                    g.in_place = stops.get(*index).is_some_and(|s| s.offset == t);
+                    g.in_place = p == g.at || stops.get(*index).is_some_and(|s| s.offset == t);
                     (json!({ "index": index, "offset": t }), Some(move_stop(stops, *index, t).1))
                 };
                 g.stop = Some(at);
@@ -765,7 +765,7 @@ impl GradientTool {
             Grab::Mid { index, from } => {
                 let stops = &from.gradient.stops;
                 let m = midpoint_from_pos(stops, *index, from.project(p).0.clamp(0.0, 1.0) as f32).unwrap_or(0.5);
-                g.in_place = stops.get(*index).is_some_and(|s| s.midpoint == m);
+                g.in_place = p == g.at || stops.get(*index).is_some_and(|s| s.midpoint == m);
                 ("paint.editGradient", Self::stop_params(cx, json!({ "index": index, "midpoint": m })))
             }
         };
