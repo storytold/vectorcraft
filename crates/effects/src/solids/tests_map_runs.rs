@@ -1,13 +1,10 @@
 //! Revolve (Classic)'s side as one surface for each part of the profile between corner anchors.
 use super::*;
+use crate::tests::svg_path as path;
 use crate::{MAP_RUNS, MAX_RUN_SURFACES, SIDE_STAYS_WHOLE, split_side_map};
 
 /// A horizontal line out from the axis, then a wall 80 pt high, 40 pt from it.
 const FOOT_AND_WALL: &str = "M0 0 L40 0 L40 80";
-
-fn path(data: &str) -> PathData {
-    PathData::from_bezpath(&BezPath::from_svg(data).unwrap())
-}
 
 fn gray() -> Color {
     Color::rgb(0.5, 0.5, 0.5)

@@ -134,18 +134,21 @@ impl PartialEq for RasterizeKey {
     }
 }
 
-/// An object that holds view items its frame leaves out ([`Renderer::shown_bounds`]), held weakly,
-/// what its box was measured with, and the box.
+/// An object that holds view items its frame leaves out ([`Renderer::shown_bounds`]), or art that holds
+/// type under filters ([`Renderer::room_of`]), held weakly, what its box was measured with, and the box.
 type ShownBounds = (std::sync::Weak<Node>, ShownKey, Option<Rect>);
 
-/// What the box of an object without the view items its frame leaves out depends on.
+/// What the box of an object without the view items its frame leaves out depends on, and that of art that
+/// holds type under filters.
 #[derive(Clone, Copy, PartialEq)]
 struct ShownKey {
-    items: view_items::ViewItems,
+    /// The view items left out, `None` for the box of art under filters.
+    items: Option<view_items::ViewItems>,
     mode: Option<placed_document::LayerMode>,
     /// The bits of the raster effects resolution, and the key of the brush library.
     at: (u64, u64),
-    /// The key of what the object's art reads from outside it, `None` when it reads nothing.
+    /// The key of what the object's art reads from outside it, `None` when it reads nothing. For art under
+    /// filters, the revision of the files read ([`vectorcraft_doc::placed_document::reads_revision`]).
     outside: Option<u64>,
 }
 
@@ -514,7 +517,8 @@ pub struct Renderer {
     /// gone are swept when a frame ends (`let_go_of_measured`).
     rasterize_bounds: PtrMap<usize, RasterizeBounds>,
     /// The boxes of the Rasterize images of objects that hold guides or template layers their frame
-    /// leaves out, by the object's address ([`Self::shown_bounds`]). Entries whose object is gone are
+    /// leaves out, by the object's address ([`Self::shown_bounds`]), and those of art that holds type
+    /// under filters, by the address of the art ([`Self::room_of`]). Entries whose object is gone are
     /// swept when a frame ends and when the map reaches twice the size it kept at the last sweep (at
     /// least 1024).
     shown_bounds: PtrMap<usize, ShownBounds>,
@@ -749,6 +753,7 @@ mod geometry;
 mod kept_paths;
 mod made_art;
 mod node_checks;
+mod one_way;
 mod options;
 mod renderer;
 mod shared_masks;

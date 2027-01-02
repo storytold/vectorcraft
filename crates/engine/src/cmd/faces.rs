@@ -1,5 +1,6 @@
 //! The paths and type that Expand, Create Outlines and Outline Stroke leave as they are because their
-//! outlines would change the faces that a 3D effect on an object around them builds.
+//! outlines would change the faces that a 3D effect on an object around them builds, and the paths that
+//! Expand leaves because a Pathfinder or Vector Bevel effect around them takes their shapes.
 
 use std::collections::{BTreeSet, HashSet};
 
@@ -9,7 +10,7 @@ use vectorcraft_doc::{Appearance, AppearanceItem, Document, Node, NodeId, NodeKi
 use vectorcraft_flatten::expand::only_shapes;
 use vectorcraft_render::effects;
 
-use super::effectcmd::{FacesAround, held_by_faces};
+use super::effectcmd::{FacesAround, OperationsAround, held_by_faces, held_by_operations};
 use super::expand::report_left_because;
 use super::pathops::outlinable;
 use super::{EngineError, Result};
@@ -115,8 +116,38 @@ fn reshapes_paint(l: &Node, picked: fn(&AppearanceItem) -> bool) -> bool {
     l.appearance.items.iter().any(|i| picked(i) && effects::draws_effects(l, i) && effects::has_geometry(i.effects()))
 }
 
-/// What Expand leaves as it is in the selection: to keep the faces of the 3D effects around it, or because the
-/// own fills and strokes of a group around it stay.
+/// The Pathfinder and Vector Bevel effects around the paths that Expand looks at, and whether a path kept its
+/// fills or strokes for one. The outlines of a stroke and the art of a gradient or pattern fill would give the
+/// effect other shapes than the path does.
+#[derive(Default)]
+pub(super) struct KeptShapes {
+    around: OperationsAround,
+    found: bool,
+}
+
+impl KeptShapes {
+    /// Did no path keep its fills or strokes?
+    pub(super) fn is_empty(&self) -> bool {
+        !self.found
+    }
+
+    /// Does such an effect take the shapes of path `l` of `d`?
+    pub(super) fn take(&mut self, d: &Document, l: &Node) -> bool {
+        self.around.take(d, l.id)
+    }
+
+    /// Does path `l` of `d` keep the fills or strokes that it has to expand, because such an effect takes its
+    /// shapes? Notes that one did.
+    pub(super) fn keep(&mut self, d: &Document, l: &Node) -> bool {
+        let keeps = self.take(d, l);
+        self.found |= keeps;
+        keeps
+    }
+}
+
+/// What Expand leaves as it is in the selection: to keep the faces of the 3D effects around it or what the
+/// Pathfinder and Vector Bevel effects around it draw, or because the own fills and strokes of a group around it
+/// stay.
 #[derive(Default)]
 pub(super) struct Unexpanded {
     /// The objects that stay whole.
@@ -132,16 +163,29 @@ pub(super) struct Unexpanded {
 
 impl Unexpanded {
     /// Those in the objects `roots` of `d`. `baked` tells whether Expand takes its Expand Appearance step, which
-    /// leaves objects with everything in them ([`held_by_faces`]).
-    pub(super) fn under(d: &Document, roots: &[NodeId], faces: &mut KeptFaces, baked: impl FnOnce() -> bool) -> Self {
+    /// leaves objects with everything in them ([`held_by_faces`], [`held_by_operations`]).
+    pub(super) fn under(
+        d: &Document,
+        roots: &[NodeId],
+        (faces, shapes): (&mut KeptFaces, &mut OperationsAround),
+        baked: impl FnOnce() -> bool,
+    ) -> Self {
         let mut stays = Self::default();
+        let mut around = false;
         for n in roots.iter().filter_map(|id| d.node(*id)) {
             if faces.any_around(d, n.id) {
+                around = true;
                 stays.add(d, n, None, faces);
             }
+            if shapes.take(d, n.id) {
+                around = true;
+                stays.add_painted(n);
+            }
         }
-        if roots.iter().any(|id| faces.any_around(d, *id)) && baked() {
-            for n in held_by_faces(d, roots).iter().filter_map(|id| d.node(*id)) {
+        if around && baked() {
+            let mut held = held_by_faces(d, roots);
+            held.extend(held_by_operations(d, roots, shapes));
+            for n in held.iter().filter_map(|id| d.node(*id)) {
                 n.walk(&mut |c| _ = stays.whole.insert(c.id));
                 if matches!(n.kind, NodeKind::Group { .. }) {
                     n.walk(&mut |c| _ = stays.live.insert(c.id));
@@ -153,12 +197,24 @@ impl Unexpanded {
 
     /// Those in `art`, which takes the place of object `at` of `d`. An instance shows the art of its symbol with a
     /// visible root, whether the root is hidden in the symbol or not.
-    pub(super) fn in_art(d: &Document, art: &Node, at: NodeId, faces: &mut KeptFaces) -> Self {
+    pub(super) fn in_art(d: &Document, art: &Node, at: NodeId, (faces, shapes): (&mut KeptFaces, &mut OperationsAround)) -> Self {
         let mut stays = Self::default();
         if faces.any_around(d, at) {
             stays.add(d, art, Some(at), faces);
         }
+        if shapes.take(d, at) {
+            stays.add_painted(art);
+        }
         stays
+    }
+
+    /// Adds everything in `n` to what keeps its fills and strokes: a Pathfinder or Vector Bevel effect takes the
+    /// shapes of `n`.
+    fn add_painted(&mut self, n: &Node) {
+        n.walk(&mut |c| {
+            self.fills.insert(c.id);
+            self.strokes.insert(c.id);
+        });
     }
 
     fn add(&mut self, d: &Document, n: &Node, at: Option<NodeId>, faces: &mut KeptFaces) {

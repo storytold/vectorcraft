@@ -140,9 +140,7 @@ pub(crate) fn united(copies: PathData, rule: FillRule, (m, each): (Affine, usize
     // Every other copy is mirrored and winds the other way, so the non-zero rule would cancel it where it
     // overlaps the one before it.
     let mut alike = copies.clone();
-    for copy in alike.subpaths.chunks_mut(each.max(1)).skip(1).step_by(2) {
-        copy.iter_mut().for_each(SubPath::reverse);
-    }
+    crate::winding::turn_every_other(&mut alike, each);
     covered(&alike).unwrap_or(copies)
 }
 

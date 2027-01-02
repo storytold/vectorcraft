@@ -195,6 +195,8 @@ pub(super) struct LiveRasterBudget {
     pub pixels: u64,
     /// The remaining placements of staged images in the exported art.
     pub placements: usize,
+    /// [`FlattenReport::which`].
+    pub which: Which,
     /// [`FlattenReport::clips`].
     pub clips: bool,
     /// [`FlattenReport::mixing`].
@@ -413,6 +415,7 @@ impl FlattenReport {
                 images: super::effects::MAX_IMAGE_DRAWS,
                 pixels: super::super::menucmds::MAX_PIXELS as u64,
                 placements: super::effects::MAX_IMAGE_DRAWS,
+                which,
                 clips: true,
                 mixing: Mixing::Kept,
                 inks: which == Which::All,

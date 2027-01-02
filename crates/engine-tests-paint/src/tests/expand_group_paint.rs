@@ -451,20 +451,30 @@ fn expand_keeps_the_fills_and_strokes_in_an_object_that_3d_faces_read() {
     }
 }
 
-/// `command` leaves the document of `s` as it is, with an error about the 3D effect around the objects.
-fn stays_for_the_faces(s: &mut Session, command: &str, params: Value, what: &str) {
+/// `command` leaves the document of `s` as it is, with an error that names `around`.
+fn stays_for(around: &str, s: &mut Session, command: &str, params: Value, what: &str) {
     let (layers, steps) = (s.doc().unwrap().doc.layers.clone(), undo_steps(s));
     let error = s.execute(command, &params).unwrap_err().to_string();
-    assert!(error.contains("3D effect around"), "{what}: {error}");
+    assert!(error.contains(around), "{what}: {error}");
     assert!(s.doc().unwrap().doc.layers == layers && undo_steps(s) == steps, "{what}: nothing changed");
+}
+
+/// `command` leaves the document of `s` as it is, with an error about the 3D effect around the objects.
+fn stays_for_the_faces(s: &mut Session, command: &str, params: Value, what: &str) {
+    stays_for("3D effect around", s, command, params, what);
+}
+
+/// Group 200 of `members`, back to front, with effect `id`.
+fn group_with(id: &str, members: Vec<Arc<Node>>) -> Node {
+    let mut group = Node::group(NodeId(200), members);
+    group.appearance.effects.push(effect(id, json!({})));
+    group
 }
 
 /// Object `n` beside a square in a group with 3D effect `id`, with `n` selected.
 fn in_3d_group(n: Node, id: &str) -> Session {
     let selected = n.id.0;
-    let mut around = Node::group(NodeId(200), vec![Arc::new(n), square(201, 20.0, 150.0)]);
-    around.appearance.effects.push(effect(id, json!({})));
-    holding(vec![around], &[selected])
+    holding(vec![group_with(id, vec![Arc::new(n), square(201, 20.0, 150.0)])], &[selected])
 }
 
 /// Extrude & Bevel, Inflate and Revolve build the solids of a path from its top fill and its strokes
@@ -1051,6 +1061,328 @@ fn expand_info_looks_at_a_symbol_for_each_place_of_its_instances() {
         put_stroked_art(&mut s, true, true);
         let info = run(&mut s, "object.expand.info", json!({}));
         assert_eq!((&info["object"], &info["stroke"]), (&json!(true), &json!(stroke)), "{selected:?}: {info}");
+    }
+}
+
+/// What a message says about objects that stay for a Pathfinder or Vector Bevel effect.
+const OPERATION: &str = "Pathfinder or Vector Bevel effect around";
+
+/// The commands that make art of the appearance of an object.
+const EXPANDS: [&str; 2] = ["effect.expandAppearance", "object.expand"];
+
+/// The Pathfinder effects that take the fills and strokes of the object in front or of each object, and Vector Bevel.
+const TAKES_THE_FRONT: &[&str] = &[
+    "pathfinder.add",
+    "pathfinder.intersect",
+    "pathfinder.exclude",
+    "pathfinder.minusBack",
+    "pathfinder.divide",
+    "pathfinder.trim",
+    "pathfinder.merge",
+    "pathfinder.crop",
+    "pathfinder.outline",
+    "stylize.vectorBevel",
+];
+
+/// A green 30 × 30 square with its top left corner at (45, 45).
+fn green_square(id: u64) -> Arc<Node> {
+    let mut n = Node::clone(&square(id, 45.0, 45.0));
+    n.appearance.set_fill(Paint::solid(Color::rgb8(0, 200, 0)));
+    Arc::new(n)
+}
+
+/// Object `n` in front of a green square in group 200 with effect `id`, with `n` selected.
+fn in_front(n: Node, id: &str) -> Session {
+    let selected = n.id.0;
+    holding(vec![group_with(id, vec![green_square(201), Arc::new(n)])], &[selected])
+}
+
+/// `n` with an Offset Path effect of 4 points.
+fn grown(mut n: Node) -> Node {
+    n.appearance.effects.push(effect("path.offsetPath", json!({"offset": 4})));
+    n
+}
+
+/// Blue square 100 with effect `id`.
+fn square_with(id: &str, params: Value) -> Node {
+    let mut n = Node::clone(&square(100, 60.0, 60.0));
+    n.appearance.effects.push(effect(id, params));
+    n
+}
+
+/// `command` changes the document of `s` in one undo step and leaves its picture. Returns the reply.
+fn expands_with_the_same_look(s: &mut Session, command: &str, what: &str) -> Value {
+    let (before, steps) = (render(s), undo_steps(s));
+    let reply = run(s, command, json!({}));
+    assert_eq!(differing(&before, &render(s), 8), 0, "{what}: pixels that changed");
+    assert_eq!(undo_steps(s), steps + 1, "{what}: one undo step");
+    reply
+}
+
+/// Does `reply` warn about objects that stay for a Pathfinder or Vector Bevel effect?
+fn warns_of_operation(reply: &Value) -> bool {
+    reply["warning"].as_str().is_some_and(|w| w.contains(OPERATION))
+}
+
+/// A path with a fill and a stroke takes part as one shape in the Pathfinder or Vector Bevel effect of a group or layer
+/// around it. Its fill and its stroke as objects of their own would take part as two, so the path stays.
+#[test]
+fn a_path_with_a_fill_and_a_stroke_stays_one_shape_of_the_effect_around_it() {
+    let path = grown(stroked_square(100, true));
+    let part = |id: u64, fill: bool| {
+        let mut n = grown(stroked_square(id, true));
+        n.appearance.items.retain(|i| i.is_fill() == fill);
+        Arc::new(n)
+    };
+    let parts = Node::group(NodeId(100), vec![part(101, true), part(102, false)]);
+    for &id in TAKES_THE_FRONT {
+        for command in EXPANDS {
+            stays_for(OPERATION, &mut in_front(path.clone(), id), command, json!({}), &format!("{id}, {command}"));
+        }
+        // Outline draws thin lines, which cover few pixels.
+        let changed = differing(&render(&in_front(path.clone(), id)), &render(&in_front(parts.clone(), id)), 8);
+        assert!(changed > 50 || id == "pathfinder.outline", "{id}: two objects change {changed} pixels");
+    }
+
+    let mut s = holding(vec![path, Node::clone(&green_square(201))], &[100]);
+    let doc = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    Arc::make_mut(&mut doc.layers[0]).appearance.effects.push(effect("pathfinder.add", json!({})));
+    for command in EXPANDS {
+        stays_for(OPERATION, &mut s, command, json!({}), &format!("a layer with the effect, {command}"));
+    }
+}
+
+/// Subtract takes only the shape of an object in front, and Hard Mix and Soft Mix take the color of its top fill. A path
+/// with a fill and a stroke expands there, and Object › Expand leaves the stroke a stroke.
+#[test]
+fn a_path_expands_where_the_effect_around_it_draws_the_same_from_its_parts() {
+    let path = grown(stroked_square(100, true));
+    for id in ["pathfinder.subtract", "pathfinder.hardMix", "pathfinder.softMix"] {
+        for command in EXPANDS {
+            let what = format!("{id}, {command}");
+            let mut s = in_front(path.clone(), id);
+            let reply = expands_with_the_same_look(&mut s, command, &what);
+            assert_eq!(node(&s, NodeId(100)).children().map(Vec::len), Some(2), "{what}: an object for the fill and one for the stroke");
+            assert_eq!(warns_of_operation(&reply), command == "object.expand", "{what}: {reply}");
+        }
+    }
+    let at_the_back = group_with("pathfinder.subtract", vec![Arc::new(path), green_square(201)]);
+    stays_for(OPERATION, &mut holding(vec![at_the_back], &[100]), EXPANDS[0], json!({}), "the object at the back in Subtract");
+}
+
+/// A path stays where the effect around it takes a fill in another way than the art of that fill, and expands where the
+/// effect draws the same from both.
+#[test]
+fn a_path_stays_where_the_effect_around_it_takes_its_fill_in_another_way() {
+    let filled = |change: fn(&mut Appearance)| {
+        let mut n = Node::clone(&square(100, 60.0, 60.0));
+        change(&mut n.appearance);
+        n
+    };
+    let two_fills = filled(|a| a.items.insert(0, red_fill().items[0].clone()));
+    let clear = filled(|a| a.fill_mut().unwrap().opacity = 0.5);
+    let recolored = filled(|a| a.fill_mut().unwrap().effects.push(effect("adjust.hueSaturation", json!({"hue": 120}))));
+    let larger = filled(|a| a.fill_mut().unwrap().effects.push(effect("path.offsetPath", json!({"offset": 4}))));
+    let (hard, soft, bevel) = ("pathfinder.hardMix", "pathfinder.softMix", "stylize.vectorBevel");
+    for (what, n, stays, expands) in [
+        ("two fills", two_fills, vec![hard, soft], vec!["pathfinder.subtract"]),
+        ("a fill at 50%", clear, vec![hard, soft, bevel], vec!["pathfinder.add"]),
+        ("a recolored fill", recolored, vec![hard, soft], vec!["pathfinder.add", bevel]),
+        ("a larger fill", larger, vec![bevel], vec!["pathfinder.add", "pathfinder.divide", hard]),
+    ] {
+        for id in stays {
+            stays_for(OPERATION, &mut in_front(n.clone(), id), EXPANDS[0], json!({}), &format!("{what}, {id}"));
+        }
+        for id in expands {
+            let reply = expands_with_the_same_look(&mut in_front(n.clone(), id), EXPANDS[0], &format!("{what}, {id}"));
+            assert!(reply["warning"].is_null(), "{what}, {id}: {reply}");
+        }
+    }
+}
+
+/// The other selected objects expand beside one that stays for the effect around it.
+#[test]
+fn the_other_objects_expand_beside_one_that_the_effect_around_it_keeps() {
+    for command in EXPANDS {
+        let group = group_with("pathfinder.add", vec![green_square(201), Arc::new(grown(stroked_square(100, true)))]);
+        let mut s = holding(vec![group, grown(Node::clone(&square(300, 140.0, 140.0)))], &[100, 300]);
+        let held = node(&s, NodeId(200));
+        let reply = expands_with_the_same_look(&mut s, command, command);
+        assert!(warns_of_operation(&reply), "{command}: {reply}");
+        assert!(node(&s, NodeId(200)) == held, "{command}: the path in the group stays");
+        assert!(node(&s, NodeId(300)).appearance.effects.is_empty(), "{command}: the other path expands");
+    }
+}
+
+/// An object stays in a group with an Add effect when its art has other shapes, or other fills and strokes, than the
+/// effect takes from it.
+#[test]
+fn objects_whose_art_has_other_shapes_or_paint_stay_for_the_effect_around_them() {
+    let filled = || Node::clone(&square(100, 60.0, 60.0));
+    let mut shaded_fill = filled();
+    shaded_fill.appearance.fill_mut().unwrap().effects.push(effect("stylize.dropShadow", json!({})));
+    let mut brushed = stroked_square(100, false);
+    brushed.appearance.stroke_mut().unwrap().brush = Some("10 pt. Oval".into());
+    let mut two_sizes = filled();
+    let mut red = red_fill().items[0].clone();
+    red.effects_mut().push(effect("path.offsetPath", json!({"offset": 8})));
+    two_sizes.appearance.items.insert(0, red);
+    let objects = [
+        ("a group with a stroke", painted_group(100, vec![square(101, 60.0, 60.0)])),
+        ("a blur", square_with("blur.gaussian", json!({"radius": 4}))),
+        ("a color adjustment", square_with("adjust.hueSaturation", json!({"hue": 120}))),
+        ("crop marks", square_with("cropMarks", json!({}))),
+        ("a 3D effect", square_with("threeD.rotate", json!({"rotationX": 0.0, "rotationY": 60.0, "rotationZ": 0.0}))),
+        ("a shadow of the fill", shaded_fill),
+        ("a brushed stroke", brushed),
+        ("two fills of different sizes", two_sizes),
+    ];
+    for (what, n) in objects {
+        stays_for(OPERATION, &mut in_front(n, "pathfinder.add"), EXPANDS[0], json!({}), what);
+    }
+}
+
+/// An object expands in any group with a Pathfinder or Vector Bevel effect when its art is one path with the fill and the
+/// shape that the effect takes from it. The shadow of an object takes no part in a Pathfinder effect, before and after.
+#[test]
+fn objects_whose_art_gives_the_effect_around_them_the_same_expand() {
+    let moved = square_with("distort.transform", json!({"moveH": 10}));
+    let mut joined = Node::group(NodeId(100), vec![square(101, 60.0, 60.0), square(102, 75.0, 75.0)]);
+    joined.appearance.effects.push(effect("pathfinder.add", json!({})));
+    let shaded = square_with("stylize.dropShadow", json!({}));
+    let all = TAKES_THE_FRONT.iter().copied().chain(["pathfinder.subtract", "pathfinder.hardMix", "pathfinder.softMix"]);
+    let cases = all
+        .flat_map(|id| [("a moved path", &moved, id), ("a group with a Pathfinder effect", &joined, id)])
+        .chain(["pathfinder.add", "pathfinder.divide"].map(|id| ("a shadow", &shaded, id)));
+    for (what, n, id) in cases {
+        let what = format!("{what}, {id}");
+        let reply = expands_with_the_same_look(&mut in_front(n.clone(), id), EXPANDS[0], &what);
+        assert!(reply["warning"].is_null(), "{what}: {reply}");
+    }
+}
+
+/// An image has no shape or paint for a Pathfinder or Vector Bevel effect. Its color adjustment goes into its pixels beside
+/// the two overlapping paths that the effect takes.
+#[test]
+fn a_recolored_image_expands_beside_the_paths_that_an_effect_takes() {
+    for id in ["pathfinder.hardMix", "pathfinder.softMix", "pathfinder.add", "pathfinder.divide", "stylize.vectorBevel"] {
+        let mut s = holding(vec![Node::clone(&square(100, 60.0, 60.0))], &[100]);
+        let image = NodeId(run(&mut s, "object.rasterize", json!({"ppi": 72}))["id"].as_u64().unwrap());
+        let doc = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        let mut picture = Arc::unwrap_or_clone(doc.remove(image).unwrap());
+        assert!(matches!(picture.kind, NodeKind::Image(_)));
+        picture.appearance.effects.push(effect("adjust.hueSaturation", json!({"hue": 120})));
+        let group = group_with(id, vec![green_square(201), square(202, 30.0, 30.0), Arc::new(picture)]);
+        let layer = doc.layers[0].id;
+        doc.insert(Some(layer), 0, group).unwrap();
+        doc.fix_next_id();
+        s.select(|_, sel| sel.set([image])).unwrap();
+        let reply = expands_with_the_same_look(&mut s, EXPANDS[0], id);
+        assert!(reply["warning"].is_null(), "{id}: {reply}");
+        let made = node(&s, NodeId(reply["ids"][0].as_u64().unwrap()));
+        assert!(matches!(made.kind, NodeKind::Image(_)) && made.appearance.effects.is_empty(), "{id}: the adjustment is in the pixels");
+    }
+}
+
+/// Add takes the fill and stroke of the front object in a group inside the group with the effect. That object stays, and
+/// the one behind it expands.
+#[test]
+fn a_group_in_an_add_effect_keeps_only_the_object_that_paints_the_result() {
+    let mut behind = grown(stroked_square(101, true));
+    behind.kind = square(101, 80.0, 50.0).kind.clone();
+    let front = grown(stroked_square(100, true));
+    let nested = Node::group(NodeId(150), vec![Arc::new(behind), Arc::new(front.clone())]);
+    let mut s = in_front(nested, "pathfinder.add");
+    let reply = expands_with_the_same_look(&mut s, EXPANDS[0], "a group");
+    assert!(warns_of_operation(&reply), "{reply}");
+    assert!(node(&s, NodeId(100)) == front, "the object in front stays");
+    assert_eq!(node(&s, NodeId(101)).children().map(Vec::len), Some(2), "the object behind it expands");
+}
+
+/// The options of Object › Expand… leave out the stroke, the gradient and the pattern of a path in a group with a
+/// Pathfinder or Vector Bevel effect, and Expand leaves them. They count while the effect is hidden.
+#[test]
+fn expand_info_leaves_out_what_the_effect_around_a_path_keeps() {
+    let filled = |fill: Paint| {
+        let mut n = Node::clone(&square(100, 60.0, 60.0));
+        n.appearance.set_fill(fill);
+        n
+    };
+    let paths = [
+        ("a fill and a stroke", stroked_square(100, true)),
+        ("a stroke", stroked_square(100, false)),
+        ("a gradient", filled(Paint::Gradient(Box::new(GradientPaint::new(Gradient::default()))))),
+        ("a pattern", filled(Paint::Pattern { pattern: "Dots".into(), xf: Default::default() })),
+    ];
+    let in_group = |n: &Node, id: &str, visible: bool| {
+        let mut s = in_front(n.clone(), id);
+        let doc = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        doc.patterns.push(vectorcraft_doc::PatternDef::new("Dots", vec![square(910, 0.0, 0.0)]));
+        doc.node_mut(NodeId(200)).unwrap().appearance.effects[0].visible = visible;
+        doc.fix_next_id();
+        s
+    };
+    let options = |s: &mut Session| {
+        let info = run(s, "object.expand.info", json!({}));
+        ["object", "fill", "stroke", "gradient"].map(|key| info[key] == json!(true))
+    };
+    for (what, n) in &paths {
+        for id in ["pathfinder.add", "pathfinder.hardMix", "stylize.vectorBevel"] {
+            let what = format!("{what}, {id}");
+            let mut s = in_group(n, id, true);
+            assert_eq!(options(&mut s), [false; 4], "{what}");
+            assert!(!crate::cmd::expand::has_expandable(&s), "{what}");
+            stays_for(OPERATION, &mut s, "object.expand", json!({"steps": 4}), &what);
+
+            let mut s = in_group(n, id, false);
+            assert!(options(&mut s).contains(&true), "{what}, hidden");
+            let group = node(&s, NodeId(200));
+            run(&mut s, "object.expand", json!({"steps": 4}));
+            assert!(node(&s, NodeId(200)) != group, "{what}, hidden: the path expands");
+        }
+    }
+}
+
+/// Expand makes art of a symbol instance in a group with an Add effect and leaves the stroke in that art a stroke. The
+/// Stroke option does not count it.
+#[test]
+fn expand_keeps_the_stroke_in_symbol_art_for_the_effect_around_the_instance() {
+    let mut s = in_front(Node::clone(&dot(100, 60.0, 60.0)), "pathfinder.add");
+    put_stroked_art(&mut s, true, true);
+    let info = run(&mut s, "object.expand.info", json!({}));
+    assert_eq!((&info["object"], &info["stroke"]), (&json!(true), &json!(false)), "{info}");
+
+    let reply = expands_with_the_same_look(&mut s, "object.expand", "a symbol instance");
+    assert!(warns_of_operation(&reply), "{reply}");
+    assert_eq!(live_objects(&s), (0, 0), "the instance becomes art");
+    let mut strokes = 0;
+    s.doc().unwrap().doc.walk(|n| strokes += usize::from(n.appearance.stroke_width() > 0.0));
+    assert_eq!(strokes, 1, "the stroke stays a stroke");
+}
+
+/// A path with a fill and a stroke expands in a compound shape, which gives an effect around it only its area, under a
+/// hidden effect, under Trap, which takes only fills, and with the group that has the effect.
+#[test]
+fn objects_expand_where_no_effect_takes_their_shapes() {
+    let path = || grown(stroked_square(100, true));
+    let mut shape = Node::group(NodeId(150), vec![Arc::new(path())]);
+    shape.extras_mut().compound_shape = true;
+    shape.appearance = red_fill().into();
+    let mut in_shape = in_front(shape, "pathfinder.add");
+    in_shape.select(|_, sel| sel.set([NodeId(100)])).unwrap();
+    let mut hidden = group_with("pathfinder.add", vec![green_square(201), Arc::new(path())]);
+    hidden.appearance.effects[0].visible = false;
+    let mut whole = in_front(path(), "pathfinder.add");
+    whole.select(|_, sel| sel.set([NodeId(200)])).unwrap();
+    let cases = [
+        ("a compound shape", in_shape),
+        ("a hidden effect", holding(vec![hidden], &[100])),
+        ("Trap", in_front(path(), "pathfinder.trap")),
+        ("the group with the effect", whole),
+    ];
+    for (what, mut s) in cases {
+        let reply = expands_with_the_same_look(&mut s, EXPANDS[0], what);
+        assert!(reply["warning"].is_null(), "{what}: {reply}");
     }
 }
 

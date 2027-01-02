@@ -7,6 +7,7 @@ use std::sync::Arc;
 use craft_geom::{Affine, FillRule, Point, Rect, shapes};
 use serde_json::json;
 use vectorcraft_color::{Color, Paint};
+use vectorcraft_doc::setup::Background;
 use vectorcraft_doc::{
     Appearance, AppearanceItem, CharStyle, Document, Effect, ImageBlob, ImageObject, Knockout, LiveShape, Node, NodeKind, Symbol, SymbolOverride,
     TextKind, TextObject,
@@ -1248,20 +1249,154 @@ fn pdf_keeps_a_blurred_path_fill_blended_with_the_art_below() {
     }
 }
 
+/// The white background of the raster effects covers nothing in Multiply.
 #[test]
 fn pdf_keeps_a_type_strokes_multiply_shadow_blended_with_its_frame() {
-    let mut d = Document::new(200.0, 200.0);
-    let mut t = type_over_blue_frame(&mut d, vec![]);
-    t.appearance = Appearance::basic(Paint::None, Paint::solid(Color::rgb(1.0, 0.0, 0.0)), 8.0).into();
-    t.appearance.set_contents_at(0);
-    t.appearance.stroke_mut().unwrap().effects.push(Effect {
-        id: "stylize.dropShadow".into(),
-        params: json!({"mode": "multiply", "color": "#ff0000", "x": 30, "y": 8, "blur": 0, "opacity": 100}),
-        visible: true,
-    });
-    add(&mut d, t);
+    for background in [Background::Transparent, Background::White] {
+        let mut d = Document::new(200.0, 200.0);
+        d.raster_effects.background = background;
+        let mut t = type_over_blue_frame(&mut d, vec![]);
+        t.appearance = Appearance::basic(Paint::None, Paint::solid(Color::rgb(1.0, 0.0, 0.0)), 8.0).into();
+        t.appearance.set_contents_at(0);
+        t.appearance.stroke_mut().unwrap().effects.push(Effect {
+            id: "stylize.dropShadow".into(),
+            params: json!({"mode": "multiply", "color": "#ff0000", "x": 30, "y": 8, "blur": 0, "opacity": 100}),
+            visible: true,
+        });
+        add(&mut d, t);
 
-    assert_pdf_blends_with_blue_frame(&d, "Multiply shadow on a Normal stroke");
+        assert_pdf_blends_with_blue_frame(&d, &format!("Multiply shadow on a Normal stroke, {background:?} background"));
+    }
+}
+
+/// With the white background of the Document Raster Effects Settings, an image of a stroke with a raster effect would
+/// cover the fill under the stroke. PDF and SVG get one image of the whole object, which looks like the canvas. One
+/// image holds type and its painted frame too, also when a Transform effect moves an image that the frame is.
+#[test]
+fn a_stroke_with_a_raster_effect_covers_no_fill_on_a_white_background_in_the_exports() {
+    let stroked = |framed: bool, fx: Effect| {
+        let mut d = Document::new(200.0, 200.0);
+        d.raster_effects.background = Background::White;
+        let mut n = if framed {
+            let rasterize = effect(effects::RASTERIZE, json!({"useDocumentResolution": false, "resolution": 72}));
+            type_over_blue_frame(&mut d, vec![rasterize, effect("distort.transform", json!({"moveH": 5}))])
+        } else {
+            rect(&mut d, Rect::new(60.0, 60.0, 140.0, 140.0), Color::rgb(0.0, 0.0, 1.0))
+        };
+        n.appearance.set_stroke(Paint::solid(Color::rgb(1.0, 0.0, 0.0)));
+        let stroke = n.appearance.stroke_mut().unwrap();
+        stroke.width = 8.0;
+        stroke.effects.push(fx);
+        add(&mut d, n);
+        d
+    };
+    for framed in [false, true] {
+        let blurred = stroked(framed, blur());
+        assert_written(&format!("a blurred stroke, framed {framed}"), &blurred);
+        assert_eq!(image_places(&crate::flatten_raster_effects(&blurred).unwrap()).len(), 1, "framed {framed}: one image");
+        let sharpened = stroked(framed, effect("sharpen.unsharpMask", json!({"radius": 1})));
+        assert_exports_match_canvas(&format!("a sharpened stroke, framed {framed}"), &sharpened);
+    }
+}
+
+/// A blue square, or type with a blue frame, with an 8 pt stroke of `color` on top. With `mode` the stroke has a
+/// shadow in that blend mode, 30 pt to the right and 8 pt down. The raster effects have a white background.
+fn stroked_over_blue(framed: bool, color: Color, mode: Option<&str>) -> Document {
+    see_through_over_blue(framed, color, mode, [1.0, 1.0])
+}
+
+/// [`stroked_over_blue`] with the opacities `opacity` of the fill and the stroke.
+fn see_through_over_blue(framed: bool, color: Color, mode: Option<&str>, opacity: [f32; 2]) -> Document {
+    let mut d = Document::new(200.0, 200.0);
+    d.raster_effects_ppi = 72.0;
+    d.raster_effects.background = Background::White;
+    let mut n =
+        if framed { type_over_blue_frame(&mut d, vec![]) } else { rect(&mut d, Rect::new(40.0, 40.0, 140.0, 140.0), Color::rgb(0.0, 0.0, 1.0)) };
+    let [of_fill, of_stroke] = opacity;
+    if let Some(fill) = n.appearance.fill_mut() {
+        fill.opacity = of_fill;
+    }
+    n.appearance.set_stroke(Paint::solid(color));
+    let stroke = n.appearance.stroke_mut().unwrap();
+    (stroke.width, stroke.opacity) = (8.0, of_stroke);
+    if let Some(mode) = mode {
+        let params = json!({"mode": mode, "shade": "darkness", "x": 30, "y": 8, "blur": 0, "opacity": 100});
+        stroke.effects.push(effect("stylize.dropShadow", params));
+    }
+    add(&mut d, n);
+    d
+}
+
+/// The image of the shadow of a stroke over a fill, or of type over its painted frame, would cover them with white in
+/// the same way. PDF and SVG get that image below the whole object.
+#[test]
+fn the_shadow_of_an_upper_stroke_covers_no_paint_on_a_white_background_in_the_exports() {
+    // SVG has no filter for a shadow with Darkness of a CMYK color, so the shadow becomes an image there too.
+    let red = Color::cmyk(0.0, 1.0, 1.0, 0.0);
+    for framed in [false, true] {
+        let plain = render(&stroked_over_blue(framed, red, None));
+        let d = stroked_over_blue(framed, red, Some("normal"));
+        // The pixels of the object's paint that look different in `r`.
+        let changed = |r: &Rendered| {
+            let painted = |p: &[u8; 4]| p[..3].iter().any(|v| *v < 64);
+            let pairs = plain.pixels.as_chunks::<4>().0.iter().zip(r.pixels.as_chunks::<4>().0);
+            pairs.filter(|(p, q)| painted(p) && p.iter().zip(q.iter()).any(|(a, b)| a.abs_diff(*b) > 128)).count()
+        };
+        assert!(changed(&render(&d)) > 100, "framed {framed}: the canvas draws the shadow on the paint under the stroke");
+        for (format, art) in [("PDF", crate::flatten_raster_effects(&d).unwrap()), ("SVG", crate::cmd::rasterfx::flatten_pixel_effects(&d).unwrap())]
+        {
+            let shown = render(&art);
+            assert_eq!(image_places(&art).len(), 1, "framed {framed}, {format}: one image");
+            assert_eq!(changed(&shown), 0, "framed {framed}, {format}: all of the object's paint shows");
+            // Beside the path, and under the frame of the type.
+            assert_eq!(shown.pixel(170, 100)[2] < 64, !framed, "framed {framed}, {format}: the shadow lies below the object");
+        }
+    }
+}
+
+/// The image below see-through paint holds the shadow without that paint, also as ink amounts. Where no shadow falls,
+/// the paint has the color of the canvas in PDF and SVG, and the shadow shows through the stroke above it.
+#[test]
+fn the_image_of_a_shadow_holds_no_see_through_paint_of_its_object_in_the_exports() {
+    use vectorcraft_doc::ColorMode;
+
+    let off = |a: &Rendered, b: &Rendered, x: u32, y: u32| {
+        let pairs = a.pixel(x, y).into_iter().zip(b.pixel(x, y));
+        pairs.map(|(a, b)| a.abs_diff(b)).max().unwrap()
+    };
+    for (opacity, color_mode) in [([1.0, 0.5], ColorMode::Rgb), ([0.5, 0.5], ColorMode::Rgb), ([1.0, 0.5], ColorMode::Cmyk)] {
+        let drawn = |mode| {
+            let mut d = see_through_over_blue(false, Color::cmyk(0.0, 1.0, 1.0, 0.0), mode, opacity);
+            d.color_mode = color_mode;
+            d
+        };
+        let d = drawn(Some("normal"));
+        let (plain, canvas) = (render(&drawn(None)), render(&d));
+        // The pixels that no shadow reaches. Those next to one are left out, as an image's own pixels can lie elsewhere.
+        let beside = |x: u32, y: u32| (y - 1..=y + 1).all(|y| (x - 1..=x + 1).all(|x| off(&plain, &canvas, x, y) < 2));
+        let places: Vec<(u32, u32)> = (1..199).flat_map(|y| (1..199).map(move |x| (x, y))).filter(|(x, y)| beside(*x, *y)).collect();
+        for part in [(38, 100), (42, 100), (60, 100)] {
+            assert!(places.contains(&part), "no shadow reaches the stroke beside the fill and on it, and the fill, at {part:?}");
+        }
+        for (format, art) in [("PDF", crate::flatten_raster_effects(&d).unwrap()), ("SVG", crate::cmd::rasterfx::flatten_pixel_effects(&d).unwrap())]
+        {
+            let what = format!("opacity {opacity:?}, {color_mode:?}, {format}");
+            let shown = render(&art);
+            assert_eq!(image_places(&art).len(), 1, "{what}: one image");
+            let changed = places.iter().filter(|(x, y)| off(&shown, &canvas, *x, *y) > 4).count();
+            assert_eq!(changed, 0, "{what}: pixels beside the shadow with another color");
+            // The stroke lies over its shadow here, beside the fill.
+            assert!(off(&shown, &canvas, 142, 48) < 16, "{what}: the shadow shows through the stroke");
+        }
+    }
+}
+
+/// White covers nothing in Multiply, so the exports keep such a shadow on the fill under the stroke, as on the canvas.
+#[test]
+fn the_multiply_shadow_of_an_upper_stroke_falls_on_the_fill_on_a_white_background_in_the_exports() {
+    let d = stroked_over_blue(false, Color::rgb(1.0, 0.0, 0.0), Some("multiply"));
+    let flat = assert_exports_match_canvas("a Multiply shadow of a stroke", &d);
+    assert_eq!(image_places(&flat).len(), 1);
 }
 
 /// A fill with a blur and then a Multiply shadow is one image, which holds the frame that the shadow

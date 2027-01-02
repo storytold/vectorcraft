@@ -300,7 +300,7 @@ pub(crate) fn within_reach(r: Rect) -> bool {
 /// as it is; Transform Patterns and Scale Strokes & Effects reach the appearance through the
 /// object's art ([`crate::has_transform_art`]).
 pub fn transform(path: &PathData, b: Rect, p: &Value, seed: u64) -> PathData {
-    transform_within(path, b, p, seed, MAX_COPY_ANCHORS)
+    transform_within(path, b, p, seed, MAX_COPY_ANCHORS, false)
 }
 
 /// Remove the subpaths of `path` that have no anchors. They draw nothing, and a limit on anchors does
@@ -314,8 +314,10 @@ pub(crate) fn drop_empty_subpaths(path: &mut PathData) {
 /// stop once the placement limit refuses one ([`vectorcraft_doc::live::reserve_copy_work`],
 /// [`vectorcraft_doc::live::fits_copied_path`]) or there
 /// is no room for one ([`vectorcraft_doc::live::with_copy_room`]). With copies, the result has no
-/// subpath without anchors ([`drop_empty_subpaths`]).
-pub(crate) fn transform_within(path: &PathData, b: Rect, p: &Value, seed: u64, max: usize) -> PathData {
+/// subpath without anchors ([`drop_empty_subpaths`]). A mirrored copy winds the other way than the one
+/// before it. With `alike` it is turned around, so that the non-zero rule fills the copies as one area, unless
+/// the parts of `path` wind both ways themselves ([`crate::winding::winds_both_ways`]).
+pub(crate) fn transform_within(path: &PathData, b: Rect, p: &Value, seed: u64, max: usize, alike: bool) -> PathData {
     let (m, copies) = transform_map(b, p, seed);
     if copies == 0 {
         return path.transformed(m);
@@ -344,6 +346,9 @@ pub(crate) fn transform_within(path: &PathData, b: Rect, p: &Value, seed: u64, m
             break;
         }
         out.subpaths.extend(cur.subpaths.iter().cloned());
+    }
+    if alike && m.determinant() < 0.0 && !crate::winding::winds_both_ways(path) {
+        crate::winding::turn_every_other(&mut out, cur.subpaths.len());
     }
     out
 }

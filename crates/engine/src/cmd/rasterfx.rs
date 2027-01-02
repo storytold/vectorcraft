@@ -222,6 +222,14 @@ struct Inked {
 }
 
 impl Inked {
+    /// Take `art` out of these pixels, which show it with what effects add: each keeps what lies [`under`] it.
+    fn take_out(&mut self, art: &Self) {
+        let own = self.inks.as_chunks_mut::<4>().0.iter_mut().zip(&mut self.alpha);
+        for ((inks, alpha), (over, covered)) in own.zip(art.inks.as_chunks::<4>().0.iter().zip(&art.alpha)) {
+            (*inks, *alpha) = under((*inks, *alpha), (*over, *covered));
+        }
+    }
+
     /// The pixels as `look`, the raster effects settings of their document, finishes them.
     fn finished(mut self, look: &vectorcraft_doc::RasterEffectsSettings) -> InkPixels {
         look.finish_coverage(&mut self.alpha);
@@ -540,9 +548,42 @@ pub(crate) fn effects_scale(doc: &Document) -> f64 {
     (doc.raster_effects_ppi / 72.0).clamp(1.0 / 72.0, 2400.0 / 72.0)
 }
 
+thread_local! {
+    /// Whether the images of raster effects made on this thread start on whole pixels ([`OnWholePixels`]).
+    static ON_WHOLE_PIXELS: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Until it is dropped, each image of raster effects made on this thread starts on a whole pixel, counted from the
+/// document's origin at the resolution of the image. The images of copies then share one pixel grid. At 72 ppi it is
+/// the grid of the page at 100 %, so a hard edge covers as much of each pixel as in an export at that size. Both draw
+/// edges at several times the size, which rounds them to parts of a pixel.
+#[must_use = "it counts only while it is held"]
+pub(super) struct OnWholePixels(bool);
+
+impl OnWholePixels {
+    /// Start the images on whole pixels when the copies of `n` each have some ([`copies_carry`]). For any other object
+    /// they start as those around it do.
+    pub(super) fn for_copies_of(n: &Node) -> Self {
+        Self(ON_WHOLE_PIXELS.replace(ON_WHOLE_PIXELS.get() || copies_carry(n)))
+    }
+}
+
+impl Drop for OnWholePixels {
+    fn drop(&mut self) {
+        ON_WHOLE_PIXELS.set(self.0);
+    }
+}
+
+/// The whole pixel that `at` is on or past, at `scale` pixels per point from the document's origin. A place that
+/// rounding moves a little before a whole pixel counts as on it.
+fn whole_pixel(at: f64, scale: f64) -> f64 {
+    (at * scale + 1e-6).floor() / scale
+}
+
 /// The region [`effect_image`] renders `whole` over in `d`, and the scale it renders at (`scale`, or
 /// less for an image past 64 Mpx or a side the renderer can't address). `None` when it paints
-/// nothing, when the area it covers overflows `f64` or the scale is not positive.
+/// nothing, when the area it covers overflows `f64` or the scale is not positive. [`OnWholePixels`] tells where it
+/// starts.
 fn effect_region(d: &Document, whole: &Node, scale: f64) -> Option<(Rect, f64)> {
     // What it paints (its members' effects included), and how far its fills' and strokes' raster
     // effects reach beyond that.
@@ -562,6 +603,7 @@ fn effect_region(d: &Document, whole: &Node, scale: f64) -> Option<(Rect, f64)> 
     if !(scale.is_finite() && scale > 0.0) {
         return None;
     }
+    let b = if ON_WHOLE_PIXELS.get() { Rect::new(whole_pixel(b.x0, scale), whole_pixel(b.y0, scale), b.x1, b.y1) } else { b };
     let region = Rect::new(b.x0, b.y0, b.x0 + (b.width() * scale).ceil().max(1.0) / scale, b.y0 + (b.height() * scale).ceil().max(1.0) / scale);
     Some((region, scale))
 }
@@ -574,8 +616,7 @@ pub(crate) enum Holds<'a> {
     PlacedCopies,
     /// Its shadows and outer glows alone, under its art too.
     Shadows,
-    /// What the effects add around this art, the object without them: the coverage of the art is
-    /// knocked out.
+    /// What the effects add around and under this art, the object without them: the art is taken out ([`under`]).
     Around(&'a Node),
 }
 
@@ -671,19 +712,16 @@ fn effect_image_with_cache(
     if shadows_only {
         SHADOW_RENDER_PASSES.with(|count| count.set(count.get() + 1));
     }
-    let around = if let Holds::Around(bare) = holds { Some(bare) } else { None };
-    // The coverage of the art that the image leaves out.
-    let covered =
-        |out: &mut Document| around.map(|bare| render(out, bare.clone(), region, scale, RenderOptions { anti_alias, ..Default::default() }).pixels);
+    // The art that the image leaves out.
+    let bare = if let Holds::Around(bare) = holds { Some(bare) } else { None };
     let how = RenderOptions { anti_alias, shadows_only, ..Default::default() };
     if ink_amounts {
-        let mut px = render_inks(out, whole.clone(), region, scale, how)?;
+        let mut px = render_inks(out, whole.clone(), region, scale, how.clone())?;
         if effects::render_allowance::refused() {
             return None;
         }
-        if let Some(art) = covered(out) {
-            knock_out::<4>(&mut px.inks, &art);
-            knock_out::<1>(&mut px.alpha, &art);
+        if let Some(bare) = bare {
+            px.take_out(&render_inks(out, bare.clone(), region, scale, how)?);
         }
         if effects::render_allowance::refused() {
             return None;
@@ -697,12 +735,12 @@ fn effect_image_with_cache(
         vectorcraft_doc::note_recolored_meshes(Some(&*out), whole, &mut image);
         return Some(image);
     }
-    let mut img = render(out, whole.clone(), region, scale, how);
+    let mut img = render(out, whole.clone(), region, scale, how.clone());
     if effects::render_allowance::refused() {
         return None;
     }
-    if let Some(art) = covered(out) {
-        knock_out::<4>(&mut img.pixels, &art);
+    if let Some(bare) = bare {
+        take_out(&mut img.pixels, &render(out, bare.clone(), region, scale, how).pixels);
     }
     if effects::render_allowance::refused() {
         return None;
@@ -729,15 +767,30 @@ fn png_compression(asked: PngCompression, bytes: usize) -> PngCompression {
     if asked == PngCompression::Fast && bytes > 16 * 1024 { PngCompression::Default } else { asked }
 }
 
-/// Scale the `N` samples of each of `pixels` by what `art`, premultiplied RGBA8, leaves uncovered of
-/// the pixel.
-fn knock_out<const N: usize>(pixels: &mut [u8], art: &[u8]) {
-    for (px, o) in pixels.as_chunks_mut::<N>().0.iter_mut().zip(art.as_chunks::<4>().0) {
-        let keep = 1.0 - f32::from(o[3]) / 255.0;
-        for c in px.iter_mut() {
-            *c = (f32::from(*c) * keep).round() as u8;
-        }
+/// Take `art` out of `pixels`, which show it with what effects add: each pixel keeps what lies [`under`] it. Both are
+/// premultiplied RGBA8.
+fn take_out(pixels: &mut [u8], art: &[u8]) {
+    for (px, over) in pixels.as_chunks_mut::<4>().0.iter_mut().zip(art.as_chunks::<4>().0) {
+        let ([r, g, b, a], [art_r, art_g, art_b, covered]) = (*px, *over);
+        let ([r, g, b], a) = under(([r, g, b], a), ([art_r, art_g, art_b], covered));
+        *px = [r, g, b, a];
     }
+}
+
+/// What has to lie under `art` in a pixel so that the two together give `full`, as near as a pixel can hold it. Each is
+/// `N` premultiplied samples and their coverage. There is nothing under opaque art, or where the coverage differs by no
+/// more than a rounding error.
+fn under<const N: usize>((mut full, alpha): ([u8; N], u8), (art, covered): ([u8; N], u8)) -> ([u8; N], u8) {
+    let added = alpha.saturating_sub(covered);
+    if covered > 0 && added <= 1 {
+        return ([0; N], 0);
+    }
+    let open = 255 - covered;
+    let alpha = inks::divided(added, open);
+    for (sample, over) in full.iter_mut().zip(art) {
+        *sample = inks::divided(sample.saturating_sub(over), open).min(alpha);
+    }
+    (full, alpha)
 }
 
 /// The image node of `out` that shows the ink amounts `px` over `region`, `scale` pixels a point,
@@ -884,14 +937,48 @@ fn with_below_mode(n: &Node, mode: BlendMode) -> Node {
     only
 }
 
-/// The images of the shadows and outer glows of `n`, one per blend mode they use ([`below_modes`]),
+/// The blend mode that all the shadows and glows in `fx` that show paint in. `None` when they use several, and
+/// when none shows.
+fn common_mode(fx: &[RasterFx]) -> Option<BlendMode> {
+    let mut modes = fx.iter().filter(|fx| effects::paints_with_mode(fx)).filter_map(RasterFx::mode);
+    let mode = modes.next()?;
+    modes.all(|next| next == mode).then_some(mode)
+}
+
+/// Does an image in `mode` leave the art under its white pixels as it is?
+fn white_is_clear(mode: BlendMode) -> bool {
+    matches!(mode, BlendMode::Multiply | BlendMode::Darken | BlendMode::ColorBurn)
+}
+
+/// Do the Document Raster Effects Settings of `d` put white behind the images of raster effects?
+fn on_white(d: &Document) -> bool {
+    d.raster_effects.background == Background::White
+}
+
+/// The blend modes that have an image each in [`below_images`], the lowest image first. Empty when one image holds
+/// all of `fx`: with one mode, and where the white behind an upper image would hide the images under it.
+fn modes_apart(d: &Document, fx: &[RasterFx]) -> Vec<BlendMode> {
+    let mut modes = below_modes(fx);
+    let hides = on_white(d) && modes.iter().skip(1).any(|mode| !white_is_clear(*mode));
+    if modes.len() < 2 || hides {
+        modes.clear();
+    }
+    modes
+}
+
+/// The images of the shadows and outer glows of `n`, one per blend mode they use ([`modes_apart`]),
 /// each composited with its mode: rendered alone, over nothing, they can't blend with the art below
-/// the object, so the image does.
+/// the object, so the image does. One image of several modes is composited with the one that shows, or
+/// with Normal when more of them do.
 fn below_images(d: &mut Document, n: &Node, stored: Stored, cache: Option<&mut ShadowCache>) -> Option<Vec<Node>> {
-    let modes = below_modes(&raster_fx(n));
-    if modes.len() < 2 {
+    let fx = raster_fx(n);
+    let modes = modes_apart(d, &fx);
+    if modes.is_empty() {
         let mut image = raster_image_as(d, n, true, false, stored, cache, None)?;
-        image.blend = modes.first().copied().unwrap_or_default();
+        image.blend = match below_modes(&fx)[..] {
+            [mode] => mode,
+            _ => common_mode(&fx).unwrap_or_default(),
+        };
         return Some(vec![image]);
     }
     modes
@@ -1003,7 +1090,7 @@ fn make_raster_image(
         }
         return Some(image);
     }
-    if vectorcraft_render::casts_alone(&whole, split_at(d, &whole)) {
+    if shadows_alone(d, &whole) {
         let cache = cache.filter(|_| n.extras().only_ports());
         return effect_image_with_cache(d, &whole, Holds::Shadows, scale, stored, cache, SpotJob::default());
     }
@@ -1012,14 +1099,23 @@ fn make_raster_image(
     effect_image(d, &whole, Holds::Around(&bare), scale, stored)
 }
 
+/// Does the pass that draws shadows and outer glows alone ([`Holds::Shadows`]) make the image of those of
+/// `whole` ([`effect_art`])? That pass draws those of the object and of the lowest fill or stroke that draws.
+/// An image that also holds those of a fill or stroke over other art is made around the art.
+fn shadows_alone(d: &Document, whole: &Node) -> bool {
+    let row = split_at(d, whole);
+    let holds_upper = row == whole.appearance.items.len() && !effects::below_only_from(whole, over_art(whole));
+    !holds_upper && vectorcraft_render::casts_alone(whole, row)
+}
+
 /// The art [`raster_image`] renders the raster effects of `n` from with `below` and `members`:
 /// `n` without its transparency. With both, a group's or layer's members keep their raster effects
-/// only where the group's or layer's shadows and glows draw alone ([`vectorcraft_render::casts_alone`]):
+/// only where the group's or layer's shadows and glows draw alone ([`shadows_alone`]):
 /// the silhouette that casts those holds what the members' effects paint, as on the canvas, and the
 /// image does not.
 fn effect_art(doc: &Document, n: &Node, below: bool, members: bool) -> Node {
     let mut whole = effect_source(n);
-    if below && members && is_container(&whole) && !vectorcraft_render::casts_alone(&whole, split_at(doc, &whole)) {
+    if below && members && is_container(&whole) && !shadows_alone(doc, &whole) {
         for c in whole.children_mut().into_iter().flatten() {
             strip_raster(Arc::make_mut(c), true);
         }
@@ -1598,16 +1694,114 @@ fn over_art(n: &Node) -> usize {
     effects::over_art_without_frame(n)
 }
 
+/// Do shadows `fx` of paint without clear parts ([`paints_solid`]) cover the white behind their image themselves? The
+/// Clipping Mask of the Document Raster Effects Settings of `d` leaves white only under the pixels that they draw. Those
+/// of shadows without blur at full opacity are opaque, except along the edges.
+fn cover_white(d: &Document, fx: &[RasterFx]) -> bool {
+    let opaque = |fx: &RasterFx| matches!(fx, RasterFx::DropShadow { opacity, blur, .. } if *opacity >= 1.0 && *blur <= 0.0);
+    d.raster_effects.clipping_mask && fx.iter().filter(|fx| effects::paints_with_mode(fx)).all(opaque)
+}
+
+/// Does fill or stroke `item` paint all of its shape in opaque colors? The art of a brush can have clear parts.
+fn paints_solid(item: &AppearanceItem) -> bool {
+    !translucent(item) && !matches!(item, AppearanceItem::Stroke(stroke) if stroke.brush.is_some())
+}
+
+/// Would the white behind the images of raster effects `fx`, those of an object or of a fill or stroke that paints
+/// in `blend`, cover the art under it? Shadows and outer glows have an image below what casts them, which takes
+/// their blend mode: with `apart` one for each mode, and otherwise one that is Normal when they use several. With
+/// other raster effects the image holds the object, the fill or the stroke too. White covers nothing in some modes
+/// ([`white_is_clear`]), and some shadows of `solid` paint show none ([`cover_white`]).
+fn covers_in_white(d: &Document, fx: &[RasterFx], blend: BlendMode, apart: bool, solid: bool) -> bool {
+    if !fx.iter().all(RasterFx::is_below) {
+        return !white_is_clear(blend);
+    }
+    if solid && cover_white(d, fx) {
+        return false;
+    }
+    if apart {
+        return below_modes(fx).into_iter().any(|mode| !white_is_clear(mode));
+    }
+    !fx.is_empty() && !common_mode(fx).is_some_and(white_is_clear)
+}
+
+/// Does the Rasterize effect of `n`, or of its one fill or stroke, make the image of its raster effects
+/// ([`rasterize_effect_image`])? That image has the background that the effect sets, as on the canvas.
+fn sets_background(d: &Document, n: &Node) -> bool {
+    raster_fx(n).iter().any(|fx| matches!(fx, RasterFx::Rasterize(_))) && rasterize_effect_art(d, n).is_some()
+}
+
+/// [`covers_in_white`] for the image of fill or stroke `item` of `n` alone. `which`: the raster effects that an
+/// export makes into images, or `None` for Expand Appearance, which makes an image of each and one of several modes.
+fn row_covers(d: &Document, n: &Node, item: &AppearanceItem, which: Option<Which>) -> bool {
+    let covers = || covers_in_white(d, &effects::raster_effects(item.effects()), item.blend(), which.is_some(), paints_solid(item));
+    if !effects::draws_effects(n, item) || !covers() {
+        return false;
+    }
+    let mut alone = n.clone().with_mask(None);
+    alone.appearance = Appearance { items: vec![item.clone()], ..Default::default() }.into();
+    which.is_none_or(|which| imaged(&alone, which)) && !sets_background(d, &alone)
+}
+
+/// Does each copy that Transform effects make of `n` carry raster effects: its own, those of its fills and strokes, or
+/// those of the solids of its 3D effect?
+fn copies_carry(n: &Node) -> bool {
+    effects::copies_carry_raster(n) || effects::has_copied_row_raster(n) || effects::solids_may_carry_raster(n)
+}
+
+/// Does Expand Appearance make one image of the raster effects of `n` for all the copies that Transform effects make
+/// of it, although each copy carries them? It does with the white background of the Document Raster Effects
+/// Settings, as the image of a copy would cover the copies under it with white. The image lies below all copies when
+/// it holds only shadows and outer glows, and replaces them otherwise. White covers nothing in Multiply, Darken and
+/// Color Burn: when the shadows and glows that show all use the same one of those modes, which their images take,
+/// each copy has images of its own. So it has when the shadows of a path show no white ([`cover_white`]), and when a
+/// Rasterize effect sets the background of the images ([`sets_background`]).
+pub(crate) fn copies_share_image(d: &Document, n: &Node) -> bool {
+    if !on_white(d) || !copies_carry(n) || sets_background(d, n) {
+        return false;
+    }
+    let fx = raster_fx(n);
+    if fx.iter().all(RasterFx::is_below) {
+        let path = matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. });
+        let solid = path && n.appearance.items.iter().filter(|i| effects::draws(i)).all(paints_solid);
+        return covers_in_white(d, &fx, BlendMode::Normal, false, solid);
+    }
+    let own = effects::raster_effects(&n.appearance.effects);
+    covers_in_white(d, &own, BlendMode::Normal, false, false) || n.appearance.items.iter().any(|i| row_covers(d, n, i, None))
+}
+
+/// Would an image for each copy of `n`, or for each of its fills and strokes, cover the paint of `n` under it with the
+/// white background of the Document Raster Effects Settings? One image then holds all raster effects of `n`: it lies
+/// below all of its paint when they are shadows and outer glows, and replaces `n` otherwise. `which`: see
+/// [`row_covers`].
+fn white_covers(d: &Document, n: &Node, which: Option<Which>) -> bool {
+    on_white(d) && (copies_share_image(d, n) || n.appearance.items.iter().skip(over_art(n)).any(|i| row_covers(d, n, i, which)))
+}
+
+/// Do the images of the raster effects that `which` takes from `n` lie below its untouched vector art: those of an
+/// object of [`below_only`], and one image of all its shadows and outer glows that would cover its paint in white
+/// ([`white_covers`])?
+fn goes_below(d: &Document, n: &Node, which: Which) -> bool {
+    below_only(n) || (raster_fx(n).iter().all(RasterFx::is_below) && white_covers(d, n, Some(which)))
+}
+
+/// Does one image that replaces `n` hold all its raster effects, as the white behind the images of its fills and
+/// strokes would cover the paint under them ([`white_covers`])?
+pub(super) fn one_image_on_white(d: &Document, n: &Node) -> bool {
+    !raster_fx(n).iter().all(RasterFx::is_below) && white_covers(d, n, Some(Which::All))
+}
+
 /// The place of the lowest fill or stroke of `n` whose shadows and outer glows Expand Appearance
 /// makes into images with the object that fill or stroke becomes, as they fall on the art under
-/// it; the number of fills and strokes when there is none. With raster effects that do not paint
-/// below what has them, every fill and stroke becomes an object where one image of them all would
-/// lose a blend mode ([`splits_for_blends`]), and none does otherwise.
+/// it; the number of fills and strokes when there is none, and when one image holds them all so that its white
+/// covers no paint of `n` ([`white_covers`]). With raster effects that do not paint below what
+/// has them, every fill and stroke becomes an object where one image of them all would lose a blend
+/// mode ([`splits_for_blends`]), and none does otherwise.
 pub(crate) fn split_at(doc: &Document, n: &Node) -> usize {
     let items = &n.appearance.items;
     let has_fx = |i: &AppearanceItem| effects::draws_effects(n, i) && !effects::raster_effects(i.effects()).is_empty();
     let three_d = effects::has_solid(n) || effects::has_revolve(n);
-    if three_d {
+    if three_d || white_covers(doc, n, None) {
         return items.len();
     }
     if !raster_fx(n).iter().all(RasterFx::is_below) {
@@ -1850,12 +2044,32 @@ pub(crate) fn rows_over_budget(doc: &Document, n: &Node) -> bool {
     effects::has_type_row_raster(n) && splits_for_blends(n) && !effects::type_row_split_fits(doc, n)
 }
 
+/// Do the raster effects of the fills and strokes of type `n` have one image around or below the type with its
+/// painted frame or path, which then stays in one object with it: for their blend modes ([`image_needs_frame`],
+/// [`rows_over_budget`]), and where the white behind an image of theirs would cover the frame ([`white_covers`])?
+fn joins_frame(doc: &Document, n: &Node, which: Option<Which>) -> bool {
+    let covers = || effects::has_type_row_raster(n) && effects::has_painted_type_frame(n) && white_covers(doc, n, which);
+    image_needs_frame(n) || rows_over_budget(doc, n) || covers()
+}
+
+/// [`joins_frame`] when Expand Appearance makes the images.
+pub(crate) fn expands_with_frame(doc: &Document, n: &Node) -> bool {
+    joins_frame(doc, n, None)
+}
+
+/// [`joins_frame`] for type `n` with a painted frame or path and with raster effects that `which` makes into images.
+fn exports_with_frame(doc: &Document, n: &Node, which: Which) -> bool {
+    imaged(n, which) && effects::has_painted_type_frame(n) && joins_frame(doc, n, Some(which))
+}
+
 /// Does staging make type `n` and its painted frame one image? Its fills and strokes then blend with the frame in it
 /// ([`image_needs_frame`]), would copy too many outlines ([`rows_over_budget`]), or mix in a way that a file which
-/// keeps `mixing` loses ([`rows_mix`]).
-fn staged_with_frame(doc: &Document, n: &Node, mixing: Mixing) -> bool {
+/// keeps `mixing` loses ([`rows_mix`]). So does type whose frame holds an image that moves ([`holds_stage`]), where the
+/// white behind the images of its characters would cover the frame ([`exports_with_frame`]).
+fn staged_with_frame(doc: &Document, n: &Node, which: Which, mixing: Mixing) -> bool {
     let mixes = || effects::has_type_row_raster(n) && rows_mix(n, mixing);
-    image_needs_frame(n) || (effects::has_painted_type_frame(n) && (rows_over_budget(doc, n) || mixes()))
+    let moves = || n.type_path_shape().is_some_and(|shape| holds_stage(&shape)) && exports_with_frame(doc, n, which);
+    image_needs_frame(n) || (effects::has_painted_type_frame(n) && (rows_over_budget(doc, n) || mixes() || moves()))
 }
 
 /// Do the raster effects on `n` itself all paint below its art?
@@ -1956,6 +2170,27 @@ pub(crate) fn shadows_hold_row(n: &Node, row: usize) -> bool {
     drawn && lowest >= row && n.appearance.items.get(lowest).is_some_and(|i| effects::raster_effects(i.effects()).iter().any(RasterFx::is_below))
 }
 
+/// Note in `report` that one of `images`, those of the shadows and outer glows of `n` below it, has several blend
+/// modes ([`modes_apart`]): it does not blend them with the art behind the object.
+fn note_mixed_modes(out: &Document, n: &Node, images: &[Node], report: &mut FlattenReport) {
+    let fx = raster_fx(n);
+    if let [image] = images
+        && !n.isolate
+        && common_mode(&fx).is_none()
+        && fx.iter().any(blends_below)
+    {
+        report.record_blend_loss(out, image);
+    }
+}
+
+/// Does one image take the place of `n` although its fills and strokes could have images of their own
+/// ([`split_items`])? The object's own Rasterize effect, last of its raster effects, makes one image of all of them,
+/// each as it paints on the object: apart, one takes its opacity after its raster effects. So does a white background
+/// that would cover the paint under those images ([`white_covers`]).
+fn takes_whole(d: &Document, n: &Node, which: Which) -> bool {
+    matches!(raster_fx_below(n, 0).last(), Some(RasterFx::Rasterize(_))) || white_covers(d, n, Some(which))
+}
+
 /// A path or compound path with several fills and strokes, some of them with raster effects, as a
 /// group of one path per fill and stroke (each keeping its own effects, so each gets an image of
 /// its own) under the object's transparency and effects. Also one with a single fill or stroke, and
@@ -2016,7 +2251,7 @@ fn placed_symbol(d: &Document, n: &Node, clips: bool) -> Option<Node> {
 }
 
 /// Which objects' raster effects become images.
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Which {
     /// Every raster effect (PDF).
     All,
@@ -2352,7 +2587,8 @@ fn walk_inner(out: &mut Document, n: &Node, report: &mut FlattenReport) -> Optio
     let mixed = rows_mix(n, report.mixing);
     let framed_rows = effects::has_type_row_raster(n) && effects::has_painted_type_frame(n) && imaged(n, which);
     if n.type_path_shape().is_some_and(|shape| framed_rows || needs(&shape, which))
-        && !(framed_rows && (mixed || image_needs_frame(n) || rows_over_budget(out, n)))
+        && !(framed_rows && mixed)
+        && !exports_with_frame(out, n, which)
         && let Some(group) = effects::separate_type_path(out, n)
     {
         let mut prepared = walk(out, &group, report).unwrap_or(group);
@@ -2370,12 +2606,9 @@ fn walk_inner(out: &mut Document, n: &Node, report: &mut FlattenReport) -> Optio
     }
     let settled = with_taken_knockout(n, report.knocked_out);
     let n = &*settled;
-    let below = below_only(n);
-    // The object's own Rasterize effect, last of its raster effects, makes one image of all its fills and
-    // strokes, each as it paints on the object: apart, one takes its opacity after its raster effects.
-    let whole = matches!(raster_fx_below(n, 0).last(), Some(RasterFx::Rasterize(_)));
+    let below = goes_below(out, n, which);
     if !below
-        && !whole
+        && !takes_whole(out, n, which)
         && !mixed
         && let Some(g) = split_items(out, n)
     {
@@ -2405,6 +2638,7 @@ fn walk_inner(out: &mut Document, n: &Node, report: &mut FlattenReport) -> Optio
         for image in &images {
             report.record(out, n, image);
         }
+        note_mixed_modes(out, n, &images, report);
         let mut m = walk(out, &v, report).unwrap_or(v);
         lay_below(out, &mut m, images, report.knocked_out);
         m
@@ -2624,24 +2858,24 @@ fn reserve_images(d: &mut Document, n: &Node, which: Which, plates: Option<&BTre
         if let Some(placed) = placed_symbol(d, n, budget.clips) {
             return reserve_images(d, &placed.with_mask(None), which, plates, budget);
         }
-        let below = below_only(n);
+        let below = goes_below(d, n, which);
         if !below
-            && !matches!(raster_fx_below(n, 0).last(), Some(RasterFx::Rasterize(_)))
+            && !takes_whole(d, n, which)
             && !rows_mix(n, budget.mixing)
             && let Some(group) = split_items(d, n)
         {
             return reserve_images(d, &group.with_mask(None), which, plates, budget);
         }
-        let modes = if below { below_modes(&raster_fx(n)) } else { Vec::new() };
-        if modes.len() > 1 {
+        let modes = if below { modes_apart(d, &raster_fx(n)) } else { Vec::new() };
+        if modes.is_empty() {
+            let images = raster_images_for(d, n, (below, false), plates, budget.inks) as usize;
+            budget.take(images, raster_pixels(d, n, below, false))?;
+        } else {
             for mode in modes {
                 let only = with_below_mode(n, mode);
                 let images = raster_images_for(d, &only, (true, false), plates, budget.inks) as usize;
                 budget.take(images, raster_pixels(d, &only, true, false))?;
             }
-        } else {
-            let images = raster_images_for(d, n, (below, false), plates, budget.inks) as usize;
-            budget.take(images, raster_pixels(d, n, below, false))?;
         }
         if !below {
             return Some(());
@@ -2787,13 +3021,15 @@ fn staged_inner(out: &mut Document, n: &Node, report: &mut FlattenReport, stage_
         }
         return Some(prepared);
     }
-    if n.visible && imaged(n, report.which) && staged_with_frame(out, n, report.mixing) {
+    if n.visible && imaged(n, report.which) && staged_with_frame(out, n, report.which, report.mixing) {
         let mut v = n.clone();
         strip_raster(&mut v, false);
         return staged_image(out, n, v, report);
     }
-    // A frame that draws nothing stays with its text, whose image keeps its place.
+    // A frame that draws nothing stays with its text, whose image keeps its place. So does one that the white behind
+    // the images of the characters would cover: [`walk_inner`] lays one image below both.
     if n.visible
+        && !exports_with_frame(out, n, report.which)
         && n.type_path_shape().is_some_and(|shape| effects::type_path_draws(&shape) && needs(&shape, report.which))
         && let Some(group) = effects::separate_type_path(out, n)
     {
@@ -3305,7 +3541,8 @@ fn reserve_stage_images(
     if let Some(group) = placed.as_ref().filter(|g| below_only(g)) {
         return reserve_stage_members(out, group, copies, spot_plates, budget);
     }
-    if placed.is_some() || staged_with_frame(out, n, budget.mixing) || (stage_own && effects::rasterize_stage(n).is_some()) {
+    let framed = || imaged(n, budget.which) && staged_with_frame(out, n, budget.which, budget.mixing);
+    if placed.is_some() || framed() || (stage_own && effects::rasterize_stage(n).is_some()) {
         // Each painted stage makes at least one placement and one image.
         if copies > budget.images.min(budget.placements) {
             return None;
@@ -3529,7 +3766,8 @@ fn staged_mask(out: &mut Document, n: &mut Node, report: &mut FlattenReport) -> 
 /// with or without raster effects after the Transform ([`effects::placed_image_group`])? Type that
 /// needs its frame for blending ([`image_needs_frame`]) also triggers staging before the frame's
 /// geometry effects are applied. Type over the outline-copy budget shares one image with its painted
-/// frame during staging, including when the frame's own moved image triggers staging.
+/// frame during staging, including when the frame's own moved image triggers staging. So does type whose
+/// images would cover such a frame with white.
 fn holds_stage(n: &Node) -> bool {
     lists_stage(n) || n.children().is_some_and(|ch| ch.iter().any(|c| holds_stage(c)))
 }
@@ -4379,6 +4617,43 @@ fn export_pdf_noting_here(
 
 #[cfg(test)]
 mod tests {
+    /// Art painted over what [`super::under`] leaves of a pixel gives the pixel again, whatever the art covers of it.
+    /// What is left is a pixel too: no sample is above its coverage.
+    #[test]
+    fn art_over_what_lies_under_it_gives_the_pixel_again() {
+        // `n` of 255, for a premultiplied sample of 255, 100 or 0 in a paint that covers `n`.
+        let paint = |n: u8| ([n, (f32::from(n) * 100.0 / 255.0).round() as u8, 0], n);
+        let mirrored = |([r, g, b], a): ([u8; 3], u8)| ([b, g, r], a);
+        let over = |top: ([u8; 3], u8), below: ([u8; 3], u8)| {
+            let open = f32::from(255 - top.1) / 255.0;
+            let mut samples = top.0;
+            for (sample, below) in samples.iter_mut().zip(below.0) {
+                *sample += (f32::from(below) * open).round() as u8;
+            }
+            (samples, top.1 + (f32::from(below.1) * open).round() as u8)
+        };
+        let differs = |a: ([u8; 3], u8), b: ([u8; 3], u8), by: u8| {
+            let mut pairs = a.0.into_iter().zip(b.0).chain([(a.1, b.1)]);
+            pairs.any(|(a, b)| a.abs_diff(b) > by)
+        };
+        for covered in [0, 1, 60, 128, 200, 254, 255] {
+            for shadow in [0, 2, 90, 255] {
+                let (art, shadow) = (paint(covered), mirrored(paint(shadow)));
+                let full = over(art, shadow);
+                let left = super::under(full, art);
+                let ([r, g, b], coverage) = left;
+                assert!(r.max(g).max(b) <= coverage, "{left:?} under {art:?}");
+                assert!(!differs(over(art, left), full, 2), "{art:?} over {left:?}, which should give {full:?}");
+                if covered <= 128 {
+                    assert!(!differs(left, shadow, 3), "{left:?} in place of {shadow:?} under {art:?}");
+                }
+            }
+        }
+        // A rounding error under art is no shadow. Without art, the faintest one stays.
+        assert_eq!(super::under(([129, 50, 0], 129), ([128, 50, 0], 128)), ([0; 3], 0));
+        assert_eq!(super::under(([1, 0, 0], 1), ([0; 3], 0)), ([1, 0, 0], 1));
+    }
+
     /// The brush counts an export makes on the thread it runs on are counted on the thread that started it,
     /// and the work starts with the counts that thread had.
     #[test]
@@ -7368,29 +7643,41 @@ mod tests {
     }
 
     /// Two shadows in different blend modes reserve the pixels of an image each, not twice those of an
-    /// image that both would fit in.
+    /// image that both would fit in. They share one Normal image when a white background of the upper image
+    /// would cover the lower one, which it does not in Multiply.
     #[test]
     fn each_shadow_mode_reserves_its_own_image() {
+        use vectorcraft_color::BlendMode;
+        use vectorcraft_doc::setup::Background;
         use vectorcraft_doc::{Appearance, Document, Effect, Node};
 
-        let mut d = Document::new(400.0, 400.0);
-        d.raster_effects_ppi = 72.0;
-        let square = craft_geom::shapes::rectangle(craft_geom::Rect::new(190.0, 190.0, 210.0, 210.0));
-        let mut n = Node::path(d.alloc_id(), square, Appearance::default_art());
-        for (mode, offset) in [("multiply", -100.0), ("screen", 100.0)] {
-            let params = json!({"mode": mode, "x": offset, "y": offset, "blur": 0.0, "opacity": 75.0});
-            n.appearance.effects.push(Effect { id: "stylize.dropShadow".into(), params, visible: true });
+        let cases: [(_, _, &[_]); _] = [
+            (Background::Transparent, ["multiply", "screen"], &[BlendMode::Multiply, BlendMode::Screen]),
+            (Background::White, ["screen", "multiply"], &[BlendMode::Screen, BlendMode::Multiply]),
+            (Background::White, ["multiply", "screen"], &[BlendMode::Normal]),
+        ];
+        for (background, modes, blends) in cases {
+            let mut d = Document::new(400.0, 400.0);
+            d.raster_effects_ppi = 72.0;
+            d.raster_effects.background = background;
+            let square = craft_geom::shapes::rectangle(craft_geom::Rect::new(190.0, 190.0, 210.0, 210.0));
+            let mut n = Node::path(d.alloc_id(), square, Appearance::default_art());
+            for (mode, offset) in modes.into_iter().zip([-100.0, 100.0]) {
+                let params = json!({"mode": mode, "x": offset, "y": offset, "blur": 0.0, "opacity": 75.0});
+                n.appearance.effects.push(Effect { id: "stylize.dropShadow".into(), params, visible: true });
+            }
+            let made = super::below_images(&mut d, &n, Default::default(), None).unwrap();
+            let drawn: u64 =
+                made.iter().map(|image| if let NodeKind::Image(im) = &image.kind { u64::from(im.width) * u64::from(im.height) } else { 0 }).sum();
+            let pixels = 2 * super::raster_pixels(&d, &n, true, false) - 1;
+            let full = super::FlattenReport::new(super::Which::All, &d).live_raster;
+            let mut budget = super::LiveRasterBudget { images: 2, pixels, placements: 0, ..full };
+            let before = budget.pixels;
+            super::reserve_images(&mut d, &n, super::Which::All, None, &mut budget).unwrap();
+            assert!(drawn > 0);
+            assert_eq!((budget.images, before - budget.pixels), (2 - blends.len(), drawn), "{background:?}, {modes:?}");
+            assert_eq!(made.iter().map(|image| image.blend).collect::<Vec<_>>(), blends, "{background:?}, {modes:?}");
         }
-        let made = super::below_images(&mut d, &n, Default::default(), None).unwrap();
-        let drawn: u64 =
-            made.iter().map(|image| if let NodeKind::Image(im) = &image.kind { u64::from(im.width) * u64::from(im.height) } else { 0 }).sum();
-        let pixels = 2 * super::raster_pixels(&d, &n, true, false) - 1;
-        let full = super::FlattenReport::new(super::Which::All, &d).live_raster;
-        let mut budget = super::LiveRasterBudget { images: 2, pixels, placements: 0, ..full };
-        let before = budget.pixels;
-        super::reserve_images(&mut d, &n, super::Which::All, None, &mut budget).unwrap();
-        assert!(drawn > 0);
-        assert_eq!((budget.images, before - budget.pixels), (0, drawn));
     }
 
     /// Two feathered fills, of which the upper one multiplies, take an image each where the file has blend modes,
@@ -7445,6 +7732,39 @@ mod tests {
             full.images - budget.images
         });
         assert_eq!(taken, [0, 1, 1]);
+    }
+
+    /// The painted frame of type holds an image that moves, and a stroke of the type has a shadow whose white
+    /// background would cover the frame. PDF has one image more for the type with its frame. SVG keeps the shadow
+    /// as a filter, and the limit on images counts only the image of the frame.
+    #[test]
+    fn framed_type_reserves_the_image_of_a_shadow_only_where_the_file_has_one() {
+        use super::Which;
+        use vectorcraft_color::{Color, Paint};
+        use vectorcraft_doc::{Appearance, Effect};
+
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
+        let area = json!({"x": 20, "y": 20, "size": 48, "area": {"width": 160, "height": 120}, "text": "H"});
+        let id = vectorcraft_doc::NodeId(s.execute("text.create", &area).unwrap()["id"].as_u64().unwrap());
+        let mut doc = (*s.doc().unwrap().doc).clone();
+        doc.raster_effects.background = vectorcraft_doc::Background::White;
+        let mut text = doc.node(id).unwrap().clone();
+        let effect = |id: &str, params| Effect { id: id.into(), params, visible: true };
+        text.appearance.set_stroke(Paint::solid(Color::rgb(1.0, 0.0, 0.0)));
+        let shadow = json!({"mode": "normal", "x": 7, "y": 7, "blur": 0, "opacity": 100});
+        text.appearance.stroke_mut().unwrap().effects.push(effect("stylize.dropShadow", shadow));
+        let mut frame = Appearance::basic(Paint::solid(Color::rgb(0.0, 0.0, 1.0)), Paint::None, 0.0);
+        frame.effects = vec![effect("rasterize", json!({})), effect("distort.transform", json!({"moveH": 5}))];
+        let NodeKind::Text(t) = &mut text.kind else { panic!("area type") };
+        t.type_path_paint = Some(Box::new(frame));
+        let taken = [Which::All, Which::Pixel { cmyk: false, filters: true }].map(|which| {
+            let full = super::FlattenReport::new(which, &doc).live_raster;
+            let mut budget = full;
+            super::reserve_stage_images(&doc, &text, 1, None, &mut budget).unwrap();
+            full.images - budget.images
+        });
+        assert_eq!(taken, [2, 1]);
     }
 
     /// A see-through Rasterize image of ink amounts takes a second image for its opacity mask, and one in a

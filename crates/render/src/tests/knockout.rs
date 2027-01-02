@@ -83,6 +83,75 @@ fn a_blend_with_a_drop_shadow_keeps_its_steps_knocked_out() {
     }
 }
 
+/// The translucent steps of a blend object hide the ones below them by its own setting also where
+/// the object is the whole art of a symbol, of a symbol in a symbol or of an opacity mask. The art
+/// of a symbol with effects on the blended objects is placed again in every frame.
+#[test]
+fn a_blend_that_is_all_the_art_of_a_symbol_or_a_mask_keeps_its_steps_knocked_out() {
+    use super::isolation::instance_of as instance;
+    use vectorcraft_doc::{BlendSpacing, BlendSpec, Effect, OpacityMask};
+
+    /// An opaque red and a 20% blue rectangle with three steps between them, each with a drop
+    /// shadow outside the page with `shadow`.
+    fn blend(d: &mut Document, knockout: Knockout, shadow: bool) -> Node {
+        let mut keys = [half(d, 10.0, (1.0, 0.0, 0.0)), half(d, 40.0, (0.0, 0.0, 1.0))];
+        for (key, opacity) in keys.iter_mut().zip([1.0, 0.2]) {
+            key.opacity = opacity;
+            if shadow {
+                let params = serde_json::json!({"x": 300, "y": 0, "blur": 0});
+                key.appearance.effects.push(Effect { id: "stylize.dropShadow".into(), params, visible: true });
+            }
+        }
+        let spec = Box::new(BlendSpec { spacing: BlendSpacing::Steps(3), ..Default::default() });
+        let mut n = Node::new(d.alloc_id(), NodeKind::Blend { children: keys.map(Arc::new).into(), spec });
+        n.knockout = knockout;
+        n
+    }
+    type Show = fn(&mut Document, Node) -> Node;
+    let places: [(&str, Show); 3] = [
+        ("the page", |_, n| n),
+        ("a symbol", |d, n| instance(d, "Blend", n)),
+        ("a symbol in a symbol", |d, n| {
+            let inner = instance(d, "Blend", n);
+            instance(d, "Outer", inner)
+        }),
+    ];
+
+    for (knockout, want) in [(Knockout::On, [204, 204, 255, 255]), (Knockout::Off, [97, 0, 158, 255])] {
+        for shadow in [false, true] {
+            for (place, show) in places {
+                let mut d = Document::new(100.0, 100.0);
+                let n = blend(&mut d, knockout, shadow);
+                let n = show(&mut d, n);
+                d.insert(Some(d.layers[0].id), 0, n).unwrap();
+                // All five steps cover the middle.
+                let got = render(&d).pixel(50, 50);
+                assert!(close(got, want), "{place}, knockout {knockout:?}, shadow {shadow}: {got:?}");
+            }
+        }
+    }
+
+    // A black rectangle masked by the blend, alone or in a plain group.
+    let masked = |knockout: Knockout, grouped: bool| {
+        let mut d = Document::new(100.0, 100.0);
+        let mut art = blend(&mut d, knockout, false);
+        if grouped {
+            art = Node::group(d.alloc_id(), vec![Arc::new(art)]);
+        }
+        let mut black = half(&mut d, 25.0, (0.0, 0.0, 0.0));
+        black.opacity = 1.0;
+        black.extras_mut().mask = Some(Box::new(OpacityMask::new(art, true)));
+        d.insert(Some(d.layers[0].id), 0, black).unwrap();
+        render(&d).pixel(50, 50)
+    };
+    for knockout in [Knockout::On, Knockout::Off] {
+        let (alone, grouped) = (masked(knockout, false), masked(knockout, true));
+        assert!(close(alone, grouped), "a mask, knockout {knockout:?}: {alone:?}, in a group {grouped:?}");
+    }
+    let (on, off) = (masked(Knockout::On, false), masked(Knockout::Off, false));
+    assert!(!close(on, off), "the mask shows the setting: {on:?}, {off:?}");
+}
+
 /// A blend object that knocks out, with `effect`, of `keys` with one step between them.
 fn blend_with_effect(d: &mut Document, keys: [Node; 2], effect: &str, params: serde_json::Value) -> Node {
     use vectorcraft_doc::{BlendSpacing, BlendSpec, Effect};

@@ -83,6 +83,7 @@ mod util;
 pub mod vector_bevel;
 mod warp;
 mod warp_pieces;
+mod winding;
 mod work;
 
 #[cfg(test)]
@@ -111,7 +112,7 @@ pub use bake::{
     expand_with_undistorted_copies, finding_gradient_meshes, fresh_ids, fresh_ids_with, group_effects_kept, group_effects_left_out, hoists_blend,
     holds_copying_effects, holds_distorted_repeater, in_faces, incomplete_in_isolated_document, inline_placement_key, inline_symbols,
     is_undistorted_group, keep_knockout_element, keeping_failed_outlines, keeping_spot_blends, keeps_spot_blends, keeps_spot_blends_in_scope,
-    layers_left_incomplete, leaves_effect_incomplete, list_face_readers, needs_bake, needs_reshaping, paints_twice,
+    layers_left_incomplete, leaves_effect_incomplete, list_face_readers, list_split_shapes, needs_bake, needs_reshaping, paints_twice,
     paints_type_in_more_than_one_look, paints_with_a_brush, preserving_shared_mask_ids, raster_staging_losses, raster_staging_work,
     replay_raster_staging_losses, reserved_symbol_names, resources_left_incomplete, separate_type_path, settle_document_pieces, settle_object_pieces,
     settle_object_pieces_in, take_group_effects, take_live_effects, try_bake_appearance, try_bake_appearance_noting_meshes, with_copied_anchor_limit,
@@ -139,16 +140,17 @@ pub use distort::{
 pub use drawn::{BrushArt, MAX_LOOKED_AT, any_blend_step, art_draws, crop_marks_draw, item_draws};
 pub use group::{
     OutlineHook, OwnPaintShapes, PATHFINDER_AFTER_PAINT, PATHFINDER_EFFECT_PRECISION, PATHFINDER_EFFECTS, PATHFINDER_MAX_SEGMENTS,
-    PATHFINDER_OPTION_KEYS, PATHFINDER_OPTIONS_DOC, PaintRows, PathfinderEffectOptions, SharedSymbolArt, SymbolArtBudget, after_paint_matters,
-    applies_after_paint, clipped_area, clips_result, combines_members, compound_shape_area, compound_shape_art, compound_shape_too_complex,
-    counting_three_d_members, cuts_members, draw_three_d_on_page, drawing_three_d_members, draws, draws_effects, draws_member_solids,
-    each_own_paint_art, each_own_paint_art_in, evaluate_container, evaluate_container_rows, evaluate_container_unprojected,
+    PATHFINDER_OPTION_KEYS, PATHFINDER_OPTIONS_DOC, PaintRows, PathfinderEffectOptions, SharedSymbolArt, SymbolArtBudget, TakenPaint,
+    after_paint_matters, applies_after_paint, clipped_area, clips_result, combines_members, compound_shape_area, compound_shape_art,
+    compound_shape_too_complex, counting_three_d_members, cuts_members, draw_three_d_on_page, drawing_three_d_members, draws, draws_effects,
+    draws_member_solids, each_own_paint_art, each_own_paint_art_in, evaluate_container, evaluate_container_rows, evaluate_container_unprojected,
     evaluate_container_with_paint_budget, finish_solids, has_container_appearance, has_own_paint, has_pathfinder, has_paths_only_effects_around,
     has_plain_group_paint, holds_or_clips_members, holds_pathfinder, holds_shapes, is_clear_path, is_pathfinder, is_unpainted_path,
     keeps_members_three_d, leaves_members_apart, measuring_three_d_members, member_leaves, member_shapes, merged_from, only_holds_members,
     own_paint_shapes, paint_groups, paints, paints_when_shown, pathfinder_children, pinned_container_appearance, raised_weaves, reaches_instances,
     remakes_members, remakes_members_expanded, replaces_members, reshapes_three_d_members, settle_raised_copies, shape_art,
-    shape_art_with_raised_copies, solids_may_carry_raster, takes_part, takes_pathfinder_options, within_budget as pathfinder_within_budget,
+    shape_art_with_raised_copies, solids_may_carry_raster, taken_paint, takes_part, takes_pathfinder_options,
+    within_budget as pathfinder_within_budget,
 };
 pub use lighting::opaque_paint;
 pub use lighting_presets::{LIGHTING_PRESETS, LightingPreset, lighting_preset_params, matching_lighting_preset};
@@ -183,8 +185,8 @@ pub use placed::{
 pub use placed_image::PlacedImage;
 pub use placement::{ShownGradients, fits_gradients_otherwise, keeps_fit, piece_look, pinned_gradient_item, pinned_shape_appearance};
 pub use raster::{
-    GAUSSIAN_BLUR_MAX_RADIUS, MAX_IMAGE_DRAWS, OutlinePlacements, PixelGrid, RASTERIZE, RasterFx, Rasterize, SHADOW_MAX_OFFSET, below_only_from,
-    blend_mode, changes_pixels, color_param, drawn_rasterize, effect_mode, follow_items, has_raster_effects, item_effects_in,
+    GAUSSIAN_BLUR_MAX_RADIUS, JoinedCopies, MAX_IMAGE_DRAWS, OutlinePlacements, PixelGrid, RASTERIZE, RasterFx, Rasterize, SHADOW_MAX_OFFSET,
+    below_only_from, blend_mode, changes_pixels, color_param, drawn_rasterize, effect_mode, follow_items, has_raster_effects, item_effects_in,
     item_paints_without_input, members_outline, nested_places, outline_in_places, outset, over_art_without_frame, paints_with_mode,
     paints_without_art, paints_without_input, pin_transforms, pixels_blend, placed_outline, raster_effects, raster_effects_draw, raster_effects_of,
     raster_fx_below, rasterize_stage, stage_maps, staged, valid_stored_raster_effects, white_image_outline, without_geometry,
@@ -200,19 +202,19 @@ pub use reshape::{
     InstanceEffectTransfer, InstanceRowEffects, MarkedFrames, MarkedFramesAround, SYMBOL_ART_MAX_NODES, TypeRowLayout, add_instance_row_effects,
     add_instance_row_effects_to_parts, art_stage_maps, canvas_art, carry_marks_without_region, clip_region_path, clipping_text_outline,
     clipping_text_runs, clipping_type_art, container_outer_effects, copies_carry_raster, cuts_to_stroke, darkens_as_picture, draw_print_members,
-    drawn_inline_graphics_art, drawn_outer_effects, expand_outlined, expand_outlined_with_type_row_raster, follows_image_pixels,
-    framed_group_art_within, framed_group_copies, framed_type_group, geometry_copies, geometry_makes_copies, gives_image_shape,
-    has_copied_row_raster, has_gradient_copies, has_instance_row_raster, has_item_geometry, has_painted_effects, has_painted_stroke_effect,
-    has_painted_type_frame, has_stroked_letters, has_transform_art, has_transform_copies, has_transform_options, has_type_row_raster, image_paint,
-    images_copies, images_transform_art, inline_graphics_art, instance_as_art, instance_as_drawn, is_piece_of, is_similarity, item_image_group,
-    keep_pieces_told, keeps_canvas_type, makes_separate_copies, mark_clip_paint, needs_outline, outer_effects, outline_art,
-    outline_art_with_complete_inlines, outline_text, outline_text_to_paint, outline_text_with_complete_graphics, outline_text_with_graphics,
-    outline_text_with_inlines, outline_text_with_instances, outlining_clip_in, paint_groups_of_shared_ids, paint_run_piece, paint_type_piece,
-    painted_row_effects, passes_row_effects, placed_image_group, places_art_images, places_item_images, project_leaves, project_leaves_reserving,
-    remove_marked_type_frame, reshape, reshape_type_checked, reshape_type_rows_as, reshape_type_with_inline_art_checked,
-    reshape_with_complete_inlines, run_effects_on_flat_art, separate_clipping_text_paint, separate_type_clip, shares_ids, split_type_rows,
-    stroke_boundary, take_row_copies, try_separate_type_clip, try_separate_type_clip_reserving, type_outline, type_row_split_fits,
-    unmark_empty_type_clip, unmark_inlines, unpainted_clipping_text_runs, whole_type_outline, whole_type_outline_of,
+    drawn_inline_graphics_art, drawn_outer_effects, expand_outlined, expand_outlined_on_one_path, expand_outlined_with_type_row_raster,
+    expands_to_copies, follows_image_pixels, framed_group_art_within, framed_group_copies, framed_type_group, geometry_copies, geometry_makes_copies,
+    gives_image_shape, has_copied_row_raster, has_gradient_copies, has_instance_row_raster, has_item_geometry, has_painted_effects,
+    has_painted_stroke_effect, has_painted_type_frame, has_stroked_letters, has_transform_art, has_transform_copies, has_transform_options,
+    has_type_row_raster, image_paint, images_copies, images_transform_art, inline_graphics_art, instance_as_art, instance_as_drawn, is_piece_of,
+    is_similarity, item_image_group, keep_pieces_told, keeps_canvas_type, makes_separate_copies, mark_clip_paint, needs_outline, outer_effects,
+    outline_art, outline_art_with_complete_inlines, outline_text, outline_text_to_paint, outline_text_with_complete_graphics,
+    outline_text_with_graphics, outline_text_with_inlines, outline_text_with_instances, outlining_clip_in, paint_groups_of_shared_ids,
+    paint_run_piece, paint_type_piece, painted_row_effects, passes_row_effects, placed_image_group, places_art_images, places_item_images,
+    project_leaves, project_leaves_reserving, remove_marked_type_frame, reshape, reshape_type_checked, reshape_type_rows_as,
+    reshape_type_with_inline_art_checked, reshape_with_complete_inlines, run_effects_on_flat_art, separate_clipping_text_paint, separate_type_clip,
+    shares_ids, split_type_rows, stroke_boundary, take_row_copies, try_separate_type_clip, try_separate_type_clip_reserving, type_outline,
+    type_row_split_fits, unmark_empty_type_clip, unmark_inlines, unpainted_clipping_text_runs, whole_type_outline, whole_type_outline_of,
 };
 pub use revolve::{
     CLASSIC_REVOLVE, REVOLVE, has_revolve, is_revolve, revolve_art, revolve_art_draft_in, revolve_art_drawn_in, revolve_art_in, revolve_options,

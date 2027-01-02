@@ -178,6 +178,56 @@ fn the_type_of_a_placed_pattern_tile_does_not_follow_the_groups_around_the_place
     assert_eq!(tile_after(&group), plain);
 }
 
+/// The even-odd rule leaves a hole where the two copies in the tile overlap. An Offset Path on a group around the
+/// placement takes the copies of the group's members together, but not those in the tile.
+#[test]
+fn the_copies_in_a_placed_pattern_tile_do_not_follow_the_groups_around_the_placement() {
+    use crate::tests_links::{Folder, session, write};
+    use craft_geom::FillRule;
+    use serde_json::json;
+    use vectorcraft_color::Paint;
+    use vectorcraft_doc::{Appearance, PatternDef};
+
+    let dir = Folder::new("flatten-tile-copies");
+    let path = dir.file("copies tile.vectorcraft");
+    let mut source = Document::new(40.0, 40.0);
+    let square = craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 40.0));
+    let black = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+    let mut tile = Node::path(source.alloc_id(), craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 24.0, 40.0)), black);
+    if let NodeKind::Path { rule, .. } = &mut tile.kind {
+        *rule = FillRule::EvenOdd;
+    }
+    let copies = effects::new_effect("distort.transform", &json!({"moveH": 12, "copies": 1})).unwrap();
+    tile.appearance.items[0].effects_mut().push(copies);
+    source.patterns.push(PatternDef::new("Tile", vec![Arc::new(tile)]));
+    let pattern = Appearance::basic(Paint::Pattern { pattern: "Tile".into(), xf: Default::default() }, Paint::None, 0.0);
+    let shape = Node::path(source.alloc_id(), square, pattern);
+    source.insert(Some(source.layers[0].id), 0, shape).unwrap();
+    write(&path, &vectorcraft_format::save_file(&source));
+    let mut s = session();
+    let placed = s.execute("file.place", &json!({"path": path, "at": [50, 50]})).unwrap();
+    let id = NodeId(placed["ids"][0].as_u64().unwrap());
+
+    // The contours of each path of the tile once the placement is flattened.
+    let tile_contours = |s: &crate::Session| {
+        let d = s.doc().unwrap().doc.with_placed_art().into_owned();
+        let mut sc = Scratch::new(d.clone(), Default::default());
+        sc.plain_root(d.node(id).unwrap(), &d, id, None);
+        let tile = sc.doc.patterns.iter().find(|p| p.name.ends_with("/Tile")).unwrap();
+        let mut contours = vec![];
+        for art in &tile.art {
+            art.walk(&mut |n| contours.extend(n.path_data().map(|path| path.subpaths.len())));
+        }
+        contours
+    };
+    assert_eq!(tile_contours(&s), [2], "the placement alone");
+    s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    let group = s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap();
+    let offset = json!({"ids": [group], "item": null, "effect": "path.offsetPath", "params": {"offset": 4}});
+    s.execute("effect.apply", &offset).unwrap();
+    assert_eq!(tile_contours(&s), [2], "in a group with an Offset Path effect");
+}
+
 /// A pattern fill of a placed document whose tile holds a 3D object in Rendered mode gives its
 /// tiles, for the see-through pixels of their images, where the file has no transparency. With
 /// shaded faces in the tile, or without that option, the pattern fill stays.

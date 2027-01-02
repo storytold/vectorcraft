@@ -1104,7 +1104,7 @@ fn a_later_plug_in_runs_once_on_each_fill_across_both_placings() {
 fn a_built_in_result_on_the_path_before_it_is_taken_near_the_budget() {
     let square = drawn_share(0.3, 0.0);
     let transform = json!({"scaleV": 400});
-    let tall = crate::distort::transform_within(&square, square.bounds().unwrap(), &transform, 0, usize::MAX);
+    let tall = crate::distort::transform_within(&square, square.bounds().unwrap(), &transform, 0, usize::MAX, false);
     let (s, t) = (Budget::of(&square).lines, Budget::of(&tall).lines);
     let lines = Budget::EFFECTS.lines;
     assert!(t > lines / 2 + lines / 20 && t < lines - lines / 20 && s + t < lines, "the paths are drawn with {s} and {t} lines");

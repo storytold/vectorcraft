@@ -4,15 +4,16 @@ use std::sync::Arc;
 
 use craft_geom::{Affine, PathData, Point, Rect, Vec2, shapes};
 use serde_json::{Value, json};
-use vectorcraft_doc::color::{Color, Gradient, GradientKind, GradientPaint, GradientStop, Paint};
+use vectorcraft_doc::color::{BlendMode, Color, Gradient, GradientKind, GradientPaint, GradientStop, Paint};
 use vectorcraft_doc::text::CharStyle;
-use vectorcraft_doc::{Appearance, Document, Effect, LayerColor, Node, NodeId, NodeKind, TextObject};
+use vectorcraft_doc::{Appearance, Document, Effect, Knockout, LayerColor, Node, NodeId, NodeKind, OpacityMask, Symbol, SymbolOverride, TextObject};
 
-use super::{painted_box, part_with_art, without_idle};
+use super::{LAST_PART, ShownItems, lays_patterns, painted_box, part_with_art, without_idle};
 use crate::effects::{PixelSpace, RasterFx, effect_catalog, raster_effects};
 use crate::fx::pixels::PIXEL_CONTENT_BUDGET;
 use crate::placed_document::LayerMode;
 use crate::renderer::PixelRect;
+use crate::tests::widelayer::with_bounds_kept;
 use crate::tests_fontchange::fonts_steady;
 use crate::{RenderOptions, Rendered, Renderer};
 
@@ -192,20 +193,115 @@ fn a_filter_on_a_fill_or_a_stroke_draws_it_the_same_with_any_miter_limit() {
     assert_same_pictures(WHOLE, &stroke(10.0), &[("stroke, limit 1.5", &stroke(1.5)), ("stroke, limit 40", &stroke(40.0))]);
 }
 
-/// The coordinates of the letter are multiples of 1/16 point.
+/// The letter M in one color, which is dark enough for Stamp to print it, from `x` on. Its coordinates are multiples of
+/// 1/16 point when `x` is one.
+fn letter(x: f64) -> Node {
+    let style = CharStyle { size: 62.5, fill: Paint::solid(Color::rgb(0.5, 0.13, 0.11)), ..Default::default() };
+    Node::new(NodeId(10), NodeKind::Text(Box::new(TextObject::point(Point::new(x, 75.0), "M", style))))
+}
+
 #[test]
 fn a_filter_draws_type_the_same_with_any_miter_limit() {
     let _fonts = fonts_steady();
     let with = |limit: f64| {
         move |filter: &Effect| {
-            let style = CharStyle { size: 62.5, fill: Paint::solid(Color::rgb(0.75, 0.19, 0.16)), ..Default::default() };
-            let mut n = Node::new(NodeId(10), NodeKind::Text(Box::new(TextObject::point(Point::new(25.0, 75.0), "M", style))));
+            let mut n = letter(25.0);
             n.appearance = Appearance::basic(Paint::None, Paint::solid(Color::rgb(0.13, 0.19, 0.38)), 4.0).into();
             n.appearance.stroke_mut().unwrap().miter_limit = limit;
             with_effects(n, &[filter])
         }
     };
     assert_same_pictures(WHOLE, &with(10.0), &[("limit 20", &with(20.0)), ("limit 40", &with(40.0))]);
+}
+
+/// Stained Glass, Color Halftone and Grain.
+fn patterns() -> Vec<Effect> {
+    ["texture.stainedGlass", "pixelate.colorHalftone", "texture.grain"].map(|id| effect(id, json!({}))).into()
+}
+
+/// The filters draw the outlines of type that a Transform effect after them leaves in place or copies off
+/// the page. Radial Blur and De-Interlace are not among them: their pictures lie in the layout box of type.
+#[test]
+fn a_filter_draws_type_as_its_outlines() {
+    let _fonts = fonts_steady();
+    let still = effect("distort.transform", json!({"moveH": 0}));
+    let copy = effect("distort.transform", json!({"moveH": 400, "copies": 1}));
+    let beside = || group(20, false, vec![letter(25.0), filled(Rect::new(40.0, 50.0, 52.0, 62.0), Color::BLACK)]);
+    let blended = || {
+        let keys = vec![Arc::new(letter(10.0)), Arc::new(Node { id: NodeId(14), ..letter(40.0) })];
+        group(20, false, vec![Node::new(NodeId(15), NodeKind::Blend { children: keys, spec: Box::default() })])
+    };
+    let all: Vec<_> = filters().into_iter().filter(|f| !matches!(f.id.as_str(), "blur.radial" | "video.deinterlace")).collect();
+    let cases: [(_, _, &dyn Fn() -> Node); _] = [
+        ("type", all, &|| letter(25.0)),
+        ("a group of type", patterns(), &|| group(20, false, vec![letter(25.0)])),
+        ("type beside a path", patterns(), &beside),
+        ("a group of a blend of type", patterns(), &blended),
+    ];
+    for (name, filters, art) in cases {
+        let (outlined, copied) = (format!("{name}, outlined"), format!("{name}, copied"));
+        assert_drawn_the_same(
+            &filters,
+            WHOLE,
+            &|f| with_effects(art(), &[f]),
+            &[(outlined.as_str(), &|f| with_effects(art(), &[f, &still])), (copied.as_str(), &|f| with_effects(art(), &[f, &copy]))],
+        );
+    }
+}
+
+#[test]
+fn a_filter_draws_an_instance_of_a_symbol_that_holds_type_as_its_art() {
+    let _fonts = fonts_steady();
+    let instance = || Node::new(NodeId(16), NodeKind::SymbolInstance { symbol: "Letter".into(), xf: Affine::IDENTITY });
+    let mut found = vec![];
+    for filter in patterns() {
+        let [art, placed, held] = [group(20, false, vec![letter(25.0)]), instance(), group(20, false, vec![instance()])].map(|n| {
+            let mut d = page(with_effects(n, &[&filter]));
+            d.symbols.push(Symbol { dynamic: false, name: "Letter".into(), art: Arc::new(letter(25.0)) });
+            Renderer::new().render(&d, SIDE, SIDE, Affine::IDENTITY, &on_white())
+        });
+        for (name, other) in [("an instance", placed), ("an instance in a group", held)] {
+            found.extend(apart(&art, (0, 0), &other).map(|apart| format!("{}, {name}: {apart}", filter.id)));
+        }
+    }
+    assert!(found.is_empty(), "{found:#?}");
+}
+
+/// A frame measures the outlines of filtered type only when the type is new.
+#[test]
+fn the_outlines_of_filtered_type_are_measured_once() {
+    let _fonts = fonts_steady();
+    let mut d = page(with_effects(letter(25.0), &[&patterns()[0]]));
+    let measured = |r: &mut Renderer, d: &Document| {
+        let _ = r.render(d, SIDE, SIDE, Affine::IDENTITY, &on_white());
+        r.shown_measured
+    };
+    let (mut r, first, next) = with_bounds_kept(|| {
+        let mut r = Renderer::new();
+        let (first, next) = (measured(&mut r, &d), measured(&mut r, &d));
+        (r, first, next)
+    });
+    assert!(first > 0, "the first frame measures the letter");
+    assert_eq!(next, first, "the next frame takes the box that is kept");
+    let NodeKind::Text(t) = &mut d.node_mut(NodeId(10)).unwrap().kind else { panic!("type") };
+    t.runs[0].text = "W".into();
+    assert!(measured(&mut r, &d) > first, "another letter is measured");
+}
+
+/// Rasterize and Radial Blur go by the layout box of type, and Unsharp Mask has no pattern.
+#[test]
+fn type_keeps_its_layout_box_under_effects_that_lay_no_pattern_on_it() {
+    let chains: [(&[&str], bool); 5] = [
+        (&["texture.stainedGlass"], true),
+        (&["stylize.dropShadow", "sharpen.unsharpMask", "texture.grain"], true),
+        (&["sharpen.unsharpMask"], false),
+        (&["rasterize", "texture.stainedGlass"], false),
+        (&["texture.stainedGlass", "blur.radial"], false),
+    ];
+    for (ids, wanted) in chains {
+        let chain: Vec<Effect> = ids.iter().map(|id| effect(id, json!({}))).collect();
+        assert_eq!(lays_patterns(&raster_effects(&chain)), wanted, "{ids:?}");
+    }
 }
 
 /// The copy lies off the page.
@@ -245,30 +341,214 @@ fn a_filter_draws_a_group_the_same_with_members_that_paint_nothing() {
     );
 }
 
-/// The screen shows the guide and the template layer in white, as the paper is, and off the page. The
-/// sketch filters are not among these: they spread the tones of all that is drawn, white included.
+/// `path` made into a guide.
+fn guide(path: PathData) -> Node {
+    let mut n = Node::path(NodeId(13), path, Appearance::default());
+    if let NodeKind::Path { guide, .. } = &mut n.kind {
+        *guide = true;
+    }
+    n
+}
+
+/// A guide of one pixel across the middle of the page, with its ends off [`SQUARE`].
+fn middle_guide() -> Node {
+    guide(shapes::line(Point::new(5.0, 50.5), Point::new(95.0, 50.5)))
+}
+
+/// A rectangle in one color over `r`.
+fn filled(r: Rect, color: Color) -> Node {
+    Node::path(NodeId(12), shapes::rectangle(r), Appearance::basic(Paint::solid(color), Paint::None, 0.0))
+}
+
+/// A black rectangle over the right half of [`SQUARE`].
+fn cover() -> Node {
+    filled(Rect { x0: 50.0, ..SQUARE }, Color::BLACK)
+}
+
+/// The dynamic symbol "Cover" of [`cover`].
+fn cover_symbol() -> Symbol {
+    Symbol { dynamic: true, name: "Cover".into(), art: Arc::new(cover()) }
+}
+
+/// An instance of [`cover_symbol`], changed by `change`.
+fn cover_instance(change: impl FnOnce(&mut Node)) -> Node {
+    let mut n = Node::new(NodeId(13), NodeKind::SymbolInstance { symbol: "Cover".into(), xf: Affine::IDENTITY });
+    change(&mut n);
+    n
+}
+
+/// Shows the art of a symbol instance at half its opacity.
+fn half_override(n: &mut Node) {
+    n.extras_mut().symbol_overrides = vec![SymbolOverride { opacity: Some(0.5), ..SymbolOverride::default() }];
+}
+
+/// A layer of `members` with `filter`, as the screen shows it, with the guides in `color`, and as an export
+/// does. The document has the symbol [`cover_symbol`].
+fn screen_and_export(members: &[Node], filter: &Effect, color: [u8; 3]) -> [Rendered; 2] {
+    let mut d = page(with_effects(layer(20, members.to_vec(), true), &[filter]));
+    d.symbols.push(cover_symbol());
+    let screen = RenderOptions { skip_templates: false, guide: (color, false), ..on_white() };
+    [screen, on_white()].map(|opts| Renderer::new().render(&d, SIDE, SIDE, Affine::IDENTITY, &opts))
+}
+
+/// The screen shows the guide and the template layer in white, as the paper is, and off the page.
 #[test]
 fn a_filter_draws_art_beside_a_guide_or_a_template_as_an_export_does() {
     let far = Rect::new(125.0, 125.0, 165.0, 165.0);
-    let mut guide = frame(far);
-    if let NodeKind::Path { guide, .. } = &mut guide.kind {
-        *guide = true;
-    }
-    let white = Node::path(NodeId(12), shapes::rectangle(far), Appearance::basic(Paint::solid(Color::WHITE), Paint::None, 0.0));
-    let mut template = layer(21, vec![white], true);
+    let guide = guide(shapes::rectangle(far));
+    let mut template = layer(21, vec![filled(far, Color::WHITE)], true);
     if let NodeKind::Layer { template, .. } = &mut template.kind {
         *template = true;
     }
-    let screen = RenderOptions { skip_templates: false, guide: ([255; 3], false), ..on_white() };
+    let art = square(6.0, 10.0);
+    let cases = [
+        ("guide below", vec![guide.clone(), art.clone()]),
+        ("guide above", vec![art.clone(), guide]),
+        ("template below", vec![template.clone(), art.clone()]),
+        ("template between", vec![art, template, cover()]),
+    ];
     let mut found = vec![];
-    for filter in filters().into_iter().filter(|f| !f.id.starts_with("sketch.")) {
-        for (name, beside) in [("guide", &guide), ("template", &template)] {
-            let d = page(with_effects(layer(20, vec![beside.clone(), square(6.0, 10.0)], true), &[&filter]));
-            let picture = |opts: &RenderOptions| Renderer::new().render(&d, SIDE, SIDE, Affine::IDENTITY, opts);
-            found.extend(apart(&picture(&screen), (0, 0), &picture(&on_white())).map(|apart| format!("{}, {name}: {apart}", filter.id)));
+    for filter in filters() {
+        for (name, members) in &cases {
+            let [screen, export] = screen_and_export(members, &filter, [255; 3]);
+            found.extend(apart(&screen, (0, 0), &export).map(|apart| format!("{}, {name}: {apart}", filter.id)));
         }
     }
     assert!(found.is_empty(), "{found:#?}");
+}
+
+/// The guide shows at the left. At the right, the art above it or the clip around it hides it, and the screen
+/// looks as an export.
+#[test]
+fn a_guide_in_filtered_art_keeps_its_color_and_its_place() {
+    let left = Rect::new(10.0, 10.0, 50.0, 90.0);
+    let cases = [
+        ("between two paths", vec![square(6.0, 10.0), middle_guide(), cover()]),
+        ("in a clip over a path", vec![square(6.0, 10.0), group(21, true, vec![frame(left), middle_guide()])]),
+        ("over the fill of its clip", vec![group(21, true, vec![filled(left, Color::rgb(0.75, 0.19, 0.16)), middle_guide()])]),
+    ];
+    let mut found = vec![];
+    for filter in filters() {
+        for (name, members) in &cases {
+            let [screen, export] = screen_and_export(members, &filter, [0, 0, 255]);
+            let (shows, wanted) = ([screen.pixel(35, 50), screen.pixel(65, 50)], [[0, 0, 255, 255], export.pixel(65, 50)]);
+            if shows != wanted {
+                found.push(format!("{}, {name}: {shows:?}, not {wanted:?}", filter.id));
+            }
+        }
+    }
+    assert!(found.is_empty(), "{found:#?}");
+}
+
+/// Grain leaves the square opaque, and nothing of it reaches the end of the guide.
+#[test]
+fn a_filtered_path_covers_the_guide_below_it() {
+    let [screen, export] = screen_and_export(&[middle_guide(), square(6.0, 10.0)], &effect("texture.grain", json!({})), [0, 0, 255]);
+    assert_eq!(screen.pixel(10, 50), [0, 0, 255, 255], "beside the square");
+    assert_eq!(screen.pixel(50, 50), export.pixel(50, 50), "on the square");
+}
+
+/// The guide hides the square, so what shows through the half-transparent cover over it is the guide alone. The filter changes
+/// no pixel. The cover is half-transparent itself or is a symbol instance that makes the art of its symbol so.
+#[test]
+fn a_see_through_cover_shows_the_guide_below_it_alone() {
+    let mut path = cover();
+    path.opacity = 0.5;
+    let filter = effect("sharpen.unsharpMask", json!({"amount": 1, "radius": 0.1, "threshold": 255}));
+    for (what, cover) in [("a path", path), ("a symbol instance", cover_instance(half_override))] {
+        let members = [square(6.0, 10.0), middle_guide(), cover];
+        let [screen, _] = screen_and_export(&members, &filter, [0, 0, 255]);
+        for (x, wanted) in [(35, [0, 0, 255]), (65, [0, 0, 128])] {
+            let [r, g, b, _] = screen.pixel(x, 50);
+            let near = [r, g, b].iter().zip(wanted).filter(|(is, wanted)| is.abs_diff(*wanted) < 3).count();
+            assert_eq!(near, 3, "{what}, at {x}: {:?}, not {wanted:?}", [r, g, b]);
+        }
+    }
+}
+
+/// Art is taken apart where it changes between guides and other members, when the parts can keep their order and coverage.
+#[test]
+fn guides_are_taken_out_of_the_art_around_them() {
+    let (art, line) = (|| square(6.0, 10.0), middle_guide);
+    let hidden = || {
+        let mut n = line();
+        n.visible = false;
+        n
+    };
+    let twist = effect("distort.twist", json!({"angle": 10}));
+    let twisted = with_effects(group(21, false, vec![line()]), &[&twist]);
+    let alternating = |count| [art(), line()].into_iter().cycle().take(count).collect::<Vec<_>>();
+    let translucent = |members| {
+        let mut n = group(21, false, members);
+        n.opacity = 0.5;
+        n
+    };
+    let multiply = |members| {
+        let mut n = group(21, false, members);
+        n.blend = BlendMode::Multiply;
+        n
+    };
+    let mut isolated = group(21, false, vec![art(), line()]);
+    isolated.isolate = true;
+    let mut template = layer(21, vec![cover()], true);
+    template.blend = BlendMode::Multiply;
+    if let NodeKind::Layer { template, .. } = &mut template.kind {
+        *template = true;
+    }
+    let neutral = || group(21, false, vec![line(), art()]);
+    let masked = |disabled| {
+        let mask = OpacityMask { disabled, ..OpacityMask::new(filled(SQUARE, Color::WHITE), true) };
+        neutral().with_mask(Some(Box::new(mask)))
+    };
+    let mut knockout = neutral();
+    knockout.knockout = Knockout::On;
+    let above = Rect { y1: 40.0, ..SQUARE };
+    let mut faded = filled(SQUARE, Color::BLACK);
+    faded.appearance.fill_mut().unwrap().opacity = 0.5;
+    let recolored = |n: &mut Node| n.extras_mut().repeater_color = Some(Box::new(Paint::solid(Color::WHITE)));
+    let cases = [
+        ("none", vec![art()], false, None),
+        ("hidden", vec![art(), hidden()], false, None),
+        ("in a twisted group", vec![art(), twisted], false, None),
+        ("below", vec![line(), art()], false, Some((true, 0))),
+        ("above", vec![art(), line()], false, Some((false, 1))),
+        ("between", vec![art(), line(), cover()], false, Some((false, 2))),
+        ("below a Multiply cover", vec![art(), line(), multiply(vec![cover()])], false, None),
+        ("below a Multiply cover alone", vec![line(), multiply(vec![cover()])], false, Some((true, 0))),
+        ("below a see-through cover", vec![art(), line(), translucent(vec![cover()])], false, None),
+        ("below a see-through cover alone", vec![line(), translucent(vec![cover()])], false, Some((true, 0))),
+        ("beside a see-through cover", vec![art(), line(), translucent(vec![filled(above, Color::BLACK)])], false, Some((false, 2))),
+        ("below the see-through fill of a clip", vec![art(), line(), group(21, true, vec![faded, art()])], false, None),
+        ("below a symbol instance", vec![art(), line(), cover_instance(|_| {})], false, Some((false, 2))),
+        ("below a symbol instance with an override", vec![art(), line(), cover_instance(half_override)], false, None),
+        ("below a recolored symbol instance", vec![art(), line(), cover_instance(recolored)], false, None),
+        ("in a group between", vec![group(21, false, vec![art(), line()]), cover()], false, Some((false, 2))),
+        ("below and between", vec![line(), art(), line(), cover()], false, Some((true, 2))),
+        ("at the part limit", alternating(LAST_PART + 1), false, Some((false, LAST_PART))),
+        ("past the part limit", alternating(LAST_PART + 2), false, None),
+        ("in a translucent group", vec![translucent(vec![line(), art()]), cover()], false, None),
+        ("in a Multiply group", vec![multiply(vec![art(), line()])], false, None),
+        ("in an isolated group", vec![isolated], false, None),
+        ("in a Multiply group above", vec![art(), multiply(vec![line()])], false, Some((false, 1))),
+        ("in a Multiply group between", vec![art(), multiply(vec![line()]), cover()], false, None),
+        ("Multiply template between", vec![art(), template.clone(), cover()], false, None),
+        ("Multiply template above", vec![art(), template], false, Some((false, 1))),
+        ("in a masked group", vec![masked(false), cover()], false, None),
+        ("in a group whose mask is disabled", vec![masked(true), cover()], false, Some((true, 0))),
+        ("alone in a translucent group", vec![art(), translucent(vec![line()]), cover()], false, Some((false, 2))),
+        ("in a knockout group", vec![knockout], false, None),
+        ("in a neutral group with knockout around it", vec![neutral()], true, None),
+        ("in a neutral group without knockout around it", vec![neutral()], false, Some((true, 0))),
+        ("in a clip with a stroke", vec![group(21, true, vec![art(), line()])], false, None),
+        ("in a clip with a fill alone", vec![group(21, true, vec![filled(SQUARE, Color::BLACK), line()])], false, Some((false, 1))),
+    ];
+    let opts = RenderOptions { skip_templates: false, ..on_white() };
+    let mut d = page(frame(SQUARE));
+    d.symbols.push(cover_symbol());
+    for (name, members, enclosing, wanted) in cases {
+        let items = ShownItems::of(&d.symbol_boxes(), &layer(20, members, true), &opts, enclosing);
+        assert_eq!(items.map(|items| (items.under.is_some(), items.over.len())), wanted, "{name}");
+    }
 }
 
 /// The clips leave the art whole, and the larger one reaches past the page.

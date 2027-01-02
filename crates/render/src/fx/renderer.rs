@@ -10,14 +10,14 @@ use crate::thin::Outline;
 use crate::view_items::ViewItems;
 
 use super::bounds::{
-    brush_art_bounds_before_raster_without, cull_bounds, dotted, drawn_bounds, drawn_bounds_without, drawn_box, effected_path_carrying,
+    brush_art_bounds_before_raster_without, cull_bounds, dotted, drawn_bounds, drawn_bounds_without, drawn_box, draws_type, effected_path_carrying,
     group_outline, holds_view_items, node_bezpath, one_image, places, rasterize_stage, stages_art, three_d_art_bounds_without, with_brush_art,
 };
 use super::entries::{
     Content, Drawn, FxGeom, Inputs, Kept, KeptMode, Letters, LettersGrid, Made, PaintedWith, PlacedImages, PlacedReach, Reads, RowImages, Shadow,
     ShadowEntry, StackPart, StagePlaces, fx_raster_budget,
 };
-use super::painted::{art_room, centers_on_all, painted_box, without_idle};
+use super::painted::{ShownItems, art_room, centers_on_all, lays_patterns, painted_box, without_idle};
 use super::pixels::{FilterReach, crop_budget, cuts_to_outline, pixel_content_budget};
 use super::predicates::{draws_type_rows, evaluates_live, is_container, rasterize_bounds, reads_outside, shifted, snaps_type_rows};
 use super::raster::{
@@ -1507,14 +1507,24 @@ impl Renderer {
         // of those images.
         let group = placed.as_ref().is_some_and(|images| images.group);
         let measured = group.then(|| self.placed_reach(f, a, cache, clipped));
-        // The pixel filters go by the art without its members that paint nothing.
+        // The pixel filters go by the art without its members that paint nothing. They run on it without the
+        // guides and template layers that the frame shows, which are drawn beside the picture.
         let filters = rfx.iter().any(|fx| matches!(fx, RasterFx::Pixel(_)));
+        let parted = filters && placed.is_none() && !f.opts.outline && !a.is_template();
+        let items = if parted { ShownItems::of(f.symbols, art, f.opts, self.knockout) } else { None };
+        let page = f;
+        let opts = items.as_ref().map(|_| Box::new(crate::RenderOptions { hide_guides: true, hide_templates: true, ..page.opts.clone() }));
+        let frame = Frame { opts: opts.as_deref().unwrap_or(page.opts), ..*page };
+        let f = &frame;
+        if let Some(under) = items.as_ref().and_then(|items| items.under.as_ref()) {
+            self.draw_part(ctx, page, a, under);
+        }
         let shown = filters.then(|| without_idle(f.symbols, art)).flatten();
         let shown = shown.as_ref().unwrap_or(art);
         let placing: &Node = if centers_on_all(&rfx) { art } else { shown };
         let (reach, outline) = match &measured {
             Some((reach, _, outline)) => (*reach, outline.clone()),
-            None => (art_room(f.symbols, a, art, placing), None),
+            None => (self.room_of(f, a, (art, placing), &rfx, kept), None),
         };
         let GroupImages { image, inside, .. } = placed.unwrap_or_default();
         match reach {
@@ -1532,6 +1542,7 @@ impl Renderer {
                     let Some(b) = self.shown_bounds_with_brush_art(f, a, art, undrawn, cache) else {
                         // The frame draws none of the art: there is no image to make over it.
                         self.draw_snapped_fx_art(ctx, (made_in, f), a, art);
+                        self.draw_items_over(ctx, page, a, items.as_ref());
                         self.made_again = outer;
                         return;
                     };
@@ -1589,7 +1600,39 @@ impl Renderer {
             }
             _ => self.draw_snapped_fx_art(ctx, (made_in, f), a, art),
         }
+        self.draw_items_over(ctx, page, a, items.as_ref());
         self.made_again = outer;
+    }
+
+    /// Draw `part`, one of the [`ShownItems`] in the art of `a`, which is made again in the next frame.
+    fn draw_part(&mut self, ctx: &mut RenderContext, f: &Frame, a: &Arc<Node>, part: &Arc<Node>) {
+        let outer = std::mem::replace(&mut self.made_again, true);
+        self.drawing_made_art(|r| r.draw_fx_art(ctx, f, a, part));
+        self.forget_made(part);
+        self.made_again = outer;
+    }
+
+    /// Draw the guides and template layers in the art of `a` that lie above other members of it
+    /// ([`ShownItems::over`]) over the picture that its raster filters make. The members above one of them hide
+    /// it where they would draw without the filters.
+    fn draw_items_over(&mut self, ctx: &mut RenderContext, f: &Frame, a: &Arc<Node>, items: Option<&ShownItems>) {
+        let Some(items) = items else { return };
+        match items.over.as_slice() {
+            [] => {}
+            [part] => self.draw_part(ctx, f, a, part),
+            parts => {
+                let apart = crate::group::Composite { isolated: true, ..Default::default() };
+                self.group(ctx, f, apart, &mut |r, c, fr| {
+                    for (i, part) in parts.iter().enumerate() {
+                        if i % 2 == 0 {
+                            r.draw_part(c, fr, a, part);
+                        } else {
+                            r.erase(c, fr, &mut |r, c, fr| r.draw_part(c, fr, a, part));
+                        }
+                    }
+                });
+            }
+        }
     }
 
     /// [`Self::draw_fx_art`] in the frame `f`, the page or an image that an effect of `a` makes. For
@@ -1956,22 +1999,54 @@ impl Renderer {
     /// ([`bare_bounds_without`]), measured on `art`, the art [`Self::fx_art`] made for it, when that
     /// is a 3D effect's. With `cache`, measured once while `a` is held and what it reads stays the same.
     pub(super) fn shown_bounds(&mut self, symbols: &SymbolBoxes, a: &Arc<Node>, art: &Arc<Node>, items: ViewItems, cache: bool) -> Option<Rect> {
+        let outside = self.outside_key(symbols, a);
+        self.kept_box(symbols, a, (Some(items), outside), cache, |r| {
+            if r.holds_three_d_art(art) {
+                three_d_art_bounds_without(symbols, art, items)
+            } else {
+                // The image is as large as this box with its brush art: see [`rasterize_bounds`].
+                bare_bounds_without(symbols, a, items)
+            }
+        })
+    }
+
+    /// [`art_room`] of `placing`, which is the `art` of `a` or that art without what paints nothing in it.
+    /// The patterns of the filters in `rfx` lie on type as on its outlines, which are measured once while
+    /// `art` is held when it is `kept` from frame to frame.
+    fn room_of(&mut self, f: &Frame, a: &Arc<Node>, (art, placing): (&Arc<Node>, &Node), rfx: &[RasterFx], kept: bool) -> Option<Rect> {
+        let letters = lays_patterns(rfx) && draws_type(f.symbols, placing);
+        let room = || art_room(f.symbols, a, (art, placing), letters);
+        if !letters {
+            return room();
+        }
+        // `art` is made again when what it reads changes, the files placed in it included, but not when the
+        // files placed in those do.
+        let outside = Some(vectorcraft_doc::placed_document::reads_revision());
+        self.kept_box(f.symbols, art, (None, outside), kept, |_| room())
+    }
+
+    /// The box that `measure` gives for `n`, made with the view items left out and the key of what `n` reads
+    /// from outside it ([`crate::ShownKey`]). With `cache`, measured once while `n` is held and those stay
+    /// the same.
+    fn kept_box(
+        &mut self,
+        symbols: &SymbolBoxes,
+        n: &Arc<Node>,
+        (items, outside): (Option<ViewItems>, Option<u64>),
+        cache: bool,
+        measure: impl FnOnce(&mut Self) -> Option<Rect>,
+    ) -> Option<Rect> {
         let at = (super::raster::doc_raster_ppi(symbols.document()).to_bits(), self.brushes.library_key(symbols.document(), self.stamp));
-        let key = crate::ShownKey { items, mode: crate::placed_document::LayerMode::now(), at, outside: self.outside_key(symbols, a) };
-        let ptr = Arc::as_ptr(a) as usize;
-        if cache && let Some((_, _, b)) = self.shown_bounds.get(&ptr).filter(|e| std::ptr::eq(e.0.as_ptr(), Arc::as_ptr(a)) && e.1 == key) {
+        let key = crate::ShownKey { items, mode: crate::placed_document::LayerMode::now(), at, outside };
+        let ptr = Arc::as_ptr(n) as usize;
+        if cache && let Some((_, _, b)) = self.shown_bounds.get(&ptr).filter(|e| std::ptr::eq(e.0.as_ptr(), Arc::as_ptr(n)) && e.1 == key) {
             return *b;
         }
         #[cfg(test)]
         {
             self.shown_measured += 1;
         }
-        let b = if self.holds_three_d_art(art) {
-            three_d_art_bounds_without(symbols, art, items)
-        } else {
-            // The image is as large as this box with its brush art: see [`rasterize_bounds`].
-            bare_bounds_without(symbols, a, items)
-        };
+        let b = measure(self);
         if cache && !effects::render_allowance::refused() {
             if self.shown_bounds.len() >= (2 * self.shown_kept).max(1024) {
                 self.shown_bounds.retain(|_, e| e.0.strong_count() > 0);
@@ -1981,7 +2056,7 @@ impl Renderer {
                     self.shown_sweeps += 1;
                 }
             }
-            self.shown_bounds.insert(ptr, (Arc::downgrade(a), key, b));
+            self.shown_bounds.insert(ptr, (Arc::downgrade(n), key, b));
         }
         b
     }

@@ -436,6 +436,52 @@ fn a_reshaped_blend_whose_3d_effect_builds_nothing_turns_its_knockout_group_off(
     }
 }
 
+/// Geometry effects draw the steps of a blend without a knockout, whatever its Knockout Group. Expand, Release
+/// and Object › Expand turn it off on the group they make, which draws as the blend did. `inherited` is a
+/// neutral setting in a group whose own is On.
+#[test]
+fn a_blend_that_geometry_effects_reshape_turns_its_knockout_group_off() {
+    for (effect, params) in [
+        ("path.offsetPath", json!({"offset": 4})),
+        ("distort.transform", json!({"moveV": 8})),
+        ("distort.transform", json!({"moveH": 30, "moveV": 6, "copies": 1})),
+        ("distort.zigZag", json!({"size": 2, "ridges": 3})),
+    ] {
+        for setting in ["on", "inherited"] {
+            let what = format!("{effect} {params}, knockout {setting}");
+            let (mut s, id) = overlapping("blend");
+            s.execute("effect.apply", &json!({"effect": effect, "item": null, "params": params})).unwrap();
+            if setting == "inherited" {
+                s.execute("transparency.set", &json!({"knockout": "neutral"})).unwrap();
+                s.execute("object.group", &json!({})).unwrap();
+            }
+            s.execute("transparency.set", &json!({"knockout": "on"})).unwrap();
+            let before = render(&s);
+            for (command, params, most) in [
+                ("object.blend.expand", json!({}), 2),
+                ("object.expand", json!({"fill": false, "stroke": false}), 10),
+                ("object.blend.release", json!({}), 0),
+            ] {
+                select(&mut s, &[id]);
+                s.execute(command, &params).unwrap();
+                let group = node(&s, id);
+                assert!(matches!(group.kind, NodeKind::Group { .. }), "{what}: {command} makes a group");
+                assert_eq!(group.knockout, Knockout::Off, "{what}: {command}");
+                // Release leaves the keys without the step between them.
+                if command != "object.blend.release" {
+                    let off = apart(&before, &render(&s));
+                    assert!(off <= most, "{what}: {command} changes the drawing by {off}");
+                    // The steps do overlap: a group that knocks them out draws something else.
+                    s.execute("transparency.set", &json!({"ids": [id.0], "knockout": "on"})).unwrap();
+                    assert!(apart(&before, &render(&s)) > 30, "{what}: {command}: the steps overlap");
+                    s.execute("edit.undo", &json!({})).unwrap();
+                }
+                s.execute("edit.undo", &json!({})).unwrap();
+            }
+        }
+    }
+}
+
 /// A live object without a 3D effect, or with a hidden one, keeps a neutral or Off Knockout Group
 /// through Expand outside a knockout group. On stays On for a blend and becomes Off for an envelope
 /// or a repeat.
