@@ -1708,10 +1708,14 @@ pub(in crate::cmd) fn editable_documents<'a>(d: &'a Document, base: LinkBase<'_>
 
 fn full_documents_for<'a>(d: &'a Document, base: LinkBase<'_>, art: super::super::links::OutputArt<'_>) -> (Cow<'a, Document>, Vec<String>) {
     let (mut out, mut warnings) = super::super::links::full_linked_images(d, d, base);
+    let loses_mask = |w: &String| w == super::super::MASK_NOT_MADE;
     if !art.warns_of_images() {
-        warnings.clear();
+        warnings.retain(loses_mask);
     }
     recover_placed(&mut out, d, d, base, &mut warnings, (None, PlacementPass::All), art);
+    // The images of `d` and those of each placed file can lose a mask, which one warning tells.
+    let mut told = false;
+    warnings.retain(|w| !loses_mask(w) || !std::mem::replace(&mut told, true));
     (out, warnings)
 }
 
@@ -1786,15 +1790,21 @@ pub(in crate::cmd) fn full_documents_for_svg_links<'a>(
 }
 
 /// Resolve the preview keys needed by `d` using links throughout `sources`. Return color warnings
-/// from the image reads. Fallback warnings are collected from the sheets after layout.
+/// from the image reads, and [`MASK_NOT_MADE`](super::super::MASK_NOT_MADE) when an image shows pixels that its color
+/// mask hid. Fallback warnings are collected from the sheets after layout.
 pub(crate) fn full_print_documents<'a>(d: &'a Document, sources: &Document, base: LinkBase<'_>) -> (Cow<'a, Document>, Vec<String>) {
+    use super::super::MASK_NOT_MADE;
     use super::super::links::{OutputArt, ProfileNotes, output_linked_images};
 
     let colors = RefCell::new(ProfileNotes::default());
     let art = OutputArt::Print(&colors);
     let (mut out, mut warnings) = output_linked_images(d, sources, base, art);
     recover_placed(&mut out, d, sources, base, &mut warnings, (None, PlacementPass::All), art);
-    (out, colors.into_inner().warnings())
+    let mut notes = colors.into_inner().warnings();
+    if warnings.iter().any(|w| w == MASK_NOT_MADE) {
+        notes.push(MASK_NOT_MADE.to_owned());
+    }
+    (out, notes)
 }
 
 #[derive(Default)]

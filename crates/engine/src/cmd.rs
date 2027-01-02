@@ -1011,10 +1011,12 @@ pub(crate) const MAX_IMPORTED_PRESETS: usize = 1000;
 #[cfg(test)]
 pub(crate) use effectcmd::effect_lists_matched;
 
+pub use addons::MASK_NOT_MADE;
 /// A centerline traced off the UI thread for the dialog's preview, and what it traced.
 pub use addons::{CenterlineFound, CenterlineRun};
 pub(crate) use addons::{
-    DecodedImages, MaskPixels, hides_its_colors, mask_colors_in_numbers_of, recolored_color_mask, refresh_color_masks, set_hidden_colors,
+    DecodedImages, MaskPixels, hides_its_colors, keep_color_mask, mask_colors_in_numbers_of, recolored_color_mask, refresh_color_masks,
+    set_hidden_colors,
 };
 /// Packaging Tools' blanks and the objects their print leaves out, for the Fold Preview window.
 pub use addons::{FoldAngles, fold_source, print_hidden, selection_fold_angles, selection_fold_lines};

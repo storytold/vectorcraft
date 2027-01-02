@@ -12,6 +12,8 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use serde_json::{Value, json};
+use vectorcraft_addons::image::can_change;
+use vectorcraft_addons::image::mask::recolor_too_large;
 use vectorcraft_color::blend::{cmyk_planes, planes_cmyk};
 use vectorcraft_color::cms::{self, Model, ProfileKind};
 use vectorcraft_color::css;
@@ -441,6 +443,9 @@ pub(crate) struct Recolor<'a> {
     changed: usize,
     /// There wasn't enough memory for the inks of one of the images: [`Self::run`] refuses.
     too_large: Option<TooLarge>,
+    /// The size in pixels of an image that is too large for its color mask to follow its new colors:
+    /// [`Self::run`] refuses.
+    mask_too_large: Option<(u32, u32)>,
 }
 
 impl<'a> Recolor<'a> {
@@ -463,6 +468,7 @@ impl<'a> Recolor<'a> {
             skip: HashSet::new(),
             changed: 0,
             too_large: None,
+            mask_too_large: None,
         }
     }
 
@@ -532,14 +538,20 @@ impl<'a> Recolor<'a> {
 
     /// Recolour the objects `ids` and everything inside them (each once), add the new images and
     /// pattern swatches, and return the number of paints, meshes and images changed. An error, the
-    /// document left as it is, when there isn't enough memory for the inks of one of the images, and when
-    /// the new patterns would copy the opacity masks that objects of a tile share into too many objects
+    /// document left as it is, when there isn't enough memory for the inks of one of the images, when
+    /// an image is too large for its color mask to follow, and when the new patterns would copy the
+    /// opacity masks that objects of a tile share into too many objects
     /// ([`super::object::check_shared_masks`]).
     pub(crate) fn run(mut self, d: &mut Document, ids: &[NodeId]) -> Result<usize> {
         let targets: HashSet<NodeId> = ids.iter().copied().collect();
         let layers: Vec<(usize, Node)> = d.layers.iter().enumerate().filter_map(|(i, l)| Some((i, self.find(d, l, &targets)?))).collect();
         if let Some(e) = self.too_large {
             return Err(EngineError::Other(e.to_string()));
+        }
+        if let Some((w, h)) = self.mask_too_large {
+            return Err(EngineError::Other(format!(
+                "an image of {w} × {h} pixels is too large for its color mask to follow the new colors: apply or remove the color mask first"
+            )));
         }
         super::object::check_shared_masks(self.new_patterns.iter().flat_map(|p| &p.art).map(|n| &**n))?;
         for (i, l) in layers {
@@ -669,9 +681,10 @@ impl<'a> Recolor<'a> {
     /// Bring color mask `mask` along when its image's pixels were recoloured from image `own` into
     /// image `new` (each mask once per pass): it hides the same pixels of the new image
     /// ([`super::recolored_color_mask`]), and its key colors are recoloured, for the next time it is
-    /// made. A mask whose masked pixels are missing or can't be made, and one that hides nothing
-    /// because the image was CMYK, is left for [`super::refresh_color_masks`] to make from the new
-    /// pixels.
+    /// made. A mask whose masked pixels are missing or can't be read, and one that hides nothing
+    /// because the image was CMYK or too large to mask, is left for [`super::refresh_color_masks`] to
+    /// make from the new pixels. An image too large for its mask to follow is noted in
+    /// [`Self::mask_too_large`]: without the mask it would show the pixels that it hides.
     fn color_mask(&mut self, d: &Document, mask: &mut ColorMask, own: &str, new: &str) {
         // The image's new key already tells a trial pass that the object changes.
         if self.trial {
@@ -687,12 +700,18 @@ impl<'a> Recolor<'a> {
         if let Some(colors) = super::mask_colors_in_numbers_of(d, source, mask) {
             mask.colors = colors;
         }
+        let before = mask.colors.clone();
         let recolor = |colors: &[[u8; 3]], icc: Option<&[u8]>, gray: bool| self.mask_colors(colors, icc, gray);
         let made = if mask.key == own {
             None
         } else {
             let copy = self.new_images.iter().find(|(k, _)| k == new).map(|(_, copy)| copy);
-            d.images.get(&mask.key).zip(copy).and_then(|(shown, copy)| super::recolored_color_mask(mask, &recolor, [source, shown, copy]))
+            let pixels = d.images.get(&mask.key).zip(copy).map(|(shown, copy)| [source, shown, copy]);
+            if let Some(size) = pixels.and_then(|pixels| recolor_too_large(mask, pixels)) {
+                self.mask_too_large = Some(size);
+                return;
+            }
+            pixels.and_then(|pixels| super::recolored_color_mask(mask, &recolor, pixels))
         };
         if let Some((colors, shown)) = made {
             mask.colors = colors;
@@ -704,11 +723,15 @@ impl<'a> Recolor<'a> {
                 let (icc, gray) = source.sample_pixels_with_profile(&[]).map_or((None, false), |(_, icc, kind)| (icc, kind == ProfileKind::Gray));
                 mask.colors = self.mask_colors(&mask.colors, icc.as_deref(), gray);
             }
-            if mask.key == own && !source.is_cmyk() {
+            if mask.key == own && can_change(source) {
                 mask.from = new.to_owned();
             }
             // The colors are numbers of the new image already: the mask made for it takes them as they are.
             mask.key = new.to_owned();
+        }
+        // Recolored colors no longer stand for the ones that were given in sRGB.
+        if mask.colors != before {
+            mask.picked.clear();
         }
         self.masks.insert(at, mask.clone());
     }

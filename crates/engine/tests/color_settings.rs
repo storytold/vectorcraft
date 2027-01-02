@@ -8168,6 +8168,7 @@ fn embed_image_reads_a_key_color_in_srgb_in_the_numbers_of_the_image() {
             from: im.key.clone(),
             background: MaskBackground::Colors,
             colors: vec![GREEN],
+            picked: vec![],
             contiguous: true,
             measure: Default::default(),
             tolerance: 0.5,
