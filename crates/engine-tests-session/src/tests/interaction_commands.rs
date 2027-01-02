@@ -244,7 +244,8 @@ fn a_panel_fields_preview_on_selected_type_paths_reapplies_after_an_outside_comm
         s.preview(command, &params).unwrap();
         let shown = paints(&s);
         assert_ne!(shown, before, "{case}: the preview is on show");
-        let reply = s.execute("object.hide", &json!({"ids": [other.0]})).unwrap();
+        // `object.hide` with `ids` selects them first, and a field's preview acts on the selection the command left.
+        let reply = s.execute("layer.setProps", &json!({"ids": [other.0], "visible": false})).unwrap();
         assert_eq!(reply.get("previewWarning"), None, "{case}: {reply}");
         assert_eq!(paints(&s), shown, "{case}: the preview is on show again");
         s.commit_interaction().unwrap();
@@ -270,7 +271,8 @@ fn a_panel_fields_distortion_reapplies_after_an_outside_command() {
     s.preview("object.distort", &json!({"corners": [[100, 100], [140, 110], [140, 150], [100, 140]]})).unwrap();
     let shown = shape(&s);
     assert_ne!(shown, before);
-    let reply = s.execute("object.hide", &json!({"ids": [other.0]})).unwrap();
+    // `object.hide` with `ids` selects them first, and a field's preview acts on the selection the command left.
+    let reply = s.execute("layer.setProps", &json!({"ids": [other.0], "visible": false})).unwrap();
     assert_eq!(reply.get("previewWarning"), None, "{reply}");
     assert_eq!(shape(&s), shown);
     s.commit_interaction().unwrap();

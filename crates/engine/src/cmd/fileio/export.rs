@@ -22,7 +22,7 @@ use super::super::object::can_draw_brush_art;
 use super::super::place::document::{PlacedLinks, placed_links, with_placed_files};
 use super::super::{Result, Session, bad, check_switches, edit, is_reading_saved_step, number_or, str_param, switch_or, text_param};
 use super::crop::{crop_of, unclipped_crop_of};
-use super::encode::{encode_native_to, with_single_artboard, writes_native};
+use super::encode::{encode_native_to, free_separator, with_single_artboard, writes_native};
 use super::export_names::{check_encoded_reply, check_reply};
 use super::unseen_faces::without_unseen_faces;
 use super::{
@@ -1585,11 +1585,12 @@ pub(crate) fn note_incomplete_effects(doc: &Document, areas: Option<&[craft_geom
     }
     let shows = || {
         let doc = &*doc.without_template_sublayers();
-        let scoped = vectorcraft_brush::with_placed_brushes(doc);
+        let mut scoped = vectorcraft_brush::with_placed_brushes(doc);
+        let symbols = SymbolsTurnedOff::add_to(&mut scoped);
         let shows_in = |regions: &[craft_geom::Rect]| {
-            let mut shown = held_art_over(&scoped, regions, held, MembersElsewhere::EffectsOff);
+            let mut shown = held_art_over(&scoped, regions, held, MembersElsewhere::EffectsOff(&symbols));
             if !held.clear {
-                leave_out_clear_art(&mut shown);
+                leave_out_clear_art(&mut shown, &symbols);
             }
             let brush_art = with_brush_art(&shown, held);
             // A bake counts the patterns and symbols of every brush in the library, also of those that no stroke uses.
@@ -1607,25 +1608,32 @@ pub(crate) fn note_incomplete_effects(doc: &Document, areas: Option<&[craft_geom
 }
 
 /// Leaves out of the layers of `doc` the objects at 0% opacity that a picture shows nothing of. In a group or layer whose
-/// effects draw each member as they would without the others ([`members_map`]), such an object stays
-/// [`with_effects_off`], because the effects measure it with the other members. The objects stay as they are in a
-/// knockout group or page, unless their knockout shape follows their opacity, in clipping paths, in live objects and
-/// Image Trace objects, in opacity masks, and in groups and layers with a fill, a stroke or any other effect.
+/// effects draw each member as they would without the others ([`members_map`]), such an object stays with its effects
+/// turned off ([`SymbolsTurnedOff::turned_off`]), because the effects measure it with the other members. The objects
+/// stay as they are in a knockout group or page, unless their knockout shape follows their opacity, in clipping paths,
+/// in live objects and Image Trace objects, in opacity masks, and in groups and layers with a fill, a stroke or any
+/// other effect. `symbols` are those of `doc`.
 ///
 /// [`members_map`]: vectorcraft_render::effects::preview::members_map
-fn leave_out_clear_art(doc: &mut Document) {
+fn leave_out_clear_art(doc: &mut Document, symbols: &SymbolsTurnedOff) {
     use vectorcraft_render::effects::{holds_or_clips_members, preview::members_map};
 
     /// Takes these objects out of `art`, or turns their effects off when an effect around `art` has `measured` it.
     /// `knockout` tells whether an object of `art` is in a knockout group or page. Nothing is copied where there are
     /// none.
-    fn leave_out(doc: &Document, art: &mut Vec<Arc<Node>>, clip: Option<usize>, knockout: &dyn Fn(NodeId) -> bool, measured: bool) {
+    fn leave_out(
+        (doc, symbols): (&Document, &SymbolsTurnedOff),
+        art: &mut Vec<Arc<Node>>,
+        clip: Option<usize>,
+        knockout: &dyn Fn(NodeId) -> bool,
+        measured: bool,
+    ) {
         let clear = |at: usize, n: &Node| clip != Some(at) && n.opacity <= 0.0 && (n.knockout_shape || !knockout(n.id));
         let path = clip.and_then(|at| art.get(at)).map(Arc::as_ptr);
         if measured {
             for (at, n) in art.iter_mut().enumerate() {
-                if clear(at, n) && effects_to_turn_off(n) {
-                    *n = Arc::new(with_effects_off(n));
+                if clear(at, n) && symbols.effects_to_turn_off(n) {
+                    *n = Arc::new(symbols.turned_off(n));
                 }
             }
         } else {
@@ -1651,16 +1659,117 @@ fn leave_out_clear_art(doc: &mut Document) {
             }
             let (clip, knockout) = (n.clipping_path_index(), n.knocks_out(knockout(n.id)));
             if let Some(members) = Arc::make_mut(n).children_mut() {
-                leave_out(doc, members, clip, &|_| knockout, measured || !plain);
+                leave_out((doc, symbols), members, clip, &|_| knockout, measured || !plain);
             }
         }
     }
     let whole = doc.clone();
-    leave_out(&whole, &mut doc.layers, None, &whole.layers_in_knockout_page(), false);
+    leave_out((&whole, symbols), &mut doc.layers, None, &whole.layers_in_knockout_page(), false);
 }
 
-/// Whether `n` or an object in it has something that [`with_effects_off`] turns off or takes away.
-fn effects_to_turn_off(n: &Node) -> bool {
+/// The symbols of a document that draw something [`with_effects_off`] turns off or takes away, in their own art or
+/// through the symbols that it shows.
+#[derive(Default)]
+struct SymbolsTurnedOff {
+    /// The name of the copy of each one whose art has all of that turned off.
+    copies: HashMap<String, String>,
+    /// The base symbols of the document's variants.
+    bases: vectorcraft_doc::VariantBases,
+}
+
+impl SymbolsTurnedOff {
+    /// Adds the copies to `doc`. Each has the 9-slice guides, the natural size and the size inline in type of its symbol,
+    /// so what shows it measures the same. `doc` stays as it is when no symbol draws such a thing.
+    fn add_to(doc: &mut Cow<'_, Document>) -> Self {
+        // The first of a name is the one drawn.
+        let mut names = HashSet::new();
+        let drawn: Vec<&Symbol> = doc.symbols.iter().filter(|s| names.insert(s.name.as_str())).collect();
+        let mut left: Vec<&str> = drawn.iter().filter(|s| has_effects_to_turn_off(&s.art)).map(|s| s.name.as_str()).collect();
+        if left.is_empty() {
+            return Self::default();
+        }
+        // The symbols that show each one.
+        let mut users: HashMap<&str, Vec<&str>> = HashMap::new();
+        for s in &drawn {
+            s.art.walk(&mut |n| shown_symbols(n).for_each(|name| users.entry(name).or_default().push(&s.name)));
+        }
+        let separator = free_separator(doc);
+        let mut symbols = Self { copies: HashMap::new(), bases: doc.variant_bases() };
+        while let Some(name) = left.pop() {
+            symbols.copies.insert(name.to_owned(), format!("{name}{separator}off"));
+            left.extend(users.remove(name).into_iter().flatten().filter(|user| !symbols.copies.contains_key(*user)));
+        }
+        let made: Vec<(String, Symbol)> = drawn
+            .into_iter()
+            .filter_map(|s| {
+                let name = symbols.copies.get(&s.name)?.clone();
+                Some((s.name.clone(), Symbol { name, art: Arc::new(symbols.turned_off(&s.art)), dynamic: s.dynamic }))
+            })
+            .collect();
+        let source = doc.clone().into_owned();
+        let doc = doc.to_mut();
+        doc.keep_inline_sizes_of(&source);
+        let source = doc.clone();
+        for (from, copy) in made {
+            doc.copy_symbol_placement(&source, &from, &copy.name);
+            doc.symbols.push(copy);
+        }
+        symbols
+    }
+
+    /// Whether `n`, an object in it or a symbol that they show has something that [`Self::turned_off`] turns off.
+    fn effects_to_turn_off(&self, n: &Node) -> bool {
+        let shows_one = |c: &Node| shown_symbols(c).any(|name| self.copies.contains_key(name));
+        has_effects_to_turn_off(n)
+            || !self.copies.is_empty()
+                && n.try_walk(&mut |c| if shows_one(c) { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }).is_break()
+    }
+
+    /// [`with_effects_off`] of `n`, with the copies in place of the symbols that it shows.
+    fn turned_off(&self, n: &Node) -> Node {
+        let mut off = with_effects_off(n);
+        if !self.copies.is_empty() {
+            self.show_copies(&mut off);
+        }
+        off
+    }
+
+    /// Puts the copies in place of the symbols that `n` and the objects in it show. An instance without a name takes the
+    /// one that a Template Repeater finds its area by.
+    fn show_copies(&self, n: &mut Node) {
+        match &mut n.kind {
+            NodeKind::SymbolInstance { symbol, .. } => {
+                if let Some(copy) = self.copies.get(symbol.as_str()) {
+                    if n.name.as_deref().is_none_or(str::is_empty) {
+                        n.name = Some(self.bases.get(symbol.as_str()).unwrap_or(symbol).clone());
+                    }
+                    symbol.clone_from(copy);
+                }
+            }
+            NodeKind::Text(t) => {
+                for graphic in t.runs.iter_mut().filter_map(|r| r.inline.as_mut()) {
+                    if let Some(copy) = self.copies.get(&graphic.symbol) {
+                        graphic.symbol.clone_from(copy);
+                    }
+                }
+            }
+            _ => {}
+        }
+        for c in n.children_mut().into_iter().flatten() {
+            self.show_copies(Arc::make_mut(c));
+        }
+    }
+}
+
+/// The symbols that `n` itself shows, as an instance or in its type.
+fn shown_symbols(n: &Node) -> impl Iterator<Item = &str> {
+    let instance = if let NodeKind::SymbolInstance { symbol, .. } = &n.kind { Some(symbol.as_str()) } else { None };
+    instance.into_iter().chain(vectorcraft_render::effects::inline_symbols(n))
+}
+
+/// Whether `n` or an object in it has something that [`with_effects_off`] turns off or takes away. The symbols that they
+/// show do not count ([`SymbolsTurnedOff::effects_to_turn_off`]).
+fn has_effects_to_turn_off(n: &Node) -> bool {
     use vectorcraft_color::Paint;
     use vectorcraft_doc::swatches::node_paints;
 
@@ -1680,7 +1789,8 @@ fn effects_to_turn_off(n: &Node) -> bool {
 }
 
 /// `n` with its effects and those of the objects in it turned off, and without their opacity masks, their brushes and
-/// the distortion of their Repeaters. Black takes the place of their patterns.
+/// the distortion of their Repeaters. Black takes the place of their patterns. The symbols that they show stay as they
+/// are ([`SymbolsTurnedOff::turned_off`]).
 fn with_effects_off(n: &Node) -> Node {
     use vectorcraft_color::{Color, Paint};
 
@@ -2571,12 +2681,12 @@ pub(super) fn trim_raster_export_source<'a>(doc: &'a Document, regions: &[craft_
 }
 
 #[derive(Clone, Copy)]
-enum ArtboardCrop {
+enum ArtboardCrop<'a> {
     Artwork,
     Shown {
         /// Whether opacity masks are drawn and can hide the objects that have them.
         masked: bool,
-        elsewhere: MembersElsewhere,
+        elsewhere: MembersElsewhere<'a>,
     },
     BeforeRasterEffects {
         raster_symbols: bool,
@@ -2585,14 +2695,14 @@ enum ArtboardCrop {
 
 /// What becomes of the members that the effects of a group or layer draw outside the regions.
 #[derive(Clone, Copy)]
-enum MembersElsewhere {
+enum MembersElsewhere<'a> {
     /// They stay as they are.
     Whole,
     /// Those that can have 3D effects in Rendered mode come out of the group.
     FacesOut,
-    /// They stay without their own effects, patterns and brushes, so that the effects of the group still have all the
-    /// members.
-    EffectsOff,
+    /// They stay without their own effects, patterns and brushes and those of the symbols that they show, so that the
+    /// effects of the group still have all the members. The symbols are those of the document.
+    EffectsOff(&'a SymbolsTurnedOff),
 }
 
 fn trim_source<'a>(doc: &'a Document, regions: &[craft_geom::Rect], prepare_raster_effects: bool) -> Cow<'a, Document> {
@@ -2744,7 +2854,7 @@ fn art_over_regions(doc: &Document, regions: &[craft_geom::Rect], renderer: &mut
         if !reaches(n, symbols, regions, renderer, crop) {
             return None;
         }
-        let whole = !matches!(crop, ArtboardCrop::Shown { elsewhere: MembersElsewhere::FacesOut | MembersElsewhere::EffectsOff, .. });
+        let whole = !matches!(crop, ArtboardCrop::Shown { elsewhere: MembersElsewhere::FacesOut | MembersElsewhere::EffectsOff(_), .. });
         let shown = if whole { n.clone() } else { members_kept(n, &mut vec![], symbols, regions, renderer, crop) };
         mask_kept(shown, symbols, regions, renderer, crop, masks)
     }
@@ -2769,7 +2879,7 @@ fn art_over_regions(doc: &Document, regions: &[craft_geom::Rect], renderer: &mut
     ) -> Arc<Node> {
         let Some(children) = n.children().filter(|_| n.visible) else { return n.clone() };
         let Some(map) = members_map(symbols.document(), n) else { return n.clone() };
-        let effects_off = matches!(crop, ArtboardCrop::Shown { elsewhere: MembersElsewhere::EffectsOff, .. });
+        let effects_off = if let ArtboardCrop::Shown { elsewhere: MembersElsewhere::EffectsOff(off), .. } = crop { Some(off) } else { None };
         let clip = n.clipping_path_index();
         let skipped = if clip.is_some() { 0 } else { children.len().saturating_sub(n.editing_children().len()) };
         let mut empty = Node::clone(n);
@@ -2781,7 +2891,7 @@ fn art_over_regions(doc: &Document, regions: &[craft_geom::Rect], renderer: &mut
         around.push(Around { empty, map, clip: clip.and_then(|at| children.get(at)) });
         let mut left = Vec::with_capacity(children.len());
         for (i, c) in children.iter().enumerate() {
-            let counts = if effects_off { effects_to_turn_off(c) } else { can_have_faces(c) };
+            let counts = effects_off.map_or_else(|| can_have_faces(c), |off| off.effects_to_turn_off(c));
             if i < skipped || clip == Some(i) || !counts {
                 left.push(c.clone());
                 continue;
@@ -2790,8 +2900,8 @@ fn art_over_regions(doc: &Document, regions: &[craft_geom::Rect], renderer: &mut
                 if c.visible { reaches_around(c, around, symbols, regions, renderer, crop) } else { reaches(c, symbols, regions, renderer, crop) };
             if shows {
                 left.push(members_kept(c, around, symbols, regions, renderer, crop));
-            } else if effects_off {
-                left.push(Arc::new(with_effects_off(c)));
+            } else if let Some(off) = effects_off {
+                left.push(Arc::new(off.turned_off(c)));
             }
         }
         around.pop();
@@ -3854,11 +3964,80 @@ pub(crate) fn png_dimensions(bytes: &[u8]) -> (u32, u32) {
 
 #[cfg(test)]
 mod placement_tests {
-    use super::{PlacedInstances, placement_count, with_art_of_instances, with_effects_off};
-    use craft_geom::{Affine, FillRule, Rect, shapes};
+    use super::{PlacedInstances, SymbolsTurnedOff, placement_count, with_art_of_instances, with_effects_off};
+    use craft_geom::{Affine, FillRule, Point, Rect, shapes};
+    use std::borrow::Cow;
     use std::sync::Arc;
     use vectorcraft_doc::repeater::BoundaryDistortion;
-    use vectorcraft_doc::{Appearance, Document, Node, NodeId, NodeKind, OpacityMask, RepeatKind, RepeatSpec, Symbol};
+    use vectorcraft_doc::{
+        Appearance, CharStyle, Document, Effect, InlineArt, Node, NodeId, NodeKind, OpacityMask, RepeatKind, RepeatSpec, Symbol, SymbolNineSlice,
+        TextObject, TextRun,
+    };
+
+    /// An instance of a symbol with an effect, and type that shows one inline, show a copy of the symbol without the effect
+    /// when their effects are turned off, also where another symbol shows it. The copy has the 9-slice guides of the
+    /// symbol, and the instance keeps its bounds. A symbol without effects has no copy, also when a later one with the same
+    /// name has effects.
+    #[test]
+    fn turning_effects_off_gives_symbols_copies_without_them() {
+        let instance = |symbol: &str| Node::new(NodeId(5), NodeKind::SymbolInstance { symbol: symbol.into(), xf: Affine::scale(2.0) });
+        let mut art = Node::path(NodeId(900), shapes::rectangle(Rect::new(3.0, 4.0, 13.0, 9.0)), Appearance::default());
+        let plain = art.clone();
+        art.appearance.effects = vec![Effect { id: "stylize.dropShadow".into(), params: serde_json::json!({}), visible: true }];
+        let mut doc = Document::new(100.0, 100.0);
+        let outer = Node::group(NodeId(901), vec![Arc::new(instance("Marked"))]);
+        for (name, art) in [("Marked", art.clone()), ("Outer", outer), ("Plain", plain), ("Plain", art)] {
+            doc.symbols.push(Symbol { name: name.into(), art: Arc::new(art), dynamic: false });
+        }
+        doc.set_symbol_nine_slice("Marked", Some(SymbolNineSlice::default()));
+        let mut with_copies = Cow::Borrowed(&doc);
+        let symbols = SymbolsTurnedOff::add_to(&mut with_copies);
+        let [.., marked, outer] = with_copies.symbols.as_slice() else { panic!("{} symbols", with_copies.symbols.len()) };
+        assert_eq!(with_copies.symbols.len(), 6, "no copy of the symbol without effects");
+        assert_eq!(marked.art.appearance.effects.iter().map(|fx| fx.visible).collect::<Vec<_>>(), [false]);
+        assert_eq!(with_copies.symbol_nine_slice(&marked.name), Some(SymbolNineSlice::default()));
+        let inline = doc.inline_art_bounds("Marked");
+        assert!(inline.is_some(), "the symbol has a size in type");
+        assert_eq!(with_copies.inline_art_bounds(&marked.name), inline);
+        let shown = |n: &Node| match &n.kind {
+            NodeKind::SymbolInstance { symbol, .. } => symbol.clone(),
+            NodeKind::Text(t) => t.runs[0].inline.as_ref().unwrap().symbol.clone(),
+            kind => panic!("{kind:?}"),
+        };
+        assert_eq!(shown(&outer.art.children().unwrap()[0]), marked.name, "the copy of a symbol shows the copy of the one in it");
+
+        let boxes = with_copies.symbol_boxes();
+        for (name, want) in [("Marked", marked.name.as_str()), ("Outer", outer.name.as_str()), ("Plain", "Plain")] {
+            let n = instance(name);
+            let off = symbols.turned_off(&n);
+            assert_eq!((shown(&off).as_str(), symbols.effects_to_turn_off(&n)), (want, want != name), "an instance of {name}");
+            let bounds = n.geometric_bounds_with(&boxes);
+            assert!(bounds.is_some(), "{name} has bounds");
+            assert_eq!(off.geometric_bounds_with(&boxes), bounds, "{name}");
+
+            let mut text = TextObject::point(Point::ZERO, "", CharStyle::default());
+            text.runs = vec![TextRun::inline(InlineArt::new(name), CharStyle::default())];
+            let text = Node::new(NodeId(6), NodeKind::Text(Box::new(text)));
+            assert_eq!((shown(&symbols.turned_off(&text)).as_str(), symbols.effects_to_turn_off(&text)), (want, want != name), "type with {name}");
+        }
+    }
+
+    /// An instance that shows a copy of its symbol keeps the name by which a Template Repeater finds its area: its own, or
+    /// that of its symbol, or that of the base of a variant.
+    #[test]
+    fn an_instance_of_a_symbol_copy_keeps_the_name_that_finds_its_template_area() {
+        let copies = ["Base", "Variant"].map(|name| (name.to_string(), format!("{name} off"))).into();
+        let symbols = SymbolsTurnedOff { copies, bases: [("Variant".to_string(), "Base".to_string())].into() };
+        for (symbol, own, want) in
+            [("Base", None, Some("Base")), ("Variant", None, Some("Base")), ("Variant", Some("Mine"), Some("Mine")), ("Plain", None, None)]
+        {
+            let mut n = Node::new(NodeId(1), NodeKind::SymbolInstance { symbol: symbol.into(), xf: Affine::IDENTITY });
+            n.name = own.map(str::to_string);
+            let repeat = Node::new(NodeId(2), NodeKind::Repeat(RepeatSpec::grid(vec![Arc::new(n)], 0.0, 0.0)));
+            let off = symbols.turned_off(&repeat);
+            assert_eq!(off.children().unwrap()[0].name.as_deref(), want, "{symbol}, named {own:?}");
+        }
+    }
 
     /// A Repeater whose copies are not distorted lays them out in the outline that its boundary had with its effects, also
     /// when it is measured without effects. One that distorts them draws them without the distortion then.

@@ -947,6 +947,40 @@ fn a_picture_tells_of_an_incomplete_pattern_or_brush_in_a_group_where_its_effect
     }
 }
 
+/// An incomplete effect in the symbol of a group's member counts in a picture where the group draws the member, also when
+/// the symbol shows it through another one. It does not count for a member at 0% opacity.
+#[test]
+fn a_picture_tells_of_an_incomplete_symbol_in_a_group_where_its_effect_draws_it() {
+    use vectorcraft_doc::Symbol;
+    use vectorcraft_render::effects::new_effect;
+
+    for symbol in ["Mark", "Outer"] {
+        for (move_h, opacity, want) in [(5, 1.0, 0), (-350, 1.0, 1), (-350, 0.0, 0)] {
+            let mut s = Session::new();
+            s.execute("file.new", &json!({"width": 200, "height": 100})).unwrap();
+            // The long object shows on the artboard wherever the effect moves it.
+            let long = super::rect(&mut s, 10.0, 60.0, 560.0, 20.0);
+            let object = super::rect(&mut s, 400.0, 20.0, 20.0, 20.0);
+            let group = s.execute("object.group", &json!({"ids": [long.0, object.0]})).unwrap()["id"].as_u64().unwrap();
+            s.edit("Set Up", |d, _| {
+                let place = |symbol: &str, xf| NodeKind::SymbolInstance { symbol: symbol.into(), xf };
+                let inner = Node::new(NodeId(0), place("Mark", Affine::IDENTITY));
+                let outer = Node::group(NodeId(0), vec![Arc::new(inner)]);
+                for (name, art) in [("Mark", incomplete_art()), ("Outer", outer)] {
+                    d.symbols.push(Symbol { name: name.into(), art: Arc::new(art), dynamic: false });
+                }
+                let member = d.node_mut(object).unwrap();
+                *member = Node::new(object, place(symbol, Affine::translate((400.0, 20.0))));
+                member.opacity = opacity;
+                d.node_mut(NodeId(group)).unwrap().appearance.effects = vec![new_effect("distort.transform", &json!({"moveH": move_h})).unwrap()];
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(picture_incomplete_warnings(&mut s), want, "{symbol}, moved by {move_h}, at opacity {opacity}");
+        }
+    }
+}
+
 /// A pattern with an incomplete effect that a brush of the document uses counts when a stroke draws with that brush.
 #[test]
 fn a_picture_tells_of_an_incomplete_pattern_only_when_the_brush_that_uses_it_draws() {
