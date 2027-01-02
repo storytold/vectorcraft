@@ -24,6 +24,7 @@ pub(crate) const PAIR: usize = 64;
 /// segments whose bounds overlap (`craft_pathops`).
 const MAX_UNION_PAIRS: usize = 1 << 22;
 
+// Not carried: a limit and its count hold for one build, which stays on its thread.
 thread_local! {
     static WORK: Cell<u64> = const { Cell::new(0) };
     /// The [`WORK`] past which nothing more is built, within [`within_geometry_work`].

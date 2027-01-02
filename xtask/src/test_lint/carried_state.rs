@@ -5,7 +5,8 @@
 //! not reach the caller. The functions of [`CARRIERS`] copy such state to that thread and back.
 //!
 //! [`check`] reads every `static` in a `thread_local!` that ships in the crates an export runs through
-//! ([`CRATES`]). Each one is carried, or a comment says why it stays on its thread:
+//! ([`CRATES`]). It reports another crate with such a `static` until [`WITHOUT_EXPORTS`] names it. Each static
+//! is carried, or a comment says why it stays on its thread:
 //!
 //! - It is carried when a function of [`CARRIERS`] that reads the state and one that sets it both name it,
 //!   also through the functions they call. Half of that is not enough.
@@ -33,7 +34,34 @@ use super::{
 const LIST: &str = "xtask/src/test_lint/carried_state.rs";
 
 /// The crates that an export runs through.
-const CRATES: &[&str] = &["brush", "color", "doc", "effects", "engine", "eps", "eps-read", "flatten", "format", "pdf", "render", "svg", "text"];
+const CRATES: &[&str] = &[
+    "addons",
+    "brush",
+    "cad",
+    "color",
+    "doc",
+    "effects",
+    "engine",
+    "engine-art",
+    "engine-base",
+    "eps",
+    "eps-read",
+    "flatten",
+    "format",
+    "graph",
+    "js",
+    "pdf",
+    "plugins",
+    "render",
+    "svg",
+    "text",
+    "three-d",
+    "trace",
+];
+
+/// The other crates with state of a thread: those that only read files, run scripts, or hold the tools and the
+/// interface. Each crate with a `thread_local!` is in one of the two lists.
+const WITHOUT_EXPORTS: &[&str] = &["freehand", "import", "script", "text-import", "tools", "ui-dialogs", "ui-egui"];
 
 /// The start of the comment that gives the reason for state that is not carried.
 const NOTE: &str = "// Not carried:";
@@ -57,6 +85,8 @@ const CARRIERS: &[Carrier] = &[
     Carrier { file: "crates/doc/src/placed_document.rs", reads: "capture_scope", sets: "run_captured" },
     Carrier { file: "crates/doc/src/source_icc.rs", reads: "Handed::over", sets: "Handed::run" },
     Carrier { file: "crates/effects/src/carry.rs", reads: "carried", sets: "Carried::set" },
+    // The engine gives both to `placed_document::set_scope_capture`.
+    Carrier { file: "crates/engine-base/src/file_access.rs", reads: "ScopeHandle::capture", sets: "ScopeHandle::run" },
     Carrier { file: "crates/engine/src/cmd/rasterfx.rs", reads: "Carried::here", sets: "Carried::set" },
     Carrier { file: "crates/render/src/carry.rs", reads: "carried", sets: "Carried::set" },
     Carrier { file: "crates/text/src/fontdb/composite.rs", reads: "with_deep_stack", sets: "LentCompositeFonts::again" },
@@ -81,14 +111,42 @@ pub(super) fn check(root: &Path, files: &[String]) -> Result<(), String> {
     let paths: Vec<String> = texts.iter().map(|(path, _)| path.clone()).collect();
     let cfgs = module_cfgs(&paths, &read, &with_root_routes(discover_path_overrides(root, None, &read)?, files));
     texts.retain(|(path, _)| !cfgs.get(path).is_some_and(|preds| preds.iter().any(|pred| for_tests(pred))));
-    let problems = problems(&texts, CARRIERS);
-    if problems.is_empty() { Ok(()) } else { Err(problems.join("\n")) }
+    let mut found = unlisted(files, &read);
+    found.extend(problems(&texts, CARRIERS));
+    if found.is_empty() { Ok(()) } else { Err(found.join("\n")) }
+}
+
+/// The name of the crate in `crates` that has the file, when it is Rust source and no test file.
+fn crate_name(path: &str) -> Option<&str> {
+    let (name, _) = path.strip_prefix("crates/")?.split_once("/src/")?;
+    (path.ends_with(".rs") && !is_test_file(path)).then_some(name)
 }
 
 /// Whether the file is Rust source of one of [`CRATES`] and no test file.
 fn is_read(path: &str) -> bool {
-    let inside = path.strip_prefix("crates/").and_then(|path| path.split_once("/src/"));
-    path.ends_with(".rs") && inside.is_some_and(|(name, _)| CRATES.contains(&name)) && !is_test_file(path)
+    crate_name(path).is_some_and(|name| CRATES.contains(&name))
+}
+
+/// A line for each crate that has a static in a `thread_local!` that ships and is in neither list.
+fn unlisted(files: &[String], read: &dyn Fn(&str) -> Option<String>) -> Vec<String> {
+    let mut found = BTreeMap::new();
+    for path in files {
+        let Some(name) = crate_name(path) else { continue };
+        if CRATES.contains(&name) || WITHOUT_EXPORTS.contains(&name) || found.contains_key(name) {
+            continue;
+        }
+        let text = read(path).unwrap_or_default();
+        if text.contains("thread_local") && !Source::of(path, &text).statics.is_empty() {
+            found.insert(name, path);
+        }
+    }
+    let line = |(name, path): (&str, &String)| {
+        format!(
+            "{path}: [carried-state] crates/{name} has state of a thread and is in no list: add it to `CRATES` in {LIST} when an export runs \
+             through it, and to `WITHOUT_EXPORTS` otherwise"
+        )
+    };
+    found.into_iter().map(line).collect()
 }
 
 /// Whether only test builds have the code under the `cfg` predicate `pred`: those with `test`, or with the
@@ -398,7 +456,7 @@ fn problems(texts: &[(String, String)], carriers: &[Carrier]) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{CARRIERS, CRATES, Carrier, check, for_tests, is_read, problems};
+    use super::{CARRIERS, CRATES, Carrier, WITHOUT_EXPORTS, check, for_tests, is_read, problems, unlisted};
 
     const HANDS: &[Carrier] = &[Carrier { file: "crates/doc/src/depth.rs", reads: "Carried::here", sets: "Carried::set" }];
 
@@ -637,6 +695,26 @@ mod tests {
         for carrier in CARRIERS {
             assert!(is_read(carrier.file), "{}", carrier.file);
         }
+    }
+
+    #[test]
+    fn a_crate_with_state_of_a_thread_is_in_a_list() {
+        let files = [
+            ("crates/doc/src/lost.rs", LOST),
+            ("crates/tools/src/lost.rs", LOST),
+            ("crates/fresh/src/plain.rs", "// thread_local! { static LOST: u8 = 0; }\nfn plain() {}\n"),
+            ("crates/fresh/src/lost.rs", LOST),
+            ("crates/fresh/src/more.rs", LOST),
+            ("crates/checked/src/tests.rs", LOST),
+            ("crates/counted/src/lib.rs", "#[cfg(test)]\nthread_local!(static CALLS: Cell<u8> = const { Cell::new(0) });\n"),
+            ("apps/vectorcraft/src/main.rs", LOST),
+        ];
+        let read = |path: &str| files.iter().find(|(own, _)| *own == path).map(|(_, text)| (*text).to_owned());
+        let paths: Vec<String> = files.iter().map(|(path, _)| (*path).to_owned()).collect();
+        let found = unlisted(&paths, &read);
+        let [line] = found.as_slice() else { panic!("{found:?}") };
+        assert!(line.starts_with("crates/fresh/src/lost.rs: [carried-state] crates/fresh has state of a thread"), "{line}");
+        assert!(WITHOUT_EXPORTS.iter().all(|name| !CRATES.contains(name)), "a crate is in both lists");
     }
 
     #[test]
