@@ -439,12 +439,13 @@ pub enum OperandTaker {
 /// The most inline graphics that [`count_shapes`] looks into.
 const MAX_COUNTED_GRAPHICS: usize = 256;
 
-/// The most answers that [`draws_bars`] keeps.
-const MAX_KEPT_BARS: usize = 4;
+/// The most answers that [`blanks_draw`] keeps.
+const MAX_KEPT_BLANKS: usize = 4;
 
-/// Does the laid-out `t` draw an underline or strikethrough of a run that is not an inline graphic? The last
-/// answers are kept, as the panel asks every frame.
-fn draws_bars(t: &TextObject) -> bool {
+/// Does type `t` of `d`, which has no letters, draw an outline beside its inline graphics when it is laid out: a tab
+/// leader, a list marker, a ruby reading, a shape that its font has for white space, or an underline or strikethrough
+/// of a run that is not an inline graphic? The last answers are kept, as the panel asks every frame.
+fn blanks_draw(d: &Document, t: &TextObject) -> bool {
     use vectorcraft_text::{FontDb, LayoutStamp};
 
     thread_local! {
@@ -456,12 +457,14 @@ fn draws_bars(t: &TextObject) -> bool {
         return draws;
     }
     #[cfg(test)]
-    BARS_LAID_OUT.set(BARS_LAID_OUT.get() + 1);
-    let db = FontDb::global();
-    let bars = vectorcraft_text::decorations(&vectorcraft_text::layout(db, t), db, t);
-    let draws = bars.iter().any(|(run, _)| t.runs.get(*run).is_some_and(|r| r.inline.is_none()));
+    BLANKS_LAID_OUT.set(BLANKS_LAID_OUT.get() + 1);
+    let (db, sized) = (FontDb::global(), d.inline_resolved(t));
+    let layout = vectorcraft_text::layout(db, &sized);
+    let has_bar = |run: usize| t.runs.get(run).is_some_and(|r| r.inline.is_none());
+    let draws = layout.glyphs.iter().chain(&layout.ruby).any(|g| !g.outline.elements().is_empty())
+        || vectorcraft_text::decorations(&layout, db, &sized).iter().any(|(run, _)| has_bar(*run));
     KEPT.with_borrow_mut(|kept| {
-        kept.truncate(MAX_KEPT_BARS - 1);
+        kept.truncate(MAX_KEPT_BLANKS - 1);
         kept.push_front((stamp, t.clone(), draws));
     });
     draws
@@ -469,8 +472,8 @@ fn draws_bars(t: &TextObject) -> bool {
 
 #[cfg(test)]
 thread_local! {
-    /// Tests: how many times [`draws_bars`] laid type out.
-    static BARS_LAID_OUT: Cell<usize> = const { Cell::new(0) };
+    /// Tests: how many times [`blanks_draw`] laid type out.
+    static BLANKS_LAID_OUT: Cell<usize> = const { Cell::new(0) };
 }
 
 #[cfg(test)]
@@ -524,25 +527,23 @@ fn count_shapes(d: &Document, n: &Node, taker: OperandTaker, ancestors: &[&Node]
         count(&symbol.art, true, around, true, false, out);
         out.inside.pop();
     }
-    /// Does `t` draw a letter, or an underline or strikethrough, which spaces have too? A line separator is no
-    /// wider than a line break and has none. Vertical type and type on a path draw no such bars
-    /// ([`vectorcraft_text::decorations`]). Spaces past the end of an area draw none.
-    fn draws_letters(t: &vectorcraft_doc::TextObject) -> bool {
+    /// Does type `t` of `d` draw a letter, or an underline, a strikethrough, a tab leader, a list marker or a ruby
+    /// reading, which white space has too? A line separator is no wider than a line break and has no line. Vertical
+    /// type and type on a path draw no underline or strikethrough ([`vectorcraft_text::decorations`]). White space past
+    /// the end of an area draws nothing. An inline graphic can have a list marker beside it and a reading over it.
+    fn draws_letters(d: &Document, t: &TextObject) -> bool {
         use vectorcraft_doc::TextKind;
 
-        let runs = || t.runs.iter().filter(|r| r.inline.is_none());
+        let runs = || t.runs.iter().filter(|r| r.inline.is_none() && !r.text.is_empty());
         if runs().any(|r| !r.text.trim().is_empty()) {
             return true;
         }
         let barred = runs().any(|r| (r.style.underline || r.style.strikethrough) && r.text.contains(|c: char| !c.is_control() && c != '\u{2028}'));
-        if !barred || t.vertical {
-            return false;
+        if barred && !t.vertical && matches!(t.kind, TextKind::Point) {
+            return true;
         }
-        match &t.kind {
-            TextKind::Point => true,
-            TextKind::OnPath { .. } => false,
-            TextKind::Area { .. } => draws_bars(t),
-        }
+        let marked = !t.ruby.is_empty() || t.para_styles().any(|p| p.list.is_some());
+        (marked || runs().next().is_some()) && blanks_draw(d, t)
     }
     /// Count `leaf`, a leaf shape or a live object or symbol instance that counts as one.
     fn count_leaf(leaf: &Node, around: Option<&Around>, out: &mut Count) {
@@ -557,7 +558,7 @@ fn count_shapes(d: &Document, n: &Node, taker: OperandTaker, ancestors: &[&Node]
             let graphics = t.runs.iter().filter_map(|r| r.inline.as_ref()).take(MAX_COUNTED_GRAPHICS);
             // A graphic without a symbol draws nothing.
             let shown = graphics.filter(|g| out.d.symbol(&g.symbol).is_some()).take(2).count();
-            out.total += if shown == 0 { 1 } else { shown + usize::from(out.total + shown < 2 && draws_letters(t)) };
+            out.total += if shown == 0 { 1 } else { shown + usize::from(out.total + shown < 2 && draws_letters(out.d, t)) };
             out.copied = out.total == 1 && is_copied(leaf, around);
             return;
         }
@@ -575,7 +576,7 @@ fn count_shapes(d: &Document, n: &Node, taker: OperandTaker, ancestors: &[&Node]
                 }
                 count_symbol(&graphic.symbol, around, out);
             }
-            out.total += usize::from(out.total < 2 && draws_letters(t));
+            out.total += usize::from(out.total < 2 && draws_letters(out.d, t));
             return;
         }
         out.total += 1;
@@ -730,10 +731,31 @@ mod tests {
                 members.push(Arc::new(Node::new(NodeId(920), NodeKind::Text(Box::new(text)))));
                 let mut group = Node::group(NodeId(930), members);
                 group.appearance.effects.push(Effect { id: effect.into(), params: serde_json::json!({"moveH": 5}), visible: true });
-                BARS_LAID_OUT.set(0);
+                BLANKS_LAID_OUT.set(0);
                 assert_eq!(shape_count(&d, &group, OperandTaker::Pathfinder), 2, "{effect}, {before} before");
-                assert_eq!(BARS_LAID_OUT.get(), want, "{effect}, {before} before");
+                assert_eq!(BLANKS_LAID_OUT.get(), want, "{effect}, {before} before");
             }
+        }
+    }
+
+    /// A tab after an inline graphic has the leader of the next stop past the graphic, which is as wide as the art of
+    /// its symbol in the document. Type that does not hold that size counts by it too.
+    #[test]
+    fn a_tab_leader_counts_by_the_size_of_the_graphic_before_it() {
+        use vectorcraft_doc::{CharStyle, Effect, InlineArt, Symbol, TabAlign, TabStop, TextRun};
+
+        let wide = Node::path(NodeId(900), shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 10.0)), Appearance::default_art());
+        let mut d = Document::new(400.0, 400.0);
+        d.symbols.push(Symbol { name: "Wide".into(), art: Arc::new(wide), dynamic: false });
+        // The graphic is as high as the type, so it is more than 40 pt wide.
+        for (position, want) in [(30.0, 1), (200.0, 2)] {
+            let style = CharStyle { size: 12.0, ..CharStyle::default() };
+            let mut text = TextObject::point(craft_geom::Point::ZERO, "\t", style.clone());
+            text.runs.insert(0, TextRun::inline(InlineArt::new("Wide"), style));
+            text.para.tabs = vec![TabStop { position, align: TabAlign::Left, leader: ".".into(), align_on: '.' }];
+            let mut group = Node::group(NodeId(930), vec![Arc::new(Node::new(NodeId(920), NodeKind::Text(Box::new(text))))]);
+            group.appearance.effects.push(Effect { id: "pathfinder.divide".into(), params: serde_json::json!({}), visible: true });
+            assert_eq!(shape_count(&d, &group, OperandTaker::Pathfinder), want, "a stop at {position} pt");
         }
     }
 

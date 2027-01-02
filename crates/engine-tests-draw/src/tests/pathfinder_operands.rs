@@ -278,32 +278,72 @@ fn inline_graphics_in_a_group_with_a_pathfinder_effect_are_counted() {
     }
 }
 
-/// A space counts beside an inline graphic when it is underlined or struck through, as the effect takes the bar.
-/// A line separator has no width and no bar.
+/// White space counts beside an inline graphic when it has an underline, a strikethrough, a tab leader or a list
+/// marker, as the effect takes what it draws. So do the list marker and the ruby reading of the graphic itself. A line
+/// separator has no width and no bar.
 #[test]
-fn the_bar_of_a_space_beside_an_inline_graphic_is_counted() {
-    for (space, underline, strikethrough, want) in
-        [("   ", false, false, 1), ("   ", true, false, 2), ("   ", false, true, 2), ("\u{2028}", true, true, 1)]
-    {
+fn white_space_that_draws_beside_an_inline_graphic_is_counted() {
+    use vectorcraft_doc::text::ParaList;
+    use vectorcraft_doc::{RubySpan, TabAlign, TabStop};
+
+    fn graphic_alone(t: &mut TextObject) {
+        t.runs.remove(0);
+        t.runs[0].style.fill = blue();
+    }
+    fn lead(t: &mut TextObject, leader: &str) {
+        t.para.tabs = vec![TabStop { position: 100.0, align: TabAlign::Left, leader: leader.into(), align_on: '.' }];
+    }
+    fn underline_and_strike(t: &mut TextObject) {
+        t.runs[0].style.underline = true;
+        t.runs[0].style.strikethrough = true;
+    }
+    type Case = (&'static str, &'static str, fn(&mut TextObject), usize);
+    let cases: [Case; _] = [
+        ("plain spaces", "   ", |_| {}, 1),
+        ("underlined spaces", "   ", |t| t.runs[0].style.underline = true, 2),
+        ("struck spaces", "   ", |t| t.runs[0].style.strikethrough = true, 2),
+        ("a line separator with both bars", "\u{2028}", underline_and_strike, 1),
+        ("a tab without a leader", "\t", |t| lead(t, ""), 1),
+        ("a tab with a leader", "\t", |t| lead(t, "."), 2),
+        ("a space in a list", " ", |t| t.para.list = Some(ParaList::default()), 2),
+        ("the graphic alone", "", graphic_alone, 1),
+        (
+            "the graphic alone in a list",
+            "",
+            |t| {
+                graphic_alone(t);
+                t.para.list = Some(ParaList::default());
+            },
+            2,
+        ),
+        (
+            "the graphic alone with a ruby reading",
+            "",
+            |t| {
+                graphic_alone(t);
+                t.ruby = vec![RubySpan::new(0, t.runs[0].text.len(), "Hi")];
+            },
+            2,
+        ),
+    ];
+    for (what, characters, change, want) in cases {
         let mut s = session();
         let text = type_with_square(&mut s, true);
         edit(&mut s, text, |n| {
             let NodeKind::Text(t) = &mut n.kind else { panic!("type") };
-            t.runs[0].text = space.into();
-            t.runs[0].style.underline = underline;
-            t.runs[0].style.strikethrough = strikethrough;
+            t.runs[0].text = characters.into();
+            change(t);
         });
         let g = group(&mut s, &[text]);
         edit(&mut s, g, |n| n.appearance.effects.push(Effect { id: "pathfinder.divide".into(), params: json!({}), visible: true }));
         let doc = &s.doc().unwrap().doc;
         for taker in [OperandTaker::ShapeMode, OperandTaker::Pathfinder, OperandTaker::Trap] {
-            let what = format!("{taker:?}, {space:?}, underline: {underline}, strikethrough: {strikethrough}");
-            assert_eq!(operand_count(doc, &[g], taker), want, "{what}");
+            assert_eq!(operand_count(doc, &[g], taker), want, "{taker:?}, {what}");
         }
         let hook = |n: &Node| vectorcraft_render::effects::outline_object(Some(doc), n);
         let drawn = vectorcraft_render::effects::pathfinder_children(Some(doc), doc.node(g).unwrap(), Some(&hook)).unwrap();
         let drawn: Vec<Node> = drawn.iter().map(|n| Node::clone(n)).collect();
-        assert_eq!(area(&drawn, &blue()) > 1.0, want == 2, "the effect takes the bar");
+        assert_eq!(area(&drawn, &blue()) > 1.0, want == 2, "{what}: what the effect takes");
     }
 }
 

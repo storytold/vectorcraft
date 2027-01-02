@@ -12646,6 +12646,38 @@ fn type_with_graphics_or_color_glyphs_has_more_than_one_look() {
     assert!(!paints_type_in_more_than_one_look(&framed), "letters in the type's own fill alone");
 }
 
+/// The line of underlined or struck spaces and the leader of a tab have outlines in the paint of their run, so type has
+/// more than one look when its letters have another paint. White space that draws nothing adds no look.
+#[test]
+fn white_space_that_draws_in_another_paint_is_another_look() {
+    use vectorcraft_doc::{TabAlign, TabStop, TextRun};
+    let (black, red) = (Color::BLACK, Color::rgb8(255, 0, 0));
+    let plain = |fill: Color| CharStyle { fill: Paint::solid(fill), stroke: Paint::None, size: 40.0, ..CharStyle::default() };
+    let underlined = |fill: Color| CharStyle { underline: true, ..plain(fill) };
+    let struck = CharStyle { strikethrough: true, ..plain(red) };
+    let cases = [
+        ("plain spaces", "  ", plain(red), "", false),
+        ("underlined spaces", "  ", underlined(red), "", true),
+        ("underlined spaces in the paint of the letters", "  ", underlined(black), "", false),
+        ("struck spaces", "  ", struck, "", true),
+        ("a tab without a leader", "\t", plain(red), "", false),
+        ("a tab with a leader", "\t", plain(red), ".", true),
+    ];
+    for (what, blank, style, leader, more) in cases {
+        let mut t = TextObject::point(Point::new(20.0, 60.0), "I", plain(black));
+        t.runs.push(TextRun::new(blank, style));
+        t.para.tabs = vec![TabStop { position: 200.0, align: TabAlign::Left, leader: leader.into(), align_on: '.' }];
+        let n = Node::new(NodeId(1), NodeKind::Text(Box::new(t.clone())));
+        assert_eq!(paints_type_in_more_than_one_look(&n), more, "{what}");
+        // The area has no room for white space of this size, so only the letter counts.
+        t.runs[1].style.size = 400.0;
+        t.runs[1].text.insert(0, '\n');
+        t.kind = vectorcraft_doc::TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 300.0, 60.0)) };
+        let n = Node::new(NodeId(1), NodeKind::Text(Box::new(t)));
+        assert!(!paints_type_in_more_than_one_look(&n), "{what}, in an area without room for the white space");
+    }
+}
+
 /// The strokes that a writer draws share the limit on what the effects in brush art make: art that no
 /// longer fits stays as it is and counts for the warning. A stroke drawn again counts once. Art without
 /// effects isn't touched.
