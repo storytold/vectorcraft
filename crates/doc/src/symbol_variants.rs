@@ -150,9 +150,11 @@ fn read_variant(value: &serde_json::Value) -> Option<SymbolVariant> {
 #[derive(Debug, Default)]
 pub struct VariantLookup {
     /// The place in [`Document::symbols`] of the first symbol of each name.
-    places: OnceCell<Arc<HashMap<String, usize>>>,
+    pub(crate) places: OnceCell<Arc<HashMap<String, usize>>>,
     /// The stored variants looked up so far, by the variant's name; `None` for one that does not read.
     stored: RefCell<HashMap<String, Option<Arc<SymbolVariant>>>>,
+    /// The first number after each name that [`Self::unique_name`] has not found taken.
+    next: RefCell<HashMap<String, usize>>,
 }
 
 impl VariantLookup {
@@ -167,7 +169,10 @@ impl VariantLookup {
         v
     }
 
-    fn places(&self, doc: &Document) -> &Arc<HashMap<String, usize>> {
+    /// The place in [`Document::symbols`] of the first symbol of each name. The first call reads the names, and the
+    /// later ones answer from them, with the symbols noted with [`Self::added`] since. No symbol may be renamed,
+    /// moved or removed in between.
+    pub(crate) fn places(&self, doc: &Document) -> &Arc<HashMap<String, usize>> {
         self.places.get_or_init(|| Arc::new(doc.symbol_names()))
     }
 
@@ -201,7 +206,8 @@ impl VariantLookup {
         self.base(doc, name).unwrap_or(name)
     }
 
-    /// [`Document::is_variant_art`].
+    /// Is the art at `root` of `doc` a symbol variant's ([`Self::base`])? It is worked out from its base
+    /// symbol's art, so its objects are drawn but never listed or changed by their ids.
     pub fn is_variant_art(&self, doc: &Document, root: StoredRoot) -> bool {
         matches!(root, StoredRoot::Symbol(i) if doc.symbols.get(i).is_some_and(|s| self.base(doc, &s.name).is_some()))
     }
@@ -223,6 +229,24 @@ impl VariantLookup {
         if let (Some(places), Some(last)) = (self.places.get_mut(), doc.symbols.last()) {
             Arc::make_mut(places).entry(last.name.clone()).or_insert(doc.symbols.len() - 1);
         }
+    }
+
+    /// [`Document::unique_symbol_name`].
+    pub fn unique_name(&self, doc: &Document, base: &str) -> String {
+        let taken = |name: &str| {
+            #[cfg(test)]
+            tests::NAMES_TRIED.with(|n| n.set(n.get() + 1));
+            self.place(doc, name).is_some()
+        };
+        if !taken(base) {
+            return base.to_string();
+        }
+        let mut next = self.next.borrow_mut();
+        let from = next.get(base).copied().unwrap_or(2);
+        let free = (from..).map(|i| (i, format!("{base} {i}"))).find(|(_, name)| !taken(name));
+        let Some((i, name)) = free else { return base.to_string() };
+        next.insert(base.to_string(), i);
+        name
     }
 
     /// [`Document::symbols_hold`].
@@ -411,33 +435,47 @@ impl Document {
         self.symbol_variants().into_iter().map(|(name, v)| (name, v.of)).collect()
     }
 
-    /// Symbol `name` and its variants.
-    pub fn symbol_family(&self, name: &str) -> Vec<String> {
+    /// The names of symbol `name` and of its variants.
+    pub fn symbol_family(&self, name: &str) -> HashSet<String> {
         std::iter::once(name.to_string()).chain(self.symbol_variants().into_iter().filter(|(_, v)| v.of == name).map(|(n, _)| n)).collect()
     }
 
-    /// The object of a base symbol's art that object `id` of one of its variants' art is a copy of;
-    /// `None` when `id` is in no variant's art.
-    pub fn variant_source(&self, id: NodeId) -> Option<NodeId> {
-        fn find(copy: &Node, own: &Node, id: NodeId) -> Option<NodeId> {
-            if copy.id == id {
-                return Some(own.id);
+    /// The objects of the base symbols' art that the objects `ids` of their variants' art are copies of, by
+    /// the ids of the copies. An id that is in no variant's art is left out, and the first variant in name
+    /// order counts for one that several of them hold.
+    pub fn variant_sources(&self, ids: &HashSet<NodeId>) -> HashMap<NodeId, NodeId> {
+        /// Adds the sources of `copy` and of the objects in it, until `sources` has one for each of `ids`.
+        /// Returns whether it has.
+        fn add(copy: &Node, own: &Node, ids: &HashSet<NodeId>, sources: &mut HashMap<NodeId, NodeId>) -> bool {
+            if ids.contains(&copy.id) {
+                sources.entry(copy.id).or_insert(own.id);
+            }
+            if sources.len() == ids.len() {
+                return true;
             }
             if let (Some(copy), Some(own)) = (&copy.extras().mask, &own.extras().mask)
-                && let Some(found) = find(&copy.art, &own.art, id)
+                && add(&copy.art, &own.art, ids, sources)
             {
-                return Some(found);
+                return true;
             }
-            copy.children()?.iter().zip(own.children()?).find_map(|(copy, own)| find(copy, own, id))
+            let (copies, own) = (copy.children().into_iter().flatten(), own.children().into_iter().flatten());
+            copies.zip(own).any(|(copy, own)| add(copy, own, ids, sources))
         }
-        let stored = self.unknown.get(SYMBOL_VARIANTS)?.as_object()?;
+        let mut sources = HashMap::new();
+        if ids.is_empty() {
+            return sources;
+        }
         let variants = VariantLookup::default();
-        let art = |name: &str| variants.symbol(self, name).map(|s| &s.art);
-        stored.keys().find_map(|name| {
-            let copy = art(name)?;
-            let v = variants.variant(self, name)?;
-            find(copy, art(&v.of)?, id)
-        })
+        for name in self.unknown.get(SYMBOL_VARIANTS).and_then(|m| m.as_object()).into_iter().flat_map(|m| m.keys()) {
+            if let Some(copy) = variants.symbol(self, name)
+                && let Some(v) = variants.variant(self, name)
+                && let Some(own) = variants.symbol(self, &v.of)
+                && add(&copy.art, &own.art, ids, &mut sources)
+            {
+                break;
+            }
+        }
+        sources
     }
 
     /// Make symbol `name` the variant `v`, or an ordinary symbol with `None`. The map goes when it is
@@ -499,6 +537,8 @@ mod tests {
     thread_local! {
         /// How many stored variants [`read_variant`] has read on this thread.
         pub(super) static VARIANTS_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        /// How many names [`VariantLookup::unique_name`] has looked up on this thread.
+        pub(super) static NAMES_TRIED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     }
 
     fn instance(id: u64, symbol: &str) -> Arc<Node> {
@@ -550,7 +590,7 @@ mod tests {
         assert_eq!(d.base_symbol("Card variant"), "Card");
         assert_eq!(d.base_symbol("Star"), "Star");
         assert_eq!(d.listed_symbols().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["Card", "Dot", "Star"]);
-        assert_eq!(d.symbol_family("Card"), ["Card", "Card variant"]);
+        assert_eq!(d.symbol_family("Card"), HashSet::from(["Card", "Card variant"].map(String::from)));
         d.symbols[0].name = "Badge".into();
         d.rename_in_symbol_variants("Card", "Badge");
         d.symbols[2].name = "Sun".into();
@@ -582,7 +622,7 @@ mod tests {
         d.unknown.insert(SYMBOL_VARIANTS.into(), serde_json::json!({ "Card variant": { "of": "Card", "swaps": [{ "path": "0" }] } }));
         assert_eq!(d.variant_base("Card variant"), None);
         assert_eq!(d.listed_symbols().count(), 4);
-        assert_eq!(d.symbol_family("Card"), ["Card"]);
+        assert_eq!(d.symbol_family("Card"), HashSet::from(["Card".to_string()]));
         d.set_symbol_variant("Dot", Some(&SymbolVariant { of: "Card variant".into(), swaps: vec![] }));
         assert_eq!(d.variant_base("Dot"), Some("Card variant"), "it can have variants of its own");
     }
@@ -723,11 +763,61 @@ mod tests {
         few("listed", &mut || assert_eq!(d.listed_symbols().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["Star", "Card"]));
         few("variants", &mut || assert_eq!(d.symbol_variants().len(), COUNT));
         few("holds a missing symbol", &mut || assert!(!d.symbols_hold(d.symbols.iter().map(|s| s.name.as_str()), "Gone")));
-        few("source of a missing object", &mut || assert_eq!(d.variant_source(NodeId(99)), None));
+        let ids = HashSet::from([NodeId(1), NodeId(2), NodeId(99)]);
+        few("sources", &mut || assert_eq!(d.variant_sources(&ids), HashMap::from([(NodeId(1), NodeId(1)), (NodeId(2), NodeId(2))])));
         few("stored object", &mut || assert!(d.stored_node(NodeId(99)).is_none()));
+        let sources: Vec<Arc<Node>> = (0..COUNT).map(|i| instance(3, &format!("Card {i}"))).collect();
+        let boxes = d.symbol_boxes();
+        few("names of template sources", &mut || {
+            let names = sources.iter().map(|n| crate::repeater_template::template_name_in(n, |symbol| boxes.base_symbol(symbol)));
+            assert_eq!(names.collect::<Vec<_>>(), vec![Some("Card"); COUNT]);
+        });
         let mut kept = d.clone();
         few("drop broken", &mut || kept.drop_broken_variants());
         assert_eq!(kept.symbol_variants(), d.symbol_variants());
+    }
+
+    /// A lookup gives the free names that the document gives, for a name that was free and for one that has
+    /// numbered copies, whether or not a symbol takes the name given before.
+    #[test]
+    fn a_lookup_gives_the_free_names_that_the_document_gives() {
+        let mut d = doc();
+        let mut symbols = VariantLookup::default();
+        let cases = [
+            ("Moon", "Moon", true),
+            ("Moon", "Moon 2", false),
+            ("Moon", "Moon 2", true),
+            ("Moon", "Moon 3", true),
+            ("Card", "Card 2", true),
+            ("Moon 3", "Moon 3 2", true),
+            ("Moon", "Moon 4", false),
+            ("Card", "Card 3", false),
+        ];
+        for (base, name, takes_it) in cases {
+            assert_eq!((symbols.unique_name(&d, base).as_str(), d.unique_symbol_name(base).as_str()), (name, name));
+            if takes_it {
+                d.symbols.push(Symbol { name: name.into(), art: Arc::new(Node::group(NodeId(1), vec![])), dynamic: false });
+                symbols.added(&d);
+            }
+        }
+    }
+
+    /// Naming many symbols after one name looks up a few names for each of them, not all the names given before.
+    #[test]
+    fn many_symbols_of_one_name_are_numbered_with_a_few_lookups_each() {
+        const COUNT: usize = 100;
+        let mut d = Document::new(100.0, 100.0);
+        let mut symbols = VariantLookup::default();
+        let before = NAMES_TRIED.with(std::cell::Cell::get);
+        for _ in 0..COUNT {
+            let name = symbols.unique_name(&d, "Moon");
+            d.symbols.push(Symbol { name, art: Arc::new(Node::group(NodeId(1), vec![])), dynamic: false });
+            symbols.added(&d);
+        }
+        let tried = NAMES_TRIED.with(std::cell::Cell::get) - before;
+        assert!(tried <= 3 * COUNT, "{tried} names looked up");
+        let wanted: Vec<String> = (1..=COUNT).map(|i| if i == 1 { "Moon".to_string() } else { format!("Moon {i}") }).collect();
+        assert_eq!(d.symbols.iter().map(|s| s.name.clone()).collect::<Vec<_>>(), wanted);
     }
 
     /// A lookup that has answered takes in the variants it sets and the symbols it is told of, as the
@@ -783,9 +873,12 @@ mod tests {
         for (id, passed, found) in [(101, 0, true), (103, 1, true), (106, 3, true), (102, 3, false)] {
             assert_eq!(read(&mut || assert_eq!(d.stored_node(NodeId(id)).is_some(), found, "{id}")), passed, "{id}");
         }
-        // The source of an object of the first variant's art, of the last one's and of no variant's.
-        for (id, passed, source) in [(102, 1, Some(NodeId(101))), (105, 3, Some(NodeId(101))), (106, 3, None)] {
-            assert_eq!(read(&mut || assert_eq!(d.variant_source(NodeId(id)), source, "{id}")), passed, "{id}");
+        // The sources of objects read the variants up to the last one that holds one of them, each once: all
+        // of them when an object is in no variant's art, and none without objects.
+        for (ids, copies, passed) in [(vec![101, 102, 104, 105], vec![102, 104, 105], 3), (vec![102], vec![102], 1), (vec![], vec![], 0)] {
+            let ids: HashSet<NodeId> = ids.into_iter().map(NodeId).collect();
+            let sources: HashMap<NodeId, NodeId> = copies.into_iter().map(|id| (NodeId(id), NodeId(101))).collect();
+            assert_eq!(read(&mut || assert_eq!(d.variant_sources(&ids), sources)), passed, "{ids:?}");
         }
         let variants = VariantLookup::default();
         assert_eq!(read(&mut || assert_eq!(variants.base(&d, "Dot"), None)), 0);

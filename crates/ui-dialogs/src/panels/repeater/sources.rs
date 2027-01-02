@@ -14,7 +14,7 @@ use craft::ui::primitives::textures::{Priority, ThumbPaint, ThumbRequest};
 use craft::ui::tile_grid::{GridZoom, Tile, TileGrid};
 use serde_json::{Value, json};
 use vectorcraft_doc::repeater_sources::SourceSelection;
-use vectorcraft_doc::{Document, Node, NodeId, NodeKind, RepeatKind};
+use vectorcraft_doc::{Document, Node, NodeId, NodeKind, RepeatKind, VariantLookup};
 
 use super::{dimmed_for, row};
 use crate::panels::layers::{LINK_THUMBS, NodeThumb, NodeThumbs, link_thumbnails};
@@ -138,9 +138,9 @@ pub fn repeated_art(doc: &Document, id: NodeId) -> Option<&[Arc<Node>]> {
     }
 }
 
-fn source_label(doc: &Document, source: &Node) -> String {
+fn source_label(doc: &Document, variants: &VariantLookup, source: &Node) -> String {
     match &source.kind {
-        NodeKind::SymbolInstance { symbol, .. } => doc.base_symbol(symbol).to_owned(),
+        NodeKind::SymbolInstance { symbol, .. } => variants.base_symbol(doc, symbol).to_owned(),
         _ => source.name.clone().unwrap_or_else(|| tl!("Artwork").to_owned()),
     }
 }
@@ -148,12 +148,13 @@ fn source_label(doc: &Document, source: &Node) -> String {
 /// The list of `sources`. Returns the selected one when Delete or Backspace was pressed on it. The list takes these keys
 /// on every tile, so that they do not go on to the canvas and delete the whole Repeater.
 fn source_grid(ui: &mut egui::Ui, uid: u64, doc: &Arc<Document>, sources: &[Arc<Node>], selection: &mut Selection<NodeId>) -> Option<NodeId> {
-    let source = keyed(sources, |source: &Arc<Node>| source.id).with_text(|source| Cow::Owned(source_label(doc, source)));
+    let variants = VariantLookup::default();
+    let source = keyed(sources, |source: &Arc<Node>| source.id).with_text(|source| Cow::Owned(source_label(doc, &variants, source)));
     let by_id: std::collections::HashMap<_, _> = sources.iter().map(|source| (source.id, source)).collect();
     let grid = TileGrid::new(tl!("Sources")).select(SelectMode::Single).max_rows(2).deletable(true).zoom(GridZoom::Fixed(TILE_ZOOM));
     let grid = grid.selection(Bind::bound(selection)).show_items(ui, &source, &mut |node, _| {
         let Some(&art) = by_id.get(node) else { return Tile::new(String::new()) };
-        let name = source_label(doc, art);
+        let name = source_label(doc, &variants, art);
         let (doc, art) = (doc.clone(), art.clone());
         Tile::new(name).thumb(ThumbAspect::SQUARE, move |painter, rect| {
             let ctx = painter.painter.ctx();

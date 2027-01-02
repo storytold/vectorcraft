@@ -8,7 +8,9 @@ use std::sync::Arc;
 
 use craft_geom::Affine;
 use vectorcraft_color::{Color, Paint};
-use vectorcraft_doc::{AppearanceItem, Document, Knockout, Node, NodeId, NodeKind, StrokeLayer, Symbol, SymbolExportType, SymbolOverride};
+use vectorcraft_doc::{
+    AppearanceItem, Document, Knockout, Node, NodeId, NodeKind, StrokeLayer, Symbol, SymbolExportType, SymbolOverride, VariantLookup,
+};
 use vectorcraft_eps_read::ai_editing::{DYNAMIC_KEY, MAX_OVERRIDES_BYTES, OVERRIDES_KEY, PATTERN_SPACE_KEY, VARIANT_KEY};
 
 use super::copies::{SHORT_TEXT, long_text};
@@ -434,6 +436,7 @@ impl<'d> PlacedSymbols<'d> {
 /// what the art of each of those symbols places, so that it is looked through once.
 pub(super) fn asked_symbols<'a: 'd, 'd>(
     doc: &'a Document,
+    symbols: &VariantLookup,
     art: &'d Node,
     resources: &ResourceSymbols<'a>,
     known: &mut HashMap<&'a str, PlacedSymbols<'a>>,
@@ -446,7 +449,7 @@ pub(super) fn asked_symbols<'a: 'd, 'd>(
             continue;
         }
         if !known.contains_key(name)
-            && let Some(sym) = doc.symbols.iter().find(|s| s.name == name)
+            && let Some(sym) = symbols.symbol(doc, name)
         {
             known.insert(&sym.name, PlacedSymbols::of(&sym.art, resources));
         }
@@ -534,7 +537,7 @@ impl Writer<'_> {
 
     /// [`Self::instance_text`] of instance `n` of `symbol`.
     pub(super) fn instance_changes(&mut self, n: &Node, symbol: &str) -> bool {
-        let sym = self.symbol_doc.symbols.iter().find(|s| s.name == symbol);
+        let sym = self.symbol_lookup.symbol(self.symbol_doc, symbol);
         sym.is_some_and(|s| self.instance_text(n.id, s, &n.extras().symbol_overrides))
     }
 
@@ -561,7 +564,7 @@ impl Writer<'_> {
     /// ([`Self::scale_held`]). Meant for a symbol whose art is plain paths, compound paths and groups:
     /// other art's definition may take fewer matrices than this finds.
     pub(super) fn instance_with_room(&mut self, n: &Node, symbol: &str, xf: Affine) -> bool {
-        let Some(sym) = self.symbol_doc.symbols.iter().find(|s| s.name == symbol) else { return false };
+        let Some(sym) = self.symbol_lookup.symbol(self.symbol_doc, symbol) else { return false };
         let overrides = &n.extras().symbol_overrides;
         let to_held = self.definition_xf(symbol);
         let xf = xf * to_held.inverse();
@@ -580,7 +583,7 @@ impl Writer<'_> {
     /// of ([`names_same_parts`]).
     fn changes_moved(&mut self, sym: &Symbol, overrides: &[SymbolOverride], to_held: Affine) -> Option<(Arc<Node>, MovedPaths)> {
         let (art, _) = self.unbaked_art(&sym.name, &sym.art);
-        let live = self.live.symbols.iter().find(|s| s.name == sym.name);
+        let live = self.live_lookup.symbol(self.live, &sym.name);
         if live.is_some_and(|live| !names_same_parts(&live.art, &art, overrides)) {
             return None;
         }
@@ -603,7 +606,7 @@ impl Writer<'_> {
         if let Some(held) = known.get(symbol) {
             return *held;
         }
-        let Some(sym) = self.symbol_doc.symbols.iter().find(|s| s.name == symbol) else { return (1.0, true) };
+        let Some(sym) = self.symbol_lookup.symbol(self.symbol_doc, symbol) else { return (1.0, true) };
         if depth >= MAX_NEST {
             return (1.0, true);
         }
@@ -713,7 +716,7 @@ impl Writer<'_> {
     /// that definition where instances are written live ([`Self::live_instance`]): its own state and
     /// its matrix allow an instance.
     fn needs_definition(&self, n: &Node, symbol: &str, xf: Affine) -> bool {
-        let dynamic = self.symbol_doc.symbols.iter().find(|s| s.name == symbol).is_some_and(|s| s.dynamic);
+        let dynamic = self.symbol_lookup.symbol(self.symbol_doc, symbol).is_some_and(|s| s.dynamic);
         let own = vectorcraft_brush::stain(n).is_some()
             || n.extras().repeater_color.is_some()
             || vectorcraft_doc::symbol_overrides::scales_art_strokes(n)
@@ -730,8 +733,8 @@ impl Writer<'_> {
     /// definitions of their symbols ([`Self::definition_xf`]).
     fn variant_kept(&mut self, name: &str) -> Option<Vec<u8>> {
         let doc = self.symbol_doc;
-        let mut v = doc.symbol_variant(name)?;
-        let base = doc.symbols.iter().find(|s| s.name == v.of)?;
+        let mut v = Arc::unwrap_or_clone(self.symbol_lookup.variant(doc, name)?);
+        let base = self.symbol_lookup.symbol(doc, &v.of)?;
         let (omissions, version) = (&mut self.symbol_omissions, self.version);
         let written = v.swaps.iter().map(|s| kept_part(&base.art, &s.path, true, omissions, version).map(|(_, path)| path.into_owned()));
         let written: Vec<Vec<u32>> = written.collect::<Option<_>>()?;
@@ -813,7 +816,7 @@ impl Writer<'_> {
     /// [`MAX_SYMBOLS`], any symbol not defined yet may be one of those left out
     /// ([`Self::define_symbol`]), whose instances are written as art.
     pub(super) fn keeps_moved_definition(&mut self, n: &Node, symbol: &str, xf: Affine, in_symbol: bool) -> bool {
-        let sym = self.symbol_doc.symbols.iter().find(|s| s.name == symbol);
+        let sym = self.symbol_lookup.symbol(self.symbol_doc, symbol);
         let overrides = &n.extras().symbol_overrides;
         let held = self.definition_xf(symbol);
         let xf = xf * held.inverse();
@@ -883,7 +886,7 @@ impl Writer<'_> {
         let doc = self.symbol_doc;
         let mut own = false;
         let mut used = vec![];
-        if let Some(sym) = doc.symbols.iter().find(|s| s.name == name) {
+        if let Some(sym) = self.symbol_lookup.symbol(doc, name) {
             let pattern = |p: &Paint| matches!(p, Paint::Pattern { .. });
             vectorcraft_doc::swatches::walk_with_masks(&sym.art, &mut |m| {
                 own |= vectorcraft_doc::pattern::uses_pattern(m, None);
@@ -961,7 +964,7 @@ impl Writer<'_> {
             return true;
         }
         let doc = self.symbol_doc;
-        let Some(sym) = doc.symbols.iter().find(|s| s.name == name) else { return false };
+        let Some(sym) = self.symbol_lookup.symbol(doc, name) else { return false };
         if self.defining_symbols.iter().any(|d| d == name) {
             return false;
         }
@@ -1223,5 +1226,38 @@ impl Writer<'_> {
             }
         }
         let _ = writeln!(s, "%AI{since}_EndSymbolList\n%AI5_End_NonPrinting--");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use vectorcraft_doc::{SymbolSwap, SymbolVariant, symbols_read};
+
+    use super::*;
+
+    /// Each of many variants of one symbol keeps the symbol that replaces its nested one, and the names of the
+    /// document's symbols are read once for all of them.
+    #[test]
+    fn many_variants_are_kept_with_one_read_of_the_symbols() {
+        const COUNT: usize = 60;
+        let variant =
+            |i: usize| SymbolVariant { of: "Card".into(), swaps: vec![SymbolSwap { path: vec![0], symbol: format!("Star {i}"), scale: [1.0, 1.0] }] };
+        let mut doc = Document::new(100.0, 100.0);
+        let dot = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Dot".into(), xf: Affine::IDENTITY });
+        let card = Arc::new(Node::group(doc.alloc_id(), vec![Arc::new(dot)]));
+        for i in 0..COUNT {
+            let name = format!("Card {i}");
+            doc.symbols.push(Symbol { name: name.clone(), art: card.clone(), dynamic: true });
+            doc.set_symbol_variant(&name, Some(&variant(i)));
+        }
+        // The base symbol is the last one, so that a search for it passes all the others.
+        doc.symbols.push(Symbol { name: "Card".into(), art: card, dynamic: true });
+
+        let mut writer = Writer::new(&doc, Affine::IDENTITY, (0.0, 0.0));
+        let before = symbols_read();
+        let kept: Vec<Vec<u8>> = (0..COUNT).map(|i| writer.variant_kept(&format!("Card {i}")).unwrap()).collect();
+        assert_eq!(symbols_read() - before, doc.symbols.len());
+        let read: Vec<SymbolVariant> = kept.iter().map(|json| serde_json::from_slice(json).unwrap()).collect();
+        assert_eq!(read, (0..COUNT).map(variant).collect::<Vec<_>>());
     }
 }

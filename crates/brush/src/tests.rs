@@ -1108,6 +1108,25 @@ fn a_stored_brush_keeps_its_clipping_path() {
     }
 }
 
+/// The last brushes that a document stores read as they do in its library. They are not given when the document
+/// stores fewer of them, or when one of them holds an image or cannot be read.
+#[test]
+fn the_last_stored_brushes_are_those_of_the_library() {
+    let brush = |name: &str, art: Node| Brush { name: name.into(), ..art_brush(art, ArtScale::Stretch) };
+    let mut d = Document::new(100.0, 100.0);
+    assert!(last_stored(&d, 1).is_none(), "the document stores no brushes");
+    store(&mut d, &[brush("One", rect_art(10.0, 4.0)), brush("Two", rect_art(11.0, 4.0))]);
+    append(&mut d, &[brush("Three", rect_art(12.0, 4.0))]);
+    let read = library(&d);
+    assert_eq!(read.iter().map(|b| b.name.as_str()).collect::<Vec<_>>(), ["One", "Two", "Three"]);
+    assert_eq!(last_stored(&d, 2).as_deref(), Some(&read[1..]));
+    assert!(last_stored(&d, 4).is_none(), "the document stores three brushes");
+    append(&mut d, &[brush("Photo", linked_art(10.0, 4.0))]);
+    assert!(last_stored(&d, 1).is_none(), "the last brush holds an image");
+    d.unknown.get_mut(DOC_KEY).unwrap().as_array_mut().unwrap().push(serde_json::json!("Unreadable"));
+    assert!(last_stored(&d, 1).is_none(), "the last brush cannot be read");
+}
+
 /// Where a curve meets a sharp corner, the corner tile reaches the side tiles on the curve: the
 /// middle of the band is filled all the way along the path.
 #[test]

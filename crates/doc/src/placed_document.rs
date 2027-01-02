@@ -38,7 +38,7 @@ use crate::source_icc::{InkSource, note_inks, watch_inks};
 use crate::symbol_nine_slice::{keeps_slices, shown_symbols};
 use crate::{
     Appearance, AppearanceItem, Document, ImageBlob, ImageObject, LinkInfo, Node, NodeKind, PatternDef, PlacementOptions, Shared, Symbol,
-    SymbolNineSlice,
+    SymbolNineSlice, VariantLookup,
 };
 
 mod baked;
@@ -5576,17 +5576,18 @@ impl Document {
         let src = self.clone();
         let sliced = src.symbols_with_slices();
         let sizes = InlineSizes::new(&src);
-        let mut added = vec![];
+        let had = self.symbols.len();
+        let mut names = VariantLookup::default();
         for s in src.symbols.iter().filter(|s| sliced.contains(s.name.as_str()) && src.unsliced_copy(&s.name).is_none()) {
-            let name = self.unique_symbol_name(&s.name);
+            let name = names.unique_name(self, &s.name);
             self.set_unsliced_copy(&s.name, &name);
             self.copy_symbol_natural_size(&src, &s.name, &name);
             self.keep_inline_size(&sizes, &s.name, &name);
-            self.symbols.push(Symbol { name: name.clone(), ..s.clone() });
-            added.push(name);
+            self.symbols.push(Symbol { name, ..s.clone() });
+            names.added(self);
         }
         let copies = self.placed_reads.unsliced_copies.clone();
-        for s in self.symbols.iter_mut().filter(|s| added.contains(&s.name)) {
+        for s in self.symbols.iter_mut().skip(had) {
             point_at_unsliced(Arc::make_mut(&mut s.art), &HashSet::new(), "", Some(&copies));
         }
     }

@@ -209,7 +209,7 @@ fn template_from_group(doc: &Document, id: NodeId, cmd: &str) -> Result<Repeater
         .iter()
         .filter(|node| node.visible && !node.is_clipping_path())
         .filter_map(|node| {
-            let (name, bounds) = (template_name_in(node, Some(doc))?, node.geometric_bounds_with(&symbols)?);
+            let (name, bounds) = (template_name_in(node, |symbol| symbols.base_symbol(symbol))?, node.geometric_bounds_with(&symbols)?);
             (bounds.width() > 0.0 && bounds.height() > 0.0).then(|| TemplateArea { name: name.to_owned(), bounds })
         })
         .collect();

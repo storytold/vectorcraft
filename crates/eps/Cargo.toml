@@ -40,8 +40,8 @@ serde_json = { workspace = true }
 
 [dev-dependencies]
 craft-eps = { workspace = true }
-# Images read with little memory.
-vectorcraft-doc = { workspace = true, features = ["image-room"] }
+# How many times the symbol list is read to find symbols by name, and images read with little memory.
+vectorcraft-doc = { workspace = true, features = ["symbol-read-count", "image-room"] }
 # Without vectorcraft-engine, which depends on this crate.
 vectorcraft-testkit = { package = "vectorcraft-testkit-core", path = "../testkit-core" }
 vectorcraft-text = { workspace = true, features = ["test-fonts", "bundled-fonts"] }

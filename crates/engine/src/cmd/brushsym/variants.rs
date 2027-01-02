@@ -8,7 +8,7 @@ use std::hash::{Hash as _, Hasher as _};
 
 use vectorcraft_doc::{SymbolSwap, SymbolVariant, TextKind, TextWrap, VariantLookup, symbol_overrides};
 
-use super::symbols::{art_symbols, rename_everywhere, selected_instances};
+use super::symbols::{art_symbols, selected_instances, show_renamed};
 use super::{
     Arc, Document, EngineError, Node, NodeId, NodeKind, Result, Session, Symbol, SymbolRegistration, Value, bad, brush, dynamic, given, ids_json,
     json, named_ids, set_natural_size,
@@ -17,6 +17,7 @@ use crate::cmd::clipboard::{SymbolOptions, resources::same_but_ids};
 use crate::cmd::object::check_shared_masks;
 use crate::cmd::repeater::{refresh_changed_stored_wrap, same_stored_wrap_inputs};
 use crate::cmd::textwrap::WrapRefreshBudget;
+use crate::cmd::unique_name;
 
 /// Instances, and the path of a nested instance in their symbol's art: `None` for the command's `path`.
 type NestedTarget = (Vec<NodeId>, Option<Vec<u32>>);
@@ -58,6 +59,8 @@ pub(super) fn replace_nested(s: &mut Session, p: &Value, ids: &[NodeId], path: O
     }
     let d = &s.doc()?.doc;
     let variants = VariantLookup::default();
+    // Whether symbol `name` holds each base symbol met so far.
+    let mut held: HashMap<&str, bool> = HashMap::new();
     let mut plan: Vec<(NodeId, String, Vec<SymbolSwap>)> = Vec::with_capacity(ids.len());
     for id in ids {
         let Some(NodeKind::SymbolInstance { symbol, .. }) = d.node(*id).map(|n| &n.kind) else { continue };
@@ -71,7 +74,7 @@ pub(super) fn replace_nested(s: &mut Session, p: &Value, ids: &[NodeId], path: O
         let Some(NodeKind::SymbolInstance { symbol: own, .. }) = symbol_overrides::part(&sym.art, &path).map(|n| &n.kind) else {
             return Err(bad(cmd, "the object at path is not a symbol instance in the symbol's art"));
         };
-        if variants.symbols_hold(d, [name], base) {
+        if *held.entry(base).or_insert_with(|| variants.symbols_hold(d, [name], base)) {
             return Err(EngineError::Other("a symbol can't hold an instance of itself".into()));
         }
         let mut swaps = variants.variant(d, symbol).map(|v| v.swaps.clone()).unwrap_or_default();
@@ -86,8 +89,9 @@ pub(super) fn replace_nested(s: &mut Session, p: &Value, ids: &[NodeId], path: O
     }
     let warning = crate::cmd::colorcmds::edit_if_changed(s, "Replace Symbol", |before, d| {
         let mut wrap = WrapRefreshBudget::new();
+        let mut known = KnownVariants::of(d);
         for (id, base, swaps) in &plan {
-            let to = if swaps.is_empty() { base.clone() } else { variant_for(d, base, swaps, &mut wrap)? };
+            let to = if swaps.is_empty() { base.clone() } else { variant_for(d, &mut known, base, swaps, &mut wrap)? };
             show_symbol(d, *id, &to);
         }
         let changed = plan.iter().any(|(id, ..)| before.node(*id) != d.node(*id));
@@ -147,28 +151,61 @@ fn without_wrap(art: &Arc<Node>) -> Arc<Node> {
     art
 }
 
-/// The variant of symbol `base` with exactly `swaps`: the document's, else a new one.
-fn variant_for(d: &mut Document, base: &str, swaps: &[SymbolSwap], wrap: &mut WrapRefreshBudget) -> Result<String> {
-    if let Some((name, _)) = d.symbol_variants().into_iter().find(|(_, v)| v.of == base && v.swaps == swaps) {
-        return Ok(name);
+/// The symbols and the variants of a document, read once for a command that finds or makes a variant for each
+/// of many instances.
+struct KnownVariants {
+    symbols: VariantLookup,
+    /// The variants with their names, under the name that [`variant_name`] gives a new one with their base
+    /// symbol and replacements.
+    made: HashMap<String, Vec<(String, SymbolVariant)>>,
+}
+
+impl KnownVariants {
+    fn of(d: &Document) -> Self {
+        let mut known = Self { symbols: VariantLookup::default(), made: HashMap::new() };
+        d.symbol_variants().into_iter().for_each(|(name, v)| known.note(name, v));
+        known
     }
-    let sym = d.symbols.iter().find(|s| s.name == base).ok_or_else(|| EngineError::Other(format!("no symbol named `{base}`")))?;
+
+    fn note(&mut self, name: String, v: SymbolVariant) {
+        self.made.entry(variant_name(&v.of, &v.swaps)).or_default().push((name, v));
+    }
+
+    /// The name of the variant of symbol `base` with exactly `swaps`.
+    fn name_of(&self, base: &str, swaps: &[SymbolSwap]) -> Option<&str> {
+        let same = self.made.get(&variant_name(base, swaps))?;
+        same.iter().find(|(_, v)| v.of == base && v.swaps == swaps).map(|(name, _)| name.as_str())
+    }
+}
+
+/// The variant of symbol `base` with exactly `swaps`: the document's, else a new one. `known` holds the
+/// variants of `d`, and takes in the new one.
+fn variant_for(d: &mut Document, known: &mut KnownVariants, base: &str, swaps: &[SymbolSwap], wrap: &mut WrapRefreshBudget) -> Result<String> {
+    if let Some(name) = known.name_of(base, swaps) {
+        return Ok(name.to_string());
+    }
+    let sym = known.symbols.symbol(d, base).ok_or_else(|| EngineError::Other(format!("no symbol named `{base}`")))?;
     let (art, dynamic) = (sym.art.clone(), sym.dynamic);
     check_shared_masks([&*art])?;
-    let name = d.unique_symbol_name(&variant_name(base, swaps));
+    let name = known.symbols.unique_name(d, &variant_name(base, swaps));
     // Its area type flows around the new symbols that are wrap objects, or are in one, as on the canvas.
-    let art = refresh_changed_stored_wrap(&art, d.art_with_swaps(&art, swaps), wrap)?;
+    let art = refresh_changed_stored_wrap(&art, known.symbols.art_with_swaps(d, &art, swaps), wrap)?;
     let art = Arc::new(d.reid_stored(&art));
     d.symbols.push(Symbol { name: name.clone(), art, dynamic });
+    known.symbols.added(d);
     SymbolOptions::of(d, base).give(d, &name);
-    d.set_symbol_variant(&name, Some(&SymbolVariant { of: base.to_string(), swaps: swaps.to_vec() }));
+    let variant = SymbolVariant { of: base.to_string(), swaps: swaps.to_vec() };
+    known.symbols.set(d, &name, Some(&variant));
+    if known.symbols.variant(d, &name).is_some() {
+        known.note(name.clone(), variant);
+    }
     Ok(name)
 }
 
 /// Follow symbols `names`, whose art became `by` times as large, across and down, in the replacements of
 /// variants. One of them that is a replacement is drawn that much larger. What replaces an instance of one
 /// keeps its size, although the replaced instance is scaled by `by`.
-pub(super) fn resize_replacements(d: &mut Document, names: &[String], by: [f64; 2]) {
+pub(super) fn resize_replacements(d: &mut Document, names: &HashSet<String>, by: [f64; 2]) {
     let lookup = VariantLookup::default();
     let mut resized = vec![];
     for (variant, mut v) in d.symbol_variants() {
@@ -263,7 +300,7 @@ pub(super) fn derive_changed_variants(d: &mut Document, changed: &HashMap<String
     }
     let edited = edited_variants(d);
     derive_each(d, |name, base, own, swapped| {
-        if edited.iter().any(|variant| variant == name) {
+        if edited.contains(name) {
             return Ok(own.clone());
         }
         // The type in the base's opacity masks is wrapped already.
@@ -292,23 +329,24 @@ pub(super) fn derive_edited_variants(
         return Ok(());
     }
     derive_each(&mut staged, |name, base, own, swapped| {
-        if !edited.iter().any(|variant| variant == name) {
+        if !edited.contains(name) {
             return Ok(own.clone());
         }
         let wraps_again = changed.get(name).is_some_and(|wraps| *wraps) || wrap_options(own) != wrap_options(&swapped);
         Ok(wrapped_or_kept(base, own, swapped, wraps_again, wrap))
     })?;
+    let (here, there) = (VariantLookup::default(), VariantLookup::default());
     for name in &edited {
-        let Some(art) = staged.symbols.iter().find(|s| s.name == *name).map(|s| s.art.clone()) else { continue };
-        let Some(place) = d.symbols.iter().position(|s| s.name == *name && !Arc::ptr_eq(&s.art, &art)) else { continue };
+        let Some(art) = there.symbol(&staged, name).map(|s| s.art.clone()) else { continue };
+        let Some(place) = here.place(d, name).filter(|place| !Arc::ptr_eq(&d.symbols[*place].art, &art)) else { continue };
         d.symbols[place].art = Arc::new(d.reid_stored(&art));
     }
     Ok(())
 }
 
 /// The names of the variants of the symbol being edited.
-fn edited_variants(d: &Document) -> Vec<String> {
-    let Some(edit) = &d.symbol_edit else { return vec![] };
+fn edited_variants(d: &Document) -> BTreeSet<String> {
+    let Some(edit) = &d.symbol_edit else { return BTreeSet::new() };
     d.symbol_variants().into_iter().filter(|(_, v)| v.of == edit.symbol).map(|(name, _)| name).collect()
 }
 
@@ -390,7 +428,7 @@ fn take_type_shapes(art: &mut Arc<Node>, from: &Node) {
 /// [`derive_variants`] with the art that `lay_out` returns for each variant. It gets the variant's name, the
 /// base symbol's art, the art that the variant has, and the base symbol's art with the replacements in it.
 fn derive_each(d: &mut Document, mut lay_out: impl FnMut(&str, &Arc<Node>, &Arc<Node>, Arc<Node>) -> Result<Arc<Node>>) -> Result<()> {
-    let mut plain = vec![];
+    let mut plain = HashMap::new();
     // The symbols keep their names and places here, so one lookup serves every variant.
     let mut variants = VariantLookup::default();
     for (name, mut v) in d.symbol_variants() {
@@ -420,11 +458,11 @@ fn derive_each(d: &mut Document, mut lay_out: impl FnMut(&str, &Arc<Node>, &Arc<
             (own.art, own.dynamic) = (art, dynamic);
         }
         if v.swaps.is_empty() {
-            plain.push((name, v.of));
+            plain.insert(name, v.of);
         }
     }
     if !plain.is_empty() {
-        show_everywhere(d, &plain);
+        show_renamed(d, &plain);
         drop_unused_variants(d);
     }
     Ok(())
@@ -433,31 +471,31 @@ fn derive_each(d: &mut Document, mut lay_out: impl FnMut(&str, &Arc<Node>, &Arc<
 /// Name the variants again after symbol `renamed` took that name ([`variant_name`]), those of it and
 /// those with it as a replacement, with their instances following.
 pub(super) fn rename_variants(d: &mut Document, renamed: &str) {
-    let mut names = vec![];
+    let mut taken: HashSet<String> = d.symbols.iter().map(|s| s.name.clone()).collect();
+    let mut names: HashMap<String, String> = HashMap::new();
     for (old, v) in d.symbol_variants() {
         let name = variant_name(&v.of, &v.swaps);
         if name == old || (v.of != renamed && v.swaps.iter().all(|swap| swap.symbol != renamed)) {
             continue;
         }
-        let new = d.unique_symbol_name(&name);
+        let new = unique_name(&name, |n| taken.contains(n));
         d.rename_symbol_settings(&old, &new);
-        if let Some(sym) = d.symbols.iter_mut().find(|s| s.name == old) {
-            sym.name.clone_from(&new);
-        }
-        // Another symbol of the old name goes with it.
-        d.symbols.retain(|s| s.name != old);
-        names.push((old, new));
+        // A variant that follows can take the old name.
+        taken.remove(&old);
+        taken.insert(new.clone());
+        names.insert(old, new);
     }
-    if !names.is_empty() {
-        show_everywhere(d, &names);
+    if names.is_empty() {
+        return;
     }
-}
-
-/// Make everything that shows the first symbol of a pair of `names` show the second
-/// ([`rename_everywhere`]). The areas of Repeater templates take a variant's instances by its base
-/// symbol's name, which stays, so they are left as they are.
-fn show_everywhere(d: &mut Document, names: &[(String, String)]) {
-    names.iter().for_each(|(from, to)| rename_everywhere(d, from, to, None));
+    // The first symbol of an old name takes the new one, and another symbol of the old name goes.
+    let mut given = HashSet::new();
+    d.symbols.retain_mut(|sym| {
+        let Some(new) = names.get(&sym.name) else { return true };
+        sym.name.clone_from(new);
+        given.insert(new)
+    });
+    show_renamed(d, &names);
 }
 
 /// The symbols that instances and graphics of `d` place: in the art (opacity masks included), graph
@@ -536,10 +574,11 @@ pub(super) fn reset(d: &mut Document, ids: &[NodeId]) {
     }
 }
 
-/// Does instance `n` differ from its symbol as Reset Symbol Instance undoes: appearance changes of
-/// its own, or a nested symbol replaced for it?
-pub fn instance_changed(d: &Document, n: &Node) -> bool {
-    matches!(&n.kind, NodeKind::SymbolInstance { symbol, .. } if !n.extras().symbol_overrides.is_empty() || d.variant_base(symbol).is_some())
+/// Does instance `n` of `d` differ from its symbol as Reset Symbol Instance undoes: appearance changes of
+/// its own, or a nested symbol replaced for it? `variants` looks up the variants of `d`, for all the
+/// instances that a caller goes through.
+pub fn instance_changed(d: &Document, variants: &VariantLookup, n: &Node) -> bool {
+    matches!(&n.kind, NodeKind::SymbolInstance { symbol, .. } if !n.extras().symbol_overrides.is_empty() || variants.base(d, symbol).is_some())
 }
 
 /// The symbol the nested symbol instance selected with Direct Selection shows, as the Symbols panel
@@ -548,4 +587,178 @@ pub fn picked_nested_symbol(d: &Document, selection: &vectorcraft_doc::Selection
     let sp = selection.symbol_part.as_ref()?;
     let nested = nested_symbol(d, sp.instance, &sp.path)?;
     Some(d.base_symbol(&nested).to_string())
+}
+
+#[cfg(test)]
+pub(super) mod tests {
+    use std::cell::Cell;
+
+    use craft_geom::Affine;
+    use vectorcraft_doc::symbols_read;
+
+    use super::super::symbols::RENAME_WALKS;
+    use super::*;
+
+    /// How many instances [`many_cards`] makes.
+    pub(in crate::cmd::brushsym) const COUNT: usize = 100;
+
+    fn instance(d: &mut Document, symbol: &str) -> Node {
+        let kind = NodeKind::SymbolInstance { symbol: symbol.into(), xf: Affine::IDENTITY };
+        Node::new(d.alloc_id(), kind)
+    }
+
+    /// A document with [`COUNT`] instances of the dynamic symbol Card, whose art shows Dot and Moon, and with as
+    /// many plain symbols named Star 0, Star 1 and so on. Card is the last symbol, so that a search for it passes
+    /// all the others.
+    pub(in crate::cmd::brushsym) fn many_cards() -> (Document, Vec<NodeId>) {
+        let mut d = Document::new(100.0, 100.0);
+        for name in (0..COUNT).map(|i| format!("Star {i}")).chain(["Dot", "Moon"].map(String::from)) {
+            let art = Arc::new(Node::group(d.alloc_id(), vec![]));
+            d.symbols.push(Symbol { name, art, dynamic: false });
+        }
+        let nested = ["Dot", "Moon"].map(|symbol| Arc::new(instance(&mut d, symbol)));
+        let art = Arc::new(Node::group(d.alloc_id(), nested.to_vec()));
+        d.symbols.push(Symbol { name: "Card".into(), art, dynamic: true });
+        let layer = d.layers[0].id;
+        let mut ids = vec![];
+        for _ in 0..COUNT {
+            let card = instance(&mut d, "Card");
+            ids.push(card.id);
+            d.insert(Some(layer), usize::MAX, card).unwrap();
+        }
+        (d, ids)
+    }
+
+    /// The replacement of the first nested symbol of Card by `symbol`.
+    fn swaps(symbol: &str) -> Vec<SymbolSwap> {
+        vec![SymbolSwap { path: vec![0], symbol: symbol.into(), scale: [1.0, 1.0] }]
+    }
+
+    /// A document whose stored variants can't be read keeps them as they are, and each replacement in it makes an
+    /// ordinary symbol of its own.
+    #[test]
+    fn replacements_make_separate_symbols_when_variant_metadata_is_malformed() {
+        let (mut d, _) = many_cards();
+        let malformed = json!([]);
+        d.unknown.insert(vectorcraft_doc::SYMBOL_VARIANTS.into(), malformed.clone());
+        let (mut known, mut wrap) = (KnownVariants::of(&d), WrapRefreshBudget::new());
+        let swaps = swaps("Star 0");
+        let first = variant_for(&mut d, &mut known, "Card", &swaps, &mut wrap).unwrap();
+        let second = variant_for(&mut d, &mut known, "Card", &swaps, &mut wrap).unwrap();
+        assert_eq!([first.as_str(), second.as_str()], ["Card [0: Star 0]", "Card [0: Star 0] 2"]);
+        assert_eq!(d.unknown[vectorcraft_doc::SYMBOL_VARIANTS], malformed);
+        assert_eq!(d.symbols.len(), COUNT + 5);
+    }
+
+    /// Shows another Star in place of the Dot in each of the instances `ids` of Card, and returns the names of the
+    /// variants.
+    pub(in crate::cmd::brushsym) fn change_each(d: &mut Document, ids: &[NodeId]) -> Vec<String> {
+        let (mut known, mut wrap) = (KnownVariants::of(d), WrapRefreshBudget::new());
+        let mut names = vec![];
+        for (i, id) in ids.iter().enumerate() {
+            let name = variant_for(d, &mut known, "Card", &swaps(&format!("Star {i}")), &mut wrap).unwrap();
+            show_symbol(d, *id, &name);
+            names.push(name);
+        }
+        names
+    }
+
+    /// The symbols that the instances `ids` show.
+    fn shown(d: &Document, ids: &[NodeId]) -> Vec<String> {
+        let symbol = |id: &NodeId| match &d.node(*id).unwrap().kind {
+            NodeKind::SymbolInstance { symbol, .. } => symbol.clone(),
+            kind => panic!("a symbol instance: {kind:?}"),
+        };
+        ids.iter().map(symbol).collect()
+    }
+
+    /// Replacing a nested symbol in many instances, each by another symbol, reads the document's symbols a few
+    /// times, not once for each instance. An instance with replacements that another one has shows its variant.
+    #[test]
+    fn many_instances_get_their_variants_with_a_few_reads_of_the_symbols() {
+        let (mut d, ids) = many_cards();
+        let before = symbols_read();
+        let names = change_each(&mut d, &ids);
+        let read = symbols_read() - before;
+        assert!(read <= 10 * d.symbols.len(), "{read} symbols read, {} in the document", d.symbols.len());
+        assert_eq!(names, (0..COUNT).map(|i| format!("Card [0: Star {i}]")).collect::<Vec<_>>());
+        assert_eq!(shown(&d, &ids), names);
+
+        assert_eq!(change_each(&mut d, &ids), names);
+        assert_eq!((d.symbol_variants().len(), d.symbols.len()), (COUNT, 2 * COUNT + 3));
+        let variants = VariantLookup::default();
+        let before = symbols_read();
+        let changed = ids.iter().filter(|id| instance_changed(&d, &variants, d.node(**id).unwrap())).count();
+        let read = symbols_read() - before;
+        assert_eq!(changed, COUNT);
+        assert!(read <= d.symbols.len(), "{read} symbols read, {} in the document", d.symbols.len());
+    }
+
+    /// The variants of a renamed symbol take their new names together: one walk of the document shows all of them
+    /// under these names.
+    #[test]
+    fn many_variants_take_their_new_names_in_one_walk() {
+        let (mut d, ids) = many_cards();
+        change_each(&mut d, &ids);
+        let card = d.symbols.iter_mut().find(|sym| sym.name == "Card").unwrap();
+        card.name = "Badge".into();
+        d.rename_in_symbol_variants("Card", "Badge");
+        let before = RENAME_WALKS.with(Cell::get);
+        rename_variants(&mut d, "Badge");
+        assert_eq!(RENAME_WALKS.with(Cell::get) - before, 1);
+        let names: Vec<String> = (0..COUNT).map(|i| format!("Badge [0: Star {i}]")).collect();
+        assert_eq!(shown(&d, &ids), names);
+        let variants = VariantLookup::default();
+        assert_eq!(names.iter().map(|name| variants.base(&d, name)).collect::<Vec<_>>(), vec![Some("Badge"); COUNT]);
+        assert_eq!(d.symbols.iter().filter(|sym| sym.name.starts_with("Card")).count(), 0);
+        // Nothing is renamed again when the names are right.
+        rename_variants(&mut d, "Badge");
+        assert_eq!(RENAME_WALKS.with(Cell::get) - before, 1);
+    }
+
+    /// A variant can take the name that another one has until then. Each instance goes on showing its own.
+    #[test]
+    fn a_variant_can_take_the_old_name_of_another_one() {
+        let (mut d, ids) = many_cards();
+        let art = d.symbols.iter().find(|sym| sym.name == "Card").unwrap().art.clone();
+        // Two variants that are stored under other names than those of their replacements.
+        for (i, name, star) in [(0, "Card [0: Star 0]", "Star 2"), (1, "Card [0: Star 1]", "Star 0")] {
+            d.symbols.push(Symbol { name: name.into(), art: art.clone(), dynamic: true });
+            d.set_symbol_variant(name, Some(&SymbolVariant { of: "Card".into(), swaps: swaps(star) }));
+            show_symbol(&mut d, ids[i], name);
+        }
+        rename_variants(&mut d, "Card");
+        assert_eq!(shown(&d, &ids[..3]), ["Card [0: Star 2]", "Card [0: Star 0]", "Card"]);
+        let replaced_by = |name: &str| d.symbol_variant(name).map(|v| v.swaps[0].symbol.clone());
+        let stored = ["Card [0: Star 0]", "Card [0: Star 1]", "Card [0: Star 2]"].map(replaced_by);
+        assert_eq!(stored, [Some("Star 0".to_string()), None, Some("Star 2".to_string())]);
+        assert_eq!(
+            d.symbols.iter().skip(COUNT + 2).map(|sym| sym.name.as_str()).collect::<Vec<_>>(),
+            ["Card", "Card [0: Star 2]", "Card [0: Star 0]"]
+        );
+    }
+
+    /// Where two symbols have the name of a variant, the first one takes the variant's new name and the other goes.
+    /// The instances of the variant show the first one.
+    #[test]
+    fn a_renamed_variant_keeps_its_first_definition() {
+        let (mut d, ids) = many_cards();
+        let (old, new) = ("Old Card", "Card [0: Star 0]");
+        let base = d.symbol("Card").unwrap().art.clone();
+        let v = SymbolVariant { of: "Card".into(), swaps: swaps("Star 0") };
+        let first = d.art_with_swaps(&base, &v.swaps);
+        assert_ne!(first, base);
+        for art in [&first, &base] {
+            d.symbols.push(Symbol { name: old.into(), art: art.clone(), dynamic: true });
+        }
+        d.set_symbol_variant(old, Some(&v));
+        show_symbol(&mut d, ids[0], old);
+
+        rename_variants(&mut d, "Card");
+
+        assert_eq!(shown(&d, &ids[..1]), [new]);
+        let named = |name: &str| d.symbols.iter().filter(|s| s.name == name).map(|s| s.art.clone()).collect::<Vec<_>>();
+        assert_eq!((named(old), named(new)), (vec![], vec![first]));
+        assert_eq!(d.symbol_variant(new), Some(v));
+    }
 }

@@ -45,7 +45,7 @@ use vectorcraft_doc::source_icc::{InkSource, watch_inks_within};
 use vectorcraft_doc::swatches::{colorizes_transparency_with, is_process_black};
 use vectorcraft_doc::{
     Appearance, ChangedMasks, ColorMode, DataValue, Document, GraySource, ImageBlob, ImageObject, LinkInfo, LinkedPixels, Node, NodeId, NodeKind,
-    PageBox, PlacedDocument, PlacementOptions, Selection, StoredPlace, StoredRoot,
+    PageBox, PlacedDocument, PlacementOptions, Selection, StoredPlace, StoredRoot, VariantLookup,
 };
 pub use vectorcraft_flatten::plates::with_brush_art;
 pub(super) use vectorcraft_flatten::plates::{document_plate_usage, mapped_plate_names, rename_image_plates, visit_plate_images};
@@ -214,7 +214,7 @@ struct Group {
     /// The stored objects showing it: in the layers, in opacity-mask art and in the art of symbols,
     /// graph designs and patterns ([`Document::visit_stored`]), each once.
     ids: Vec<NodeId>,
-    /// The copies of those objects in the art of symbol variants ([`Document::is_variant_art`]),
+    /// The copies of those objects in the art of symbol variants ([`VariantLookup::is_variant_art`]),
     /// which that art draws and no command lists or changes.
     copies: Vec<NodeId>,
     /// Those of `ids` that can show image files only ([`stays_image`]).
@@ -612,9 +612,10 @@ fn groups_where(
         }
     };
     let mut seen = std::collections::HashSet::new();
+    let variants = VariantLookup::default();
     d.visit_stored_where(include, |n, place| {
         let Some(of) = linked(n) else { return };
-        let copy = d.is_variant_art(place.root);
+        let copy = variants.is_variant_art(d, place.root);
         if copy && ids.is_some() {
             return;
         }
@@ -6069,9 +6070,10 @@ fn other_instances(doc: &Document, base: LinkBase, ids: &[NodeId], there: impl F
     };
     let mut given: BTreeSet<NodeId> = ids.iter().copied().collect();
     let mut more = vec![];
+    let variants = VariantLookup::default();
     doc.visit_stored(|n, place| {
         if let Some((l, key, _)) = linked(n)
-            && !doc.is_variant_art(place.root)
+            && !variants.is_variant_art(doc, place.root)
             && same_file(l, key)
             && n.id.0 != 0
             && given.insert(n.id)
@@ -6771,8 +6773,9 @@ fn list_scanned(s: &Session, p: &Value, scanned: Option<Scanned>) -> Result<Valu
     let doc = with_brush_art(&st.doc);
     let (mut objects, mut nested) = (vec![], vec![]);
     let mut seen = std::collections::HashSet::new();
+    let variants = VariantLookup::default();
     doc.visit_stored(|n, place| {
-        let listed = matches!(n.kind, NodeKind::Image(_) | NodeKind::PlacedDocument(_)) && n.id.0 != 0 && !doc.is_variant_art(place.root);
+        let listed = matches!(n.kind, NodeKind::Image(_) | NodeKind::PlacedDocument(_)) && n.id.0 != 0 && !variants.is_variant_art(&doc, place.root);
         if listed && seen.insert(n.id) {
             if place.in_layers() { objects.push((n, place)) } else { nested.push((n, place)) }
         }
