@@ -651,9 +651,19 @@ impl PatternDef {
     }
 
     /// How many objects a search of the tile's art for its color looks at at most
-    /// ([`Self::stand_in_paint`]), for callers that limit their work.
+    /// ([`Self::stand_in_paint`]), and areas of the Templates in it, whose names it compares with those of
+    /// their sources, for callers that limit their work.
     pub fn stand_in_work(&self) -> usize {
-        self.stand_in_roots().iter().map(|a| a.count_with_masks()).fold(1, usize::saturating_add)
+        fn template_areas(n: &Node) -> usize {
+            let own = match &n.kind {
+                NodeKind::Repeat(RepeatSpec { kind: RepeatKind::Repeater(grid), .. }) if grid.geometry == RepeaterGeometry::Template => {
+                    grid.template.as_deref().map_or(0, |template| template.areas().len())
+                }
+                _ => 0,
+            };
+            n.children().into_iter().flatten().map(|c| template_areas(c)).fold(own, usize::saturating_add)
+        }
+        self.stand_in_roots().iter().map(|a| a.count_with_masks().saturating_add(template_areas(a))).fold(1, usize::saturating_add)
     }
 
     /// Place tiles for an envelope, each instance of the art as `art` evaluates it, once, where the
@@ -1036,12 +1046,14 @@ impl StandInSearch<'_> {
     /// gradient mesh, has no color to give.
     fn live(&mut self, n: &Node, clip: Option<Rect>, reaches: bool) -> Option<StandIn> {
         let (reshaped, blended) = (self.reshaped, self.blended);
-        // The object can move its art in the clips around it, except an Intertwine and a blend of one key.
+        // The object can move its art in the clips around it, except an Intertwine and a blend whose
+        // keys neither follow a spine nor turn.
         let found = match &n.kind {
             NodeKind::Intertwine { children } => children.iter().find_map(|c| self.object(c, clip)),
-            NodeKind::Blend { children, .. } => {
+            NodeKind::Blend { children, spec } => {
                 self.blended = true;
-                let clip = clip.filter(|_| children.len() < 2);
+                let in_place = spec.spine.is_none() && spec.orientation != crate::BlendOrientation::AlignToPath;
+                let clip = clip.filter(|_| in_place || children.len() < 2);
                 let found = children.iter().find_map(|c| self.object(c, clip));
                 // The steps can show what the keys do not: between a hidden key and another, or two lines.
                 self.other |= found.is_none() && children.len() > 1;
@@ -9014,6 +9026,33 @@ mod tests {
         let woven = Node::new(NodeId(4), NodeKind::Intertwine { children: vec![Arc::new(square(50.0, &red))] });
         assert_eq!(stand_in(&frame, woven), Some(Paint::None), "an Intertwine leaves its members in place");
         assert_eq!(stand_in(&frame, live_blend(vec![square(50.0, &red)])), Some(Paint::None), "a blend leaves its only key in place");
+        let blue = Paint::solid(Color::rgb(0.0, 0.0, 1.0));
+        let keys = || vec![square(50.0, &red), square(0.0, &blue)];
+        assert_eq!(stand_in(&frame, live_blend(keys())), Some(blue.clone()), "the first key of a blend without a spine stays outside");
+        let mut turned = live_blend(keys());
+        let NodeKind::Blend { spec, .. } = &mut turned.kind else { panic!("expected a blend") };
+        spec.orientation = crate::BlendOrientation::AlignToPath;
+        assert_eq!(stand_in(&frame, turned), Some(red.clone()), "a key that turns can come into the clip");
+        assert_eq!(stand_in(&frame, live_blend(vec![square(50.0, &red), square(-50.0, &red)])), None, "only the steps lie in the clip");
+    }
+
+    /// The areas of a Template count in the work of the search, which compares their names with those of
+    /// the sources.
+    #[test]
+    fn the_work_of_a_stand_in_search_counts_the_areas_of_a_template() {
+        use crate::repeater_template::{RepeaterTemplate, TemplateArea};
+        let area = |i: u32| TemplateArea { name: format!("a{i}"), bounds: Rect::new(0.0, 0.0, 5.0, 5.0) };
+        let mut repeat = RepeatSpec::repeater(vec![sq(0.0, 0.0, 5.0)], sq(0.0, 0.0, 100.0));
+        let RepeatKind::Repeater(grid) = &mut repeat.kind else { panic!("expected a Repeater") };
+        grid.template = RepeaterTemplate::new((0..40).map(area).collect()).map(Box::new);
+        let work = |repeat: &RepeatSpec| {
+            let group = Node::group(NodeId(5), vec![Arc::new(live_repeat(repeat.clone()))]);
+            PatternDef::new("p", vec![Arc::new(group)]).stand_in_work()
+        };
+        let unused = work(&repeat);
+        let RepeatKind::Repeater(grid) = &mut repeat.kind else { panic!("expected a Repeater") };
+        grid.geometry = RepeaterGeometry::Template;
+        assert_eq!(work(&repeat), unused + 40);
     }
 
     /// Makes a live object that holds the given art.
@@ -9021,7 +9060,13 @@ mod tests {
 
     /// A live object of each kind that can draw its art in another place than where it is stored.
     const LIVE_HOLDERS: &[(&str, Hold)] = &[
-        ("a blend", |n| live_blend(vec![n.clone(), n])),
+        ("a blend along a path", |n| {
+            let mut blend = live_blend(vec![n.clone(), n]);
+            if let NodeKind::Blend { spec, .. } = &mut blend.kind {
+                spec.orientation = crate::BlendOrientation::AlignToPath;
+            }
+            blend
+        }),
         ("an envelope", live_envelope),
         ("a grid repeat", |n| live_repeat(RepeatSpec::grid(vec![Arc::new(n)], 5.0, 5.0))),
         ("a radial repeat", |n| live_repeat(RepeatSpec::radial(vec![Arc::new(n)], 6, None))),
