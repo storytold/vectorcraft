@@ -54,7 +54,8 @@ const FINE: f64 = 0.005;
 const COARSE: f64 = 0.25;
 
 /// How far the lines of a shape can be from its curves, as a part of its area for each pixel of its edges.
-/// Lines on the inner side of every curve leave out less than this part of the area.
+/// Lines on the inner side of every curve leave out less than this part of the area. They can leave out more of a
+/// shape so small that this is less than [`FINE`], and of a path that needs more than [`MAX_LINES`].
 const LOSS: f64 = 0.04;
 
 /// The number of lines that the curves of a path are made into before their lines are made longer. A path of
@@ -136,7 +137,8 @@ enum Split {
     None,
     /// All of them, or some of a stroke, which is not taken apart.
     All,
-    /// Some of a fill that is not taken apart. Its subpaths can overlap and leave parts thinner than they are.
+    /// Some or all of a fill that is not taken apart. Its subpaths can overlap and leave parts thinner than they
+    /// are.
     Overlaps,
     /// The path in pixels without its thin shapes, and those alone, both filled with the nonzero rule.
     Some(BezPath, BezPath),
@@ -158,7 +160,7 @@ fn parts(view: Affine, path: Cow<'_, BezPath>, outline: Outline) -> Parts<'_> {
                     let owned = |path| Some((Cow::Owned(path), FillRule::NonZero));
                     return Parts { hard: owned(hard), smooth: owned(smooth) };
                 }
-                shapes.finely()
+                in_lines(&pixels, &[])
             }
             Split::All => shapes.finely(),
             Split::Overlaps => in_lines(&pixels, &[]),
@@ -335,7 +337,7 @@ impl<'p> Shapes<'p> {
             Outline::Fill(rule) => rule,
         };
         if count > 0 && count == self.shapes.len() {
-            return Split::All;
+            return if self.may_leave_thinner(rule) { Split::Overlaps } else { Split::All };
         }
         if !may_have_thin(self.path, &self.rings, &self.shapes, rule) {
             return Split::None;
@@ -360,6 +362,16 @@ impl<'p> Shapes<'p> {
             }
         }
         Split::Some(hard, smooth)
+    }
+
+    /// Could the shapes overlap and, filled by `rule`, leave parts thinner than they are? Yes as well when there
+    /// are too many subpaths to find out.
+    fn may_leave_thinner(&self, rule: FillRule) -> bool {
+        let same_way = || self.rings.iter().all(|r| r.area >= 0.0) || self.rings.iter().all(|r| r.area <= 0.0);
+        if self.shapes.len() < 2 || rule == FillRule::NonZero && same_way() {
+            return false;
+        }
+        self.rings.len() > MAX_NESTED || may_leave_strip(self.path, &self.rings, rule, MAX_EDGE_WORK)
     }
 
     /// The path with its curves as lines ([`in_lines`]) that are close to them for how much area each shape has
@@ -1949,9 +1961,10 @@ mod tests {
         assert!((whole - dot(0.5).area().abs()).abs() < LOSS * whole && (kept - whole).abs() < 1e-9, "{kept} of {whole}");
     }
 
-    /// Two discs of which only thin crescents are filled, also in a path with too many crossings to take apart,
-    /// and a disc that cuts a thin line along its edge, are drawn with lines that stay close to their edges,
-    /// however wide the discs are.
+    /// Two discs of which only thin crescents are filled, also in a path with too many crossings to take apart
+    /// and when the discs are thin dots themselves, and a disc that cuts a thin line along its edge, are drawn
+    /// with lines that stay close to their edges, however wide the discs are. Dots apart from each other have
+    /// lines for their own width.
     #[test]
     fn edges_that_leave_thin_parts_are_followed_closely() {
         let disc = |x: f64| craft_geom::kurbo::Circle::new((x, 30.0), 20.0).to_path(1e-3);
@@ -1961,15 +1974,29 @@ mod tests {
         let mut crowded = discs.clone();
         crowded.extend(rect(Rect::new(0.0, 60.0, 50.0, 60.4), false));
         crowded.extend(star(101, PathEl::LineTo));
-        for path in [&discs, &crowded] {
+        let two_dots = |apart: f64| -> BezPath { dot(1.4).iter().chain((Affine::translate((apart, 0.0)) * dot(1.4)).iter()).collect() };
+        let dots = two_dots(0.05);
+        for path in [&discs, &crowded, &dots] {
             assert_eq!(split(path, crescents), Split::Overlaps);
         }
+        assert_eq!(split(&two_dots(5.0), crescents), Split::All);
         let cut = finely(Affine::IDENTITY, Cow::Owned(disc(30.0))).into_owned();
-        let drawn = [(&discs, smooth(&discs, crescents), 2.0), (&crowded, smooth(&crowded, crescents), 2.0), (&disc(30.0), cut, 1.0)];
-        for (path, lines, discs) in drawn {
+        let around = disc(30.0).perimeter(1e-3);
+        let drawn = [
+            (&discs, smooth(&discs, crescents), 2.0 * around),
+            (&crowded, smooth(&crowded, crescents), 2.0 * around),
+            (&dots, smooth(&dots, crescents), 2.0 * dot(1.4).perimeter(1e-3)),
+            (&disc(30.0), cut, around),
+        ];
+        for (path, lines, length) in drawn {
             assert_eq!(curves(&lines), 0);
             let off = (path.area() - lines.area()).abs();
-            assert!(off > 1e-6 && off < FINE * discs * disc(30.0).perimeter(1e-3), "{off}");
+            assert!(off > 1e-6 && off < FINE * length, "{off}");
+        }
+        // The crescents on the left and on the right are filled, and what lies between them is not.
+        for (path, across, y) in [(&discs, [10.2, 30.2, 50.2], 30.1), (&dots, [4.325, 5.025, 5.725], 5.01)] {
+            let lines = smooth(path, crescents);
+            assert_eq!(across.map(|x| lines.winding(Point::new(x, y)) % 2 != 0), [true, false, true]);
         }
     }
 

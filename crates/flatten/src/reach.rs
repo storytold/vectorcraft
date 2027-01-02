@@ -448,6 +448,21 @@ impl Curve {
         let tangent = self.cubic.deriv().eval(t).to_vec2();
         along(tangent).filter(|_| tangent.hypot() > 1e-9).or_else(|| along(beside())).unwrap_or_default()
     }
+
+    /// How far behind the edge at both ends of its part `t` something has to lie to be ahead of no place on that
+    /// part, also when it is up to `margin` beside the way out from there. Infinite for a part that can turn by
+    /// 60 degrees or more.
+    fn behind(&self, t: (f64, f64), margin: f64) -> f64 {
+        let part = self.cubic.subsegment(t.0..t.1);
+        // The curve runs in directions between these three, and it is no longer than they are together.
+        let ways = [part.p1 - part.p0, part.p2 - part.p1, part.p3 - part.p2];
+        let length: f64 = ways.iter().map(|way| way.hypot()).sum();
+        let [a, b, c] = ways.map(|way| way / way.hypot());
+        // A handle on its anchor gives no direction: `max` leaves out what is not a number.
+        let turn = [a - b, b - c, a - c].iter().map(|v| v.hypot()).fold(0.0, f64::max);
+        // No place is further than half the length from the nearer end.
+        if turn < 1.0 { (length / 2.0 + margin) * turn } else { f64::INFINITY }
+    }
 }
 
 /// A straight line that stands for a part of a curve.
@@ -1569,13 +1584,9 @@ impl Outline {
         let far = REACH + walls.margin + STEP;
         let mut outer = if near.walls.is_empty() { vec![] } else { meeting(&near.walls, Rect::from_points(p, q).inflate(far, far), work) };
         if !outer.is_empty() {
-            // A wall behind the ends and the middle, by more than the curve turns between them, is ahead of no
-            // place on it. The middle counts where a curve turns one way and back.
-            let middle = self.side(curve, f64::midpoint(from.t, to.t));
-            let turn = (middle.1 - from.out).hypot().max((to.out - middle.1).hypot());
-            let bow = if turn == 0.0 { 0.0 } else { FLAT + base * turn / 2.0 };
-            let places = [(from.p, from.out), middle, (to.p, to.out)];
-            outer.retain(|(a, b)| places.iter().any(|(p, out)| [a, b].into_iter().any(|end| (*end - *p).dot(*out) > -bow)));
+            // A wall that far behind both ends is ahead of no place between them.
+            let behind = self.curves.get(curve).map_or(f64::INFINITY, |c| c.behind((from.t, to.t), walls.margin));
+            outer.retain(|(a, b)| [&from, &to].iter().any(|at| [a, b].into_iter().any(|end| (*end - at.p).dot(at.out) > -behind)));
         }
         if near.sparse && outer.is_empty() && near.evenly(&from, &to, work) {
             places.push(to);
@@ -1964,6 +1975,26 @@ mod tests {
             let ahead = places(0.8);
             assert!(ahead.len() > 8 && ahead.iter().all(|p| (p.depth - 0.55).abs() < 0.02), "{what}: {} places", ahead.len());
         }
+    }
+
+    /// A curve that turns aside and back between its first end and its middle stops before a wall that is ahead
+    /// of it only there. The wall lies behind the edge at both ends and in the middle.
+    #[test]
+    fn a_wall_ahead_of_one_place_on_a_curve_is_found() {
+        let [a, b, c, d] = [(0.0, 0.0), (3.5, 0.1), (3.5, -3.0), (0.0, -3.0)].map(Point::from);
+        let handles = (Point::new(0.5, 1.0 / 30.0), Point::new(-1.0, 1.0 / 15.0));
+        let corners = vec![Anchor::with_handles(a, a, handles.0), Anchor::with_handles(b, handles.1, b), Anchor::corner(c), Anchor::corner(d)];
+        let outline = Outline::new(&PathData::single(SubPath::new(corners, true)), MAX_LINES).unwrap();
+        let walls = Walls::new(vec![(Point::new(-0.5, -0.2), Point::new(-0.5, -3.0))], 0.25);
+        let near = Ahead { walls: walls.walls.clone(), own: vec![], sparse: true };
+        let work = &mut 1_000_000;
+        let [from, middle, to] = [0.0, 0.5, 1.0].map(|t| outline.place(0, t, &walls, &near, work));
+        assert_eq!([from.depth, middle.depth, to.depth], [REACH; 3]);
+        let mut places = vec![from];
+        outline.measure(0, from, to, &walls, &near, &mut places, work);
+        // At a quarter of the curve the way out runs straight to the left, 0.225 points above the end of the wall.
+        let least = places.iter().map(|p| p.depth).fold(REACH, f64::min);
+        assert!((least - 0.516).abs() < 1e-3, "{least}");
     }
 
     /// A line that crosses an edge limits its ends from two sides. The edge doesn't go out where they

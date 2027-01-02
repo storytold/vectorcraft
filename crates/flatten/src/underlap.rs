@@ -823,20 +823,22 @@ mod tests {
         }
     }
 
-    /// Each of 200 thin steps of a blend takes about as much work as each of 50 does. The last ones have too
-    /// little over them to go under it.
+    /// Each of 400 slanted steps of a blend takes about as much work as each of 100 does, although the bounds of
+    /// all of them overlap. The last ones have too little over them to go under it.
     #[test]
     fn the_steps_of_a_long_blend_take_work_in_proportion() {
+        let side = |i: i32| (0..=100).map(move |k| 2.0 * f64::from(k)).map(move |y| Point::new(0.5 * f64::from(i) + y, y));
+        let slanted = |i: i32| PathData::single(SubPath::polyline(&side(i).chain(side(i + 1).rev()).collect::<Vec<_>>(), true));
         let work_for = |n: i32| {
-            let regions: Vec<_> = (0..n).map(|i| step((0.0, 1.0), (0.1 * f64::from(i), 0.1 * f64::from(i + 1)))).collect();
+            let regions: Vec<_> = (0..n).map(slanted).collect();
             let mut areas = Areas::new(regions.iter().map(|path| (path, 0)), 0, INSIDE);
             let mut work = MAX_WORK;
             let found = regions.iter().enumerate().filter(|(k, path)| areas.extended(*k, path, &mut work).is_some()).count();
             assert!(found >= regions.len() - 4, "{found} of {n} steps go under others");
             (MAX_WORK - work) / regions.len()
         };
-        let (few, many) = (work_for(50), work_for(200));
-        assert!(2 * many < 3 * few, "{few} for each of 50, {many} for each of 200");
+        let (few, many) = (work_for(100), work_for(400));
+        assert!(4 * many < 5 * few, "{few} for each of 100, {many} for each of 400");
     }
 
     /// A rectangle of `size` points with the outlines `holes` cut out of it.
