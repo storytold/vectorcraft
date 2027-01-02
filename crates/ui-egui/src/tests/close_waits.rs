@@ -239,6 +239,73 @@ fn a_window_that_closes_unasked_keeps_copies_of_unsaved_changes() {
     }
 }
 
+/// A recovery store whose removal of a copy waits for the gate, on a thread other than the interface's.
+struct HeldRemoval {
+    memory: MemoryStore,
+    gate: Gate,
+    interface: std::thread::ThreadId,
+    /// The interface's thread removed a copy.
+    on_interface: std::sync::atomic::AtomicBool,
+}
+
+impl RecoveryStore for HeldRemoval {
+    fn list(&self) -> Result<Vec<String>, String> {
+        self.memory.list()
+    }
+    fn read(&self, name: &str) -> Result<Vec<u8>, String> {
+        self.memory.read(name)
+    }
+    fn write(&self, name: &str, bytes: &[u8]) -> Result<(), String> {
+        self.memory.write(name, bytes)
+    }
+    fn remove(&self, name: &str) -> Result<(), String> {
+        if name.ends_with(".vectorcraft") {
+            if std::thread::current().id() == self.interface {
+                self.on_interface.store(true, std::sync::atomic::Ordering::SeqCst);
+            } else {
+                self.gate.wait();
+            }
+        }
+        self.memory.remove(name)
+    }
+    fn location(&self) -> String {
+        self.memory.location()
+    }
+    fn lock(&self, area: &str) -> Result<vectorcraft_engine::cmd::recovery::Lock, String> {
+        self.memory.lock(area)
+    }
+}
+
+/// A save is done, and the interface draws frames, while the removal of the document's recovery copy waits for the
+/// recovery folder. The copy is gone once the folder has answered.
+#[test]
+fn a_save_does_not_wait_for_the_recovery_folder() {
+    let (file, removal) = (Gate::default(), Gate::default());
+    let mut app = app(file.clone()).0;
+    let store = Arc::new(HeldRemoval {
+        memory: MemoryStore::default(),
+        gate: removal.clone(),
+        interface: std::thread::current().id(),
+        on_interface: false.into(),
+    });
+    app.session.recovery.set_store(store.clone());
+    app.session.recovery.work_apart(std::time::Duration::from_secs(600));
+    crate::recovery::set_checked(&mut app, true);
+    app.now_override = Some(0.0);
+    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    rect(&mut app);
+    app.run("file.recovery.save", json!({})).unwrap();
+    assert_eq!(copies(&store.memory), 1);
+    app.run("file.save", json!({"path": A})).unwrap();
+    release(&mut app, &file);
+    assert!(!app.session.active().unwrap().has_unsaved_work() && app.background.idle(), "{}", app.ui.status);
+    assert_eq!((copies(&store.memory), app.background.looking_up()), (1, true), "the folder has not answered");
+    removal.open();
+    background::wait_lookups(&mut app);
+    assert_eq!(copies(&store.memory), 0, "the folder has answered");
+    assert!(!store.on_interface.load(std::sync::atomic::Ordering::SeqCst));
+}
+
 /// The copies made when the app closes without a question hold the SVG Source draft, also of a document without other
 /// changes that is not in front. A draft that is not valid leaves the copy of the document's other changes.
 #[test]

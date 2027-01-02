@@ -13,7 +13,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use vectorcraft_format::Unflushed;
 
-use super::{DOC_EXT, META_EXT, Meta, Owner, RecoveryStore, holding, remove_copy_files, slot_of, tidy_after_removal, turn_within};
+use super::{META_EXT, Meta, MutexGuard, Owner, RecoveryStore, has_copy, holding, remove_copy_files, slot_of, tidy_after_removal, turn_within};
 use crate::Session;
 use crate::cmd::fileio;
 use crate::cmd::library::EditedItem;
@@ -70,9 +70,9 @@ impl FileVersion {
 }
 
 /// What `look` finds, when it answers within `wait`, which goes down by the time that the answer took. A
-/// network folder may never answer. The look then goes on without anyone waiting for it.
+/// network folder may never answer. The look, or other work on such a folder, then goes on without anyone waiting for it.
 #[cfg(not(target_arch = "wasm32"))]
-fn within<T: Send + 'static>(wait: &mut Duration, look: impl FnOnce() -> Option<T> + Send + 'static) -> Option<T> {
+pub(super) fn within<T: Send + 'static>(wait: &mut Duration, look: impl FnOnce() -> Option<T> + Send + 'static) -> Option<T> {
     if wait.is_zero() {
         return None;
     }
@@ -86,6 +86,12 @@ fn within<T: Send + 'static>(wait: &mut Duration, look: impl FnOnce() -> Option<
     let found = answered.recv_timeout(*wait).ok().flatten();
     *wait = wait.saturating_sub(asked.elapsed());
     found
+}
+
+/// The browser has no thread for the look and no folder that does not answer.
+#[cfg(target_arch = "wasm32")]
+pub(super) fn within<T: Send + 'static>(_: &mut Duration, look: impl FnOnce() -> Option<T> + Send + 'static) -> Option<T> {
+    look()
 }
 
 /// A file of a save whose folder was not known to be flushed: one that the save wrote, or a linked image that
@@ -122,27 +128,32 @@ impl UnflushedSave {
 }
 
 /// A copy that no document needs any more.
-struct Kept {
-    store: Arc<dyn RecoveryStore>,
+#[derive(Clone)]
+pub(super) struct Kept {
+    pub(super) store: Arc<dyn RecoveryStore>,
     /// Its name in the store.
-    file: String,
+    pub(super) file: String,
     /// Its details name the saved files.
     noted: bool,
+    /// Work on it was not handed out since the last heartbeat ([`super::apart`]).
+    pub(super) due: bool,
 }
 
 impl Kept {
-    fn is(&self, store: &dyn RecoveryStore, file: &str) -> bool {
+    pub(super) fn new(store: &Arc<dyn RecoveryStore>, file: &str) -> Self {
+        Self { store: store.clone(), file: file.to_string(), noted: false, due: true }
+    }
+
+    pub(super) fn is(&self, store: &dyn RecoveryStore, file: &str) -> bool {
         self.file == file && self.store.location() == store.location()
     }
 
-    /// Whether the store still has it. Yes when that cannot be told.
-    fn is_there(&self) -> bool {
-        let area = self.file.split_once('/').map_or("", |(area, _)| area);
-        let entry = format!("{}{DOC_EXT}", self.file);
-        self.store.list_area(area).map_or(true, |names| names.contains(&entry))
-    }
-
-    fn remove(&self, s: &Session) -> Result<(), String> {
+    /// The copy goes: now, or when the work that waits for another thread is done ([`super::apart`]).
+    pub(super) fn remove(&self, s: &mut Session) -> Result<(), String> {
+        if s.recovery.apart.on() {
+            s.recovery.apart.remove(Self { due: true, ..self.clone() });
+            return Ok(());
+        }
         let store = self.store.as_ref();
         holding(s, store, &self.file, || remove_copy_files(store, &self.file))
     }
@@ -154,14 +165,47 @@ impl Kept {
             return;
         }
         let store = self.store.as_ref();
-        let named = holding(s, store, &self.file, || {
-            let _turn = turn_within(wait)?;
-            let name = format!("{}{META_EXT}", self.file);
-            let mut meta: Meta = serde_json::from_slice(&store.read(&name)?).map_err(|e| e.to_string())?;
-            meta.saved_files = files.to_vec();
-            store.write(&name, &serde_json::to_vec_pretty(&meta).map_err(|e| e.to_string())?)
-        });
+        let named = holding(s, store, &self.file, || name_files(store, &self.file, files, || turn_within(wait)));
         self.noted = named.is_ok();
+    }
+}
+
+/// Names the saved `files` in the details of the copy `file` in `store`, whose area the caller holds, once `turn` gives
+/// the turn to write.
+pub(super) fn name_files(
+    store: &dyn RecoveryStore,
+    file: &str,
+    files: &[FileVersion],
+    turn: impl FnOnce() -> Result<MutexGuard<'static, ()>, String>,
+) -> Result<(), String> {
+    let _turn = turn()?;
+    let name = format!("{file}{META_EXT}");
+    let mut meta: Meta = serde_json::from_slice(&store.read(&name)?).map_err(|e| e.to_string())?;
+    meta.saved_files = files.to_vec();
+    store.write(&name, &serde_json::to_vec_pretty(&meta).map_err(|e| e.to_string())?)
+}
+
+/// The copies kept for saves whose folder is not known to be flushed, whose details do not name the saved files yet,
+/// with these files.
+pub(super) fn unnamed(s: &Session) -> impl Iterator<Item = (&Kept, &[FileVersion])> {
+    let waits = s.recovery.unflushed.iter().filter(|save| !save.flushed());
+    waits.filter_map(|save| Some((save.copy.as_ref().filter(|copy| !copy.noted)?, save.files.as_deref()?)))
+}
+
+/// The copies that `saves` keep.
+pub(super) fn copies_mut(saves: &mut [UnflushedSave]) -> impl Iterator<Item = &mut Kept> {
+    saves.iter_mut().filter_map(|save| save.copy.as_mut())
+}
+
+/// The details of the copy `file` in `store` name `files`. They are to name others when a later save changed the files
+/// meanwhile.
+pub(super) fn named(s: &mut Session, store: &dyn RecoveryStore, file: &str, files: &[FileVersion]) {
+    for save in &mut s.recovery.unflushed {
+        if save.files.as_deref() == Some(files)
+            && let Some(copy) = save.copy.as_mut().filter(|copy| copy.is(store, file))
+        {
+            copy.noted = true;
+        }
     }
 }
 
@@ -181,7 +225,7 @@ pub(crate) fn saved(s: &mut Session, uid: u64, path: &str, item: Option<&EditedI
             save.writes.clone_from(&writes);
             save.files.clone_from(&files);
             if let Some(copy) = &mut save.copy {
-                copy.noted = false;
+                (copy.noted, copy.due) = (false, true);
             }
         }
     }
@@ -204,7 +248,7 @@ pub(super) fn retire(s: &mut Session, uid: u64, store: &Arc<dyn RecoveryStore>, 
     if let Some(slot) = slot_of(s, store.as_ref(), file) {
         slot.retired.store(true, Ordering::SeqCst);
     }
-    let copy = Kept { store: store.clone(), file: file.to_string(), noted: false };
+    let copy = Kept::new(store, file);
     let newest = !s.documents().iter().any(|st| st.uid == uid && st.recovery.as_ref().is_some_and(|other| other.file != file));
     let needs_it = |save: &&mut UnflushedSave| newest && save.uid == Some(uid) && save.needs_copy && !save.flushed();
     let Some(save) = s.recovery.unflushed.iter_mut().find(needs_it) else {
@@ -234,9 +278,9 @@ pub(super) fn finish_retired(s: &mut Session, store: &Arc<dyn RecoveryStore>, fi
         settle(s);
         return;
     }
-    let copy = Kept { store: store.clone(), file: file.to_string(), noted: false };
-    if copy.is_there()
-        && let Err(e) = copy.remove(s)
+    // Work for another thread finds out there whether the store has the copy.
+    if (s.recovery.apart.on() || has_copy(store.as_ref(), file))
+        && let Err(e) = Kept::new(store, file).remove(s)
     {
         log::warn!("Could not clean up recovery copy {file}: {e}");
     }
@@ -273,12 +317,16 @@ pub(super) fn settle_within(s: &mut Session, wait: Duration) {
             }
             // One that cannot be removed now is tried again.
             if copy.remove(s).is_err() {
-                return copy.is_there();
+                return has_copy(copy.store.as_ref(), &copy.file);
             }
-            tidy_after_removal(s, copy.store.as_ref(), &copy.file);
+            if !s.recovery.apart.on() {
+                tidy_after_removal(s, copy.store.as_ref(), &copy.file);
+            }
             return false;
         }
-        if let (Some(copy), Some(files)) = (&mut save.copy, &save.files) {
+        if !s.recovery.apart.on()
+            && let (Some(copy), Some(files)) = (&mut save.copy, &save.files)
+        {
             copy.note(s, files, wait);
         }
         save.uid.is_some() || save.copy.is_some()
@@ -314,9 +362,10 @@ fn on_disk(_: &Arc<()>, _: &[FileVersion], _: &mut Duration) -> Option<Vec<Unflu
 /// as they were saved. This session then goes on keeping it until their folders have been flushed, and does
 /// not look at the files again: a later change of them is another program's, as a power failure ends the
 /// session. The files are looked at for `wait` at most, which goes down by the time that this took. They are not
-/// looked at while an earlier look has no answer yet.
+/// looked at while an earlier look has no answer yet. A copy that only waits to be removed has nothing to recover
+/// either.
 pub(super) fn is_kept(s: &mut Session, store: &Arc<dyn RecoveryStore>, file: &str, meta: &Meta, who: Owner, wait: &mut Duration) -> bool {
-    if keeps(s, store.as_ref(), file) {
+    if keeps(s, store.as_ref(), file) || s.recovery.apart.goes(store.as_ref(), file) {
         return true;
     }
     let Some(first) = meta.saved_files.first().filter(|_| who == Owner::Gone) else { return false };
@@ -327,7 +376,7 @@ pub(super) fn is_kept(s: &mut Session, store: &Arc<dyn RecoveryStore>, file: &st
         uid: None,
         writes,
         files: Some(meta.saved_files.clone()),
-        copy: Some(Kept { store: store.clone(), file: file.to_string(), noted: true }),
+        copy: Some(Kept { noted: true, ..Kept::new(store, file) }),
         needs_copy: false,
     });
     true
@@ -345,7 +394,7 @@ mod tests {
     use vectorcraft_testkit::TempDir;
 
     use super::*;
-    use crate::cmd::recovery::{self, FolderStore, RecoveryJob, forget_all, heartbeat};
+    use crate::cmd::recovery::{self, DOC_EXT, FolderStore, RecoveryJob, forget_all, heartbeat};
 
     fn run(s: &mut Session, command: &str, params: Value) -> Value {
         s.execute(command, &params).unwrap_or_else(|e| panic!("{command} {params}: {e}"))
@@ -442,6 +491,39 @@ mod tests {
                 // A restored document is unsaved work, with a copy of its own.
                 assert_eq!((copies(&recovery).len(), listed(&mut next).len()), (offered, offered), "{case}");
             }
+        }
+    }
+
+    /// An app that works on the copies on another thread keeps a copy until the folder of the saved file has been
+    /// flushed, also when it quits. That thread names the saved file in the copy, so the next app does not offer it, and
+    /// removes it with the area of the app that is gone.
+    #[test]
+    fn another_thread_names_the_saved_file_and_removes_the_copy_after_the_flush() {
+        let work = |s: &mut Session| {
+            heartbeat(s);
+            recovery::copy_work(s).into_iter().for_each(|work| work.run().finish(s));
+        };
+        for (quits, named) in [(false, false), (true, false), (true, true)] {
+            let case = format!("quits: {quits}, named before: {named}");
+            let (recovery, files) = (TempDir::new("kept-apart"), TempDir::new("kept-apart-files"));
+            let (mut s, _) = app_with_change(&recovery, &files, "doc.vectorcraft");
+            s.recovery.work_apart(Duration::from_secs(600));
+            let copy = copies(&recovery);
+            let folder = HeldFolder::new(&files).unwrap();
+            run(&mut s, "document.save", json!({}));
+            if named || !quits {
+                work(&mut s);
+            }
+            if quits {
+                forget_all(&mut s);
+                s = app(&recovery);
+                s.recovery.work_apart(Duration::from_secs(600));
+            }
+            assert_eq!((listed(&mut s), copies(&recovery), copy.len()), (vec![], copy, 1), "{case}: the folder has not answered");
+            folder.answer(true);
+            work(&mut s);
+            assert!(copies(&recovery).is_empty(), "{case}: the folder has answered");
+            assert_eq!(std::fs::read_dir(&*recovery).unwrap().next().is_none(), quits, "{case}: the area of an app that is gone");
         }
     }
 

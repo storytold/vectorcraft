@@ -26055,6 +26055,11 @@ still not answered an earlier command. A copy whose files could not be read, or 
 like one that a crash left, for example when a power failure brought an older file back. A copy is also listed when the
 app could not note the saved files in it before it quit, whatever the files hold. A command that finds the files as they
 were saved starts the flush of their folders again, and a later command removes the copy once the flush has worked.
+The desktop app removes copies on another thread, so a save or a close does not wait for a recovery folder that does not
+answer. Until such a copy is gone it stays in the folder, and the commands for the copies leave it out. A removal that
+failed is tried again about once a minute. When the app quits, it waits two seconds at most for the removals. A copy that is
+still there after that is offered at the next start. Without the app's window, in a command line or a script, the command
+that makes a copy unneeded also removes it.
 The copies live in the `recoveryFolder` preference's folder (default: `Data Recovery` beside the app's preferences;
 none when the app runs with `VECTORCRAFT_NO_PREFS`) or, on the web, in browser storage. `prefs.set` returns an error
 and changes nothing when a new `recoveryFolder` is missing, is not a folder, can't be listed, or is a folder that a

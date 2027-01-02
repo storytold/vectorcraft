@@ -84,10 +84,15 @@ impl VectorcraftApp {
 
     /// The window closes. When that was not decided here ([`Self::quits`]) and changes are unsaved (the display
     /// server went away, or the window failed), recovery copies of them are written as at the end of the session
-    /// ([`Self::session_ends`]).
+    /// ([`Self::session_ends`]). With nothing unsaved the copies that are not needed any more go.
     pub fn closes_unasked(&mut self) {
-        if !self.quits() && crate::unsaved::any_dirty(self) {
+        if self.quits() {
+            return;
+        }
+        if crate::unsaved::any_dirty(self) {
             self.session_ends(true);
+        } else if self.background.idle() {
+            vectorcraft_engine::cmd::recovery::forget_all(&mut self.session);
         }
     }
 

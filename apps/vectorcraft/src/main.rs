@@ -1337,6 +1337,9 @@ fn main() -> std::process::ExitCode {
                 if std::env::var_os("VECTORCRAFT_NO_PREFS").is_none() {
                     app.session.recovery.set_default_folder(folder("Data Recovery"));
                 }
+                // The frames hand the removal of copies to other threads. When the app closes it waits for a folder
+                // that does not answer for two seconds.
+                app.session.recovery.work_apart(std::time::Duration::from_secs(2));
                 let graphics_loss = GraphicsLoss::default();
                 #[cfg(feature = "wgpu")]
                 if let Some(rs) = &cc.wgpu_render_state {

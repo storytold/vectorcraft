@@ -69,8 +69,9 @@ struct LinkQuestions {
 const NAMED: usize = 8;
 
 /// Each frame: the startup question once no other dialog or popup is open (a panel in an icon column's flyout does not
-/// count, [`VectorcraftApp::dialog_has_keys`]), the timer and the heartbeat (`now`: app time in seconds) → in how many
-/// seconds they want the next frame (none while Data Recovery is off).
+/// count, [`VectorcraftApp::dialog_has_keys`]), the timer, the heartbeat and the work on copies that are not needed any
+/// more (`now`: app time in seconds) → in how many seconds they want the next frame (none while Data Recovery is off and
+/// no such work was started).
 pub fn frame(app: &mut VectorcraftApp, now: f64) -> Option<f64> {
     // A modal already open at launch (the Safe Mode choice) is answered first.
     if !app.recovery.checked && !app.dialog_has_keys() {
@@ -101,9 +102,30 @@ pub fn frame(app: &mut VectorcraftApp, now: f64) -> Option<f64> {
             write(app, &store, |uid| ready.contains(&uid), &ready);
         }
     }
+    if clean_up(app) {
+        return Some(CLEANED_UP_LOOK);
+    }
     let interval = f64::from(app.session.prefs.autosave_interval.max(1)) * 60.0;
     let next = app.recovery.last.map(|t| t + interval - now)?;
     Some(next.min(app.recovery.beat + recovery::HEARTBEAT_EVERY - now).max(1.0))
+}
+
+/// In how many seconds the next frame looks whether the work that [`clean_up`] started is done.
+const CLEANED_UP_LOOK: f64 = 0.1;
+
+/// Starts the work on copies that no document needs any more ([`recovery::copy_work`]) on threads of its own, so that
+/// a recovery folder that does not answer holds neither a save nor a close → whether it started any.
+fn clean_up(app: &mut VectorcraftApp) -> bool {
+    let all = recovery::copy_work(&mut app.session);
+    let starts = !all.is_empty();
+    for work in all {
+        // Work that is lost is due again at the next heartbeat.
+        background::look_up(app, "recovery-cleanup", Box::new(|_| {}), move || {
+            let done = work.run();
+            Box::new(move |app: &mut VectorcraftApp| done.finish(&mut app.session))
+        });
+    }
+    starts
 }
 
 /// Sets whether the launch has looked for copies left behind, so a test can hold the look back while it sets the
