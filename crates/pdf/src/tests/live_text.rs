@@ -402,6 +402,58 @@ fn text_in_a_font_without_some_of_its_characters_is_named_in_a_warning() {
     }
 }
 
+/// The character map of the Symbol font for Windows has the font's own codes, so that it draws U+00B5
+/// with the glyph of code B5, which is another sign. Type in a Symbol font that the file only names has
+/// the glyph of each sign, and the serif and sans serif registered, copyright and trademark signs are text
+/// as such.
+#[test]
+fn signs_of_a_symbol_font_the_file_only_names_have_their_own_glyphs() {
+    use vectorcraft_text::test_fonts::{SYMBOL_CODES, source_sans_gid, symbol_map_font};
+
+    let db = vectorcraft_text::FontDb::global();
+    assert_eq!(db.add_font(symbol_map_font("Symbol Signs", "Symbol,Plain", SYMBOL_CODES).unwrap()), 1);
+    let gids = |letters: &str| letters.chars().map(|c| u32::from(source_sans_gid(c).unwrap())).collect::<Vec<_>>();
+    for (content, text, letters) in [
+        ("(5\\264m\\264\\264\\270) Tj", "5×µ××÷", "5XMXXD"),
+        ("(\\330\\260\\261\\322\\323\\324\\342\\343\\344) Tj", "¬°±®©™®©™", "NozRCTSGW"),
+        // Filled and stroked.
+        ("2 Tr 1 w (1\\264\\264m) Tj", "1××µ", "1XXM"),
+        ("2 Tc (\\264m\\264\\2641) Tj", "×µ××1", "XMXX1"),
+        // A gap that reads as a space, in the run of the sign before it.
+        ("[(\\264) -600 (\\264m) 60 (m1)] TJ", "××µµ1", "XXMM1"),
+        // Lines near enough to become one object of type.
+        ("(\\264\\264) Tj 0 -24 Td (\\264m) Tj 0 -24 Td (m\\264) Tj", "×××µµ×", "XXXMMX"),
+    ] {
+        let bytes = super::actual_text::custom_pdf(content, b"<< /Type /Font /Subtype /Type1 /BaseFont /Symbol,Plain >>", "", &[]);
+        let r = import_with_report(&bytes, &ImportOptions::default()).unwrap();
+        let (mut shown, mut drawn) = (String::new(), vec![]);
+        for t in texts(&r.document) {
+            assert_eq!(t.first_style().font_family, "Symbol Signs", "{content}");
+            let plain = t.plain_text();
+            shown.extend(plain.chars().filter(|c| !c.is_whitespace()));
+            let glyphs = vectorcraft_text::layout(db, &t).glyphs;
+            drawn.extend(glyphs.iter().filter(|g| !plain[g.byte..].starts_with(char::is_whitespace)).map(|g| g.gid));
+        }
+        assert_eq!((shown.as_str(), drawn), (text, gids(letters)), "{content}");
+    }
+}
+
+/// The characters for private use that stand for the serif and sans serif signs of the Symbol font are
+/// other characters in the fonts that the file names otherwise.
+#[test]
+fn private_characters_of_another_font_the_file_only_names_stay() {
+    use super::actual_text::{custom_pdf, stream, to_unicode};
+
+    let map = stream("", to_unicode(&[("41", "F8E9"), ("42", "F6DA"), ("43", "0042")]).as_bytes());
+    for (font, text) in [("SourceSans3-Regular", "\u{F8E9}B\u{F6DA}"), ("Symbol", "©B®")] {
+        let font = format!("<< /Type /Font /Subtype /Type1 /BaseFont /{font} /ToUnicode 6 0 R >>");
+        let bytes = custom_pdf("(ACB) Tj", font.as_bytes(), "", std::slice::from_ref(&map));
+        let r = import_with_report(&bytes, &ImportOptions::default()).unwrap();
+        let shown: String = texts(&r.document).iter().map(TextObject::plain_text).collect();
+        assert_eq!(shown, text, "{font}");
+    }
+}
+
 #[test]
 fn a_single_upright_glyph_comes_in_as_vertical_type_and_takes_no_horizontal_glyphs() {
     use crate::import_text::{Look, Placement, TextLine, Upright};
@@ -411,6 +463,7 @@ fn a_single_upright_glyph_comes_in_as_vertical_type_and_takes_no_horizontal_glyp
         family: "Source Sans 3".into(),
         style: "Regular".into(),
         version: None,
+        sign: None,
         size: 20.0,
         h_scale: 100.0,
         fill: Some(vectorcraft_color::Paint::solid(vectorcraft_color::Color::rgb(0.0, 0.0, 0.0))),
@@ -436,6 +489,7 @@ fn letter_spaced_vertical_type_keeps_its_characters_together() {
         family: "Source Sans 3".into(),
         style: "Regular".into(),
         version: None,
+        sign: None,
         size: 20.0,
         h_scale: 100.0,
         fill: Some(vectorcraft_color::Paint::solid(vectorcraft_color::Color::rgb(0.0, 0.0, 0.0))),

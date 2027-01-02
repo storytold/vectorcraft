@@ -6,7 +6,9 @@
 use kurbo::Point;
 use vectorcraft_doc::{CharStyle, TextRun};
 
-use crate::test_fonts::{JOINING_ALTERNATES_FAMILY, JOINING_LETTERS, joining_alternates_font, source_sans_gid};
+use crate::test_fonts::{
+    JOINING_ALTERNATES_FAMILY, JOINING_LETTERS, SYMBOL_CODES, joining_alternates_font, limited_font, source_sans_gid, symbol_map_font,
+};
 use crate::*;
 
 const BEH: &str = "\u{0628}";
@@ -57,6 +59,63 @@ fn gaps(glyphs: &[PositionedGlyph]) -> Vec<f64> {
 /// Beh, teh, noon: initial, medial and final in one word, teh drawn with `features`.
 fn word(db: &FontDb, teh_features: &[&str]) -> Vec<PositionedGlyph> {
     joined(db, &[(BEH, &[]), (TEH, teh_features), (NOON, &[])])
+}
+
+/// The Symbol font for Windows draws U+00B5 with the glyph of code B5, which is another sign. The glyph
+/// of the sign itself has the code of the font's own encoding.
+#[test]
+fn a_symbol_font_has_the_glyph_of_a_sign_at_its_own_code() {
+    let db = FontDb::with_font_dirs(vec![]);
+    for (family, postscript) in [("Symbol One", "SymbolMT"), ("Symbol Two", "Symbol,Two"), ("Coded Pi", "CodedPi-Regular")] {
+        let font = symbol_map_font(family, postscript, SYMBOL_CODES).expect("the test font builds");
+        assert_eq!(db.add_font(font), 1, "{family}");
+    }
+    let few = symbol_map_font("Symbol Few", "Symbol,Few", &[(0xB5, 'p'), (0x31, '1')]).expect("the test font builds");
+    assert_eq!(db.add_font(few), 1);
+    let unicode = limited_font("Symbol Unicode", "Symbol,Unicode", "µm").expect("the test font builds");
+    assert_eq!(db.add_font(unicode), 1);
+
+    let signs = [('¬', 's', 'N'), ('®', 't', 'R'), ('©', 'u', 'C'), ('µ', 'p', 'M'), ('×', 'q', 'X'), ('÷', 'r', 'D')];
+    for family in ["Symbol One", "Symbol Two"] {
+        let face = db.face(family, "Regular").expect("the font is there");
+        for (c, mapped, own) in signs {
+            assert_eq!(symbol_sign_of(c), Some(c));
+            let choice = face.symbol_sign(c);
+            assert_eq!(choice.as_ref().map(|choice| (choice.ch, choice.gid)), Some((c, g(own))), "{family} {c}");
+            // Typed text has the glyph of the character map, and text with the choice that of the sign.
+            let mut text = TextObject::point(Point::ZERO, &c.to_string(), style(family, &[]));
+            assert_eq!(gids(&layout(&db, &text).glyphs), [g(mapped)], "{family} {c}");
+            text.runs[0].style.glyph_alternate = choice;
+            assert_eq!(gids(&layout(&db, &text).glyphs), [g(own)], "{family} {c}");
+        }
+        // The serif and sans serif forms of a sign have glyphs of their own.
+        for (form, sign, own) in [
+            ('\u{F6DA}', '®', 'R'),
+            ('\u{F6D9}', '©', 'C'),
+            ('\u{F6DB}', '™', 'T'),
+            ('\u{F8E8}', '®', 'S'),
+            ('\u{F8E9}', '©', 'G'),
+            ('\u{F8EA}', '™', 'W'),
+        ] {
+            assert_eq!(symbol_sign_of(form), Some(sign));
+            let choice = face.symbol_sign(form);
+            assert_eq!(choice.as_ref().map(|choice| (choice.ch, choice.gid)), Some((sign, g(own))), "{family} {sign} {own}");
+            let mut text = TextObject::point(Point::ZERO, &sign.to_string(), style(family, &[]));
+            text.runs[0].style.glyph_alternate = choice;
+            assert_eq!(gids(&layout(&db, &text).glyphs), [g(own)], "{family} {sign} {own}");
+        }
+        // These have the same code in both encodings, or no code in Latin 1.
+        for c in ['°', '±', '1', 'm', 'α', '\u{F0B5}'] {
+            assert_eq!(symbol_sign_of(c), None, "{c}");
+            assert_eq!(face.symbol_sign(c), None, "{family} {c}");
+        }
+    }
+    // Another font with such a map, a font with a Unicode map, and a font without the sign.
+    for family in ["Coded Pi", "Symbol Unicode", "Symbol Few"] {
+        let face = db.face(family, "Regular").expect("the font is there");
+        assert_ne!(face.glyph_for('µ'), 0, "{family}");
+        assert_eq!(face.symbol_sign('µ'), None, "{family}");
+    }
 }
 
 /// Without a feature the word is beh initial, teh medial, noon final.

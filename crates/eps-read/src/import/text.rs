@@ -1174,11 +1174,51 @@ impl Interp<'_> {
         let mut t = TextObject::point(Point::ZERO, text, style);
         t.vertical = vertical;
         typed.direct(&mut t);
+        self.choose_signs(typed, &mut t)?;
         let layout = self.lay_out(&mut t)?;
         t.xf = m * Affine::scale_non_uniform(1.0 / size, -1.0 / size);
         t.cached_bounds = Some(layout.bounds);
         let moved = layout_move(f1, &layout, size, vertical);
         Ok((t, layout, moved))
+    }
+
+    /// Gives each character of `t` for which its font has another sign in its place the glyph of its own
+    /// sign ([`FontFace::symbol_sign`](vectorcraft_text::FontFace::symbol_sign)), in a run of its own. The
+    /// copies of the paint that the new runs have count while they are made. What keeps the runs then counts
+    /// them ([`Self::keep`]). `typed` is the text of `t`, whose codes tell the serif registered, copyright
+    /// and trademark signs of the font from the sans serif ones.
+    fn choose_signs(&mut self, typed: &Typed, t: &mut TextObject) -> Res {
+        let codes: &[(u32, usize)] = if typed.is_turned() { &[] } else { typed.codes };
+        let codes = codes.iter().flat_map(|&(code, n)| std::iter::repeat_n(code, n)).chain(std::iter::repeat(0));
+        let form = |c: char, code: u32| match (c, code) {
+            ('™', 0xD4) => '\u{F6DB}',
+            ('®', 0xE2) => '\u{F8E8}',
+            ('©', 0xE3) => '\u{F8E9}',
+            ('™', 0xE4) => '\u{F8EA}',
+            _ => c,
+        };
+        let signs: Vec<(Range<usize>, char)> = typed
+            .text
+            .char_indices()
+            .zip(codes)
+            .map(|((at, c), code)| (at..at + c.len_utf8(), form(c, code)))
+            .filter(|&(_, c)| vectorcraft_text::symbol_sign_of(c).is_some())
+            .collect();
+        if signs.is_empty() {
+            return Ok(());
+        }
+        let Some(face) = vectorcraft_text::FontDb::global().style_face(&t.first_style()) else { return Ok(()) };
+        let (ranges, choices): (Vec<_>, Vec<_>) = signs.into_iter().filter_map(|(range, c)| Some((range, face.symbol_sign(c)?))).unzip();
+        if ranges.is_empty() {
+            return Ok(());
+        }
+        let mut choices = choices.into_iter();
+        let choose = |style: &mut CharStyle| style.glyph_alternate = choices.next();
+        let mut held = 0;
+        let runs = with_style(self, std::mem::take(&mut t.runs), &ranges, choose, &mut held);
+        self.unalloc(held);
+        t.runs = runs?;
+        Ok(())
     }
 
     /// The layout of point type `t` with each character as wide as its font says: a font program's
@@ -1230,7 +1270,7 @@ impl Interp<'_> {
                 break;
             }
             self.spend(layout_work(typed.text.len()))?;
-            t.runs = with_feature(self, std::mem::take(&mut t.runs), &joined, feature, held)?;
+            t.runs = with_style(self, std::mem::take(&mut t.runs), &joined, |style| style.features.push(feature.into()), held)?;
             *layout = if unkerned { self.lay_out(t)? } else { vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t) };
             split = true;
         }
@@ -1591,7 +1631,7 @@ impl Interp<'_> {
         // Where the file puts the next character.
         let mut pen = at;
         let mut chars = codes.text.chars();
-        for (i, ((d, ..), &(_, n))) in moves.iter().zip(&codes.codes).enumerate() {
+        for (i, ((d, ..), &(code, n))) in moves.iter().zip(&codes.codes).enumerate() {
             let c: String = chars.by_ref().take(n).collect();
             let place = |interp: &mut Self| -> Res<bool> {
                 let visible = draw == Draw::Path || (!interp.g.paint.is_none() && !interp.g.null);
@@ -1599,7 +1639,7 @@ impl Interp<'_> {
                 if !visible || c.trim().is_empty() {
                     return Ok(visible && (n == 0 || codes.is_unread(i)));
                 }
-                let (mut t, ..) = interp.set_text_in(&Typed::of(&c, &[(0, n)], vertical), pen, vertical)?;
+                let (mut t, ..) = interp.set_text_in(&Typed::of(&c, &[(code, n)], vertical), pen, vertical)?;
                 if draw == Draw::Path {
                     interp.type_path(&t)?;
                     return Ok(true);
@@ -1647,6 +1687,8 @@ impl Interp<'_> {
                 run.text.clear();
                 // Those of [`Self::split_ligatures`], which each stretch has for its own characters.
                 run.style.features.clear();
+                // That of [`Self::choose_signs`], as the features.
+                run.style.glyph_alternate = None;
             }
             (None, Some(t))
         };
@@ -1671,6 +1713,7 @@ impl Interp<'_> {
                         run.text.clone_from(&typed.text);
                     }
                     typed.direct(&mut t);
+                    self.choose_signs(&typed, &mut t)?;
                     let mut layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t);
                     self.split_ligatures(&typed, &mut t, &mut layout, false)?;
                     t.cached_bounds = Some(layout.bounds);
@@ -1996,14 +2039,15 @@ fn ligatures_across_codes(typed: &Typed, layout: &TextLayout) -> Vec<Range<usize
     found
 }
 
-/// `runs` with OpenType feature `feature` added to the characters in `ranges`, which are in order and
-/// don't overlap. The copies of their paint are counted ([`Interp::keep`]) before each is made, and added to
-/// `held`. When `held` counts the paint of `runs`, each of them stops counting once its copies replace it.
-fn with_feature(
+/// `runs` with the style of the characters in `ranges`, which are in order and don't overlap, changed by
+/// `change`, which is called once for each of them in a run. The copies of their paint are counted
+/// ([`Interp::keep`]) before each is made, and added to `held`. When `held` counts the paint of `runs`,
+/// each of them stops counting once its copies replace it.
+fn with_style(
     interp: &mut Interp<'_>,
     runs: Vec<vectorcraft_doc::TextRun>,
     ranges: &[Range<usize>],
-    feature: &str,
+    mut change: impl FnMut(&mut CharStyle),
     held: &mut usize,
 ) -> Res<Vec<vectorcraft_doc::TextRun>> {
     let mut out = Vec::with_capacity(runs.len() + ranges.len() * 2);
@@ -2027,7 +2071,7 @@ fn with_feature(
             *held += paint;
             let mut style = run.style.clone();
             if inside {
-                style.features.push(feature.into());
+                change(&mut style);
             }
             let text = run.text.get(from - at..to - at).unwrap_or_default().to_string();
             out.push(vectorcraft_doc::TextRun { text, style, inline: run.inline.clone() });
@@ -3730,8 +3774,12 @@ fn apply_tracking(it: &mut Interp<'_>, t: &mut TextObject, typed: &Typed, tracks
                     previous == features.as_slice()
                 }
             };
+            // A chosen glyph is that of the first character of its run.
+            let chosen = |style: &CharStyle| style.glyph_alternate.is_some();
             match runs.last_mut() {
-                Some(last) if last.style.tracking == tr && same_features(&last.style.features) => last.text.push(c),
+                Some(last) if last.style.tracking == tr && same_features(&last.style.features) && !chosen(&last.style) && !chosen(&run.style) => {
+                    last.text.push(c);
+                }
                 _ => {
                     let copied = super::graphics::paint_bytes(&run.style.fill);
                     it.keep(copied)?;

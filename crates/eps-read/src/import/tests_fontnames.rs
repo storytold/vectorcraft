@@ -116,6 +116,51 @@ fn codes_of_symbol_and_dingbats_read_by_their_own_encodings() {
     assert_eq!(shown(&format!("/ZapfDingbatsCoded {set} (4\\360) show")), ["4ð"]);
 }
 
+/// The character map of the Symbol font for Windows has the font's own codes, so that it draws U+00B5
+/// with the glyph of code B5, which is another sign. Type of a file has the glyph of each code it shows.
+#[test]
+fn signs_of_symbol_have_the_glyphs_of_their_codes() {
+    use vectorcraft_text::test_fonts::{SYMBOL_CODES, source_sans_gid, symbol_map_font};
+
+    let db = FontDb::global();
+    assert_eq!(db.add_font(symbol_map_font("Symbol Signs", "Symbol,Signs", SYMBOL_CODES).unwrap()), 1);
+    // The text shown, and the letters whose outlines the test font draws it with.
+    let drawn = |show: &str| {
+        let r = super::tests::read(&format!("/Symbol,Signs findfont 20 scalefont setfont 10 60 moveto {show}"));
+        let (mut text, mut gids) = (String::new(), vec![]);
+        r.document.walk(|n| {
+            if let NodeKind::Text(t) = &n.kind {
+                text.push_str(&t.plain_text());
+                gids.extend(vectorcraft_text::layout(FontDb::global(), t).glyphs.iter().map(|g| g.gid));
+            }
+        });
+        (text, gids)
+    };
+    let gids = |letters: &str| letters.chars().map(|c| u32::from(source_sans_gid(c).unwrap())).collect::<Vec<_>>();
+    for (show, text, letters) in [
+        ("(5\\264m\\264\\264\\270) show", "5×µ××÷", "5XMXXD"),
+        ("(\\330\\322\\323\\260\\261) show", "¬®©°±", "NRCoz"),
+        // The serif and the sans serif signs are the same characters with different glyphs.
+        ("(\\322\\342\\323\\343\\324\\344) show", "®®©©™™", "RSCGTW"),
+        ("{pop pop 0 5 rmoveto} (\\342\\343\\324\\264) kshow", "®©™×", "SGTX"),
+        // Spaced after each character, after one of them, and by the program for each.
+        ("2 0 (\\264m\\264\\2641) ashow", "×µ××1", "XMXX1"),
+        ("3 0 8#264 (1\\264\\264m) widthshow", "1××µ", "1XXM"),
+        ("{pop pop 1 0 rmoveto} (\\264\\264m) kshow", "××µ", "XXM"),
+        ("(\\264m1\\264) [14 15 9 16] xshow", "×µ1×", "XM1X"),
+    ] {
+        assert_eq!(drawn(show), (text.to_string(), gids(letters)), "{show}");
+    }
+
+    // The current point moves by the advance of the glyph shown.
+    let style = vectorcraft_doc::CharStyle { font_family: "Source Sans 3".into(), size: 20.0, ..Default::default() };
+    let sign = vectorcraft_doc::TextObject::point(kurbo::Point::ZERO, "M", style);
+    let advance: f64 = vectorcraft_text::layout(db, &sign).glyphs.iter().map(|g| g.advance).sum();
+    super::tests::check(&format!(
+        "/Symbol,Signs findfont 20 scalefont setfont 10 60 moveto (m) show currentpoint pop 10 sub {advance} sub abs 0.01 lt"
+    ));
+}
+
 /// A family can hold hyphens: the name splits before the part that names the style, not at its
 /// first hyphen, and a name with several hyphens and no such part is all family (#13177).
 #[test]
