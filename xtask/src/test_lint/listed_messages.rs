@@ -37,12 +37,6 @@ const MORE_TESTS: &str = "crates/ui-egui/src/i18n/tests/";
 /// The functions of those tests that give the messages of the crates named in an array.
 const SCANS: &[&str] = &["message_literals_in", "warning_literals_in"];
 
-/// How many texts of the constants with one name are tried in its place.
-const MOST_TEXTS: usize = 8;
-
-/// How many combinations of these texts are tried for a string that names several constants.
-const MOST_COMBINATIONS: usize = 512;
-
 /// A text that a test expects among the messages of a crate.
 #[derive(Debug, PartialEq, Eq)]
 struct Expected {
@@ -265,8 +259,9 @@ fn missing<'e>(expected: &'e [Expected], sources: &[(String, String)]) -> Vec<&'
             let own: Vec<&str> = file.constants.iter().filter(|(own, _)| own == name).map(|(_, text)| text.as_str()).collect();
             if own.is_empty() { constants.get(&(krate, name)).cloned().unwrap_or_default() } else { own }
         };
-        for text in file.named.iter().flat_map(|text| filled(text, texts)) {
-            found.extend(given_by(krate, &text, expected));
+        for text in &file.named {
+            let pieces = pieces(text, texts);
+            found.extend(expected.iter().enumerate().filter(|(_, e)| e.krate == krate && fits(&pieces, e)).map(|(at, _)| at));
         }
     }
     expected.iter().enumerate().filter(|(at, _)| !found.contains(at)).map(|(_, e)| e).collect()
@@ -344,40 +339,75 @@ fn given_by(krate: &str, text: &str, expected: &[Expected]) -> Vec<usize> {
 
 /// The name of the constant that `rest`, the text after a `{`, starts with, and what follows its `}`.
 fn constant(rest: &str) -> Option<(&str, &str)> {
-    rest.split_once('}').filter(|(name, _)| name.len() > 2 && name.bytes().all(|c| c.is_ascii_uppercase() || c == b'_'))
+    let (inside, after) = rest.split_once('}')?;
+    let name = inside.split_once(':').map_or(inside, |(name, _)| name);
+    (name.len() > 2 && name.bytes().all(|c| c.is_ascii_uppercase() || c == b'_')).then_some((name, after))
 }
 
-/// `text` with one of the `texts` of each constant that it names in braces, the same one at each place of a name, in the
-/// first [`MOST_COMBINATIONS`] combinations.
-fn filled<'t>(text: &str, texts: impl Fn(&str) -> Vec<&'t str>) -> Vec<String> {
-    let mut named: Vec<(&str, Vec<&str>)> = vec![];
-    for (name, _) in text.split('{').skip(1).filter_map(constant) {
-        if named.iter().all(|(known, _)| *known != name) {
-            named.push((name, texts(name).into_iter().take(MOST_TEXTS).collect()));
+/// A piece of a message, which is one of `texts`: those of the constant `name`, or the only text of a piece without a
+/// name.
+struct Piece {
+    name: Option<String>,
+    texts: Vec<String>,
+}
+
+/// The pieces of the messages that a format string gives with the `texts` of the constants it names. A name without
+/// texts stays in its braces.
+fn pieces<'t>(format: &str, texts: impl Fn(&str) -> Vec<&'t str>) -> Vec<Piece> {
+    let format = template(format);
+    let (mut found, mut current, mut rest) = (vec![], String::new(), format.as_str());
+    while let Some((before, after)) = rest.split_once('{') {
+        current += before;
+        if let Some(after) = after.strip_prefix('{') {
+            current += "{{";
+            rest = after;
+            continue;
         }
+        let known = constant(after).map(|(name, after)| (name, texts(name), after)).filter(|(_, texts, _)| !texts.is_empty());
+        let Some((name, mut texts, after)) = known else {
+            current.push('{');
+            rest = after;
+            continue;
+        };
+        texts.sort_unstable();
+        texts.dedup();
+        found.push(Piece { name: None, texts: vec![std::mem::take(&mut current)] });
+        found.push(Piece { name: Some(name.to_owned()), texts: texts.into_iter().map(doubled).collect() });
+        rest = after;
     }
-    named.retain(|(_, texts)| !texts.is_empty());
-    let count = named.iter().fold(1, |count: usize, (_, texts)| count.saturating_mul(texts.len())).min(MOST_COMBINATIONS);
-    let fill = |mut index: usize| {
-        let mut picked: HashMap<&str, &str> = HashMap::new();
-        for (name, texts) in &named {
-            picked.insert(name, texts[index % texts.len()]);
-            index /= texts.len();
-        }
-        let mut parts = text.split('{');
-        let mut out = parts.next().unwrap_or_default().to_owned();
-        for part in parts {
-            if let Some((value, after)) = constant(part).and_then(|(name, after)| Some((picked.get(name)?, after))) {
-                out += &doubled(value);
-                out += after;
-            } else {
-                out.push('{');
-                out += part;
-            }
-        }
-        out
-    };
-    (0..count).map(fill).collect()
+    current += rest;
+    found.push(Piece { name: None, texts: vec![current] });
+    found
+}
+
+/// Whether a message of these pieces gives the expected text, as the whole message or as a part of it.
+fn fits(pieces: &[Piece], e: &Expected) -> bool {
+    if e.whole {
+        return follows(pieces, &e.text, true, &[]);
+    }
+    pieces.iter().enumerate().any(|(at, piece)| {
+        piece.texts.iter().any(|text| {
+            let chosen: Vec<_> = piece.name.as_deref().map(|name| (name, text.as_str())).into_iter().collect();
+            let mut starts = text.char_indices().filter_map(|(from, _)| e.text.strip_prefix(&text[from..]));
+            text.contains(&e.text) || starts.any(|rest| follows(&pieces[at + 1..], rest, false, &chosen))
+        })
+    })
+}
+
+/// Whether a message goes on with `rest` of an expected text where the first of `pieces` starts, and ends with it when
+/// the text is a `whole` message. `chosen` has the constants of the pieces before with their texts: a constant has the
+/// same text at each use.
+fn follows(pieces: &[Piece], rest: &str, whole: bool, chosen: &[(&str, &str)]) -> bool {
+    let Some((piece, later)) = pieces.split_first() else { return rest.is_empty() };
+    if rest.is_empty() && !whole {
+        return true;
+    }
+    let used = chosen.iter().find(|(name, _)| piece.name.as_deref() == Some(*name));
+    piece.texts.iter().filter(|text| used.is_none_or(|(_, used)| *used == text.as_str())).any(|text| {
+        let Some(rest) = rest.strip_prefix(text.as_str()) else { return !whole && text.starts_with(rest) };
+        let chosen: Vec<_> = chosen.iter().copied().chain(piece.name.as_deref().map(|name| (name, text.as_str()))).collect();
+        follows(later, rest, whole, &chosen)
+    })
 }
 
 #[cfg(test)]
@@ -701,21 +731,52 @@ mod pdf {
         }
     }
 
+    /// A name has the same text at each use. One in doubled braces is no name, and one without texts stays as it is.
     #[test]
     fn a_string_is_filled_with_one_text_of_each_constant() {
         let texts = |name: &str| match name {
             "ONE" => vec!["a", "b"],
             "TWO" => vec!["{c}", "d"],
-            "MANY" => vec!["e"; 20],
             _ => vec![],
         };
-        let mut pairs = filled("{ONE} {TWO} {other} {GONE} {ONE}", texts);
-        pairs.sort();
-        assert_eq!(pairs, ["a d {other} {GONE} a", "a {{c}} {other} {GONE} a", "b d {other} {GONE} b", "b {{c}} {other} {GONE} b"]);
-        assert_eq!(filled(&"{ONE}".repeat(40), texts), ["a".repeat(40), "b".repeat(40)], "one name at many places");
-        assert_eq!(filled("{MANY}", texts).len(), MOST_TEXTS);
-        let names: Vec<String> = (b'A'..=b'Z').map(|letter| format!("{{NAME_{}}}", char::from(letter))).collect();
-        assert_eq!(filled(&names.concat(), |_| vec!["a", "b"]).len(), MOST_COMBINATIONS, "many names");
+        let gives = |format: &str, text: &str| fits(&pieces(format, texts), &expect("eps-read", text, true));
+        let format = "{ONE} {TWO} {other} {GONE} {ONE}";
+        for text in ["a d {other} {GONE} a", "a {{c}} {other} {GONE} a", "b d {other} {GONE} b", "b {{c}} {other} {GONE} b"] {
+            assert!(gives(format, text), "{text}");
+        }
+        for text in ["a d {other} {GONE} b", "a {c} {other} {GONE} a", "a d {other} {GONE} a and", "c d {other} {GONE} c"] {
+            assert!(!gives(format, text), "{text}");
+        }
+        assert!(gives(&"{ONE}".repeat(40), &"b".repeat(40)), "one name at many places");
+        assert!(gives("{{ONE}} {ONE}", "{{ONE}} a"));
+        assert!(!gives("{{ONE}}", "{a}"));
+    }
+
+    /// Every text of each constant is tried, however many there are. A part of a message can start and end in one of them.
+    #[test]
+    fn a_message_can_use_every_text_of_its_constants() {
+        let mut src = String::from(r#"fn f() { bad(format!("before {AAA} first {BBB} then {CCC} finally {DDD} after {SAME}")) }"#);
+        for name in ["AAA", "BBB", "CCC", "DDD", "SAME"] {
+            for i in 0..12 {
+                let value = if name == "SAME" { "same".to_owned() } else { format!("value {i}") };
+                src += &format!("\nmod {}_{i} {{ const {name}: &str = \"{value}\"; }}", name.to_lowercase());
+            }
+        }
+        let source = [(EPS.to_owned(), src)];
+        let gives = |text: &str, whole: bool| missing(&[expect("eps-read", text, whole)], &source).is_empty();
+        let message = "before value 0 first value 11 then value 0 finally value 7 after same";
+        assert!(gives(message, true));
+        for part in [message, "first", "first value 11 then value 0 finally", "lue 3 first val", "before value 1"] {
+            assert!(gives(part, false), "{part}");
+        }
+        for (from, to) in [("value 11", "value 12"), (" then ", " again "), ("same", "other"), ("before", "long before"), ("same", "same too")] {
+            let other = message.replace(from, to);
+            assert!(!gives(&other, true), "{other}");
+            assert!(!gives(&other, false), "a part: {other}");
+        }
+        for part in ["first value 0 finally", "then value 0 first"] {
+            assert!(!gives(part, false), "{part}");
+        }
     }
 
     #[test]
@@ -731,7 +792,9 @@ mod pdf {
             let src = constant.replace("const FROM_PDF_PART: &str", declaration);
             assert_eq!(gives(FROM_PDF, &[(EPS, &src)]), given, "{src}");
         }
+        let formatted = constant.replace("{FROM_PDF_PART}", "{FROM_PDF_PART:}");
         for src in [
+            formatted.as_str(),
             "const NOTE: &str = concat!(\"the file's layers weren't read ({why}): \", \"they come from its PDF part\");\n",
             "const NOTE: &str = \"the file's layers weren't read ({why}): \\\n    they come from its PDF part\";\n",
             "const NOTE: &str = r\"the file's layers weren't read ({why}): they come from its PDF part\";\n",

@@ -27,7 +27,7 @@
 
 use std::path::Path;
 
-use super::cache_key::without_conversions;
+use super::cache_key::{after_conversions, without_conversions};
 use super::catalog_rows::{I18N_TESTS, Pick, Source, matchable, texts};
 use super::flow::{Span, callables, closure_around, path_start, unborrowed};
 use super::loops::{self, shipped};
@@ -114,6 +114,7 @@ impl Places {
 
     /// Whether the tests take what the call at `at` gives for a message of `krate`. Its arguments open at `open`.
     fn hold(&self, krate: &str, m: &[u8], at: usize, open: usize) -> bool {
+        let Some(close) = matching(m, open).filter(|&close| is_whole(m, close + 1)) else { return false };
         let from = path_start(m, at);
         let before = m[..from].trim_ascii_end();
         let before = before.strip_suffix(b"&").map_or(before, <[u8]>::trim_ascii_end);
@@ -126,7 +127,7 @@ impl Places {
         }
         let Some(outer) = enclosing_open(m, from) else { return false };
         if m[outer] != b'(' || before.ends_with(b"|") || is_group(m, outer) {
-            return matching(m, open).is_some_and(|close| gives_error(m, (from, close + 1)));
+            return gives_error(m, (from, close + 1));
         }
         let call = &m[..=outer];
         let arguments = matching(m, outer).map_or_else(Vec::new, |close| split_args(m, outer + 1, close));
@@ -144,6 +145,12 @@ impl Places {
         (takes && (path.ends_with(b"Error::") || path.ends_with(b"Fail::")))
             .then(|| self.later.iter().find(|(name, _)| is(name)).map_or(0, |&(_, before)| before))
     }
+}
+
+/// Whether the expression of the call that ends at `to` gives its text. Calls that keep the text can follow, and no code
+/// that makes another value from it (`.len()`, `== key`).
+fn is_whole(m: &[u8], to: usize) -> bool {
+    m.get(after_conversions(m, to)).is_none_or(|c| b"),;]}".contains(c))
 }
 
 /// Whether the call `text` makes a value that a closure given to `.map_err` returns.
@@ -500,6 +507,8 @@ Err(bad(cmd, format!(\"{why}{others}\")))";
             (ENGINE, "Err(EngineError::Disabled(id, &format!(\"{why}{end}\")))", pair("{why}{end}")),
             (ENGINE, "bad(cmd, format!(\"{TOO_DEEP}{place}, where the art is\"))", pair("{TOO_DEEP}{place}")),
             (ENGINE, "self.budget.over(&format!(\"{n}{unit}\"))", pair("{n}{unit}")),
+            (ENGINE, "Err(format!(\"{why}{end}\").into())", pair("{why}{end}")),
+            (ENGINE, "Err(format!(\"{why}{end}\")\n.as_str()\n.to_owned())", pair("{why}{end}")),
             (ENGINE, "read(path).map_err(|e| format!(\"{e}\"))?;", alone("{e}")),
             (ENGINE, "read(path).map_err(|why| { format!(\"{why}{details}\") })?;", pair("{why}{details}")),
             (
@@ -575,7 +584,14 @@ Err(bad(cmd, format!(\"{why}{others}\")))";
                 ENGINE,
                 "read(path).map_err(|e| match e { A(e) => if full { gone() } else { e }, B(e) if { format!(\"{a}{b}\") }.is_empty() => e, _ => gone() })?;",
             ),
-            // The closure returns what other code makes from the text.
+            // The place takes what other code makes from the text.
+            (ENGINE, "Err(format!(\"{a}{b}\").len())"),
+            (ENGINE, "Err(format!(\"{a}{b}\")\n.to_string()\n.len())"),
+            (ENGINE, "Err(format!(\"{a}{b}\") == key)"),
+            (ENGINE, "bad(cmd, format!(\"{a}{b}\").len())"),
+            (ENGINE, "PsError::Limit(format!(\"{a}{b}\").len())"),
+            (ENGINE, "fonts.first().ok_or_else(|| format!(\"{a}{b}\").len())?;"),
+            (INTERFACE, "let label = format!(\"{a}{b}\").len();"),
             (ENGINE, "read(path).map_err(|e| format!(\"{a}{b}\").len())?;"),
             (ENGINE, "read(path).map_err(|e| format!(\"{a}{b}\") == key)?;"),
             (ENGINE, "read(path).map_err(|e| format!(\"{a}{b}\") + \" could not be read\")?;"),

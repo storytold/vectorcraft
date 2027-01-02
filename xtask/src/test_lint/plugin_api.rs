@@ -13,7 +13,8 @@
 //! makes it (`scope.unwrap_or("document")`). The rule also leaves out a manifest
 //!
 //! - whose level the text does not tell: `"api": TOOL_API`, or no `api` in a text with a `{more}` among its keys;
-//! - in a `let mut`, which the test can change;
+//! - that a `let mut` holds, also as JSON that `serde_json::from_str` read, since the test can change it. One that the
+//!   `let mut` gives to other code (`let mut plugin = install(MANIFEST);`) is read;
 //! - that the app is expected to refuse: the code that gets its value names an error (`unwrap_err`, `is_err`,
 //!   `Err(…)`), also through a local, a constant, a closure or a function of the file ([`expected_error`]).
 //!
@@ -29,8 +30,8 @@ use super::expected_error::{statement_around, taken_by};
 use super::flow::{Span, unborrowed};
 use super::loops::{is_word, test_only};
 use super::{
-    File, Hit, Rule, contains, file_consts, find, in_regions, int_literal, literals_in, mask, matching, norm, read_all, skip_ws, split_args,
-    unescape, words,
+    File, Hit, Rule, contains, enclosing_open, file_consts, find, in_regions, int_literal, is_ident, literals_in, mask, matching, norm, read_all,
+    skip_ws, split_args, turbofish_head, unescape, words,
 };
 
 /// The crate of the plug-ins, and its files with the constants that hold the levels.
@@ -62,6 +63,12 @@ const PERMISSIONS: &[(&str, &str)] = &[
     ("settings", "PROGRESS_API"),
     ("ui.hover", "HOVER_API"),
 ];
+
+/// The functions that give the manifest in another form.
+const READERS: &[&[u8]] = &[b"from", b"from_slice", b"from_str", b"from_value", b"to_value"];
+
+/// The types whose `new` holds the manifest inside the new value.
+const WRAPPERS: &[&[u8]] = &[b"Box", b"Rc", b"Arc", b"RefCell", b"Cell", b"Mutex", b"RwLock"];
 
 /// The plug-in API levels that brought what a manifest can name.
 #[derive(Clone, Debug, Default)]
@@ -105,11 +112,9 @@ pub(super) fn hits(file: &File, module_cfgs: &[String], levels: &Levels) -> Vec<
     let loaded_by_tests = module_cfgs.iter().any(|pred| test_only(pred));
     let in_tests = |at: usize| loaded_by_tests || in_regions(&file.regions, at);
     let mut hits = vec![];
-    for ((at, end), text) in objects(file, &in_tests) {
-        let Some(note) = Manifest::of(text).and_then(|manifest| manifest.fault(levels)) else { continue };
-        // The test can change a manifest in a `let mut` before it installs the plug-in.
-        let first = skip_ws(&file.m, statement_around(&file.m, at).0);
-        if is_word(&file.m, first, b"let") && is_word(&file.m, skip_ws(&file.m, first + "let".len()), b"mut") {
+    for ((at, end), text, decode) in objects(file, &in_tests) {
+        let Some(note) = Manifest::of(text, decode).and_then(|manifest| manifest.fault(levels)) else { continue };
+        if is_changeable(&file.m, at) {
             continue;
         }
         let Some(statements) = taken_by(file, (at, end + 1)) else { continue };
@@ -124,9 +129,31 @@ pub(super) fn hits(file: &File, module_cfgs: &[String], levels: &Levels) -> Vec<
     hits
 }
 
+/// Whether a `let mut` holds the manifest at `at`, so that the test can change it before it installs the plug-in. One that
+/// holds what other code makes from the manifest (`let mut plugin = install(MANIFEST);`) does not.
+fn is_changeable(m: &[u8], at: usize) -> bool {
+    let first = skip_ws(m, statement_around(m, at).0);
+    let is_mutable = is_word(m, first, b"let") && is_word(m, skip_ws(m, first + "let".len()), b"mut");
+    let mut around = std::iter::successors(enclosing_open(m, at), |&open| enclosing_open(m, open)).take_while(|&open| open > first);
+    is_mutable && around.all(|open| keeps_manifest(m, open))
+}
+
+/// Whether a manifest in the bracket at `open` is still one outside it: in a list, in a macro, in the value of a type
+/// (`Some(…)`), in a [`WRAPPERS`] constructor or in the call of one of the [`READERS`].
+fn keeps_manifest(m: &[u8], open: usize) -> bool {
+    let head = turbofish_head(m[..open].trim_ascii_end());
+    let name = head.rsplit(|&c| !is_ident(c)).next().unwrap_or_default();
+    let wrapper = name == b"new"
+        && head[..head.len() - name.len()].trim_ascii_end().strip_suffix(b"::").is_some_and(|owner| {
+            let owner = turbofish_head(owner.trim_ascii_end());
+            WRAPPERS.contains(&owner.rsplit(|&c| !is_ident(c)).next().unwrap_or_default())
+        });
+    m[open] != b'(' || name.first().is_none_or(u8::is_ascii_uppercase) || READERS.contains(&name) || wrapper
+}
+
 /// The strings and the `json!` in test code that hold an object with the word `kind`: where each of them
-/// stands, and the text of its object.
-fn objects(file: &File, in_tests: &dyn Fn(usize) -> bool) -> Vec<(Span, String)> {
+/// stands, the text of its object and how that text writes a string.
+fn objects(file: &File, in_tests: &dyn Fn(usize) -> bool) -> Vec<(Span, String, Decode)> {
     let (m, src) = (&file.m, std::str::from_utf8(file.src).unwrap_or_default());
     let text_of = |from: usize, to: usize| src.get(from..to).filter(|text| text.contains("kind"));
     let string = |&[open, close]: &[usize; 2]| {
@@ -135,7 +162,7 @@ fn objects(file: &File, in_tests: &dyn Fn(usize) -> bool) -> Vec<(Span, String)>
         let text = if is_raw { text.to_owned() } else { unescape(text) };
         let text = text.trim();
         let text = if text.starts_with("{{") { filled(text) } else { text.to_owned() };
-        text.starts_with('{').then_some(((open, close), text))
+        text.starts_with('{').then_some(((open, close), text, json_string as Decode))
     };
     let quotes: Vec<usize> = (0..m.len()).filter(|&at| m[at] == b'"').collect();
     let strings = quotes.as_chunks::<2>().0.iter().filter_map(string);
@@ -145,7 +172,7 @@ fn objects(file: &File, in_tests: &dyn Fn(usize) -> bool) -> Vec<(Span, String)>
         let close = matching(m, open).filter(|_| m.get(bang) == Some(&b'!') && in_tests(at))?;
         let from = skip_ws(m, open + 1);
         let text = text_of(from, close).filter(|text| text.starts_with('{'))?;
-        Some(((at, close), text.to_owned()))
+        Some(((at, close), text.to_owned(), unescape as Decode))
     };
     strings.chain(words(m, b"json", 0, m.len()).into_iter().filter_map(json)).collect()
 }
@@ -167,6 +194,14 @@ fn filled(text: &str) -> String {
     out + rest
 }
 
+/// Gives the value of a string from what stands between its quotes.
+type Decode = fn(&str) -> String;
+
+/// [`Decode`] for a string in JSON. One that JSON does not take is kept as written.
+fn json_string(text: &str) -> String {
+    serde_json::from_str(&format!("\"{text}\"")).unwrap_or_else(|_| text.to_owned())
+}
+
 /// The keys of an object with the places of their values.
 type Entries = Vec<(String, Span)>;
 
@@ -176,6 +211,7 @@ struct Manifest {
     text: String,
     /// The text with empty strings ([`mask`]).
     m: Vec<u8>,
+    decode: Decode,
     entries: Entries,
     /// Whether a `?` among the keys can stand for more of them.
     open: bool,
@@ -183,13 +219,13 @@ struct Manifest {
 
 impl Manifest {
     /// The manifest in `text`, which starts with its brace. `None` for another object, and for a part of one.
-    fn of(text: String) -> Option<Manifest> {
+    fn of(text: String, decode: Decode) -> Option<Manifest> {
         let m = mask(&text);
         let parts = split_args(&m, 1, matching(&m, 0)?);
-        let entries = entries(&text, &m, &parts);
+        let entries = entries(&text, &m, &parts, decode);
         let more = |&(from, to): &Span| to - from > 1 && m[from..to].ends_with(b"?");
         let open = entries.len() < parts.len() || entries.iter().any(|(_, value)| more(value));
-        let manifest = Manifest { text, m, entries, open };
+        let manifest = Manifest { text, m, decode, entries, open };
         (manifest.value("id").is_some() && manifest.value("kind").is_some()).then_some(manifest)
     }
 
@@ -212,14 +248,14 @@ impl Manifest {
     /// The string that the value is. `None` for a value that other code makes, such as `scope.unwrap_or("document")`.
     fn string(&self, value: Span) -> Option<String> {
         let found = literals_in(self.text.as_bytes(), &self.m, value.0, value.1).pop().filter(|_| self.is(value, "\"\""))?;
-        Some(String::from_utf8_lossy(&found).into_owned())
+        Some((self.decode)(&String::from_utf8_lossy(&found)))
     }
 
     /// The items of the list (`[`) or the object (`{`) that the value is, also with the `?` of a `{more}` after it. None for
-    /// a value that other code makes, such as `["files.read"].iter().filter(allowed)`.
+    /// a value that other code makes, such as `["files.read"].iter().filter(allowed)`, and for a list without its end.
     fn items(&self, value: Span, open: u8) -> Vec<Span> {
         let (from, to) = unborrowed(&self.m, value);
-        let is_all = |&close: &usize| matches!(self.m[close + 1..to].trim_ascii(), b"" | b"?");
+        let is_all = |&close: &usize| self.m.get(close + 1..to).is_some_and(|rest| matches!(rest.trim_ascii(), b"" | b"?"));
         let close = matching(&self.m, from).filter(|_| self.m[from] == open).filter(is_all);
         close.map_or_else(Vec::new, |close| split_args(&self.m, from + 1, close))
     }
@@ -261,20 +297,20 @@ impl Manifest {
     /// Whether the manifest or one of its commands has an `inputScope` other than `selection`.
     fn reads_more(&self) -> bool {
         let commands = self.value("commands").map(|list| self.items(list, b'[')).unwrap_or_default();
-        let commands = commands.into_iter().flat_map(|command| entries(&self.text, &self.m, &self.items(command, b'{')));
+        let commands = commands.into_iter().flat_map(|command| entries(&self.text, &self.m, &self.items(command, b'{'), self.decode));
         let mut scopes = self.entries.iter().cloned().chain(commands).filter(|(key, _)| key == "inputScope");
         scopes.any(|(_, value)| self.string(value).is_some_and(|scope| scope != "selection" && !scope.contains('?')))
     }
 }
 
 /// The entries in the `parts` of an object that have a key in quotes.
-fn entries(text: &str, m: &[u8], parts: &[Span]) -> Entries {
+fn entries(text: &str, m: &[u8], parts: &[Span], decode: Decode) -> Entries {
     let entry = |&(from, to): &Span| {
         let from = skip_ws(m, from);
         let end = find(m, b"\"", from + 1).filter(|&end| end < to && m[from] == b'"')?;
         let colon = skip_ws(m, end + 1);
         let value = skip_ws(m, colon + 1).min(to);
-        (m[colon] == b':').then(|| (text[from + 1..end].to_owned(), (value, value + m[value..to].trim_ascii_end().len())))
+        (m[colon] == b':').then(|| (decode(&text[from + 1..end]), (value, value + m[value..to].trim_ascii_end().len())))
     };
     parts.iter().filter_map(entry).collect()
 }
@@ -282,7 +318,7 @@ fn entries(text: &str, m: &[u8], parts: &[Span]) -> Entries {
 #[cfg(test)]
 mod tests {
     use super::super::{Ctx, lint_file, touches};
-    use super::{Hit, Levels, Rule, SOURCES};
+    use super::{Hit, Levels, Manifest, Rule, SOURCES, json_string};
 
     /// The hits of a file at `path` whose module inherits `cfgs`, with the levels of the app.
     fn hits_at(path: &str, src: &str, cfgs: &[&str]) -> Vec<Hit> {
@@ -343,6 +379,13 @@ mod tests {
                 r##"format!(r#"{{"id":"a","kind":"exporter","api":1,"inputs":[{first},{second}]}}"#)"##,
                 "`inputs` needs `api` 2, and the manifest has 1",
             ),
+            // A name, a key and a value with an escape.
+            (r##"r#"{"id":"a","kind":"\u0074ool","api":7}"#"##, "the kind `tool` needs `api` 8, and the manifest has 7"),
+            (r##"r#"{"id":"a","kind":"filter","api":6,"input\u0053cope":"document"}"#"##, "`inputScope` needs `api` 7, and the manifest has 6"),
+            (
+                r#"json!({"id": id, "kind": "filter", "api": 7, "permissions": ["files\u{2e}read"]})"#,
+                "the permission `files.read` needs `api` 8, and the manifest has 7",
+            ),
             // One item comes from other code, and the next ones are written out.
             (
                 r#"json!({"id": id, "kind": "filter", "api": 6, "permissions": &[granted, "doc.read", "files.read"]})"#,
@@ -360,6 +403,9 @@ mod tests {
             r##"r#"{"id":"a","kind":"filter","api":7,"permissions":["doc.read"],"inputScope":"document"}"#"##,
             // These ask for nothing that is newer.
             r##"r#"{"id":"a","kind":"filter","inputScope":"selection","inputs":[],"permissions":["doc.read"]}"#"##,
+            r##"r#"{"id":"a","kind":"filter","api":1,"inputScope":"\u0073election"}"#"##,
+            r#""{\"id\":\"a\",\"kind\":\"filter\",\"inputScope\":\"\\u0073election\"}""#,
+            r#"json!({"id": "a", "kind": "filter", "api": 1, "inputScope": "\u{73}election"})"#,
             // The app ignores these below their level, and keys of other objects are not the ones of the manifest.
             r##"r#"{"id":"a","kind":"filter","iconSvg":"<svg/>","commands":[{"id":"c","menu":{"context":["canvas"]}}]}"#"##,
             r##"r#"{"id":"a","kind":"filter","metadata":{"inputScope":"document"}}"#"##,
@@ -559,7 +605,42 @@ mod tests {
         for start in ["let mut ", "let /* changed below */ mut ", "let\n        mut "] {
             assert!(hits(&in_test(&format!("{start}{manifest}\n    manifest[\"api\"] = json!(8);"))).is_empty(), "{start}");
         }
+        let boxed = r#"let mut manifest = std::boxed::Box::<Value>::new(json!({"id":"a","kind":"tool","api":7}));
+    manifest["api"] = json!(8);
+    install(&mut session, *manifest);"#;
+        assert!(hits(&in_test(boxed)).is_empty());
         assert_eq!(hits(&in_test(&format!("let {manifest}\n    install(&mut session, manifest);"))).len(), 1);
+        // The binding holds the manifest in another form, or what other code makes from it.
+        for (value, count) in [
+            ("OLD.to_owned()", 0),
+            ("String::from(OLD)", 0),
+            ("serde_json::from_str::<Value>(OLD).unwrap()", 0),
+            ("Some(OLD)", 0),
+            ("vec![(\"old\", OLD)]", 0),
+            ("install(OLD).unwrap()", 1),
+            ("kit.install::<Tool>(&mut session, &[OLD])?", 1),
+            ("Some(install(OLD))", 1),
+            ("Plugin::new(OLD)", 1),
+            ("Plugin::parse(&Value::from(OLD)).unwrap()", 1),
+        ] {
+            assert_eq!(hits_of_old("", &format!("let mut value = {value}; value.change();")), count, "{value}");
+        }
+    }
+
+    #[test]
+    fn a_manifest_with_a_wrong_character_is_read_to_its_end() {
+        assert_eq!(hits(&in_test(r##"install(r#"{"id":"a","kind":"filter","inputs":[} ]"#);"##)).len(), 0);
+        let levels = Levels::read(&crate::root()).unwrap();
+        // test-lint: allow plugin-api the test reads the fault of this manifest
+        let text = r#"{"id":"a","kind":"filter","api":1,"inputs":["type"],"commands":[{"id":"c","inputScope":"all"}]}"#;
+        let fault = |text: &str| Manifest::of(text.to_owned(), json_string).and_then(|manifest| manifest.fault(&levels));
+        assert!(fault(text).is_some());
+        for at in 1..text.len() {
+            for wrong in ["", "{", "}", "[", "]", "\"", ",", ":", "&", "?", "\\"] {
+                // Some of these texts are still a manifest with a fault, and none of them stops the lint.
+                fault(&format!("{}{wrong}{}", &text[..at], &text[at + 1..]));
+            }
+        }
     }
 
     #[test]

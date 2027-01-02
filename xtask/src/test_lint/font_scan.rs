@@ -13,7 +13,8 @@
 //! when, up to the first count, neither the test nor any function or method of the file with a name
 //! that it calls, itself or through another one, waits for the scan:
 //! `FontDb::global().family_list()`, `wait_for_installed()` or another call that lists the installed
-//! families.
+//! families. `wait_for_installed_or_cancel()` counts when its result is unwrapped with
+//! `.unwrap()`, `.expect(…)` or `?`.
 //!
 //! In the crates of the interface, the rule also reads the counters of the runs of a memoized view
 //! ([`runs`]), such as `BAR_RUNS.with(Cell::get)`, `runs_in(…)` of another file or
@@ -41,7 +42,7 @@ use std::collections::HashSet;
 
 use super::document_date::{Code, Source, Span};
 use super::double_borrow::last_word;
-use super::flow::{Callable, callables, is_declared, path_start};
+use super::flow::{Callable, bare, callables, is_declared, path_start, whole_call};
 use super::name_scopes::binders;
 use super::shared_process::runs_alone;
 use super::{
@@ -49,8 +50,9 @@ use super::{
     skip_ws, split_args, statement_end, statement_start, words,
 };
 
-/// Calls that wait until the installed fonts are read. `wait_for_installed_or_cancel` is none: it can return before that.
+/// Calls that wait until the installed fonts are read on every return.
 const WAITS: &[&str] = &["family_list", "families", "listed_families", "wait_for_installed"];
+const CANCELLABLE_WAIT: &str = "wait_for_installed_or_cancel";
 
 /// The functions that keep the other tests from changing the fonts, and from changing the plug-ins.
 const HOLDS_ONE: &[&str] = &["steady_fonts", "steady_plugins"];
@@ -435,21 +437,51 @@ fn reached(source: &Source, first: Vec<Code>, count: usize) -> Vec<Code> {
 
 /// Whether the code in `run` waits for the scan of the installed fonts, or calls something that can.
 fn waits(source: &Source, run: &[Code]) -> bool {
-    calls_one(source, run, |name, _| WAITS.contains(&name) || is_steady(source, name))
+    calls_one(source, run, |name, at, to| {
+        WAITS.contains(&name) || is_steady(source, name) || name == CANCELLABLE_WAIT && wait_must_succeed(&source.m[..to], at)
+    })
+}
+
+/// Whether the code uses the wait's result in a way that requires it to succeed.
+fn wait_must_succeed(m: &[u8], at: usize) -> bool {
+    let open = skip_ws(m, at + CANCELLABLE_WAIT.len());
+    let Some(close) = matching(m, open).filter(|_| m[open] == b'(') else { return false };
+    let after = skip_ws(m, close + 1);
+    match m.get(after) {
+        Some(b'?') => true,
+        Some(b'.') => {
+            let method = skip_ws(m, after + 1);
+            let end = method + m[method..].iter().take_while(|&&c| is_ident(c)).count();
+            let open = skip_ws(m, end);
+            matches!(&m[method..end], b"unwrap" | b"expect") && m.get(open) == Some(&b'(') && matching(m, open).is_some()
+        }
+        _ => false,
+    }
 }
 
 /// Whether the code in `run` calls a function of another file that waits for the scan and can keep the other tests from
 /// changing the fonts and the plug-ins. [`HOLDS_ONE`] are functions that hold one of the two each, so it calls both.
 fn holds_inputs(source: &Source, run: &[Code]) -> bool {
     let is_kept = |at: usize| !is_dropped(source.m, at);
-    calls_one(source, run, |name, at| is_steady(source, name) && !HOLDS_ONE.contains(&name) && is_kept(at))
-        || HOLDS_ONE.iter().all(|one| calls_one(source, run, |name, at| name == *one && is_kept(at)))
+    calls_one(source, run, |name, at, _| is_steady(source, name) && !HOLDS_ONE.contains(&name) && is_kept(at))
+        || HOLDS_ONE.iter().all(|one| calls_one(source, run, |name, at, _| name == *one && is_kept(at)))
 }
 
 /// Whether the statement drops what the call at `at` gives: `let _ = steady_inputs();`.
 fn is_dropped(m: &[u8], at: usize) -> bool {
-    let head = norm(&m[statement_start(m, 0, at)..at]);
-    head.starts_with("let_=") || head.starts_with("let_:")
+    let start = statement_start(m, 0, at);
+    let head = norm(&m[start..at]);
+    if !head.starts_with("let_=") && !head.starts_with("let_:") {
+        return false;
+    }
+    let let_at = skip_ws(m, start);
+    let value = let_pattern_end(m, let_at + "let".len()) + 1;
+    if value > at {
+        return true;
+    }
+    let call = bare(m, (value, statement_end(m, value)));
+    // A borrow in the initializer extends the guard's lifetime to the end of the block.
+    !m[value..call.0].contains(&b'&') || whole_call(m, call).is_none_or(|(name_at, _)| name_at != at)
 }
 
 /// Whether `name` is that of a function of another file with `settle` or `steady` in it.
@@ -457,11 +489,11 @@ fn is_steady(source: &Source, name: &str) -> bool {
     !source.functions.contains_key(name) && ["settle", "steady"].iter().any(|part| name.contains(part))
 }
 
-/// Whether the code in `run` has a call that `is` one of those asked for, by its name and its place.
-fn calls_one(source: &Source, run: &[Code], is: impl Fn(&str, usize) -> bool) -> bool {
+/// Whether the code in `run` has a call that `is` one of those asked for, by its name, place and the end of its code.
+fn calls_one(source: &Source, run: &[Code], is: impl Fn(&str, usize, usize) -> bool) -> bool {
     run.iter().any(|code| {
         let (from, to) = code.body;
-        calls_at(source.m, from, to).iter().any(|(at, name, _)| is(name, *at) && !in_stringify(source.m, from, to, *at))
+        calls_at(source.m, from, to).iter().any(|(at, name, _)| is(name, *at, to) && !in_stringify(source.m, from, to, *at))
     })
 }
 
@@ -540,6 +572,9 @@ mod tests {
         };
         for src in [
             format!("#[test]\nfn t() {{\nvectorcraft_text::FontDb::global().family_list();\n{COUNTED}\n}}\n"),
+            format!("#[test]\nfn t() {{\nlet mut app = app();\nFontDb::global().wait_for_installed_or_cancel().unwrap();\n{COUNTED}\n}}\n"),
+            format!("#[test]\nfn t() {{\nlet mut app = app();\nFontDb::global().wait_for_installed_or_cancel()\n. /* wait */ expect(\"fonts\");\n{COUNTED}\n}}\n"),
+            format!("#[test]\nfn t() -> Result<(), Cancelled> {{\nlet mut app = app();\nFontDb::global().wait_for_installed_or_cancel() /* wait */\n?;\n{COUNTED}\nOk(())\n}}\n"),
             format!("{waits}#[test]\nfn t() {{\nlet mut app = settled();\n{COUNTED}\n}}\n"),
             format!("{waits}fn open() -> App {{\nsettled()\n}}\n#[test]\nfn t() {{\nlet mut app = open();\n{COUNTED}\n}}\n"),
             format!("#[test]\nfn t() {{\nlet mut app = crate::testing::settled_app();\n{COUNTED}\n}}\n"),
@@ -605,6 +640,7 @@ mod tests {
             // The guard, or one of the two, is dropped before the count.
             ("let _ = crate::testing::steady_inputs();\nassert_eq!(runs_in(&mut panel, 5), 0);", 5),
             ("let _: SteadyInputs = steady_inputs();\nassert_eq!(runs_in(&mut panel, 5), 0);", 5),
+            ("let _ = &consume(steady_inputs());\nassert_eq!(runs_in(&mut panel, 5), 0);", 5),
             ("let _fonts = steady_fonts(FontDb::global());\nlet _ = steady_plugins();\nassert_eq!(runs_in(&mut panel, 5), 0);", 6),
         ] {
             assert_eq!(viewed(CANVAS, &format!("{PANEL}\n{count}"), VIEW), [line], "{count}");
@@ -619,6 +655,8 @@ mod tests {
         assert!(viewed(CANVAS, idle, &steady).is_empty());
         for body in [
             format!("let _steady = crate::testing::steady_inputs();\n{PANEL}\nassert_eq!(runs_in(&mut panel, 5), 0);"),
+            format!("let _ = &crate::testing::steady_inputs();\n{PANEL}\nassert_eq!(runs_in(&mut panel, 5), 0);"),
+            format!("let _: &SteadyInputs = &steady_inputs();\n{PANEL}\nassert_eq!(runs_in(&mut panel, 5), 0);"),
             format!("let runs = || BAR_RUNS.with(Cell::get);\n{PANEL}\nlet panel = panel.steady();\nassert_eq!(runs(), 0);"),
             format!("if !in_own_process(\"t\") {{\nreturn;\n}}\n{PANEL}\nFontDb::global().family_list();\nassert_eq!(runs_in(&mut panel, 5), 0);"),
             format!("if in_own_process(\"t\") {{\n{PANEL}\nFontDb::global().family_list();\nassert_eq!(runs_in(&mut panel, 5), 0);\n}}"),
