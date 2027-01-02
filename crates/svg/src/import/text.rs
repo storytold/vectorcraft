@@ -766,8 +766,7 @@ fn is_within_limits(svg: &str) -> bool {
         (spent, reuse) = (left, circles::measure(&opened));
     }
     let Ok(reuse) = reuse else { return false };
-    let spent = spent.add(reuse.cost(spent.elements, circles::Usage::ONCE));
-    spent.conversions_within(vectorcraft_render::installed_memory()).is_ok() && depth::height(&xml, depth::MAX_ELEMENT_DEPTH).is_some()
+    reuse.within_limits(spent).is_ok() && depth::height(&xml, depth::MAX_ELEMENT_DEPTH).is_some()
 }
 
 /// [`prepare`], with copies of the elements that hold a text for the `<use>` elements that show them

@@ -259,7 +259,7 @@ fn most_that_fit(all: Vec<Place>, limit: usize, mut fits: impl FnMut(&[Place]) -
 }
 
 /// Is `svg` within the safety limits that an import checks before usvg reads it?
-fn fits(svg: &str) -> bool {
+pub(super) fn fits(svg: &str) -> bool {
     let mut texts = Texts::default();
     let Ok(Source { svg, xml, spent, .. }) = Source::read(svg, &mut texts) else { return false };
     if depth::height(&xml, MAX_ELEMENT_DEPTH).is_none() || super::convolve_matrices_ok(&xml).is_err() {
@@ -274,10 +274,7 @@ fn fits(svg: &str) -> bool {
         circles::measure(&super::parse(&edits.apply(svg)).ok()?).ok()
     };
     let reuse = circles::measure(&xml).map_or_else(opened, Some);
-    reuse.is_some_and(|reuse| {
-        let all = spent.add(reuse.cost(spent.elements, circles::Usage::ONCE));
-        all.conversions_within(vectorcraft_render::installed_memory()).is_ok()
-    })
+    reuse.is_some_and(|reuse| reuse.within_limits(spent).is_ok())
 }
 
 /// May a `<use>` in `svg` link to another file? A quick look at the text, which may say yes when none does.
