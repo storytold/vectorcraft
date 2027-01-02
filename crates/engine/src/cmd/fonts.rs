@@ -1252,6 +1252,8 @@ struct Printed<'a> {
     around: Around<'a>,
     /// The objects that print of the document or placed file being walked, while the images are collected.
     objects: HashSet<NodeId>,
+    /// The objects that print in the art of the document's own brushes, while the images are collected.
+    brush_objects: HashSet<NodeId>,
     /// [`PrintedObjects::in_files`].
     objects_in_files: HashMap<String, HashSet<NodeId>>,
     /// The keys of the placed files whose art was walked.
@@ -1608,6 +1610,7 @@ impl<'a> Printed<'a> {
             count_clip_fonts: false,
             around: Around::default(),
             objects: HashSet::new(),
+            brush_objects: HashSet::new(),
             objects_in_files: HashMap::new(),
             files: BTreeSet::new(),
             pixels: ImagePixels::All,
@@ -1636,6 +1639,8 @@ impl<'a> Printed<'a> {
     /// What the walk found.
     fn into_art(self) -> PrintedArt {
         let unshown = self.unshown();
+        let mut ids = self.objects;
+        ids.extend(self.brush_objects);
         PrintedArt {
             fonts: self.fonts,
             overflow: self.overflow,
@@ -1644,7 +1649,7 @@ impl<'a> Printed<'a> {
             missing_image: self.missing_image,
             missing_in_effect: self.missing_in_effect,
             raster_patterns: if self.omit_pattern_tiles { self.patterns.into_iter().map(|(name, _)| name).collect() } else { BTreeSet::new() },
-            objects: PrintedObjects { ids: self.objects, in_files: self.objects_in_files, unshown },
+            objects: PrintedObjects { ids, in_files: self.objects_in_files, unshown },
         }
     }
 
@@ -2672,6 +2677,20 @@ impl<'a> Printed<'a> {
         }
     }
 
+    /// Runs `walk` on what a brush draws. The objects found have the ids of the brush's own art, so they
+    /// count as objects of the placed file with the key `file`, whose brush it is, or of the document for
+    /// `None`, wherever the stroke is.
+    fn in_brush_of(&mut self, file: Option<&str>, walk: impl FnOnce(&mut Self)) {
+        let around = std::mem::take(&mut self.objects);
+        walk(self);
+        let drawn = std::mem::replace(&mut self.objects, around);
+        match file {
+            _ if drawn.is_empty() => {}
+            Some(key) => self.objects_in_files.entry(key.to_owned()).or_default().extend(drawn),
+            None => self.brush_objects.extend(drawn),
+        }
+    }
+
     /// Adds the art of the pieces that the brushes of `path` draw (art and pattern brushes leave type
     /// out): object `n` itself, or the type path of type `n`, with `around` what applies around it. The
     /// pieces are made where the output draws them, after geometry effects
@@ -2713,11 +2732,14 @@ impl<'a> Printed<'a> {
             let clip = areas.filter(|_| place == BrushPlace::Around).and_then(PrintAreas::clip);
             let shown = clip.map(|clip| self.shown_in_clip(clip, &pieces, (&stroke.effects, path.id)));
             let areas = areas.filter(|_| place == BrushPlace::OnPieces);
-            for (index, piece) in pieces.iter().enumerate() {
-                if shown.as_ref().is_none_or(|shown| shown.get(index) != Some(&false)) {
-                    self.art(piece, areas);
+            let file = brushes.resolved_stroke(d, stroke).and_then(|(_, stroke)| stroke.brush_placement.clone());
+            self.in_brush_of(file.as_deref(), |walk| {
+                for (index, piece) in pieces.iter().enumerate() {
+                    if shown.as_ref().is_none_or(|shown| shown.get(index) != Some(&false)) {
+                        walk.art(piece, areas);
+                    }
                 }
-            }
+            });
         };
         match room.and_then(|(room, _)| room) {
             Some(room) => vectorcraft_render::each_brushed_stroke_in_art(&brushes, d, n, layout, room, &mut add),

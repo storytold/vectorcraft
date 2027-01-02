@@ -1914,8 +1914,8 @@ impl RecoveredImage {
 /// What the linked file at `path` leaves off of an image that shows it.
 #[derive(Clone, Debug)]
 struct ImageNote {
-    /// The image's id in the document or in the placed file that holds it. It is `None` for an image without
-    /// one of its own and for one in the art of a brush, whose strokes draw it under other ids.
+    /// The image's id in the document or in the placed file that holds it. The strokes of a brush draw the
+    /// images in its art under the ids that they have there. It is `None` for an image without an id.
     image: Option<NodeId>,
     /// The key of the placed file that holds the image, whose objects have ids of its own. For a file placed in
     /// another one it is the key that it has there.
@@ -2050,13 +2050,7 @@ fn use_raster_sources(
     decoded: &mut OutputImageCache,
     refused: &mut ImageNotes,
 ) {
-    let mut in_brushes = BTreeSet::new();
-    for (art, _) in &d.mounted_art {
-        vectorcraft_doc::swatches::walk_with_masks(art, &mut |n| {
-            in_brushes.insert(n.id);
-        });
-    }
-    let own_id = |n: &Node| (n.id.0 != 0 && !in_brushes.contains(&n.id)).then_some(n.id);
+    let own_id = |n: &Node| (n.id.0 != 0).then_some(n.id);
     let pick = |n: &Node| {
         matches!(&n.kind, NodeKind::Image(im) if im.link.as_ref().is_some_and(|link|
             sources.contains_key(&(im.key.clone(), link.pixels.clone())) || svg_candidates.contains_key(&n.id)))
