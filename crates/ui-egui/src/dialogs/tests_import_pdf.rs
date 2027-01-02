@@ -681,6 +681,37 @@ fn placing_a_pdf_page_asks_for_the_page_and_crop_box() {
     assert_eq!(placed(&app).1.width(), 80.0);
 }
 
+/// A saved `file.place` step with a null `crop` or `cropTo` asks for the page, or for the password of an encrypted file,
+/// as the step without it does, and OK places the page.
+#[test]
+fn a_saved_place_with_a_null_crop_asks_as_one_without_it() {
+    let encrypted = pdf(&[PdfPage::new(120.0, 60.0, "0 g 0 0 10 10 re f")], Some("pw"));
+    for (bytes, show) in [(three_pages(), true), (encrypted, false)] {
+        let asked = |extra: serde_json::Value| {
+            let mut app = app();
+            let mut params = json!({"link": false, "showImportOptions": show});
+            params.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            let outer = app.session.set_replaying(true);
+            let result = place(&mut app, &bytes, params);
+            app.session.set_replaying(outer);
+            result.unwrap();
+            assert!(is_open(&app), "{extra}");
+            app
+        };
+        let without = asked(json!({}));
+        for key in ["crop", "cropTo"] {
+            let mut app = asked(json!({(key): null}));
+            for shown in ["cropTo", "__place"] {
+                assert_eq!(field(&app, shown), field(&without, shown), "{key}");
+            }
+            if show {
+                confirm(&mut app).unwrap();
+                placed(&app);
+            }
+        }
+    }
+}
+
 /// A place starts Crop To on the box it gives as `crop` or `cropTo`. One that `file.place` refuses opens no dialog
 /// and places nothing, also for an encrypted file.
 #[test]

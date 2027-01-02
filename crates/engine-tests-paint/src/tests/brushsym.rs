@@ -650,6 +650,13 @@ fn fields_of_a_pattern_tile_beside_another_choice_for_it_are_refused() {
         assert!(e.to_string().contains(&format!("`params.{field}` has no effect beside `params.{tile}`")), "{call}: {e}");
         assert_eq!(state(&s), before, "{call}");
     }
+    // The object form of a choice takes `pattern` only.
+    for tile in ["side_tile", "outer_corner_tile", "inner_corner_tile", "start_tile", "end_tile"] {
+        let call = json!({"name": "Chain", "params": {(tile): {"pattern": "Wide", "patern": "Dots"}}});
+        let e = s.execute("brush.options", &call).unwrap_err();
+        assert!(e.to_string().contains(&format!("unknown parameter `params.{tile}.patern`; did you mean `params.{tile}.pattern`?")), "{call}: {e}");
+        assert_eq!(state(&s), before, "{call}");
+    }
     let chain = s.execute("brush.get", &json!({"name": "Chain"})).unwrap();
     s.replay("brush.options", &json!({"name": "Chain", "params": {"outer_corner_tile": "original", "outer_source": "none"}})).unwrap();
     assert_eq!(s.execute("brush.get", &json!({"name": "Chain"})).unwrap()["outer_corner"], chain["outer_corner"]);
@@ -660,6 +667,10 @@ fn fields_of_a_pattern_tile_beside_another_choice_for_it_are_refused() {
     let saved = s.execute("brush.get", &json!({"name": "Diamonds"})).unwrap();
     assert_eq!([&saved["side_swatch"], &saved["outer_source"], &saved["inner_source"]], ["Wide", "autoBetween", "autoSliced"]);
     assert_eq!(saved["side_frame"], json!(Rect::new(0.0, 0.0, 10.0, 4.0)));
+
+    // A saved step with another key in the object form of a choice takes the pattern.
+    s.replay("brush.options", &json!({"name": "Chain", "params": {"side_tile": {"pattern": "Wide", "patern": "Dots"}}})).unwrap();
+    assert_eq!(s.execute("brush.get", &json!({"name": "Chain"})).unwrap()["side_swatch"], "Wide");
 }
 
 /// Expanding a brush stroke whose art stops at the limit of a stroke says so, and expanding one that is

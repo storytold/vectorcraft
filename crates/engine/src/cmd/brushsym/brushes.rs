@@ -242,12 +242,16 @@ fn check_tile_fields(cmd: &str, params: &Value, before: &Value, made: &Value) ->
     Ok(())
 }
 
-/// The brush fields that are objects, key by key.
+/// The brush fields that are objects, key by key, and the object form of a tile choice ([`TILES`]).
 fn field_trees() -> Value {
-    json!({
+    let mut trees = json!({
         "colorization": {"method": null, "key": null},
         "scale": {"mode": null, "start": null, "end": null},
-    })
+    });
+    for (tile, _) in TILES {
+        trees[tile] = json!({"pattern": null});
+    }
+    trees
 }
 
 /// The brush fields `params` with the key color of their `colorization` read as the Brush Options dialog

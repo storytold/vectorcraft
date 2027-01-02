@@ -347,9 +347,9 @@ fn place_file_in(app: &mut VectorcraftApp, p: &Value, read: Read) -> Result<Valu
     let mut set_aside = None;
     if let Some(o) = p.as_object_mut() {
         // The OK of an import options dialog places the file when the saved step that opened it has been played. Its
-        // params are then checked as those of any other run.
+        // params are then checked as those of any other run. A null Crop To box of a saved step is one left out.
         if app.session.replaying() {
-            o.retain(|key, _| takes_key(key));
+            o.retain(|key, value| takes_key(key) && !(value.is_null() && matches!(key.as_str(), "crop" | "cropTo")));
         }
         o.remove("showImportOptions");
         // The engine's `file.place` takes one file.
