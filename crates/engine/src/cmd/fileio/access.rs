@@ -660,8 +660,9 @@ pub(super) fn open_document_file(_: &str) -> Result<Option<super::reader::OpenFi
     Ok(None)
 }
 
-/// The drawing at `path` that an external reference names, opened to be read in parts. `None` when it
-/// may not be read or there is no such file. Any other failure to open it, or a change meanwhile, is an error.
+/// The drawing at `path` that an external reference names, opened to be read in parts. `None` when it is
+/// outside the folders that may be read or there is no such file. Any other failure to open it, such as
+/// a file that the system refuses to read, or a change meanwhile, is an error.
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) fn open_xref(path: &str) -> std::result::Result<Option<super::reader::OpenFile>, SourceError> {
     if may_read(path).is_err() {
@@ -670,13 +671,13 @@ pub(super) fn open_xref(path: &str) -> std::result::Result<Option<super::reader:
     if_there(super::reader::OpenFile::open(std::path::Path::new(path)))
 }
 
-/// The file `opened`; `None` when it did not open because there is none at its path or it may not be read.
+/// The file `opened`; `None` when it did not open because there is none at its path.
 #[cfg(not(target_arch = "wasm32"))]
 fn if_there(opened: std::result::Result<super::reader::OpenFile, SourceError>) -> std::result::Result<Option<super::reader::OpenFile>, SourceError> {
-    use std::io::ErrorKind::{InvalidInput, NotADirectory, NotFound, PermissionDenied};
+    use std::io::ErrorKind::{InvalidInput, NotADirectory, NotFound};
     match opened {
         // `InvalidInput` is a folder, a device or a path that can't name a file.
-        Err(SourceError::Io(e)) if matches!(e.kind(), NotFound | PermissionDenied | InvalidInput | NotADirectory) => Ok(None),
+        Err(SourceError::Io(e)) if matches!(e.kind(), NotFound | InvalidInput | NotADirectory) => Ok(None),
         opened => opened.map(Some),
     }
 }
@@ -1753,12 +1754,13 @@ mod tests {
     use super::*;
     use crate::file_access::{AutomationRoots, confine};
 
+    /// A file that the system refuses to read is there, so the import names it as unreadable.
     #[test]
-    fn only_a_reference_that_is_not_there_or_may_not_be_read_counts_as_not_found() {
+    fn only_a_reference_that_is_not_there_counts_as_not_found() {
         use std::io::{Error, ErrorKind};
-        for kind in [ErrorKind::NotFound, ErrorKind::PermissionDenied] {
-            assert!(matches!(if_there(Err(SourceError::Io(kind.into()))), Ok(None)), "{kind}");
-        }
+        assert!(matches!(if_there(Err(SourceError::Io(ErrorKind::NotFound.into()))), Ok(None)));
+        let refused = if_there(Err(SourceError::Io(ErrorKind::PermissionDenied.into())));
+        assert!(matches!(refused, Err(SourceError::Io(e)) if e.kind() == ErrorKind::PermissionDenied));
         assert_eq!(if_there(Err(SourceError::Io(Error::other("too many open files")))).unwrap_err().to_string(), "too many open files");
         assert!(matches!(if_there(Err(SourceError::Changed)), Err(SourceError::Changed)));
         let dir = vectorcraft_testkit::TempDir::new("access-no-reference");

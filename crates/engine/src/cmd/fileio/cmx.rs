@@ -157,9 +157,11 @@ fn encode_checked(
     }
     let mut enc = Encoded::one(written.bytes);
     enc.warnings = warnings;
-    enc.warnings.extend(crate::cmd::fonts::whole_art_warnings(doc, &doc.layers, Some(&rects)));
-    enc.areas = Some(rects);
     enc.held = super::HeldArt { hidden: super::HiddenArtwork::Omitted, masks: false, tiles: false, non_printing: true };
+    // The file holds no images of raster effects.
+    let held = (enc.held, crate::cmd::fonts::EffectImages::Never);
+    enc.warnings.extend(crate::cmd::fonts::whole_art_warnings(doc, &doc.layers, Some(&rects), held));
+    enc.areas = Some(rects);
     Ok(enc)
 }
 

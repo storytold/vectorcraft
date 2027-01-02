@@ -8,6 +8,7 @@ use std::sync::Arc;
 
 use serde_json::{Value, json};
 use vectorcraft_doc::live::MAX_GENERATED;
+use vectorcraft_doc::symbol_overrides::{self, SymbolOverride, root_shown};
 use vectorcraft_doc::{AppearanceItem, Document, Node, NodeId, NodeKind, Symbol, SymbolBoxes};
 use vectorcraft_render::effects::expanded_live_group_charged;
 use vectorcraft_render::effects::stroke::{STROKE_OUTLINE_LOBES, trims_inner_lobes, with_lobe_fallback, without_lobe_fallback};
@@ -401,6 +402,13 @@ pub(crate) enum HiddenArtwork {
 /// Only the ordinary groups and layers whose artwork can appear in the file supply resource
 /// references. Other containers keep their construction inputs, including a clip or trace source.
 fn resource_reference_art(node: &Arc<Node>, hidden: HiddenArtwork) -> Option<Arc<Node>> {
+    resource_reference_art_in(node, hidden, false)
+}
+
+/// [`resource_reference_art`]. With `keep_places`, an empty hidden group stands in place of each object
+/// left out of a group or layer, so the others keep the places by which the appearance changes of a
+/// symbol instance name them.
+fn resource_reference_art_in(node: &Arc<Node>, hidden: HiddenArtwork, keep_places: bool) -> Option<Arc<Node>> {
     let layer = matches!(node.kind, NodeKind::Layer { .. });
     if !node.visible && hidden != HiddenArtwork::Included && !(layer && matches!(hidden, HiddenArtwork::PdfLayers | HiddenArtwork::Layers)) {
         return None;
@@ -414,7 +422,12 @@ fn resource_reference_art(node: &Arc<Node>, hidden: HiddenArtwork) -> Option<Arc
     let kept: Vec<_> = children
         .iter()
         .enumerate()
-        .filter_map(|(i, child)| if clip == Some(i) || (source && i == 0) { Some(child.clone()) } else { resource_reference_art(child, hidden) })
+        .filter_map(|(i, child)| {
+            if clip == Some(i) || (source && i == 0) {
+                return Some(child.clone());
+            }
+            resource_reference_art_in(child, hidden, keep_places).or_else(|| keep_places.then(|| Arc::new(hidden_place(child))))
+        })
         .collect();
     if kept.len() == children.len() && kept.iter().zip(children).all(|(a, b)| Arc::ptr_eq(a, b)) {
         return Some(node.clone());
@@ -422,6 +435,32 @@ fn resource_reference_art(node: &Arc<Node>, hidden: HiddenArtwork) -> Option<Arc
     let mut copy = Node::clone(node);
     *copy.children_mut()? = kept;
     Some(Arc::new(copy))
+}
+
+/// The empty hidden group that stands in place of `n`. It keeps the mark of a clipping path, so the group
+/// around it takes no other member for one.
+fn hidden_place(n: &Node) -> Node {
+    let mut empty = Node::group(n.id, vec![]);
+    empty.visible = false;
+    if n.is_clipping_path() {
+        empty.set_clipping_path(true);
+    }
+    empty
+}
+
+/// Takes the appearance off each empty hidden group of symbol art `art` that `overrides` name, such as a
+/// [`hidden_place`]. Such a group draws nothing, whatever paint a symbol instance gives it.
+fn clear_hidden_places(art: &mut Node, overrides: &[SymbolOverride]) {
+    for change in overrides {
+        let empty = |n: &Node| !n.visible && matches!(&n.kind, NodeKind::Group { children, .. } if children.is_empty());
+        if !symbol_overrides::part(art, &change.path).is_some_and(empty) {
+            continue;
+        }
+        let place = change.path.iter().try_fold(&mut *art, |n, &i| n.children_mut()?.get_mut(i as usize).map(Arc::make_mut));
+        if let Some(place) = place {
+            place.appearance = Node::group(place.id, vec![]).appearance;
+        }
+    }
 }
 
 /// `node` with an empty hidden group in place of each hidden clipping path in its ordinary groups and
@@ -433,13 +472,7 @@ fn without_hidden_clips(node: &Node) -> Option<Node> {
     let clip = node.clipping_path().filter(|clip| !clip.visible).and(node.clipping_path_index());
     let mut out: Option<Node> = None;
     for (i, child) in node.children()?.iter().enumerate() {
-        let changed = if clip == Some(i) {
-            let mut empty = Node::group(child.id, vec![]);
-            empty.visible = false;
-            Some(empty)
-        } else {
-            without_hidden_clips(child)
-        };
+        let changed = if clip == Some(i) { Some(hidden_place(child)) } else { without_hidden_clips(child) };
         if let Some(changed) = changed
             && let Some(slot) = out.get_or_insert_with(|| node.clone()).children_mut().and_then(|children| children.get_mut(i))
         {
@@ -451,8 +484,13 @@ fn without_hidden_clips(node: &Node) -> Option<Node> {
 
 /// [`resource_reference_art`] without the disabled opacity masks and the hidden clipping paths in it,
 /// and without the hidden objects in the art of the other masks. The root of a mask's art shows also
-/// when it is hidden.
+/// when it is hidden, and an empty group stands in for one at 0% opacity, which shows nothing.
 fn shown_node(node: &Arc<Node>, hidden: HiddenArtwork) -> Option<Arc<Node>> {
+    shown_node_in(node, hidden, false)
+}
+
+/// [`shown_node`], with the places of the objects left out kept as [`resource_reference_art_in`] does.
+fn shown_node_in(node: &Arc<Node>, hidden: HiddenArtwork, keep_places: bool) -> Option<Arc<Node>> {
     fn has_mask(n: &Node) -> bool {
         n.extras().mask.is_some() || n.children().is_some_and(|ch| ch.iter().any(|c| has_mask(c)))
     }
@@ -464,15 +502,19 @@ fn shown_node(node: &Arc<Node>, hidden: HiddenArtwork) -> Option<Arc<Node>> {
         if n.extras().mask.is_some() {
             let mask = &mut n.extras_mut().mask;
             mask.take_if(|m| m.disabled);
-            if let Some(m) = mask
-                && let Some(art) = shown_node(&vectorcraft_doc::symbol_overrides::root_shown(&m.art), HiddenArtwork::Omitted)
-            {
-                m.art = art;
+            if let Some(m) = mask {
+                if m.art.opacity <= 0.0 {
+                    let mut empty = Node::group(m.art.id, vec![]);
+                    empty.opacity = 0.0;
+                    m.art = Arc::new(empty);
+                } else if let Some(art) = shown_node(&root_shown(&m.art), HiddenArtwork::Omitted) {
+                    m.art = art;
+                }
             }
         }
         n.children_mut().into_iter().flatten().for_each(show_masks);
     }
-    let mut shown = resource_reference_art(node, hidden)?;
+    let mut shown = resource_reference_art_in(node, hidden, keep_places)?;
     if hidden != HiddenArtwork::Included
         && let Some(changed) = without_hidden_clips(&shown)
     {
@@ -484,14 +526,15 @@ fn shown_node(node: &Arc<Node>, hidden: HiddenArtwork) -> Option<Arc<Node>> {
 
 /// `doc` with the art over `regions` that `hidden` lets the file hold. An empty region list includes
 /// the whole document. Visible clipping paths stay with their groups, and disabled opacity masks come off.
-/// The symbols and patterns keep the art that the file can show.
+/// The symbols and patterns keep the art that the file can show, and the objects in a symbol keep their
+/// places in its groups.
 pub(crate) fn shown_art(doc: &Document, regions: &[craft_geom::Rect], hidden: HiddenArtwork) -> Document {
     let shown = |art: &[Arc<Node>]| -> Vec<Arc<Node>> { art.iter().filter_map(|n| shown_node(n, hidden)).collect() };
     let mut out =
         if regions.is_empty() { doc.clone() } else { art_over_regions(doc, regions, &mut vectorcraft_render::Renderer::new(), ArtboardCrop::Shown) };
     out.layers = shown(&out.layers);
     for symbol in &mut out.symbols {
-        if let Some(art) = shown_node(&vectorcraft_doc::symbol_overrides::root_shown(&symbol.art), hidden) {
+        if let Some(art) = shown_node_in(&root_shown(&symbol.art), hidden, true) {
             symbol.art = art;
         }
     }
@@ -530,25 +573,36 @@ pub(crate) fn ids_with_masks(doc: &Document) -> HashSet<NodeId> {
 pub(crate) fn drawn_ids(doc: &Document) -> HashSet<NodeId> {
     let mut ids = HashSet::new();
     for layer in &doc.layers {
-        walk_drawn(layer, false, false, &mut |n, _| {
+        walk_drawn(layer, false, DrawnIn::default(), &mut |n, _| {
             ids.insert(n.id);
         });
     }
     ids
 }
 
-/// Visit objects that can draw, including blend members and the roots of enabled masks.
-fn walk_drawn(n: &Node, root: bool, in_blend: bool, visit: &mut impl FnMut(&Node, bool)) {
-    if n.is_ruler_guide() || (!root && !in_blend && n.opacity <= 0.0) {
+/// What an object that [`walk_drawn`] visits is part of.
+#[derive(Clone, Copy, Default)]
+struct DrawnIn {
+    /// A blend, whose steps show hidden members too.
+    blend: bool,
+    /// A clipping path, which draws nothing of a file placed in it.
+    clip: bool,
+}
+
+/// Visit objects that can draw, including blend members and the roots of enabled masks. A mask whose
+/// root is at 0% opacity shows nothing.
+fn walk_drawn(n: &Node, root: bool, within: DrawnIn, visit: &mut impl FnMut(&Node, DrawnIn)) {
+    if n.is_ruler_guide() || (!root && !within.blend && n.opacity <= 0.0) {
         return;
     }
-    let members = vectorcraft_doc::live::shows_hidden_members(n, in_blend);
-    visit(n, in_blend || members);
-    if let Some(mask) = n.extras().mask.as_ref().filter(|m| !m.disabled) {
-        walk_drawn(&mask.art, true, false, visit);
+    let members = vectorcraft_doc::live::shows_hidden_members(n, within.blend);
+    visit(n, DrawnIn { blend: within.blend || members, ..within });
+    if let Some(mask) = n.extras().mask.as_ref().filter(|m| !m.disabled && (m.art.opacity > 0.0 || m.art.opacity.is_nan())) {
+        walk_drawn(&mask.art, true, DrawnIn::default(), visit);
     }
-    for child in n.children().into_iter().flatten() {
-        walk_drawn(child, false, members, visit);
+    let clip = n.clipping_path_index();
+    for (i, child) in n.children().into_iter().flatten().enumerate() {
+        walk_drawn(child, false, DrawnIn { blend: members, clip: within.clip || clip == Some(i) }, visit);
     }
 }
 
@@ -610,7 +664,9 @@ impl OverriddenArt {
         }
         let (art, count) = self.symbols.get(symbol)?;
         self.room = self.room.checked_sub(count + 1)?;
-        let art = Arc::new(vectorcraft_render::instance_art(art, n));
+        let mut art = vectorcraft_render::instance_art(art, n);
+        clear_hidden_places(&mut art, &n.extras().symbol_overrides);
+        let art = Arc::new(art);
         let mut name = format!("\0{}", self.original_names.len());
         while self.symbols.contains_key(&name) {
             name.insert(0, '\0');
@@ -709,9 +765,10 @@ pub(crate) fn drawn_definitions(art: &Document) -> (HashSet<(bool, String)>, Has
     while !look.is_empty() {
         let mut held: Vec<Arc<Node>> = vec![];
         for (part, root) in &look {
-            walk_drawn(part, *root, false, &mut |n, in_blend| {
+            walk_drawn(part, *root, DrawnIn::default(), &mut |n, within| {
                 held.extend(mapped_symbols(n).into_iter().map(instance));
                 if let NodeKind::PlacedDocument(p) = &n.kind
+                    && !within.clip
                     && files.insert(p.key.clone())
                 {
                     held.extend(art.placed_art_of(&p.key).and_then(|n| shown_node(&n, HiddenArtwork::Omitted)));
@@ -719,16 +776,17 @@ pub(crate) fn drawn_definitions(art: &Document) -> (HashSet<(bool, String)>, Has
                 let type_path = if let NodeKind::Text(t) = &n.kind { t.type_path_appearance() } else { None };
                 for item in n.appearance.items.iter().chain(type_path.into_iter().flat_map(|a| &a.items)) {
                     if let AppearanceItem::Stroke(stroke) = item
-                        && (in_blend || (stroke.visible && (stroke.opacity > 0.0 || stroke.opacity.is_nan())))
+                        && (within.blend || (stroke.visible && (stroke.opacity > 0.0 || stroke.opacity.is_nan())))
                         && let Some((brush, stroke)) = brushes.resolved_stroke(art, stroke)
                     {
-                        let path = || (!in_blend && matches!(n.kind, NodeKind::Path { .. })).then(|| n.stroke_path()).flatten();
+                        let path = || (!within.blend && matches!(n.kind, NodeKind::Path { .. })).then(|| n.stroke_path()).flatten();
                         let tiles = brush.drawn_art(n, &stroke, path);
                         held.extend(
                             tiles
                                 .into_iter()
                                 .filter(|(tile, _)| painting.insert((Arc::as_ptr(&brush), *tile)))
-                                .filter_map(|(_, n)| shown_node(&Arc::new(n.clone()), HiddenArtwork::Omitted)),
+                                // A brush draws the root of its tile also when it is hidden.
+                                .filter_map(|(_, n)| shown_node(&root_shown(&Arc::new(n.clone())), HiddenArtwork::Omitted)),
                         );
                     }
                 }
@@ -1230,7 +1288,7 @@ fn writes_band_fallback(prepared: &Document, regions: &[craft_geom::Rect], hidde
 
 /// `node` without transparent objects or members of plain groups and layers that miss the written
 /// area. `expand` places live copies and the art of symbol instances before filtering them, given how
-/// deep in the art they are. Leading construction inputs stay, and enabled opacity mask art keeps its
+/// deep in the art they are. Clipping paths and source art stay, and enabled opacity mask art keeps its
 /// own coordinate space. Disabled masks are dropped.
 fn blend_reference_art(node: &Arc<Node>, reaches: &dyn Fn(&Node) -> bool, expand: ExpandAt<'_>) -> Option<Arc<Node>> {
     blend_reference_art_at(node, 0, reaches, expand)
@@ -1250,12 +1308,13 @@ fn blend_reference_art_at(node: &Arc<Node>, depth: usize, reaches: &dyn Fn(&Node
         && !kept.appearance.effects.iter().any(|effect| effect.visible)
     {
         let children = kept.children()?;
-        let leading = kept.clips() || kept.editing_children().len() < children.len();
+        let clip = kept.clipping_path_index();
+        let source = !kept.clips() && kept.editing_children().len() < children.len();
         let filtered: Vec<_> = children
             .iter()
             .enumerate()
             .filter_map(|(i, child)| {
-                if leading && i == 0 {
+                if clip == Some(i) || (source && i == 0) {
                     Some(child.clone())
                 } else if reaches(child) {
                     blend_reference_art_at(child, depth + 1, reaches, expand)
@@ -1287,6 +1346,8 @@ struct PlacedInstances<'a> {
     doc: &'a Document,
     /// Quick boxes of `doc`, which find a symbol and measure it for its 9-slice guides once.
     symbols: SymbolBoxes<'a>,
+    /// Which hidden objects of the art stay.
+    hidden: HiddenArtwork,
     /// Whether the art of a symbol is worth placing.
     wanted: &'a dyn Fn(&Node) -> bool,
     /// The number of objects in the art of each symbol looked at, `None` for art not worth placing.
@@ -1296,16 +1357,16 @@ struct PlacedInstances<'a> {
 }
 
 impl<'a> PlacedInstances<'a> {
-    fn new(doc: &'a Document, wanted: &'a dyn Fn(&Node) -> bool) -> Self {
-        Self { doc, symbols: doc.symbol_boxes().quick(), wanted, known: HashMap::new(), left: Self::MOST }
+    fn new(doc: &'a Document, hidden: HiddenArtwork, wanted: &'a dyn Fn(&Node) -> bool) -> Self {
+        Self { doc, symbols: doc.symbol_boxes().quick(), hidden, wanted, known: HashMap::new(), left: Self::MOST }
     }
 
     /// The most objects placed in one search.
     const MOST: u64 = 200_000;
 
-    /// The group of art that `n`, an instance of `symbol` placed by `xf`, draws, with the opacity mask of
-    /// `n`. `None` leaves `n` as it is: when the art is not wanted, when `n` has visible effects, and when
-    /// the art is too deep (`depth` counts the levels around `n`) or has too many objects.
+    /// The group of art that `n`, an instance of `symbol` placed by `xf`, draws ([`shown_node`]), with the
+    /// opacity mask of `n`. `None` leaves `n` as it is: when the art is not wanted, when `n` has visible
+    /// effects, and when the art is too deep (`depth` counts the levels around `n`) or has too many objects.
     fn place(&mut self, n: &Node, symbol: &str, xf: craft_geom::Affine, depth: usize) -> Option<Node> {
         if depth >= vectorcraft_doc::depth::MAX_DEPTH || n.appearance.effects.iter().any(|effect| effect.visible) {
             return None;
@@ -1329,7 +1390,8 @@ impl<'a> PlacedInstances<'a> {
             fits
         };
         let placed = self.doc.place_symbol_art_with(&self.symbols, symbol, &art, xf, reserve)?;
-        Some(Node::group(n.id, vec![Arc::new(placed)]).with_mask(n.extras().mask.clone()))
+        let shown = shown_node(&root_shown(&Arc::new(placed)), self.hidden)?;
+        Some(Node::group(n.id, vec![shown]).with_mask(n.extras().mask.clone()))
     }
 }
 
@@ -1375,7 +1437,7 @@ pub(crate) fn writes_blend_loss(
     let may_use_lost = |node: &Node| users.get_or_init(|| ArtUsers::of(prepared, holds_lost)).includes(node);
     let mut left = MAX_GENERATED;
     let shows_lost = |art: &Node| holds_lost(art) || may_use_lost(art);
-    let mut instances = (!regions.is_empty()).then(|| PlacedInstances::new(prepared, &shows_lost));
+    let mut instances = (!regions.is_empty()).then(|| PlacedInstances::new(prepared, hidden, &shows_lost));
     let mut expand = |node: &Node, depth: usize| {
         if let NodeKind::SymbolInstance { symbol, xf } = &node.kind {
             return instances.as_mut()?.place(node, symbol, *xf, depth);
@@ -1393,13 +1455,14 @@ pub(crate) fn writes_blend_loss(
     };
     let mut over = if regions.is_empty() { prepared.clone() } else { art_over_any(prepared, regions) };
     over.keep_inline_sizes_of(prepared);
-    let layer_art = |node: &Arc<Node>| resource_reference_art(node, hidden).and_then(|n| blend_reference_art(&n, &reaches, &mut expand));
+    let layer_art = |node: &Arc<Node>| shown_node(node, hidden).and_then(|n| blend_reference_art(&n, &reaches, &mut expand));
     over.layers = over.layers.iter().filter_map(layer_art).collect();
+    let resource_art = |node: &Arc<Node>| shown_node(node, hidden).and_then(|n| blend_reference_art(&n, &|_| true, &mut |_, _| None));
     for symbol in &mut over.symbols {
-        symbol.art = blend_reference_art(&symbol.art, &|_| true, &mut |_, _| None).unwrap_or_else(|| Arc::new(Node::group(symbol.art.id, vec![])));
+        symbol.art = resource_art(&root_shown(&symbol.art)).unwrap_or_else(|| Arc::new(Node::group(symbol.art.id, vec![])));
     }
     for pattern in &mut over.patterns {
-        pattern.art = pattern.art.iter().filter_map(|node| blend_reference_art(node, &|_| true, &mut |_, _| None)).collect();
+        pattern.art = pattern.art.iter().filter_map(resource_art).collect();
     }
     retain_art_symbols_and_patterns(&mut over);
     let filter: Option<&dyn Fn(&Node) -> bool> = if regions.is_empty() { None } else { Some(&reaches) };
@@ -1896,8 +1959,8 @@ fn trim_source<'a>(doc: &'a Document, regions: &[craft_geom::Rect], prepare_rast
 }
 
 /// The parts of `regions` inside the clipping path's bounds. Plain paths and compound paths use
-/// their visual bounds. Other clips use the bounds of the outline the PDF writer clips to.
-/// An empty result means the clip shows no members in `regions`.
+/// the box of the region they clip to, without their strokes. Other clips use the bounds of the outline
+/// the PDF writer clips to. An empty result means the clip shows no members in `regions`.
 fn clipped_regions(clip: &Node, symbols: &SymbolBoxes, regions: &[craft_geom::Rect]) -> Vec<craft_geom::Rect> {
     let mut plain = true;
     clip.walk(&mut |n| {
@@ -1907,7 +1970,7 @@ fn clipped_regions(clip: &Node, symbols: &SymbolBoxes, regions: &[craft_geom::Re
             && look.items.iter().all(|i| i.effects().is_empty());
     });
     let shape = if plain {
-        clip.visual_bounds_with(symbols)
+        clip.clip_box(Some(symbols))
     } else {
         // `None` for an outline without segments, whose bounding box would be a point at the origin.
         vectorcraft_render::effects::clip_outline(clip).and_then(|(outline, _)| craft_geom::path::drawn_curve_bounds(&outline, false))
@@ -2104,12 +2167,169 @@ fn shown_art_keeps_the_mask_art_of_moved_objects_and_of_painted_clipping_paths()
     assert!(!mask_counts(doc, group, 60.0), "a group clips without painting");
 }
 
+/// The stroke of a clipping path lies on both sides of its edge, and its group shows members only inside
+/// the path itself.
+#[test]
+fn shown_art_leaves_out_members_under_the_stroke_of_a_clipping_path() {
+    use craft_geom::{Rect, shapes};
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::Appearance;
+
+    let board = Rect::new(0.0, 0.0, 100.0, 100.0);
+    let mut doc = Document::new(100.0, 100.0);
+    let mut square = |x: f64, look: Appearance| Arc::new(Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(x, 10.0, x + 10.0, 90.0)), look));
+    let filled = || Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+    let clip = square(10.0, Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 100.0));
+    let (inside, outside) = (square(12.0, filled()), square(30.0, filled()));
+    let members = [inside.id, outside.id];
+    let group = Node::new(doc.alloc_id(), NodeKind::Group { children: vec![clip, inside, outside], clip: true });
+    doc.insert(doc.default_layer(), 0, group).unwrap();
+    let ids = ids_with_masks(&shown_art(&doc, &[board], HiddenArtwork::Omitted));
+    assert_eq!(members.map(|id| ids.contains(&id)), [true, false], "the member inside the path and the one beside it");
+}
+
+/// A document with a pattern named Tile and one object made by `make`, which gets an id to use and a
+/// path that the pattern fills.
+#[cfg(test)]
+fn with_tiled_art(make: impl FnOnce(&mut Document, Node) -> Node) -> Document {
+    use craft_geom::{Affine, Rect, shapes};
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{Appearance, PatternDef};
+
+    let mut doc = Document::new(100.0, 100.0);
+    let mut square =
+        |fill| Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(10.0, 10.0, 50.0, 50.0)), Appearance::basic(fill, Paint::None, 0.0));
+    let tile = square(Paint::solid(Color::BLACK));
+    let tiled = square(Paint::Pattern { pattern: "Tile".into(), xf: Affine::IDENTITY });
+    doc.patterns.push(PatternDef::new("Tile", vec![Arc::new(tile)]));
+    let object = make(&mut doc, tiled);
+    doc.insert(doc.default_layer(), 0, object).unwrap();
+    doc
+}
+
+/// Whether the shown art of `doc` draws the pattern named Tile.
+#[cfg(test)]
+fn draws_tile(doc: &Document) -> bool {
+    drawn_definitions(&shown_art(doc, &[], HiddenArtwork::Omitted)).0.contains(&(true, "Tile".to_owned()))
+}
+
+/// A symbol instance names the objects it changes by their places in the art, hidden ones counted.
+#[test]
+fn a_changed_object_after_a_hidden_one_in_a_symbol_is_found() {
+    use craft_geom::Affine;
+
+    for (nested, path, stroked) in [(false, vec![1], false), (true, vec![0, 1], false), (false, vec![1], true), (true, vec![0, 1], true)] {
+        for hidden_changes in [false, true] {
+            let mut path = path.clone();
+            if hidden_changes {
+                *path.last_mut().unwrap() = 0;
+            }
+            let doc = with_tiled_art(|doc, mut plain| {
+                let fill = plain.appearance.fill_paint();
+                plain.appearance = vectorcraft_doc::Appearance::default_art().into();
+                let mut hidden = plain.clone();
+                (hidden.id, hidden.visible) = (doc.alloc_id(), false);
+                let mut art = Node::group(doc.alloc_id(), vec![Arc::new(hidden), Arc::new(plain)]);
+                if nested {
+                    art = Node::group(doc.alloc_id(), vec![Arc::new(art)]);
+                }
+                doc.symbols.push(Symbol { name: "Card".into(), art: Arc::new(art), dynamic: true });
+                let mut card = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Card".into(), xf: Affine::IDENTITY });
+                let (fill, stroke) = if stroked { (None, Some(fill)) } else { (Some(fill), None) };
+                card.extras_mut().symbol_overrides = vec![SymbolOverride { path, fill, stroke, ..Default::default() }];
+                card
+            });
+            let what = format!("nested {nested}, a stroke {stroked}, the hidden object changes {hidden_changes}");
+            assert_eq!(draws_tile(&doc), !hidden_changes, "{what}");
+        }
+    }
+}
+
+/// A mask draws the root of its art also when it is hidden, and nothing of one at 0% opacity.
+#[test]
+fn mask_art_at_no_opacity_draws_no_definitions() {
+    use vectorcraft_doc::{Appearance, OpacityMask};
+
+    for (opacity, visible, draws) in [(1.0, true, true), (1.0, false, true), (0.0, true, false), (0.0, false, false)] {
+        let mut mask_art = NodeId(0);
+        let doc = with_tiled_art(|doc, mut tiled| {
+            mask_art = tiled.id;
+            (tiled.opacity, tiled.visible) = (opacity, visible);
+            let mut masked = Node::path(doc.alloc_id(), craft_geom::shapes::rectangle(doc.artboards[0].rect), Appearance::default_art());
+            masked.extras_mut().mask = Some(Box::new(OpacityMask::new(tiled, true)));
+            masked
+        });
+        let what = format!("opacity {opacity}, visible {visible}");
+        assert_eq!(draws_tile(&doc), draws, "{what}");
+        let shown = shown_art(&doc, &[], HiddenArtwork::Omitted);
+        assert_eq!(drawn_ids(&shown).contains(&mask_art), draws, "{what}");
+        let masked = shown.layers[0].children().unwrap()[0].clone();
+        assert!(masked.extras().mask.is_some(), "{what}: the mask still hides the object");
+    }
+}
+
+/// A brush draws its tile when the root of the tile is hidden, and leaves out a hidden object in it.
+#[test]
+fn a_brush_with_a_hidden_root_draws_its_definitions() {
+    use vectorcraft_brush::{ArtBrush, Brush, BrushKind};
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::Appearance;
+
+    for (in_group, draws) in [(false, true), (true, false)] {
+        let doc = with_tiled_art(|doc, mut tiled| {
+            tiled.visible = false;
+            let art = if in_group { Node::group(doc.alloc_id(), vec![Arc::new(tiled)]) } else { tiled };
+            vectorcraft_brush::store(doc, &[Brush { name: "Band".into(), kind: BrushKind::Art(ArtBrush { art, ..Default::default() }) }]);
+            let mut look = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+            look.stroke_mut().unwrap().brush = Some("Band".into());
+            Node::path(doc.alloc_id(), craft_geom::shapes::rectangle(doc.artboards[0].rect), look)
+        });
+        assert_eq!(draws_tile(&doc), draws, "in a group {in_group}");
+    }
+}
+
+/// A clipping path takes only the frame of a file placed in it, so only the files among the clipped
+/// objects show.
+#[test]
+fn a_file_placed_in_a_clipping_path_does_not_show() {
+    use craft_geom::Affine;
+    use vectorcraft_doc::{LinkInfo, PageBox, PlacedDocument};
+
+    for (grouped, visible) in [(false, true), (true, true), (false, false)] {
+        let mut doc = Document::new(100.0, 100.0);
+        let mut placed = |key: &str| {
+            let file = PlacedDocument {
+                link: LinkInfo::new("/art/logo.vectorcraft"),
+                key: key.into(),
+                bounding: false,
+                page_box: PageBox::Crop,
+                width: 80.0,
+                height: 40.0,
+                xf: Affine::IDENTITY,
+                placement: Default::default(),
+            };
+            Node::new(doc.alloc_id(), NodeKind::PlacedDocument(Box::new(file)))
+        };
+        let (member, mut clip) = (placed("member"), placed("clip"));
+        if grouped {
+            clip = Node::group(doc.alloc_id(), vec![Arc::new(clip)]);
+        }
+        clip.visible = visible;
+        clip.set_clipping_path(true);
+        // The marked object clips, although it is not the first.
+        let group = Node::new(doc.alloc_id(), NodeKind::Group { children: vec![Arc::new(member), Arc::new(clip)], clip: true });
+        doc.insert(doc.default_layer(), 0, group).unwrap();
+        let (_, files) = drawn_definitions(&shown_art(&doc, &[], HiddenArtwork::Omitted));
+        assert_eq!(files.into_iter().collect::<Vec<_>>(), ["member"], "in a group {grouped}, visible {visible}");
+    }
+}
+
 /// The symbols made of changed instances hold a limited number of objects together. An instance past the
 /// limit keeps the document's symbol.
 #[test]
 fn a_changed_instance_past_the_object_limit_keeps_its_symbol() {
     use craft_geom::{Affine, Rect, shapes};
-    use vectorcraft_doc::{Appearance, SymbolOverride};
+    use vectorcraft_doc::Appearance;
 
     let mut doc = Document::new(100.0, 100.0);
     let art = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default());

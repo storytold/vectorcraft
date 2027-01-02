@@ -1497,6 +1497,11 @@ pub(super) enum OutputArt<'a> {
     Print(&'a RefCell<ProfileNotes>),
     /// All the art but the placed documents whose keys are not given.
     Placed(&'a std::collections::HashSet<String>),
+    /// [`Self::Placed`] for measuring the art: linked images keep their previews, which have the same
+    /// boxes, also in the files of the placed documents.
+    Measured(&'a std::collections::HashSet<String>),
+    /// The art in the files that [`Self::Measured`] reads.
+    InMeasured,
 }
 
 impl OutputArt<'_> {
@@ -1507,16 +1512,25 @@ impl OutputArt<'_> {
 
     pub(super) fn includes(self, n: &Node, mask: Option<&vectorcraft_doc::OpacityMask>, symbol_root: bool) -> bool {
         match self {
-            Self::All | Self::Editable { .. } | Self::AllWithReadableLinks(_) => true,
+            Self::All | Self::Editable { .. } | Self::AllWithReadableLinks(_) | Self::InMeasured => true,
             Self::Print(_) => mask.map_or(n.visible || symbol_root, |mask| !mask.disabled) && !n.is_template(),
-            Self::Placed(keys) => !matches!(&n.kind, NodeKind::PlacedDocument(p) if !keys.contains(&p.key)),
+            Self::Placed(keys) | Self::Measured(keys) => !matches!(&n.kind, NodeKind::PlacedDocument(p) if !keys.contains(&p.key)),
         }
     }
 
-    /// The art to prepare in the files that placed documents show. The keys of [`Self::Placed`] are
-    /// those of the document that places them, so all the art in the files counts.
+    /// The art to prepare in the files that placed documents show. The keys of [`Self::Placed`] and
+    /// [`Self::Measured`] are those of the document that places them, so all the art in the files counts.
     pub(super) fn in_placed_files(self) -> Self {
-        if matches!(self, Self::Placed(_)) { Self::All } else { self }
+        match self {
+            Self::Placed(_) => Self::All,
+            Self::Measured(_) => Self::InMeasured,
+            _ => self,
+        }
+    }
+
+    /// Does the output read the files of linked images?
+    pub(super) fn reads_images(self) -> bool {
+        !matches!(self, Self::Measured(_) | Self::InMeasured)
     }
 }
 
@@ -1700,6 +1714,9 @@ pub(super) fn output_linked_images_with_cache<'a>(
     search: OutputSearch,
     decoded: &mut OutputImageCache,
 ) -> (Cow<'a, Document>, Vec<String>) {
+    if !art.reads_images() {
+        return (Cow::Borrowed(d), vec![]);
+    }
     let mut keys = BTreeSet::new();
     // The images that `art` includes and that show their previews.
     let mut included = BTreeSet::new();
@@ -2312,6 +2329,12 @@ impl OutputImageCache {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many times this thread took the pixels of a linked image from its file for output.
+    pub(crate) static OUTPUT_IMAGE_READS: Cell<usize> = const { Cell::new(0) };
+}
+
 fn read_output_image(
     key: &str,
     link: &LinkInfo,
@@ -2320,6 +2343,8 @@ fn read_output_image(
     check: OutputImageCheck,
     cache: &mut OutputImageCache,
 ) -> Option<RecoveredImage> {
+    #[cfg(test)]
+    OUTPUT_IMAGE_READS.set(OUTPUT_IMAGE_READS.get() + 1);
     let path = cache.svg_reads.as_ref().map(|_| file.path.clone());
     let recovered = recover_output_image(key, link, file, proxy, check, cache);
     if let Some(path) = path

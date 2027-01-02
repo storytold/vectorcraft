@@ -897,9 +897,11 @@ fn drawn_fallbacks(
 /// found as [`printed_art`] finds them for Print (visible objects of the document that aren't on
 /// a template layer), and about the compound shapes there that are too complex to combine. For an
 /// export that writes the art past the pages and in clip groups whole (WMF, PICT, CMX): nothing it
-/// draws is cut by a page's edge or a clipping path.
-pub(super) fn whole_art_warnings(d: &Document, layers: &[Arc<Node>], areas: Option<&[Rect]>) -> Vec<String> {
-    let mut walk = Printed { uncombined: Some(Uncombined::SHAPES), unclipped: true, ..Printed::for_layers(d, layers) };
+/// draws is cut by a page's edge or a clipping path. `held` tells whether it writes opacity masks and
+/// pattern tiles, and `images` which objects it draws into images ([`Printed::for_held`]).
+pub(super) fn whole_art_warnings(d: &Document, layers: &[Arc<Node>], areas: Option<&[Rect]>, (held, images): (HeldArt, EffectImages)) -> Vec<String> {
+    let samples = |n: &Node| images.sample(d, n);
+    let mut walk = Printed { uncombined: Some(Uncombined::SHAPES), unclipped: true, ..Printed::for_held(d, layers, held, &samples) };
     let areas = areas.map(PrintAreas::Sheet);
     for l in layers {
         walk.node(l, areas.as_ref());
@@ -929,6 +931,13 @@ pub(super) fn members_apart_warning(d: &Document, areas: Option<&[Rect]>, hidden
 /// cut only by its own clipping paths, is left alone. While it is off, no type is measured.
 pub(super) fn export_type_warnings(d: &Document, layers: &[Arc<Node>], areas: Option<&[Rect]>) -> Vec<String> {
     type_warnings(Printed::for_layers(d, layers), layers, areas)
+}
+
+/// [`export_type_warnings`] of an export that writes opacity masks and pattern tiles as `held` tells, and
+/// draws the objects that `images` tells of into images ([`Printed::for_held`]).
+pub(super) fn held_type_warnings(d: &Document, layers: &[Arc<Node>], areas: Option<&[Rect]>, (held, images): (HeldArt, EffectImages)) -> Vec<String> {
+    let samples = |n: &Node| images.sample(d, n);
+    type_warnings(Printed::for_held(d, layers, held, &samples), layers, areas)
 }
 
 /// The warning of an export with a clipping path that clips by only some of its members
@@ -1631,6 +1640,20 @@ impl<'a> Printed<'a> {
             inline_art: InlineArt::Drawn,
             trace_options: None,
         }
+    }
+
+    /// [`Self::for_layers`] for an output that writes opacity masks and pattern tiles as `held` tells.
+    /// Those it leaves out count in the objects that `samples` holds for: an image or a halftone in the
+    /// file shows them ([`EffectImages::sample`]).
+    fn for_held(d: &'a Document, layers: &'a [Arc<Node>], held: HeldArt, samples: &'a dyn Fn(&Node) -> bool) -> Self {
+        let mut walk = Self::for_layers(d, layers);
+        (walk.omit_masks, walk.omit_pattern_tiles) = (!held.masks, !held.tiles);
+        if walk.omit_masks || walk.omit_pattern_tiles {
+            // The walk looks for that art while it collects images.
+            walk.images = Some(BTreeMap::new());
+            walk.makes_image = Some(samples);
+        }
+        walk
     }
 
     /// What the walk found.
@@ -2975,9 +2998,10 @@ impl<'a> Printed<'a> {
     /// `areas` for the members of group or layer `n`, whose raster effects draw it as a whole, while the
     /// images are collected: a member that reaches none of them even spread by those effects is not seen
     /// there. `None` when all the members count: for a clip group, in a knockout group, for Print when `n`
-    /// has fills or strokes of its own (`own_paint`), and without a [`Self::raster_reach`].
+    /// has fills or strokes of its own (`own_paint`), without a [`Self::raster_reach`], and for an output
+    /// that writes the art past the areas whole ([`Self::unclipped`]).
     fn spread_areas<'b>(&self, n: &Node, own_paint: bool, areas: Option<&'b PrintAreas<'b>>) -> Option<PrintAreas<'b>> {
-        if self.images.is_none() || n.clips() || self.knockout || own_paint && self.makes_image.is_none() {
+        if self.images.is_none() || self.unclipped || n.clips() || self.knockout || own_paint && self.makes_image.is_none() {
             return None;
         }
         Some(PrintAreas::Spread(self.raster_reach(n)?, areas?))
@@ -5058,6 +5082,61 @@ mod tests {
         Arc::make_mut(&mut doc.layers[0]).children_mut().unwrap().push(Arc::new(set));
         for (format, expected) in [("emf", [0, 0]), ("wmf", [1, 0]), ("pict", [1, 0]), ("cmx", [1, 0]), ("dxf", [1, 0])] {
             assert_eq!(found(&mut s, format), expected, "outside the clipping path, {format}");
+        }
+    }
+
+    /// A drawing file says nothing of complex art that it leaves out: no drawing holds opacity masks, and
+    /// only EMF holds the tiles of patterns. The dots of a halftone show both in each of these files, and the
+    /// image of a raster effect shows them in those that hold such images.
+    #[test]
+    fn drawing_exports_leave_out_complex_art_in_masks_and_tiles() {
+        use vectorcraft_render::effects::addons::halftone::HALFTONE;
+
+        let all = &["emf", "wmf", "pict", "cmx", "hpgl"][..];
+        for (place, effect, warning) in [
+            ("art", None, all),
+            ("mask", None, &[]),
+            ("tile", None, &["emf"]),
+            ("mask", Some(HALFTONE), all),
+            ("tile", Some(HALFTONE), all),
+            ("tile", Some("stylize.feather"), &["emf", "wmf", "pict"]),
+        ] {
+            let mut s = Session::new();
+            s.execute("file.new", &json!({"width": 600, "height": 600})).unwrap();
+            let doc = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+            let black = || Paint::solid(vectorcraft_doc::color::Color::BLACK);
+            let bars = [true, false].map(|across| {
+                let bar = |i: u32| {
+                    let at = f64::from(i) * 0.5;
+                    let bar = if across { Rect::new(0.0, at, 550.0, at + 0.25) } else { Rect::new(at, 0.0, at + 0.25, 550.0) };
+                    craft_geom::shapes::rectangle(bar).subpaths
+                };
+                let look = vectorcraft_doc::Appearance::basic(black(), Paint::None, 0.0);
+                Arc::new(Node::path(doc.alloc_id(), PathData::new((0..1100).flat_map(bar).collect()), look))
+            });
+            let mut shape = Node::group(doc.alloc_id(), bars.into());
+            shape.extras_mut().compound_shape = true;
+            let fill = if place == "tile" { Paint::Pattern { pattern: "Bars".into(), xf: craft_geom::Affine::IDENTITY } } else { black() };
+            let look = vectorcraft_doc::Appearance::basic(fill, Paint::None, 0.0);
+            let mut square = Node::path(doc.alloc_id(), craft_geom::shapes::rectangle(Rect::new(10.0, 10.0, 60.0, 60.0)), look);
+            let layer = doc.layers[0].id;
+            match place {
+                "mask" => square.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(shape, true))),
+                "tile" => doc.patterns.push(vectorcraft_doc::PatternDef::new("Bars", vec![Arc::new(shape)])),
+                _ => {
+                    doc.insert(Some(layer), 0, shape).unwrap();
+                }
+            }
+            if let Some(id) = effect {
+                square = Node::group(doc.alloc_id(), vec![Arc::new(square)]);
+                square.appearance.effects.push(vectorcraft_doc::Effect { id: id.into(), params: json!({}), visible: true });
+            }
+            doc.insert(Some(layer), 0, square).unwrap();
+            for format in all {
+                let out = s.execute("document.export", &json!({"format": format})).unwrap();
+                let warned = out["warnings"].as_array().into_iter().flatten().any(|w| w.as_str() == Some(MEMBERS_APART));
+                assert_eq!(warned, warning.contains(format), "{format}, complex art in the {place}, {effect:?}");
+            }
         }
     }
 

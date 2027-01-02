@@ -16,7 +16,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use vectorcraft_doc::{Document, Node, NodeKind};
 use vectorcraft_metafile::Kind;
-use vectorcraft_render::effects::stroke::{STROKE_OUTLINE_LOBES, trims_inner_lobes, with_lobe_fallback, with_trim_inner_lobes};
+use vectorcraft_render::effects::stroke::{
+    STROKE_OUTLINE_LOBES, note_lobe_fallback, trims_inner_lobes, with_lobe_fallback, with_trim_inner_lobes, without_lobe_fallback,
+};
+use vectorcraft_render::encode::opened_sizes_of_kept;
 
 use vectorcraft_cad::hpgl::write::{MANY_COLORS, MAX_PENS};
 
@@ -2750,13 +2753,21 @@ fn items(
             let row_kinds = RowArt::of_rows(rows);
             for id in selected {
                 let name = doc.node(*id).map(|n| n.display_name()).filter(|n| !n.is_empty()).unwrap_or_else(|| "Selection".into());
-                let cuts = cuts_of(&[*id], &name);
-                // The rows whose file shows nothing of the object write none of it.
-                let empty = match art {
-                    Some(base) => empty_cuts(&cuts, &row_kinds, base),
-                    None => empty_rows(doc, *id, &row_kinds),
+                let measure = || {
+                    let cuts = cuts_of(&[*id], &name);
+                    // The rows whose file shows nothing of the object write none of it.
+                    let empty = match art {
+                        Some(base) => empty_cuts(&cuts, &row_kinds, base),
+                        None => empty_rows(doc, *id, &row_kinds),
+                    };
+                    (empty.len() < row_kinds.len()).then_some((cuts, empty))
                 };
-                if empty.len() < row_kinds.len() {
+                // An object without a file gives no warning about its size or its outlines.
+                let (piece, kept_lobes) = without_lobe_fallback(|| with_lobe_fallback(|| opened_sizes_of_kept(measure)));
+                if let Some((cuts, empty)) = piece {
+                    if kept_lobes {
+                        note_lobe_fallback();
+                    }
                     pieces.push((name, cuts, empty));
                 }
             }

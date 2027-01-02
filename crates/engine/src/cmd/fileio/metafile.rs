@@ -110,16 +110,18 @@ pub(super) fn encode_flattening(
     }
     lost.note_resolution_over(doc, flattened.as_ref().unwrap_or(doc), Some(&rects), hidden, true, &mut enc.warnings);
     // Only an EMF clips the art to its artboard; a WMF or PICT writes it whole, past the edge too.
+    let held = super::HeldArt { hidden, masks: false, tiles: kind == Kind::Emf, non_printing: true };
+    let drawn = (held, crate::cmd::fonts::EffectImages::RasterEffects);
     if kind == Kind::Emf {
-        enc.warnings.extend(crate::cmd::fonts::export_type_warnings(doc, &doc.layers, Some(&regions)));
+        enc.warnings.extend(crate::cmd::fonts::held_type_warnings(doc, &doc.layers, Some(&regions), drawn));
     } else {
-        enc.warnings.extend(crate::cmd::fonts::whole_art_warnings(doc, &doc.layers, Some(&regions)));
+        enc.warnings.extend(crate::cmd::fonts::whole_art_warnings(doc, &doc.layers, Some(&regions), drawn));
     }
     enc.add_warnings(prepared);
     enc.add_warnings(blends_lost.then_some(BLENDS_LOST));
     enc.metafile_changes_look |= blends_lost;
     enc.areas = Some(regions);
-    enc.held = super::HeldArt { hidden, masks: false, tiles: kind == Kind::Emf, non_printing: true };
+    enc.held = held;
     Ok(enc)
 }
 

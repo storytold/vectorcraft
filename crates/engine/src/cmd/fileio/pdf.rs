@@ -950,15 +950,22 @@ fn painted_along(paint: &Appearance, closed: bool, n: &Node, m: &Measure) -> Dra
         NodeKind::Path { .. } | NodeKind::Compound { .. } => painted_along_path(paint, closed, n, m),
         _ if bounded_by_frame(n) || (joined && shows_framed_type(n)) => return Drawn::Unknown,
         // The members make one area.
-        NodeKind::Group { .. } | NodeKind::Layer { .. } => {
-            let members = n.editing_children().iter().filter(|c| c.visible);
-            members.fold(None, |acc, c| craft_geom::union_opt(acc, c.geometric_bounds_with(symbols))).map(grown)
-        }
+        NodeKind::Group { .. } | NodeKind::Layer { .. } => visible_members_box(n, symbols).map(grown),
         NodeKind::Text(_) => n.geometric_bounds_with(symbols).map(grown),
         _ if vectorcraft_doc::live::is_live(n) => n.geometric_bounds_with(symbols).map(grown),
         _ => None,
     };
     m.drawn(bounds)
+}
+
+/// The box of the members of `n`, a group or layer that doesn't clip, and of the groups and layers in it.
+/// Hidden objects, guides and template layers add nothing at any depth.
+fn visible_members_box(n: &Node, symbols: &vectorcraft_doc::SymbolBoxes) -> Option<craft_geom::Rect> {
+    let shown = n.editing_children().iter().filter(|c| c.visible && !c.is_guide() && !c.is_template());
+    shown.fold(None, |acc, c| {
+        let holds = matches!(c.kind, NodeKind::Group { clip: false, .. } | NodeKind::Layer { clip: false, .. });
+        craft_geom::union_opt(acc, if holds { visible_members_box(c, symbols) } else { c.geometric_bounds_with(symbols) })
+    })
 }
 
 /// What `paint` draws along the outline used for clipping in PDF export, and past [`MAX_MEASURED_ART`]

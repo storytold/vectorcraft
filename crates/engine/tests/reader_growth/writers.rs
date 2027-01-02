@@ -824,6 +824,55 @@ fn copied_clipping_paths_past_the_limit_open_for_page_and_crop_sizes() {
     }
 }
 
+/// An export of one file for each selected object gives the note about an approximate size only for an object
+/// that gets a file. A plot holds no images, so a clipped image gets none.
+#[test]
+fn a_selected_object_without_a_file_gives_no_note_about_its_size() {
+    let _one = measuring();
+    set_up();
+    for (image, expected) in [(true, 0), (false, 1)] {
+        let filled = |d: &mut Document, rect| {
+            let black = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+            Node::path(d.alloc_id(), shapes::rectangle(rect), black)
+        };
+        let mut d = holding(|d| filled(d, Rect::new(150.0, 150.0, 160.0, 160.0)));
+        d.images.insert("pic".into(), ImageBlob::new("image/png", b"pixels".to_vec()));
+        let mut clip = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(20.0, 20.0, 30.0, 30.0)), Appearance::default());
+        clip.set_clipping_path(true);
+        clip.appearance.effects.push(Effect { id: "distort.transform".into(), params: json!({"moveH": 15, "copies": 2}), visible: true });
+        let member = if image {
+            let xf = Affine::translate((20.0, 20.0));
+            let picture = vectorcraft_doc::ImageObject {
+                key: "pic".into(),
+                width: 80,
+                height: 10,
+                xf,
+                link: None,
+                placement: Default::default(),
+                pixels: None,
+            };
+            node(&mut d, NodeKind::Image(Box::new(picture)))
+        } else {
+            filled(&mut d, Rect::new(20.0, 20.0, 100.0, 30.0))
+        };
+        let mut clipped = group(&mut d, vec![clip, member]);
+        clipped.set_clips(true);
+        let layer = d.default_layer().unwrap();
+        d.insert(Some(layer), 1, clipped).unwrap();
+        let mut s = Session::new();
+        s.add_document(d, None);
+        s.execute("select.all", &json!({})).unwrap();
+        let params = json!({"selection": "each", "formats": [{"format": "hpgl"}]});
+        let mut export = || {
+            let reply = s.execute("document.exportForScreens", &params).unwrap();
+            let warned = reply["warnings"].as_array().unwrap().iter().filter(|w| w.as_str() == Some(OPENED_CLIP_FIT)).count();
+            (reply["files"].as_array().unwrap().len(), warned)
+        };
+        let files = if image { 1 } else { 2 };
+        assert_eq!((export(), with_max_generated(2, &mut export)), ((files, 0), (files, expected)), "the clipped object is an image: {image}");
+    }
+}
+
 /// A size is approximate only when the art shows a clipping path that was opened: not when an opacity mask
 /// holds the copies past the limit and only a symbol that nothing uses has such a path.
 #[test]
