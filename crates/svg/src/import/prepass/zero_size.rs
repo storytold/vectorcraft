@@ -86,8 +86,9 @@ impl<'a, 'i> ZeroSize<'a, 'i> {
         self.svgs.iter().chain(&self.shown).map(|n| n.id()).collect()
     }
 
-    /// Those of [`ZeroSize::shown`] that can go in a `<g>` each, together within `room`.
-    fn fitting(&self, xml: &roxmltree::Document, room: Room) -> HashSet<roxmltree::NodeId> {
+    /// Those of [`ZeroSize::shown`] that can go in a `<g>` each, together within `room`, with the elements `hidden`
+    /// in one each too.
+    fn fitting(&self, xml: &roxmltree::Document, hidden: &HashSet<roxmltree::NodeId>, room: Room) -> HashSet<roxmltree::NodeId> {
         let mut branches = None;
         let mut within = |levels: usize| {
             let mut wrapped: HashSet<roxmltree::NodeId> = HashSet::new();
@@ -95,7 +96,10 @@ impl<'a, 'i> ZeroSize<'a, 'i> {
             for &n in &self.shown {
                 let around = n.ancestors().filter(|a| wrapped.contains(&a.id())).count();
                 let fits = around < levels
-                    || branches.get_or_insert_with(|| Branches::of(xml)).as_ref().is_some_and(|branches| branches.fits(n, around, room.limit));
+                    || branches
+                        .get_or_insert_with(|| Branches::of(xml, hidden))
+                        .as_ref()
+                        .is_some_and(|branches| branches.fits(n, around, room.limit));
                 if fits {
                     wrapped.insert(n.id());
                 }
@@ -104,12 +108,22 @@ impl<'a, 'i> ZeroSize<'a, 'i> {
         };
         let wrapped = within(room.depth);
         // A way that follows links can pass more of the `<g>`s than there are around any one element.
-        if wrapped.is_empty() || depth::height_wrapped(xml, &wrapped, room.limit).is_some() { wrapped } else { within(0) }
+        let all = wrapped.union(hidden).copied().collect();
+        if wrapped.is_empty() || depth::height_wrapped(xml, &all, room.limit).is_some() { wrapped } else { within(0) }
     }
 
-    /// Has usvg draw nothing for them, in the text `svg` of `xml`, within `room`. Gives whether style rules have
-    /// to go in the elements' `style` attributes, as they could match differently, and can.
-    pub(super) fn leave_out(&self, svg: &str, xml: &roxmltree::Document, room: Room, edits: &mut Edits, warnings: &mut Vec<String>) -> bool {
+    /// Has usvg draw nothing for them, in the text `svg` of `xml`, within `room`, whose depth is what the `<g>`s
+    /// around the elements `hidden` leave. Gives whether style rules have to go in the elements' `style` attributes, as
+    /// they could match differently, and can.
+    pub(super) fn leave_out(
+        &self,
+        svg: &str,
+        xml: &roxmltree::Document,
+        hidden: &HashSet<roxmltree::NodeId>,
+        room: Room,
+        edits: &mut Edits,
+        warnings: &mut Vec<String>,
+    ) -> bool {
         if self.is_empty() {
             return false;
         }
@@ -125,7 +139,7 @@ impl<'a, 'i> ZeroSize<'a, 'i> {
             edits.replaced.insert((n.id(), "display"));
             edits.style(svg, *n, "display:none!important");
         }
-        let fitting = self.fitting(xml, room);
+        let fitting = self.fitting(xml, hidden, room);
         let mut wrapped = HashSet::new();
         let mut wraps = Vec::new();
         let mut left_out = false;
@@ -177,15 +191,17 @@ impl<'a, 'i> ZeroSize<'a, 'i> {
 /// What the room on each branch of a document is measured with, for each node by the number of its
 /// [`roxmltree::NodeId`].
 struct Branches {
-    /// How many elements nest from the root down to the deepest one in it: `usize::MAX` with a link in it.
+    /// How many elements nest from the root down to the deepest one in it, with the `<g>`s around the hidden ones:
+    /// `usize::MAX` with a link in it.
     deepest: Vec<usize>,
     /// Does a link lead to an element around it?
     in_linked: Vec<bool>,
 }
 
 impl Branches {
-    /// Those of `xml`. `None` when its style sheets or properties can link to other elements.
-    fn of(xml: &roxmltree::Document) -> Option<Self> {
+    /// Those of `xml`, with each of the elements `hidden` in a `<g>`. `None` when its style sheets or properties can
+    /// link to other elements.
+    fn of(xml: &roxmltree::Document, hidden: &HashSet<roxmltree::NodeId>) -> Option<Self> {
         let mut linked = HashSet::new();
         // Each node comes after its parent, and its number is its place in this order.
         let mut deepest: Vec<usize> = vec![];
@@ -201,7 +217,7 @@ impl Branches {
                 }
             }
             let around = n.parent().map_or(0, |p| deepest[p.id().get_usize()]);
-            deepest.push(around + usize::from(n.is_element()));
+            deepest.push(around + usize::from(n.is_element()) + usize::from(hidden.contains(&n.id())));
         }
         for n in xml.descendants().rev() {
             let own = if n.attributes().any(|a| a.name() == "href") { usize::MAX } else { deepest[n.id().get_usize()] };

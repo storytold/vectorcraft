@@ -8,7 +8,7 @@ use super::budget::{first_ids, link_target, reads_namespace, svg_name};
 use super::css::Styles;
 use super::fx::even_space;
 use super::linked_uses::{is_inherited, url_ids};
-use super::prepass::Edits;
+use super::prepass::{Edits, has_attribute_selectors};
 use super::{BLEND, HashMap, HashSet, XNode, roxmltree};
 use crate::export::{FEATHER, GLOW, GLOW_OVER_ART, OUTLINED};
 use crate::{FNV_SEED, fnv1a_from};
@@ -261,20 +261,21 @@ struct Reopened<'a> {
 }
 
 /// Changes each outlined effect of `svg`, read as `xml`, into the filter of its group, or none of them
-/// when `stretched`, as what shows the SVG can scale it unevenly. Returns the ids of the filters of those
-/// that stay as they are.
+/// when `stretched`, as what shows the SVG can scale it unevenly, or when a style rule could match the attribute
+/// written for the filter. Returns the ids of the filters of those that stay as they are.
 pub(super) fn reopen<'a>(svg: &'a str, xml: &'a roxmltree::Document, edits: &mut Edits, stretched: bool) -> HashSet<&'a str> {
     let mut kept = HashSet::new();
     if !svg.contains(OUTLINED) {
         return kept;
     }
+    let stays = stretched || has_attribute_selectors(xml);
     let parts = Parts::new(svg, xml);
     for (g, mark) in marked(xml) {
         // A live effect has no blur that differs by direction, and a filter kept on the group would follow
         // the stroked art.
         let filtered = g.has_attribute("filter") || parts.looks.styles.declared(g).contains_key("filter");
         let made = match mark.value().split(' ').next() {
-            _ if stretched || filtered || parts.warped.contains(&g.id()) => None,
+            _ if stays || filtered || parts.warped.contains(&g.id()) => None,
             Some(GLOW) => parts.glow(g),
             Some(FEATHER) => parts.feather(g),
             _ => None,

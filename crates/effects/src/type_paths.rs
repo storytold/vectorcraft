@@ -152,8 +152,9 @@ impl TypePaths {
     }
 }
 
-/// The most pairs of boxes and segments [`TypePaths::letters_oppose`] compares.
-const CHECKS: usize = 20_000_000;
+/// The most pairs of boxes and segments compared to find the [`direction`]s of the letters of one text or of the
+/// shapes of one clipping path.
+pub(crate) const CHECKS: usize = 20_000_000;
 
 /// A glyph or bar of [`TypePaths`].
 struct Letter<'a> {
@@ -185,11 +186,11 @@ struct Outer {
     counters: Vec<Rect>,
 }
 
-/// Whether the area of the glyph `contours` is positive, when they all wind one way around what they
+/// Whether the area of the `contours` of a glyph or another shape is positive, when they all wind one way around what they
 /// cover: each contour that runs against the others lies inside one of them, beside its other
 /// counters. A self-crossing contour can wind both ways even when its area is nonzero. Returns
 /// `None` when a single direction cannot be established within `checks` box and segment pairs.
-fn direction(contours: &[PathEl], checks: &mut usize) -> Option<bool> {
+pub(crate) fn direction(contours: &[PathEl], checks: &mut usize) -> Option<bool> {
     let contours: Vec<(f64, BezPath)> =
         contours.chunk_by(|_, next| !matches!(next, PathEl::MoveTo(_))).map(|contour| (contour.area(), contour.iter().copied().collect())).collect();
     let total: f64 = contours.iter().map(|(area, _)| area).sum();
