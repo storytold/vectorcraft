@@ -1099,6 +1099,50 @@ mod tests {
     use super::*;
     use crate::import::blend_work;
 
+    /// An envelope that bends pattern tiles, in shared opacity masks, is found once and keeps the masks shared.
+    /// One that is there twice, in masks of their own too, gets an id for each.
+    #[test]
+    fn art_drawn_at_full_size_is_found_and_told_apart_in_shared_masks() {
+        use vectorcraft_doc::shared_mask_art::{read_each, rows, shared_levels};
+
+        let mut doc = Document::new(100.0, 100.0);
+        let path = shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0));
+        let square = Node::path(doc.alloc_id(), path, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+        let arc = EnvelopeKind::Warp { style: "arc".into(), bend: 20.0, h: 0.0, v: 0.0, horizontal: true, version: WARP_NET };
+        let kind = NodeKind::Envelope {
+            content: vec![Arc::new(square.clone())],
+            kind: Box::new(arc),
+            fidelity: 50.0,
+            editing: false,
+            options: EnvelopeOptions { distort_pattern_fills: true, ..EnvelopeOptions::NEW },
+            frame: Box::default(),
+        };
+        let bent = Node::new(doc.alloc_id(), kind);
+        let twice = Node::group(doc.alloc_id(), vec![Arc::new(bent.clone()), Arc::new(bent.clone())]);
+        for (object, envelopes) in [(&square, 0), (&bent, 1), (&twice, 2)] {
+            for row in rows(&mut doc, object) {
+                let what = format!("{envelopes} envelopes, {}", row.name);
+                let mut art = Arc::new(row.art);
+                assert_eq!(needs_full_size(&art), envelopes > 0, "{what}");
+                let mut placed = Document::new(100.0, 100.0);
+                placed.symbols.push(Symbol { name: "Masked".into(), art: art.clone(), dynamic: false });
+                let mut files = FileBlends::default();
+                let symbols = symbols_at_full_size(&placed, &HashSet::new(), &mut files);
+                assert_eq!(symbols.contains("Masked"), envelopes > 0, "{what}");
+                let counted = counted_at_full_size(&placed, std::slice::from_ref(&art), &symbols, &mut files, 0.1);
+                // An id that several objects have has no object.
+                let copies = envelopes * row.copies;
+                let found: Vec<_> = counted.iter().map(|(id, n)| (*id, n.is_some())).collect();
+                assert_eq!(found, if envelopes == 0 { vec![] } else { vec![(bent.id, copies == 1)] }, "{what}");
+
+                assert_eq!(tell_apart(&mut art, &counted), copies > 1, "{what}");
+                let ids = read_each(&art, |n| matches!(n.kind, NodeKind::Envelope { .. }).then_some(n.id));
+                assert_eq!((ids.len(), ids.iter().collect::<HashSet<_>>().len()), (copies, copies), "{what}");
+                assert_eq!(shared_levels(&art), row.shared, "{what}");
+            }
+        }
+    }
+
     /// A placed file counts at full size by the art that the document shows for it: what baking made of
     /// the file's art, else the art given in its place, else the file's own.
     #[test]

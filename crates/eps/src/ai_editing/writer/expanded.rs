@@ -820,6 +820,32 @@ mod tests {
         Node::path(doc.alloc_id(), shapes::rectangle(r), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0))
     }
 
+    /// Baking changes the shape of an object with a geometry effect, in an opacity mask too, and with an effect on
+    /// the object around the masks that of all of them.
+    #[test]
+    fn shapes_that_baking_keeps_are_noted_in_shared_masks() {
+        let mut doc = Document::new(100.0, 100.0);
+        let plain = square(&mut doc, Rect::new(0.0, 0.0, 10.0, 10.0));
+        let twist = fx("distort.twist", serde_json::json!({ "angle": 30.0 }));
+        let mut twisted = square(&mut doc, Rect::new(0.0, 0.0, 10.0, 10.0));
+        twisted.appearance.effects = vec![twist.clone()];
+        for (object, keeps) in [(&plain, true), (&twisted, false)] {
+            for mut row in vectorcraft_doc::shared_mask_art::rows(&mut doc, object) {
+                let mut kept = HashMap::new();
+                note_kept_shapes(&row.art, false, &mut HashSet::new(), &mut kept);
+                let changed: Vec<NodeId> = kept.iter().filter(|(_, keeps)| !**keeps).map(|(id, _)| *id).collect();
+                assert_eq!(kept.get(&object.id), Some(&keeps), "{}", row.name);
+                assert_eq!(changed, if keeps { vec![] } else { vec![object.id] }, "{}", row.name);
+
+                row.art.appearance.effects = vec![twist.clone()];
+                let objects = kept.len();
+                kept.clear();
+                note_kept_shapes(&row.art, false, &mut HashSet::new(), &mut kept);
+                assert_eq!(kept.values().filter(|keeps| !**keeps).count(), objects, "{}, in a twisted group", row.name);
+            }
+        }
+    }
+
     /// A document with the symbol `Badge`, of default 9-slice guides, whose art is a group of paths over
     /// `boxes` with `effect`.
     fn badge(boxes: &[Rect], effect: Effect) -> Document {

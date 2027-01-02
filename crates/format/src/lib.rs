@@ -2898,7 +2898,7 @@ mod tests {
         save_to(&doc, &options, &mut bytes).unwrap();
         // The layer, and for each level three objects of its own and the art of its mask twice.
         let objects = 1 + 3 + 2 * (3 + 2 * (3 + 2));
-        assert!(load_file_within(&bytes, objects, vectorcraft_doc::node::MAX_BUFFERED_VALUES).is_ok());
+        load_file_within(&bytes, objects, vectorcraft_doc::node::MAX_BUFFERED_VALUES).unwrap();
         assert!(load_file_within(&bytes, objects - 1, vectorcraft_doc::node::MAX_BUFFERED_VALUES).is_err());
     }
 

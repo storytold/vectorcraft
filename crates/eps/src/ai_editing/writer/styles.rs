@@ -7013,6 +7013,71 @@ pub(super) fn near(a: &Value, b: &Value) -> bool {
 mod tests {
     use super::*;
 
+    /// A square linked to a graphic style counts for each object that has the opacity mask with it, and is found
+    /// once as an object that may have an art style.
+    #[test]
+    fn linked_objects_in_shared_masks_count_for_each_use() {
+        let mut ids = Document::new(100.0, 100.0);
+        let look = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+        let mut linked = Node::path(ids.alloc_id(), craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), look);
+        linked.extras_mut().graphic_style = Some(7);
+        for row in vectorcraft_doc::shared_mask_art::rows(&mut ids, &linked) {
+            let uses = row.copies << row.shared;
+            let mut doc = Document::new(100.0, 100.0);
+            doc.layers = vec![Arc::new(row.art)];
+            assert_eq!(style_links(&doc), uses, "{}", row.name);
+            assert_eq!(id_counts_with_masks(&doc.layers).get(&linked.id), Some(&uses), "{}", row.name);
+            let styled = styled_in(&doc.layers, |_| true, true);
+            assert_eq!(styled.keys().collect::<Vec<_>>(), [&linked.id], "{}", row.name);
+
+            // A path that no style holds loses an effect only where `loses` says so.
+            let art = &doc.layers[0];
+            let loses: [fn(&Node) -> bool; 2] = [|_| true, |_| false];
+            let lost = loses.map(|loses| unstyled_path(art, None, false, loses, &mut HashSet::new()));
+            assert_eq!(lost, [true, false], "{}", row.name);
+            assert!(!unstyled_path(art, Some(&styled), false, |_| true, &mut HashSet::new()), "{}", row.name);
+        }
+    }
+
+    /// An instance of a symbol, a group with a Pathfinder effect and the style of type in an envelope are each
+    /// found in shared opacity masks.
+    #[test]
+    fn searches_for_styles_look_into_shared_masks() {
+        use vectorcraft_doc::CharStyle;
+        use vectorcraft_doc::live::{EnvelopeKind, EnvelopeOptions, WARP_NET};
+
+        let mut doc = Document::new(100.0, 100.0);
+        let instance = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Dot".into(), xf: Affine::IDENTITY });
+        let mut united = Node::group(doc.alloc_id(), vec![Arc::new(instance.clone())]);
+        united.appearance.effects = vec![vectorcraft_effects::new_effect("pathfinder.add", &serde_json::json!({})).unwrap()];
+        let mut text = Node::new(doc.alloc_id(), NodeKind::Text(Box::new(TextObject::point(Point::new(0.0, 0.0), "A", CharStyle::default()))));
+        text.extras_mut().graphic_style = Some(7);
+        let arc = EnvelopeKind::Warp { style: "arc".into(), bend: 20.0, h: 0.0, v: 0.0, horizontal: true, version: WARP_NET };
+        let kind = NodeKind::Envelope {
+            content: vec![Arc::new(text)],
+            kind: Box::new(arc),
+            fidelity: 50.0,
+            editing: false,
+            options: EnvelopeOptions::NEW,
+            frame: Box::default(),
+        };
+        let envelope = Node::new(doc.alloc_id(), kind);
+        for object in [&instance, &united, &envelope] {
+            for row in vectorcraft_doc::shared_mask_art::rows(&mut doc, object) {
+                let what = format!("object {:?}, {}", object.id, row.name);
+                let is = |other: &Node| object.id == other.id;
+                let art = Arc::new(row.art);
+                assert_eq!(places(&art, &HashSet::from(["Dot"])), is(&instance) || is(&united), "{what}");
+                assert!(!places(&art, &HashSet::from(["Other"])), "{what}");
+                let groups: HashSet<NodeId> = is(&united).then_some(united.id).into_iter().collect();
+                assert_eq!(pathfinder_groups(std::iter::once(&art)), groups, "{what}");
+                let mut linked = HashSet::new();
+                links_in_envelopes(&art, &mut HashSet::new(), &mut linked);
+                assert_eq!(linked, if is(&envelope) { HashSet::from([7]) } else { HashSet::new() }, "{what}");
+            }
+        }
+    }
+
     /// A group with a drop shadow takes an art style around a repeat of a square with one fill. It takes
     /// none around a repeat of a square with two fills or a Repeater, nor with an Offset Path, which
     /// changes the outlines of its members.

@@ -895,6 +895,28 @@ fn same_color(a: &Color, color: &Color) -> bool {
 mod tests {
     use super::*;
 
+    /// A mesh in an opacity mask counts for each object that has the mask, in the places where the layers' or the
+    /// symbols' art is written.
+    #[test]
+    fn meshes_in_shared_masks_count_for_each_use() {
+        use std::sync::Arc;
+        use vectorcraft_doc::Symbol;
+        use vectorcraft_doc::shared_mask_art::rows;
+
+        let points = (0..4).map(|i| MeshPoint::new(Point::new(f64::from(i % 2), f64::from(i / 2)), Color::BLACK, 1.0, [Vec2::ZERO; 4])).collect();
+        let mut ids = Document::new(1.0, 1.0);
+        let mesh = Node::new(ids.alloc_id(), NodeKind::Mesh(GradientMesh { rows: 1, cols: 1, points }));
+        for row in rows(&mut ids, &mesh) {
+            let uses = row.copies << row.shared;
+            let art = Arc::new(row.art);
+            let mut doc = Document::new(1.0, 1.0);
+            doc.layers = vec![art.clone()];
+            assert_eq!(own_meshes(&doc), HashMap::from([(mesh.id, [[uses; PLACES], [0; PLACES]].concat().try_into().unwrap())]), "{}", row.name);
+            doc.symbols.push(Symbol { name: "Meshes".into(), art, dynamic: false });
+            assert_eq!(own_meshes(&doc), HashMap::from([(mesh.id, [uses; 2 * PLACES])]), "{}, in a symbol too", row.name);
+        }
+    }
+
     /// A mesh's clipping group holds the subpaths of its region that the mesh may paint in: the box
     /// around it and one in it, not the ones farther from the mesh than it is wide or high.
     #[test]

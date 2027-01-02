@@ -1389,6 +1389,42 @@ mod tests {
 
     use super::*;
 
+    /// Names in opacity masks count for each object that has the mask. A short name in place of a long one leaves
+    /// the mask shared.
+    #[test]
+    fn names_in_shared_masks_count_for_each_use_and_are_shortened_once() {
+        use vectorcraft_doc::shared_mask_art::{read_each, rows, shared_levels};
+
+        let mut doc = Document::new(100.0, 100.0);
+        for (length, long) in [(SHORT_TEXT, 0), (SHORT_TEXT + 1, SHORT_TEXT + 1)] {
+            let name = "n".repeat(length);
+            let mut named = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Dot".into(), xf: Affine::IDENTITY });
+            named.name = Some(name.clone());
+            for row in rows(&mut doc, &named) {
+                let what = format!("{length} bytes, {}", row.name);
+                let uses = row.copies << row.shared;
+                assert_eq!(long_names(&row.art), long * uses, "{what}");
+
+                let mut once = row.art.clone();
+                shorten_names(&mut once, &mut ChangedMasks::default(), &mut |_| "short".into());
+                let want = if long > 0 { "short" } else { &*name };
+                assert_eq!(read_each(&once, |n| n.name.clone()), vec![want.to_string(); row.copies], "{what}");
+                assert_eq!(shared_levels(&once), row.shared, "{what}");
+
+                let mut own = Document::new(100.0, 100.0);
+                own.layers = vec![Arc::new(row.art)];
+                assert_eq!(instance_ids(&own), HashSet::from([named.id]), "{what}");
+                let (short, stand_ins) = without_long_names(&own);
+                let counts = own_names(&short, &[], &stand_ins);
+                assert_eq!(counts.get(&*name), Some(&std::array::from_fn(|place| if place < PLACES { uses } else { 0 })), "{what}");
+                assert_eq!(counts.len(), 1, "{what}");
+                let stored = read_each(&short.layers[0], |n| n.name.clone());
+                assert_eq!(stored.iter().map(|n| n.len() <= SHORT_TEXT).collect::<Vec<_>>(), vec![true; row.copies], "{what}");
+                assert_eq!(shared_levels(&short.layers[0]), row.shared, "{what}");
+            }
+        }
+    }
+
     /// A shape of many points cut down to its tiles cuts each tile as the whole shape does, and the parts
     /// of all tiles hold few of its points.
     #[test]

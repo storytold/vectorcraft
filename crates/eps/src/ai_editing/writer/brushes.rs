@@ -981,6 +981,28 @@ mod tests {
     use super::*;
     use vectorcraft_doc::{CharStyle, StrokeAlign, TextObject};
 
+    /// A hidden path with a subpath that has no points: the reader gives it back without that subpath, and shown
+    /// where it is the art of an opacity mask. The objects that share a mask share the changed one.
+    #[test]
+    fn brush_art_in_shared_masks_is_changed_to_what_the_reader_gives() {
+        use craft_geom::{Rect, shapes};
+        use vectorcraft_doc::shared_mask_art::{read_each, rows, shared_levels};
+
+        let mut path = shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0));
+        path.subpaths.insert(0, SubPath::polyline(&[], false));
+        let mut doc = Document::new(100.0, 100.0);
+        let mut hidden = Node::path(doc.alloc_id(), path, Appearance::default());
+        hidden.visible = false;
+        for row in rows(&mut doc, &hidden) {
+            let mut art = row.art;
+            as_read(&mut art, &mut ChangedMasks::default());
+            let masked = row.shared > 0 || row.copies > 1;
+            let paths = read_each(&art, |n| n.path_data().map(|p| (p.subpaths.len(), n.visible)));
+            assert_eq!(paths, vec![(1, masked); row.copies], "{}", row.name);
+            assert_eq!(shared_levels(&art), row.shared, "{}", row.name);
+        }
+    }
+
     /// The brush section treats a real object stroke as its own art even when its type shares an
     /// id with type whose character stroke moved to the object on the layers.
     #[test]

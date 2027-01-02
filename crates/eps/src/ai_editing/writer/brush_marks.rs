@@ -246,6 +246,24 @@ mod tests {
 
     use super::*;
 
+    /// A square with two fills is written as two paths, so its four anchors are charged for once more, for each
+    /// object that has the opacity mask with the square.
+    #[test]
+    fn anchors_repeated_in_shared_masks_count_for_each_use() {
+        let mut doc = Document::new(100.0, 100.0);
+        let fill = |gray: f32| AppearanceItem::Fill(FillLayer::new(Paint::solid(Color::rgb(gray, gray, gray))));
+        for (fills, repeated) in [(vec![fill(0.2)], 0), (vec![fill(0.2), fill(0.6)], 4)] {
+            let look = Appearance { items: fills, ..Appearance::default() };
+            let square = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), look);
+            for row in vectorcraft_doc::shared_mask_art::rows(&mut doc, &square) {
+                let w = Writer::new(&doc, Affine::IDENTITY, (0.0, 0.0));
+                let uses = row.copies << row.shared;
+                assert_eq!(anchors_held(&row.art), 4 * uses, "{}", row.name);
+                assert_eq!(w.anchors_repeated(&row.art, &mut HashMap::new()), repeated * uses, "{}", row.name);
+            }
+        }
+    }
+
     /// A document with the symbol `Dot`, a black square, and `Pair`, a group of two instances of it.
     fn pairs() -> Document {
         let mut doc = Document::new(100.0, 100.0);

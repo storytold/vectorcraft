@@ -4781,6 +4781,42 @@ mod tests {
     use vectorcraft_doc::Symbol;
     use vectorcraft_doc::live::{GradientMesh, MeshPoint, grid_points, smooth_handles};
 
+    /// The objects in shared opacity masks are visited once each, and the patterns of an envelope there and type
+    /// in it are found.
+    #[test]
+    fn placed_art_in_shared_masks_is_visited_once() {
+        use vectorcraft_doc::live::{EnvelopeKind, EnvelopeOptions, WARP_NET};
+        use vectorcraft_doc::{CharStyle, TextObject};
+
+        let mut ids = Document::new(100.0, 100.0);
+        let dots = Paint::Pattern { pattern: "Dots".into(), xf: Affine::IDENTITY };
+        let square = shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0));
+        let dotted = Node::path(ids.alloc_id(), square, Appearance::basic(dots, Paint::None, 0.0));
+        let arc = EnvelopeKind::Warp { style: "arc".into(), bend: 20.0, h: 0.0, v: 0.0, horizontal: true, version: WARP_NET };
+        let kind = NodeKind::Envelope {
+            content: vec![Arc::new(dotted)],
+            kind: Box::new(arc),
+            fidelity: 50.0,
+            editing: false,
+            options: EnvelopeOptions { distort_pattern_fills: true, ..EnvelopeOptions::NEW },
+            frame: Box::default(),
+        };
+        let envelope = Node::new(ids.alloc_id(), kind);
+        let text = TextObject::point(craft_geom::Point::ZERO, "A", CharStyle::default());
+        let text = Node::new(ids.alloc_id(), NodeKind::Text(Box::new(text)));
+        for (object, patterns, typed) in [(&envelope, HashSet::from(["Dots".to_string()]), false), (&text, HashSet::new(), true)] {
+            for row in vectorcraft_doc::shared_mask_art::rows(&mut ids, object) {
+                assert_eq!(holds_text(&row.art), typed, "{}", row.name);
+                let mut doc = Document::new(100.0, 100.0);
+                doc.layers = vec![Arc::new(row.art)];
+                assert_eq!(distorted_patterns(&doc), patterns, "{}", row.name);
+                let mut visits = 0;
+                walk_placed(&doc, vec![&doc.layers[0]], true, &mut |n| visits += usize::from(n.id == object.id));
+                assert_eq!(visits, row.copies, "{}", row.name);
+            }
+        }
+    }
+
     #[test]
     fn giving_back_mesh_art_preserves_the_spare_for_definitions() {
         let mut doc = Document::new(200.0, 100.0);

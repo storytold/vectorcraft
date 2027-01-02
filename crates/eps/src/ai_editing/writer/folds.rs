@@ -338,7 +338,32 @@ fn covers(i: &AppearanceItem) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{Affine, NodeExtras, Vec2, same_extras};
+    use std::collections::HashMap;
+    use std::sync::Arc;
+
+    use vectorcraft_doc::shared_mask_art::{LEVELS, rows};
+    use vectorcraft_doc::{Document, Node, NodeKind, Symbol};
+
+    use super::{Affine, NodeExtras, Vec2, depth, objects, same_extras};
+
+    /// The art of an opacity mask counts for each object that has the mask, with the art of the symbols in it.
+    /// Masks that are in one another by sharing do not take a count for each way into them.
+    #[test]
+    fn tile_art_counts_the_objects_of_shared_masks_for_each_use() {
+        let mut doc = Document::new(100.0, 100.0);
+        let parts = (0..2).map(|_| Arc::new(Node::group(doc.alloc_id(), vec![]))).collect();
+        let art = Arc::new(Node::group(doc.alloc_id(), parts));
+        doc.symbols.push(Symbol { name: "Dots".into(), art, dynamic: false });
+        let dots = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Dots".into(), xf: Affine::IDENTITY });
+        // A group and the two objects with the masks, at each level, and the instance with the three objects of
+        // its symbol.
+        let uses = 1usize << LEVELS;
+        let wants = [(3 * (uses - 1) + 4 * uses, 2 * LEVELS + 1), (3 + 4 * 2, 3), (1 + 4, 2)];
+        for (row, want) in rows(&mut doc, &dots).iter().zip(wants) {
+            let found = (objects(&row.art, &doc, 0, &mut HashMap::new()), depth(&row.art, &mut HashMap::new()));
+            assert_eq!(found, want, "{}: objects and levels", row.name);
+        }
+    }
 
     #[test]
     fn same_extras_ignores_port_axes() {

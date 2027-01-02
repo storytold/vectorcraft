@@ -3373,6 +3373,92 @@ pub(in crate::ai_editing) fn stub(s: &mut String, story: usize, frame: usize, t:
 mod tests {
     use super::*;
 
+    /// A group of area type and a path over it that the type wraps around, and `more` above both.
+    fn wrapping(doc: &mut Document, more: Option<Node>) -> Node {
+        let square = || craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 100.0, 100.0));
+        let mut t = TextObject::point(Point::ZERO, "Wrapped", CharStyle::default());
+        t.kind = TextKind::Area { frame: square() };
+        let text = Node::new(doc.alloc_id(), NodeKind::Text(Box::new(t)));
+        let mut around = Node::path(doc.alloc_id(), square(), vectorcraft_doc::Appearance::default());
+        around.extras_mut().wrap = Some(vectorcraft_doc::TextWrap { offset: 6.0, invert: false });
+        let members = [text, around].into_iter().chain(more).map(Arc::new).collect();
+        Node::group(doc.alloc_id(), members)
+    }
+
+    /// The room that the art of a mask takes.
+    fn units(art: &Arc<Node>) -> usize {
+        vectorcraft_doc::text::symbol_wrap_copy_units(art, true) * 2
+    }
+
+    fn wrap_room<'a>(left: usize) -> WrapRoom<'a> {
+        WrapRoom { left, least: left, full: false, fitted: HashMap::new(), unfitted: HashSet::new(), arts: vec![] }
+    }
+
+    /// The masks that objects share take the same room, and the same ones are left out, as when each object's
+    /// copy takes its room by itself, however much room there is.
+    #[test]
+    fn area_type_in_shared_masks_takes_room_for_each_copy() {
+        /// Takes `left` for each copy and notes each mask's art with whether its type has room.
+        fn each_copy(n: &Node, left: &mut usize, full: &mut bool, out: &mut HashSet<(*const Node, bool)>) {
+            if let Some(m) = n.extras().mask.as_deref() {
+                let needs = units(&m.art);
+                *full |= needs > *left;
+                let held = !*full && needs > 0;
+                if held {
+                    *left -= needs;
+                }
+                out.insert((Arc::as_ptr(&m.art), held));
+                each_copy(&m.art, left, full, out);
+            }
+            n.children().into_iter().flatten().for_each(|c| each_copy(c, left, full, out));
+        }
+        use vectorcraft_doc::shared_mask_art::nested;
+
+        let mut doc = Document::new(100.0, 100.0);
+        let inner = wrapping(&mut doc, None);
+        let unit = units(&Arc::new(inner.clone()));
+        assert!(unit > 1, "{unit}");
+        let inner = nested(&mut doc, inner, 2);
+        let outer = wrapping(&mut doc, Some(inner));
+        let art = nested(&mut doc, outer, 1);
+        // Two copies of the outer type, each with four of the inner.
+        for left in (0..=11).flat_map(|copies| [copies * unit, copies * unit + unit - 1]) {
+            let mut room = wrap_room(left);
+            room.take_masks(&art);
+            let (mut rest, mut full, mut want) = (left, false, HashSet::new());
+            each_copy(&art, &mut rest, &mut full, &mut want);
+            let found: HashSet<_> = room.arts.iter().map(|(art, fits)| (Arc::as_ptr(art), *fits)).collect();
+            assert_eq!((room.left, room.full), (rest, full), "{left} of room, {unit} for a copy");
+            assert_eq!(found, want, "{left} of room, {unit} for a copy");
+            assert_eq!(full, left < 10 * unit, "{left} of room, {unit} for a copy");
+        }
+    }
+
+    /// The room is worked out for masks that are in one another by sharing, with and without room for the type.
+    #[test]
+    fn area_type_in_many_shared_masks_takes_or_finds_no_room() {
+        let mut doc = Document::new(100.0, 100.0);
+        let stack = wrapping(&mut doc, None);
+        let unit = units(&Arc::new(stack.clone()));
+        for row in vectorcraft_doc::shared_mask_art::rows(&mut doc, &stack) {
+            // Without a mask there is nothing to take room for.
+            let masked = row.shared > 0 || row.copies > 1;
+            let uses = if masked { row.copies << row.shared } else { 0 };
+            for left in [usize::MAX, 0] {
+                let mut room = wrap_room(left);
+                room.take_masks(&row.art);
+                let fits = left > 0;
+                assert_eq!(left - room.left, if fits { unit * uses } else { 0 }, "{}, {left} of room", row.name);
+                assert_eq!(room.full, !fits && masked, "{}, {left} of room", row.name);
+                let held = room.arts.iter().filter(|(_, fits)| *fits).count();
+                let stacks = if masked { row.copies } else { 0 };
+                assert_eq!(held, if fits { stacks } else { 0 }, "{}, {left} of room", row.name);
+                let arts: HashSet<_> = room.arts.iter().map(|(art, _)| Arc::as_ptr(art)).collect();
+                assert_eq!(arts.len(), stacks + row.shared.saturating_sub(1), "{}, {left} of room", row.name);
+            }
+        }
+    }
+
     /// A swatch link that no style holds is looked at once; a pattern without a style is looked at
     /// again for the next type, and its style is kept once it has one.
     #[test]
