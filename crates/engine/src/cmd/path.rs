@@ -3970,6 +3970,11 @@ fn remove_path_parts(
             let gone = selection.guides.clone();
             d.retain_guides(selection, |g| !g.id.is_some_and(|id| gone.contains(&id)));
         }
+        // The label of a smart connector that is deleted goes with it. The pieces another path is left in are
+        // new objects, so the labels are not left for the edit to tell what replaced their connector.
+        let mut labels = Vec::new();
+        d.walk(|node| labels.extend(node.extras().connector_label.map(|label| (node.id, label.connector))));
+        labels.retain(|(_, connector)| d.node(*connector).is_some());
         super::edit::remove_point_picks(d, picks)?;
         let reshaped = |id: NodeId| picks.iter().any(|(o, _)| *o == id);
         let targets: BTreeSet<NodeId> = whole.into_iter().filter(|id| !reshaped(*id) && d.node(*id).is_some_and(|n| !n.is_layer())).collect();
@@ -4051,6 +4056,11 @@ fn remove_path_parts(
                 let up = d.parent_of(p).filter(|u| matches!(d.node(*u).map(|n| &n.kind), Some(NodeKind::Compound { .. })));
                 d.remove(p)?;
                 compounds.extend(up);
+            }
+        }
+        for (label, connector) in labels {
+            if d.node(connector).is_none() && d.node(label).is_some() {
+                d.remove(label)?;
             }
         }
         super::edit::release_empty_clips(d, clipped);

@@ -237,7 +237,7 @@ impl PortFrame {
         }
         // The middle of a side of the box is off the outline of a triangle or a star: the end goes on from there
         // toward the center until it meets the outline, and leaves in the direction of that side.
-        let outline = node.path_data().filter(|_| self.projection.is_none()).map(PathData::to_bezpath);
+        let outline = Some(outline_of(node)).filter(|outline| self.projection.is_none() && !outline.elements().is_empty());
         let center = self.resolve(Port::Center).map(|(center, _)| center);
         let (Some(outline), Some(center)) = (outline, center) else { return sides };
         sides.into_iter().map(|side| Attachment { at: first_on_outline(&outline, side.at, center).unwrap_or(side.at), ..side }).collect()
@@ -313,12 +313,27 @@ impl PortFrame {
     }
 }
 
-/// Where the line from `from` to `to` first meets `outline`.
+/// The outline of a path, and of a compound path the outlines of its paths, one after the other. Empty for any
+/// other object.
+fn outline_of(node: &Node) -> BezPath {
+    let mut outline = BezPath::new();
+    match &node.kind {
+        NodeKind::Path { path, .. } => outline.extend(path.to_bezpath()),
+        NodeKind::Compound { children, .. } => children.iter().for_each(|child| outline.extend(outline_of(child))),
+        _ => {}
+    }
+    outline
+}
+
+/// Where the line from `from` to `to` first meets `outline`. The line is begun a little before `from`, so that an
+/// outline that passes through `from` is met there whichever way the arithmetic rounds.
 fn first_on_outline(outline: &BezPath, from: Point, to: Point) -> Option<Point> {
-    let line = craft_geom::Line::new(from, to);
+    let before = from + (from - to) * 1e-3;
+    let line = craft_geom::Line::new(before, to);
     let meets = outline.segments().flat_map(|piece| piece.intersect_line(line)).map(|hit| hit.line_t).filter(|t| t.is_finite());
     let first = meets.min_by(f64::total_cmp)?;
-    let at = line.eval(first.clamp(0.0, 1.0));
+    // Not before `from`: the sides of the box are as far out as the outline goes.
+    let at = craft_geom::Line::new(from, to).eval((first * 1.001 - 1e-3).clamp(0.0, 1.0));
     at.is_finite().then_some(at)
 }
 
@@ -1490,23 +1505,60 @@ mod tests {
     }
 
     /// An end attached to a whole triangle is on its outline, where the line from the middle of the facing side of
-    /// its box toward its center meets it, and leaves in the direction of that side.
+    /// its box toward its center meets it, and leaves in the direction of that side. So is one attached to a
+    /// compound path of the triangle and a small shape inside it.
     #[test]
     fn an_automatic_end_on_a_triangle_is_on_its_outline() {
-        let mut doc = Document::new(1000.0, 1000.0);
-        let outline = craft_geom::PathData::from_bezpath(&BezPath::from_svg("M 500 300 L 600 500 L 400 500 Z").unwrap());
-        let node = Node::path(doc.alloc_id(), outline.clone(), Appearance::default_art());
-        let triangle = doc.insert(Some(doc.layers[0].id), usize::MAX, node).unwrap();
-        let symbols = doc.symbol_boxes();
-        let auto = Some(Binding { object: triangle, port: Port::Auto });
-        for (other, out) in [(Point::new(100.0, 400.0), Vec2::new(-1.0, 0.0)), (Point::new(900.0, 400.0), Vec2::new(1.0, 0.0))] {
-            let [end, _] = attach(&doc, &symbols, [(auto, Point::ZERO), (None, other)], true);
-            let end = end.unwrap();
-            assert!((end.direction - out).hypot() < 1e-9, "it leaves toward the other end: {end:?}");
-            let gap = outline.to_bezpath().segments().map(|piece| piece.nearest(end.at, 1e-6).distance_sq).fold(f64::INFINITY, f64::min);
-            assert!(gap < 1e-9, "on the outline: {end:?}");
-            assert!((end.at.x - 500.0).abs() < 99.0, "inside the side of the box, which is 100 from the middle: {end:?}");
-            assert!((end.at.y - 400.0).abs() < 1e-6, "level with the middle of the side: {end:?}");
+        for is_compound in [false, true] {
+            let mut doc = Document::new(1000.0, 1000.0);
+            let outline = craft_geom::PathData::from_bezpath(&BezPath::from_svg("M 500 300 L 600 500 L 400 500 Z").unwrap());
+            let mut node = Node::path(doc.alloc_id(), outline.clone(), Appearance::default_art());
+            if is_compound {
+                let inner = craft_geom::shapes::rectangle(Rect::new(480.0, 420.0, 520.0, 460.0));
+                let inner = Node::path(doc.alloc_id(), inner, Appearance::default_art());
+                let children = vec![std::sync::Arc::new(node), std::sync::Arc::new(inner)];
+                node = Node::new(doc.alloc_id(), NodeKind::Compound { children, rule: craft_geom::FillRule::EvenOdd });
+            }
+            let triangle = doc.insert(Some(doc.layers[0].id), usize::MAX, node).unwrap();
+            let symbols = doc.symbol_boxes();
+            let auto = Some(Binding { object: triangle, port: Port::Auto });
+            for (other, out) in [(Point::new(100.0, 400.0), Vec2::new(-1.0, 0.0)), (Point::new(900.0, 400.0), Vec2::new(1.0, 0.0))] {
+                let [end, _] = attach(&doc, &symbols, [(auto, Point::ZERO), (None, other)], true);
+                let end = end.unwrap();
+                assert!((end.direction - out).hypot() < 1e-9, "compound {is_compound}: it leaves toward the other end: {end:?}");
+                let gap = outline.to_bezpath().segments().map(|piece| piece.nearest(end.at, 1e-6).distance_sq).fold(f64::INFINITY, f64::min);
+                assert!(gap < 1e-9, "compound {is_compound}: on the outline of the triangle: {end:?}");
+                assert!((end.at.x - 500.0).abs() < 99.0, "compound {is_compound}: inside the side of the box, 100 from the middle: {end:?}");
+                assert!((end.at.y - 400.0).abs() < 1e-6, "compound {is_compound}: level with the middle of the side: {end:?}");
+            }
+        }
+    }
+
+    /// An end attached to a whole ring is on its outer edge from every side, however the ring is turned: the hole
+    /// is never the first edge met.
+    #[test]
+    fn an_automatic_end_on_a_turned_ring_is_on_its_outer_edge() {
+        let center = Point::new(300.0, 300.0);
+        let ring = "M 200 200 H 400 V 400 H 200 Z M 250 250 H 350 V 350 H 250 Z";
+        // The corners of the hole are the farthest the hole reaches from the center.
+        let hole = center.distance(Point::new(350.0, 350.0));
+        for step in 0..72 {
+            let angle = f64::from(step) * 5.0_f64.to_radians() + 1e-3 * f64::from(step);
+            let mut doc = Document::new(1000.0, 1000.0);
+            let path = craft_geom::PathData::from_bezpath(&BezPath::from_svg(ring).unwrap());
+            let mut node = Node::path(doc.alloc_id(), path, Appearance::default_art());
+            node.transform(Affine::rotate_about(angle, center), false);
+            let object = doc.insert(Some(doc.layers[0].id), usize::MAX, node).unwrap();
+            let symbols = doc.symbol_boxes();
+            let auto = Some(Binding { object, port: Port::Auto });
+            for side in 0..4 {
+                let toward = angle + f64::from(side) * std::f64::consts::FRAC_PI_2;
+                let other = center + Vec2::new(toward.cos(), toward.sin()) * 600.0;
+                let [end, _] = attach(&doc, &symbols, [(auto, Point::ZERO), (None, other)], true);
+                let end = end.unwrap();
+                assert!(end.at.distance(center) > hole, "turned {angle}, side {side}: outside the hole: {end:?}");
+                assert!(end.at.distance(other) < center.distance(other), "turned {angle}, side {side}: on the side that faces the other end");
+            }
         }
     }
 

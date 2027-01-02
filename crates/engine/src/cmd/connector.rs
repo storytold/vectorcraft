@@ -252,8 +252,7 @@ fn set(s: &mut Session, p: &Value) -> Result<Value> {
             if waypoints.is_some() {
                 return Err(bad(SET, "Give waypoints or a nudge, not both"));
             }
-            let step =
-                crate::cmd::object::nudge_step(s.prefs.keyboard_increment, switch_or(n, "big", false, SET)?, switch_or(n, "fine", false, SET)?);
+            let step = crate::cmd::object::nudge_step(s.keyboard_increment(), switch_or(n, "big", false, SET)?, switch_or(n, "fine", false, SET)?);
             Some((index, craft_geom::Vec2::new(dx * step, dy * step)))
         }
     };
@@ -1486,6 +1485,12 @@ mod tests {
         let big = waypoint(&mut session) - before - small;
         assert!(small.x > 0.0 && small.y == 0.0 && big.x > small.x, "{small:?} {big:?}");
         assert!(session.execute("connector.set", &json!({"id": id, "nudge": {"index": 4, "dx": 1, "dy": 0}})).is_err());
+        // A workspace that sets its own keyboard increment sets how far a nudge goes, as it does for the arrow keys.
+        session.keyboard_increment_override = Some(session.prefs.keyboard_increment * 5.0);
+        let before = waypoint(&mut session);
+        session.execute("connector.set", &json!({"id": id, "nudge": {"index": 0, "dx": 1, "dy": 0}})).unwrap();
+        assert!((waypoint(&mut session) - before).x > small.x * 2.0, "further than with the general preference");
+        session.keyboard_increment_override = None;
 
         session.execute("connector.set", &json!({"id": id, "waypoints": []})).unwrap();
         assert!(session.execute("connector.get", &query).unwrap()["waypoints"].as_array().unwrap().is_empty());
@@ -2130,6 +2135,12 @@ mod tests {
         assert!(doc.node(wire).unwrap().visible && doc.node(label).unwrap().visible);
 
         session.execute("select.set", &json!({"ids": [wire.0]})).unwrap();
+        session.execute("object.lock", &json!({})).unwrap();
+        let doc = &session.active().unwrap().doc;
+        assert!(doc.node(wire).unwrap().locked && doc.node(label).unwrap().locked, "the label is locked with its connector");
+        session.execute("object.unlockAll", &json!({})).unwrap();
+
+        session.execute("select.set", &json!({"ids": [wire.0]})).unwrap();
         let group = NodeId(session.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap());
         let doc = &session.active().unwrap().doc;
         assert_eq!(doc.parent_of(label), Some(group), "the label is in the group with its connector");
@@ -2150,6 +2161,39 @@ mod tests {
         let label = session.execute("connector.label", &json!({"id": id, "text": "yes"})).unwrap()["id"].clone();
         session.execute("select.set", &json!({"ids": [id]})).unwrap();
         (NodeId(id.as_u64().unwrap()), NodeId(label.as_u64().unwrap()))
+    }
+
+    /// The label of a selected connector is not locked or hidden with the art that is not selected, or with the art
+    /// above the selection, and a copy of a connector that takes the place of another object has a label too.
+    #[test]
+    fn a_label_counts_as_selected_with_its_connector_and_is_copied_in_place_of_another_object() {
+        for command in ["object.lock.unselected", "object.hide.unselected", "object.lock.above", "object.hide.above"] {
+            let mut session = Session::new();
+            session.execute("file.new", &json!({"width": 500, "height": 400})).unwrap();
+            let (wire, label) = labeled_connector(&mut session);
+            let over = session.execute("shape.rectangle", &json!({"x": 100, "y": 20, "width": 40, "height": 40})).unwrap()["id"].as_u64().unwrap();
+            session.execute("select.set", &json!({"ids": [wire.0]})).unwrap();
+            session.execute(command, &json!({})).unwrap();
+            let doc = &session.active().unwrap().doc;
+            let changed = |id: NodeId| doc.node(id).is_some_and(|node| node.locked || !node.visible);
+            assert!(changed(NodeId(over)), "{command}: the shape over the connector is locked or hidden");
+            assert!(!changed(wire) && !changed(label), "{command}: the connector and its label stay as they are");
+        }
+
+        let mut session = Session::new();
+        session.execute("file.new", &json!({"width": 500, "height": 400})).unwrap();
+        let shape = session.execute("shape.rectangle", &json!({"x": 300, "y": 200, "width": 80, "height": 60})).unwrap()["id"].clone();
+        let (wire, _) = labeled_connector(&mut session);
+        session.execute("select.set", &json!({"ids": [shape, wire.0]})).unwrap();
+        let made = session.execute("addon.arrange.replace", &json!({})).unwrap()["ids"].as_array().unwrap().len();
+        assert_eq!(made, 1, "one copy, in place of the shape");
+        let (mut wires, mut labeled) = (Vec::new(), Vec::new());
+        session.active().unwrap().doc.walk(|node| {
+            wires.extend(node.extras().connector.map(|_| node.id));
+            labeled.extend(node.extras().connector_label.map(|label| label.connector));
+        });
+        assert!(wires.len() > 1, "the connector and its copy");
+        assert!(wires.iter().all(|wire| labeled.contains(wire)), "each has a label: {wires:?} {labeled:?}");
     }
 
     /// Outline Stroke and Expand put other art in the place of a connector: its label stays, as ordinary type.
@@ -2407,6 +2451,28 @@ mod tests {
         assert!(new > 0, "the other path is in two pieces, one of them new");
         assert!(doc.node(wire).is_none(), "the connector is cut");
         assert!(doc.node(label).is_none(), "and its label with it");
+    }
+
+    /// Delete takes the label with the connector too, when the same selection splits another path.
+    #[test]
+    fn a_delete_that_splits_another_path_takes_the_label_with_its_connector() {
+        let mut session = Session::new();
+        session.execute("file.new", &json!({"width": 500, "height": 400})).unwrap();
+        let (wire, label) = labeled_connector(&mut session);
+        let other = session.execute("path.create", &json!({"d": "M 20 200 L 100 200 L 180 200 L 260 200"})).unwrap()["id"].as_u64().unwrap();
+        let before = session.active().unwrap().doc.clone();
+        session.execute("select.set", &json!({"ids": [wire.0]})).unwrap();
+        session.execute("select.segments", &json!({"id": other, "segments": [[0, 1]], "mode": "add"})).unwrap();
+        session.execute("edit.clear", &json!({})).unwrap();
+        let doc = &session.active().unwrap().doc;
+        let mut new = 0;
+        doc.walk(|node| new += usize::from(before.node(node.id).is_none()));
+        assert!(new > 0, "the other path is in two pieces, one of them new");
+        assert!(doc.node(wire).is_none(), "the connector is deleted");
+        assert!(doc.node(label).is_none(), "and its label with it");
+        session.execute("edit.undo", &json!({})).unwrap();
+        let doc = &session.active().unwrap().doc;
+        assert!(doc.node(wire).is_some() && doc.node(label).is_some(), "one undo step brings both back");
     }
 
     /// A rounded elbow copied without one of its shapes keeps the corners it is drawn with when only its radius or

@@ -440,9 +440,13 @@ fn ungroups_clip_groups(s: &mut Session, p: &Value) -> Result<bool> {
 
 pub(super) fn lock(s: &mut Session, _: &Value) -> Result<Value> {
     let ids = selected_lock_hide_roots(s)?;
+    let d = &s.doc()?.doc;
+    // A smart connector's label is locked with it. Ruler guides are not objects in paint order.
+    let (objects, guides): (Vec<_>, Vec<_>) = ids.into_iter().partition(|id| d.node(*id).is_some());
+    let mut ids = crate::cmd::connector::with_labels_once(d, &objects);
+    ids.extend(guides);
     // With every selected object already locked, the document and its undo history stay as they
     // are, and the objects are deselected.
-    let d = &s.doc()?.doc;
     if ids.iter().all(|id| d.node(*id).is_none_or(|n| n.locked)) {
         s.select(|_, sel| sel.clear())?;
         return ok();

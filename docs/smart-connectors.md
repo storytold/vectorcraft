@@ -130,10 +130,13 @@ connector has one label; double-clicking a connector that has one selects it.
 - It keeps its place along the route, and its distance from the line, as the route changes. Dragged, it takes the
   place on the route nearest to where you put it. A change of its type size or its lines leaves it centered there.
 - It is deleted with its connector, and Duplicate, Copy and Paste take it along with its connector. So do Group, New
-  Symbol, Redefine Symbol and Duplicate Linked, and Hide hides it with its connector. Make Clipping Mask and Make
+  Symbol, Redefine Symbol and Duplicate Linked, and Hide and Lock hide and lock it with its connector. It counts
+  as selected with its connector for Lock and Hide of the art that is not selected or of the art above. Make
+  Clipping Mask and Make
   Opacity Mask clip and mask it with its connector, and a Repeat, a Repeater or an Envelope made of the connector
   has it too. So do the copies Step and Repeat makes, and the copy of a connector's row that Duplicate makes in the
-  Layers panel. A Cut with the Direct Selection tool removes it with its connector.
+  Layers panel. A Cut or a Delete with the Direct Selection tool removes it with its connector, and the copies
+  Replace with Top Object makes of a connector have it.
 - It stays directly above its connector when the connector is arranged (Bring to Front, Bring Forward, Send
   Backward, Send to Back, Send to Current Layer), and Collect in New Layer moves it with its connector.
 - A command that puts other art in the place of the connector, such as Outline Stroke or Expand, leaves the label
