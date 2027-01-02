@@ -235,6 +235,9 @@ pub struct Clipboard {
     pub normal_type: NormalType,
     /// Brushes the objects' strokes use.
     pub brushes: Vec<Brush>,
+    /// The names that the random variation of [`Self::brushes`] starts from, by brush name, for the brushes
+    /// where that is not their own name ([`vectorcraft_brush::seed_name`]).
+    pub brush_seeds: BTreeMap<String, String>,
     /// Graph designs the copied graphs draw their columns, bars or markers with. Pasting adds the
     /// ones the document lacks; a design the document has under the same name stays as it is.
     pub graph_designs: Vec<GraphDesign>,
@@ -308,10 +311,10 @@ pub struct Clipboard {
     /// The canvas of the document the objects came from: its coordinate limit bounds the Auto Size
     /// frames measured again here.
     pub source_canvas: vectorcraft_doc::CanvasKind,
-    /// How many more objects one paste of a copy makes because its objects share opacity masks, as
-    /// paths copied out of a compound path do ([`super::object::shared_mask_objects`]). Counted at
-    /// Copy: converting the colors or measuring the type of [`Self::nodes`] gives each object a mask of
-    /// its own.
+    /// How many more objects a copy holds once each object has an opacity mask of its own, because its
+    /// objects share masks, as paths copied out of a compound path do
+    /// ([`super::object::shared_mask_objects`]). A file holds the masks that way. Counted at Copy:
+    /// converting the colors gives each object in [`Self::nodes`] a mask of its own.
     pub shared_mask_objects: usize,
     /// How many more objects than [`Self::shared_mask_objects`] a copy that holds [`Self::symbols`],
     /// [`Self::patterns`] and [`Self::graph_designs`] too has, because objects in their art share opacity
@@ -809,8 +812,8 @@ impl Clipboard {
         }
     }
 
-    /// An error when pasting the objects `times` times would copy the opacity masks they share into too
-    /// many objects ([`Self::shared_mask_objects`]).
+    /// An error when `times` copies of the objects would hold too many more objects in a file, which has an
+    /// opacity mask for each object ([`Self::shared_mask_objects`]).
     pub(crate) fn check_mask_copies(&self, times: usize) -> Result<()> {
         super::object::check_mask_objects(self.shared_mask_objects.saturating_mul(times))
     }
@@ -822,11 +825,11 @@ impl Clipboard {
         super::object::check_mask_objects(self.shared_mask_objects.saturating_add(self.shared_definition_masks))
     }
 
-    /// How many more objects `d` holds with the symbols, patterns and graph designs added because objects
-    /// in their art share opacity masks. `same_doc`: `d` is the document the objects came from, which gets
-    /// only the definitions it no longer has. Once the clipboard gives each object a mask of its own, the
-    /// share of each definition is not known: all of [`Self::shared_definition_masks`] counts when one is
-    /// added.
+    /// How many more objects the symbols, patterns and graph designs added to `d` hold once each object in
+    /// their art has an opacity mask of its own, as in a file. `same_doc`: `d` is the document the objects
+    /// came from, which gets only the definitions that it lacks. Once the clipboard gives each object a
+    /// mask of its own, the share of each definition is not known: all of [`Self::shared_definition_masks`]
+    /// counts when one is added.
     fn added_definition_masks(&self, d: &Document, same_doc: bool) -> usize {
         if !same_doc || self.shared_definition_masks == 0 {
             return self.shared_definition_masks;
@@ -844,19 +847,20 @@ impl Clipboard {
         if resources::shared_definition_masks(&self.nodes, &self.symbols, &self.patterns, &self.graph_designs) < self.shared_definition_masks {
             return self.shared_definition_masks;
         }
-        // A mask that the objects have too is copied again for the first definition that shares it.
+        // A mask that the objects have too counts for the first definition that shares it.
         super::object::shared_mask_objects(self.nodes.iter().chain(art)).saturating_sub(super::object::shared_mask_objects(&self.nodes))
     }
 
-    /// An error when adding the symbols, patterns and graph designs to `d` would copy the opacity masks
-    /// shared in their art into too many objects ([`Self::added_definition_masks`]).
+    /// An error when the symbols, patterns and graph designs added to `d` would hold too many more objects
+    /// for the opacity masks shared in their art ([`Self::added_definition_masks`]).
     pub(super) fn check_added_masks(&self, d: &Document, same_doc: bool) -> Result<()> {
         super::object::check_mask_objects(self.added_definition_masks(d, same_doc))
     }
 
-    /// An error when pasting the objects `times` times into the document of `st` would copy shared opacity
-    /// masks into too many objects: those of the objects, and those in the art of the symbols, patterns
-    /// and graph designs that the paste adds. A paste that converts the colors copies the art of them all.
+    /// An error when pasting the objects `times` times into the document of `st` would take too many more
+    /// objects in a file for the opacity masks shared by the objects, and for those shared in the art of the
+    /// symbols, patterns and graph designs that the paste adds. A paste that converts the colors gives each
+    /// object a mask of its own at once, and copies the art of all these symbols, patterns and designs.
     pub(crate) fn check_paste_masks(&self, st: &DocState, times: usize) -> Result<()> {
         let same_doc = self.source_doc == Some(st.uid)
             && self.source_profiles.as_ref().is_none_or(|from| *from == super::colormgmt::effective_profiles(&st.doc));
@@ -1008,14 +1012,16 @@ impl Clipboard {
 
     /// A standalone document holding the objects and their resources (SVG export).
     pub fn to_document(&self) -> Document {
-        self.with_template_names().linked_document()
+        self.with_template_names().linked_document(false)
     }
 
     /// [`Self::to_document`] with the objects as the clipboard holds them: the sources of their
     /// Template Repeaters may need the links of [`Self::symbol_variants`]. Each object, in the art of the
     /// symbols, patterns and graph designs too, gets a copy of its own of an opacity mask that objects
-    /// share, so callers whose objects can share one call [`Self::check_document_masks`] first.
-    fn linked_document(&self) -> Document {
+    /// share, so callers whose objects can share one call [`Self::check_document_masks`] first. With
+    /// `keep_random`, the objects in those copies look as they do in the mask
+    /// ([`Document::fix_next_id_keeping_random`]), for a document that is drawn and not copied from again.
+    fn linked_document(&self, keep_random: bool) -> Document {
         #[cfg(test)]
         DOCUMENTS_MADE.with(|c| c.set(c.get() + 1));
         let mut d = Document::new(100.0, 100.0);
@@ -1048,6 +1054,9 @@ impl Clipboard {
                 }
             }
             vectorcraft_brush::store(&mut d, &lib);
+            for (name, seed) in &self.brush_seeds {
+                vectorcraft_brush::set_seed_name(&mut d, name, seed);
+            }
         }
         // The layer's id is above every copied object's, so the document saves and reopens as
         // a native file, and above those of the stored symbol sets, which keep theirs then.
@@ -1060,7 +1069,11 @@ impl Clipboard {
         d.text_threads = self.text_threads.clone();
         d.add_set_densities(self.set_densities.clone());
         d.add_set_densities(self.stored_set_densities.clone());
-        d.fix_next_id();
+        if keep_random {
+            d.fix_next_id_keeping_random();
+        } else {
+            d.fix_next_id();
+        }
         // Symbol instances and inline graphics are placed with their symbols' natural sizes and
         // 9-slice guides.
         for (name, options) in &self.symbol_options {
@@ -1078,7 +1091,7 @@ impl Clipboard {
     /// came from, so a copy in another format draws them as that document's export does. The CMYK
     /// images of a CMYK document don't show through the profiles they embed in it either.
     pub(super) fn shown_document(&self) -> Document {
-        let mut d = self.to_document();
+        let mut d = self.with_template_names().linked_document(true);
         if self.source_settings.color_mode == ColorMode::Cmyk {
             d.edit_nodes_where(|n| n.extras().embedded_profile, |n| n.extras_mut().embedded_profile = false);
         }
@@ -1104,7 +1117,7 @@ impl Clipboard {
     /// the clipboard holds them, with the variants among its symbols linked. The base symbol of one,
     /// when the clipboard leaves it out, is there without art, after the clipboard's symbols.
     pub(crate) fn measuring_document(&self) -> Document {
-        let mut d = self.linked_document();
+        let mut d = self.linked_document(false);
         for (name, v) in &self.symbol_variants {
             if !d.symbols.iter().any(|s| s.name == v.of) {
                 let art = Arc::new(Node::group(d.alloc_id(), vec![]));
@@ -1140,7 +1153,7 @@ impl Clipboard {
     /// A standalone document holding the objects and only the resources the clipboard carries:
     /// not the swatches, graphic styles and brushes every new document starts with.
     fn own_document(&self) -> Document {
-        let mut d = self.linked_document();
+        let mut d = self.linked_document(false);
         d.swatches = self.swatches.clone().into();
         d.swatch_groups = Default::default();
         d.graphic_styles = self.graphic_styles.clone().into();
@@ -1167,6 +1180,7 @@ impl Clipboard {
             char_styles: d.char_styles.to_vec(),
             para_styles: d.para_styles.to_vec(),
             normal_type: self.normal_type.clone(),
+            brush_seeds: resources::brush_seeds(d, &brushes),
             brushes,
             graph_designs: d.graph_designs.clone(),
             rewrapped_designs: self.rewrapped_designs.clone(),

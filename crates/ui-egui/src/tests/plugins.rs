@@ -537,7 +537,8 @@ fn a_plugin_command_given_other_params_opens_no_dialog() {
 
 /// `ui.menu.invoke` on a plug-in command with parameters opens its dialog, as a click on its menu
 /// item does, and so does `ui.paramDialog` given no params: the manifest's rows at their defaults,
-/// and OK runs the command as one undo step. `engine.execute` runs it at once.
+/// and OK runs the command as one undo step. `ui.paramDialog` given `ids` alone opens it for those
+/// objects. `engine.execute` runs the command at once.
 #[test]
 fn control_requests_open_a_plugin_commands_dialog() {
     let (tx, rx) = std::sync::mpsc::channel();
@@ -564,6 +565,16 @@ fn control_requests_open_a_plugin_commands_dialog() {
         let st = h.state().session.doc().unwrap();
         assert_eq!((st.history.undo.len(), st.history.undo.last().unwrap().label.as_str()), (undo + 1, "Size"), "{method}");
     }
+    let target = red_rect(h.state_mut());
+    let r = control(
+        &mut h,
+        &tx,
+        "engine.execute",
+        json!({"command": "ui.paramDialog", "params": {"command": size, "label": "Size", "params": {"ids": [target.0]}}}),
+    );
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(dialog_runs(h.state()), Some((size.clone(), Some(json!([target.0])))));
+    answer(&mut h, false);
     let undo = undos(&h);
     let r = control(&mut h, &tx, "engine.execute", json!({"command": size, "params": {}}));
     assert_eq!(r["ok"], true, "{r}");
@@ -572,9 +583,9 @@ fn control_requests_open_a_plugin_commands_dialog() {
     h.state_mut().run("plugin.remove", json!({"id": id})).unwrap();
 }
 
-/// The `grant` and `allowHeavy` that `ui.installPlugin` is given approve nothing: it asks all the
-/// same, and what OK would approve comes from the manifest. A module with nothing to approve
-/// installs without either.
+/// `ui.installPlugin` refuses `grant` and `allowHeavy` as parameters it does not take. Where a call's keys are not
+/// checked, they approve nothing: it asks all the same, and what OK would approve comes from the manifest. A module
+/// with nothing to approve installs without either.
 #[test]
 fn ui_install_plugin_takes_no_grant_or_heavy_budget_from_its_params() {
     let mut h = window(app());
@@ -582,7 +593,13 @@ fn ui_install_plugin_takes_no_grant_or_heavy_budget_from_its_params() {
     let manifest = format!(r#"{{"id":"{id}","name":"Asks","kind":"filter","permissions":["doc.read"]}}"#);
     let asks = wat::parse_str(tpl::returning(&manifest, r#"{"objects":[]}"#)).unwrap();
     let given = |wasm: &[u8]| json!({"dataBase64": vectorcraft_format::base64_encode(wasm), "grant": ["doc.read", "doc.write"], "allowHeavy": true});
-    let r = h.state_mut().run("ui.installPlugin", given(&asks)).unwrap();
+    for key in ["grant", "allowHeavy"] {
+        let params = json!({"dataBase64": vectorcraft_format::base64_encode(&asks), key: given(&asks)[key]});
+        let e = h.state_mut().run_as_request("ui.installPlugin", params).unwrap_err();
+        assert!(e.starts_with(&format!("unknown parameter `{key}`")), "{key}: {e}");
+        assert!(h.state().pending_plugin_install.is_none() && !h.state().any_dialog_open(), "{key}: nothing is asked");
+    }
+    let r = io::install_plugin(h.state_mut(), &given(&asks)).unwrap();
     assert_eq!(r["pending"], dialogs::plugin::INSTALL_KIND);
     assert!(vectorcraft_plugins::registry::get(id).is_none() && vectorcraft_plugins::registry::granted(id).is_none());
     let pending = h.state().pending_plugin_install.as_ref().unwrap();
@@ -596,7 +613,7 @@ fn ui_install_plugin_takes_no_grant_or_heavy_budget_from_its_params() {
     let heavy_id = "test.ui.approval.params.heavy";
     let manifest = format!(r#"{{"id":"{heavy_id}","name":"Heavy","kind":"filter","budget":"heavy"}}"#);
     let heavy = wat::parse_str(tpl::spinning(&manifest, 1, r#"{"objects":[]}"#)).unwrap();
-    let r = h.state_mut().run("ui.installPlugin", given(&heavy)).unwrap();
+    let r = io::install_plugin(h.state_mut(), &given(&heavy)).unwrap();
     assert_eq!(r["pending"], dialogs::plugin::INSTALL_KIND, "allowHeavy skips no question");
     assert!(vectorcraft_plugins::registry::get(heavy_id).is_none());
     step(&mut h);
@@ -605,7 +622,7 @@ fn ui_install_plugin_takes_no_grant_or_heavy_budget_from_its_params() {
     let plain_id = "test.ui.approval.params.plain";
     let manifest = format!(r#"{{"id":"{plain_id}","name":"Plain","kind":"filter"}}"#);
     let plain = wat::parse_str(tpl::returning(&manifest, r#"{"objects":[]}"#)).unwrap();
-    let r = h.state_mut().run("ui.installPlugin", given(&plain)).unwrap();
+    let r = io::install_plugin(h.state_mut(), &given(&plain)).unwrap();
     step(&mut h);
     assert!(r.get("pending").is_none() && !h.state().any_dialog_open(), "{r}");
     assert!(vectorcraft_plugins::registry::get(plain_id).is_some());

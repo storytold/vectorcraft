@@ -836,6 +836,21 @@ impl Brush {
         }
     }
 
+    /// Whether `stroke`, drawn with this brush and its own brush settings, has a random variation. A stroke with a
+    /// bristle brush always has one. One with a calligraphic or scatter brush has one when a Random value or a color
+    /// jitter can vary.
+    pub fn varies_on(&self, stroke: &StrokeLayer) -> bool {
+        match &with_stroke_settings(self, stroke).kind {
+            BrushKind::Calligraphic(c) => c.modes().into_iter().zip(c.variation).any(|(mode, by)| mode == Variation::Random && by != 0.0),
+            BrushKind::Scatter(s) => {
+                s.modes().into_iter().zip(s.values()).any(|(mode, (a, b))| mode == Variation::Random && a != b)
+                    || [s.hue_jitter, s.saturation_jitter, s.brightness_jitter].into_iter().any(|jitter| jitter > 0.0)
+            }
+            BrushKind::Bristle(_) => true,
+            BrushKind::Art(_) | BrushKind::Pattern(_) => false,
+        }
+    }
+
     /// The art the brush is made of: a scatter or art brush's art, a pattern brush's tiles.
     pub fn art(&self) -> Vec<&Node> {
         match &self.kind {
@@ -1680,7 +1695,9 @@ impl FileBrush {
 /// Whether brush art `n` uses resources or brushes of the file it is from.
 fn uses_file(n: &Node) -> bool {
     let mut brushed = false;
-    vectorcraft_doc::swatches::walk_with_masks(n, &mut |n| brushed |= brushed_strokes(n).next().is_some());
+    vectorcraft_doc::swatches::walk_with_masks_once(n, &mut std::collections::HashSet::new(), &mut |n| {
+        brushed |= brushed_strokes(n).next().is_some();
+    });
     brushed || vectorcraft_doc::placed_document::uses_resources(n)
 }
 
@@ -2020,7 +2037,7 @@ fn stored_form(brush: &Brush) -> serde_json::Value {
 /// art whose id is 0 or repeats another object's is given a new id
 /// ([`stored_art::StoredArt::persist_ids`]), so the Links panel lists it by the same id until it
 /// changes. A clip's clipping path is stored first among its members, where [`Brush::from_json`]
-/// finds it.
+/// finds it. A name in [`SEED_NAMES`] stays while the library has a brush or an unread entry of that name.
 pub fn store(doc: &mut Document, lib: &[Brush]) {
     store_from(doc, lib, &[]);
 }
@@ -2028,10 +2045,18 @@ pub fn store(doc: &mut Document, lib: &[Brush]) {
 /// [`store`] after an edit that renamed or copied brushes or put other art in them, which `made_from`
 /// lists. Each gets the fields that can't be read from the entry of the stored brush, except for those of
 /// art that was replaced. It is a copy of that brush when it has another name and `lib` still has a brush
-/// of the stored name.
+/// of the stored name. A renamed brush keeps the seed name that [`SEED_NAMES`] has for it, and a copy varies
+/// from its own name.
 pub fn store_from(doc: &mut Document, lib: &[Brush], made_from: &[MadeFrom<'_>]) {
-    let entries = entries::rewritten(doc.unknown.get(DOC_KEY), lib, made_from);
+    let (entries, record) = entries::rewritten(doc, lib, made_from);
     doc.unknown.insert(DOC_KEY.into(), entries.into());
+    if let Some(record) = record {
+        if record.is_empty() {
+            doc.unknown.remove(SEED_NAMES);
+        } else {
+            doc.unknown.insert(SEED_NAMES.into(), serde_json::Value::Object(record));
+        }
+    }
     if lib.iter().any(|b| b.art().into_iter().any(stored_art::holds_files)) {
         stored_art::StoredArt::persist_ids(doc);
     }
@@ -2076,6 +2101,12 @@ pub fn reid_drawn(doc: &mut Document, art: Node) -> Node {
 /// for it, else its own.
 pub fn seed_name<'a>(doc: &'a Document, name: &'a str) -> &'a str {
     doc.unknown.get(SEED_NAMES).and_then(|names| names.get(name)).and_then(serde_json::Value::as_str).unwrap_or(name)
+}
+
+/// What `doc` stores that decides how its brushes draw: the library ([`DOC_KEY`]) and the names that their random
+/// variation starts from ([`SEED_NAMES`]). Art kept from drawing with the brushes serves only while both are equal.
+pub fn stored_look(doc: &Document) -> [Option<&serde_json::Value>; 2] {
+    [DOC_KEY, SEED_NAMES].map(|key| doc.unknown.get(key))
 }
 
 /// Make the random variation of `doc`'s brush `name` start from `seed` ([`seed_name`]).

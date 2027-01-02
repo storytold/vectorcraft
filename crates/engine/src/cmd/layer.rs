@@ -1118,18 +1118,14 @@ enum Place {
 
 /// An error when the rows `ids`, which go into `parent`, include the sources group of a Live Paint group
 /// or a Shaper Group, which does not leave it but can be copied (`copy`), or when the opacity masks that
-/// the paths or their copies take from compound paths ([`super::object::taken_mask_objects`]), with the
-/// copies of the masks that other copied rows share ([`super::object::shared_mask_objects`]), would hold
+/// the paths or their copies take from compound paths ([`super::object::check_mask_copies`]) would hold
 /// too many objects in all.
 fn check_rows_leave(d: &Document, ids: &[NodeId], parent: Option<NodeId>, copy: bool) -> Result<()> {
     if !copy {
         super::shaper::keep_source_groups(d, ids)?;
         return super::object::check_moved_masks(d, ids, parent);
     }
-    let taken = super::object::taken_mask_objects(d, ids.iter().filter_map(|id| d.parent_of(*id)));
-    let own_mask = |id: &&NodeId| !takes_compound_mask(d, **id);
-    let shared = super::object::shared_mask_objects(ids.iter().filter(own_mask).filter_map(|id| d.node(*id)));
-    super::object::check_mask_objects(taken.saturating_add(shared))
+    super::object::check_mask_copies(d, ids.iter().filter_map(|id| d.parent_of(*id)))
 }
 
 /// Whether a copy of row `id` has the opacity mask of the compound path that holds the row, and not the

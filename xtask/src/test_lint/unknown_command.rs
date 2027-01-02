@@ -10,55 +10,141 @@
 //!
 //! In the desktop app's tests it also reads `app.run("file.save", …)`. That id can be one of the
 //! engine's or of the app's. The app's are the ones in `crates/mcp/src/ui_catalog.rs`, which
-//! `cargo xtask ui-commands` writes from the app's table, with the ones in [`UNLISTED`].
+//! `cargo xtask ui-commands` writes from the app's table, and the ones of the panels' commands in
+//! `crates/ui-egui/src/menus/panel_commands.rs`. Of the commands for the user libraries and the saved
+//! perspective grid presets, such as `window.userBrushLibrary1`, these files have the first ones, and the rule
+//! accepts the higher numbers too.
 //!
 //! It does not report a run that the test expects to be refused, or one whose result it reads. It leaves
-//! out the ids of the plug-ins that tests install (`plugin.<plugin>.<command>`), and in `app.run` the ids
-//! that panels put together from parts (`ui.<panel>.<command>`, less the ones in [`LISTED`]).
+//! out the ids of the plug-ins that tests install (`plugin.<plugin>.<command>`).
 
 use std::collections::HashSet;
 
 use super::command_params::after;
-use super::flow::{Callable, path_start, receiver, std_drop};
-use super::{File, command_specs, contains, dropped_frame, is_ident, literals_in, mask, matching, skip_ws};
-use crate::ui_commands::MIRROR;
+use super::flow::{Callable, Span, path_start, receiver, std_drop};
+use super::removed_message::literals;
+use super::{
+    File, command_specs, contains, dropped_frame, enclosing_open, find, is_ident, mask, matching, skip_ws, split_args, statement_end, words,
+};
+use crate::ui_commands::{MIRROR, PANELS};
 
-/// The commands that the app runs and its list leaves out.
-const UNLISTED: &[&str] = &["ui.dock", "window.panel.minimize"];
+/// The code of the app's control channel. The patterns of its `match method` expressions name the methods.
+const CONTROL: &str = "crates/ui-egui/src/control.rs";
 
-/// What the ids `ui.<name>.<command>` that the app's list holds start with. Panels put the other ones
-/// together from parts.
-const LISTED: &[&str] =
-    &["ui.action.", "ui.actionSet.", "ui.charStyleOptions.", "ui.conceptVector.", "ui.paraStyleOptions.", "ui.pdfSummary.", "ui.quickActions."];
+/// Whether the file names the app's commands or the methods of its control channel.
+pub(super) fn names_app_ids(path: &str) -> bool {
+    [MIRROR, PANELS, CONTROL].contains(&path)
+}
+
+/// A row of a table of the app's commands.
+pub(super) struct Row {
+    /// Where the whole row is in the file, without the space around it.
+    pub(super) span: Span,
+    /// Where the id starts, which can be on a line below the start of the tuple. The start of a row that is no tuple.
+    pub(super) id_at: usize,
+    /// What each field of its tuple gives, the id first; `None` for a field that [`command_specs::text_of`] cannot
+    /// read. Empty for a row that is no tuple.
+    pub(super) fields: Vec<Option<String>>,
+}
+
+/// The rows of the table of the app's commands in the file `path` with the text `src`, whose masked text is `m`; `None` when
+/// the file has no such table or it cannot be read.
+pub(super) fn rows(path: &str, src: &str, m: &[u8]) -> Option<Vec<Row>> {
+    let name: &[u8] = match path {
+        MIRROR => b"UI_COMMANDS",
+        PANELS => b"PANEL_COMMANDS",
+        _ => return None,
+    };
+    let colon = words(m, b"const", 0, m.len()).into_iter().find_map(|at| {
+        let start = skip_ws(m, at + b"const".len());
+        let rest = m[start..].strip_prefix(name)?;
+        let colon = skip_ws(m, m.len() - rest.len());
+        (m.get(colon) == Some(&b':')).then_some(colon)
+    })?;
+    let eq = find(&m[..statement_end(m, colon + 1)], b"=", colon + 1)?;
+    let borrow = skip_ws(m, eq + 1);
+    let open = skip_ws(m, borrow + 1);
+    if m.get(borrow) != Some(&b'&') || m.get(open) != Some(&b'[') {
+        return None;
+    }
+    let close = matching(m, open)?;
+    let consts = command_specs::constants(src, m);
+    let row = |(from, to): Span| {
+        let from = to - m[from..to].trim_ascii_start().len();
+        let to = from + m[from..to].trim_ascii_end().len();
+        let tuple = m[from..to].starts_with(b"(") && matching(m, from) == Some(to - 1);
+        let inside = if tuple { split_args(m, from + 1, to - 1) } else { vec![] };
+        let id_at = inside.first().map_or(from, |id| skip_ws(m, id.0));
+        let fields = inside.into_iter().map(|field| command_specs::text_of(src, m, field, &consts, 0)).collect();
+        Row { span: (from, to), id_at, fields }
+    };
+    Some(split_args(m, open + 1, close).into_iter().map(row).collect())
+}
+
+/// The literals that are patterns of a `match method { … }` in `src`: the ones of its own arms before a `=>`, a `|` or a
+/// guard. A literal in a guard is none.
+fn patterns(src: &str, m: &[u8]) -> HashSet<String> {
+    let dispatches: Vec<usize> = words(m, b"match", 0, m.len())
+        .into_iter()
+        .filter_map(|at| {
+            let start = skip_ws(m, at + b"match".len());
+            let rest = m[start..].strip_prefix(b"method")?;
+            let open = skip_ws(m, m.len() - rest.len());
+            (m.get(open) == Some(&b'{')).then_some(open)
+        })
+        .collect();
+    let is_pattern = |open: usize, close: usize| {
+        let next = &m[skip_ws(m, close + 1).min(m.len())..];
+        let arm = next.starts_with(b"=>") || next.starts_with(b"if ") || next.starts_with(b"|") && !next.starts_with(b"||");
+        // A pattern comes after the brace of the `match`, another arm, an attribute, a `|` or the `@` of a binding.
+        let before = m[..open].trim_ascii_end();
+        let begins = matches!(before.last(), Some(b'{' | b'}' | b',' | b']' | b'@')) || before.ends_with(b"|") && !before.ends_with(b"||");
+        arm && begins && enclosing_open(m, open).is_some_and(|at| dispatches.contains(&at))
+    };
+    literals(src, m).into_iter().filter(|&(open, close, _)| is_pattern(open, close)).map(|(.., text)| text).collect()
+}
 
 /// The ids that a run can name.
 #[derive(Default)]
 pub(super) struct Ids {
     engine: HashSet<String>,
-    /// The ids of the app's commands. Empty when their list was not read.
+    /// The ids of the app's commands. Empty when their lists were not read.
     app: HashSet<String>,
+    /// The files of the app's command tables that gave ids.
+    app_tables: HashSet<&'static str>,
+    /// The methods of the app's control channel, whose names have the form of an id.
+    methods: HashSet<String>,
 }
 
 impl Ids {
     /// The ids that the code of `files` gives.
     pub(super) fn of(files: &[(String, String)]) -> Ids {
-        let mut app = HashSet::new();
-        for (_, src) in files.iter().filter(|(path, _)| path == MIRROR) {
+        let mut ids = Ids { engine: command_specs::ids(files), ..Ids::default() };
+        for (path, src) in files.iter().filter(|(path, _)| names_app_ids(path)) {
             let m = mask(src);
-            // Each entry is a tuple that starts with the id.
-            for open in (0..m.len()).filter(|&i| m[i] == b'(' && m.get(skip_ws(&m, i + 1)) == Some(&b'"')) {
-                let id = literals_in(src.as_bytes(), &m, open, matching(&m, open).unwrap_or(open)).into_iter().next();
-                app.extend(id.and_then(|id| String::from_utf8(id).ok()).filter(|id| is_id(id)));
+            if path == CONTROL {
+                ids.methods = patterns(src, &m);
+                continue;
+            }
+            let Some(table) = [MIRROR, PANELS].into_iter().find(|&table| table == path.as_str()) else { continue };
+            let Some(rows) = rows(path, src, &m) else { continue };
+            let mut listed = rows.into_iter().filter_map(|row| row.fields.into_iter().next().flatten()).filter(|id| is_id(id)).peekable();
+            if listed.peek().is_some() {
+                ids.app_tables.insert(table);
+                ids.app.extend(listed);
             }
         }
-        if !app.is_empty() {
-            app.extend(UNLISTED.iter().map(|&id| id.to_owned()));
-        }
-        Ids { engine: command_specs::ids(files), app }
+        ids
     }
 
-    pub(super) fn has_app(&self) -> bool {
-        !self.app.is_empty()
+    /// The ids of the commands of the engine and the app, and the methods of the control channel.
+    pub(super) fn all(&self) -> impl Iterator<Item = &str> {
+        self.engine.iter().chain(&self.app).chain(&self.methods).map(String::as_str)
+    }
+
+    /// The first file of the app's command tables that gave no ids.
+    pub(super) fn missing_app_table(&self) -> Option<&'static str> {
+        [MIRROR, PANELS].into_iter().find(|table| !self.app_tables.contains(table))
     }
 
     /// Whether the engine has no command `id`.
@@ -68,8 +154,32 @@ impl Ids {
 
     /// Whether neither the engine nor the app has a command `id`.
     pub(super) fn app_lacks(&self, id: &str) -> bool {
-        !self.app.is_empty() && self.lacks(id) && !of_panel(id) && !self.app.contains(id)
+        let numbered = || first_slot(id).is_some_and(|first| self.app.contains(&first));
+        !self.app.is_empty() && self.lacks(id) && !self.app.contains(id) && !numbered()
     }
+
+    /// Whether `id` has the form of a command of the app and no list has it: it is no method of the control channel, and no
+    /// listed id is `id` with a number after it.
+    pub(super) fn undescribed(&self, id: &str) -> bool {
+        let goes_on = |listed: &String| listed.strip_prefix(id).is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_digit()));
+        self.app_lacks(id) && !self.methods.contains(id) && !self.app.iter().any(goes_on)
+    }
+}
+
+/// What the ids of the commands for the user libraries and the saved perspective grid presets start with. The app runs higher
+/// numbers of them than its table lists.
+const NUMBERED_PREFIXES: [&str; 5] =
+    ["ui.perspectiveUserPreset", "window.userBrushLibrary", "window.userGraphicStyleLibrary", "window.userSwatchLibrary", "window.userSymbolLibrary"];
+
+/// The first command of the user libraries or the saved perspective grid presets that `id` is one of, such as
+/// `window.userBrushLibrary1` for `window.userBrushLibrary11`. The app takes no number with a leading zero and none that a
+/// `usize` cannot hold.
+fn first_slot(id: &str) -> Option<String> {
+    let name = id.trim_end_matches(|c: char| c.is_ascii_digit());
+    let number = &id[name.len()..];
+    let numbered = NUMBERED_PREFIXES.iter().any(|&prefix| id.starts_with(prefix));
+    let is_slot = numbered && !number.starts_with('0') && number.parse::<usize>().is_ok();
+    is_slot.then(|| format!("{name}1"))
 }
 
 /// Whether the file is in a desktop app crate where `app.run(…)` runs a command.
@@ -87,13 +197,8 @@ fn of_plugin(id: &str) -> bool {
     id.strip_prefix("plugin.").is_some_and(|rest| rest.contains('.'))
 }
 
-/// Whether the id can be one that a panel puts together, `ui.<panel>.<command>`.
-fn of_panel(id: &str) -> bool {
-    id.strip_prefix("ui.").is_some_and(|rest| rest.contains('.')) && !LISTED.iter().any(|head| id.starts_with(head))
-}
-
 /// Whether the text has the form of a command's id: names with a `.` between them.
-fn is_id(text: &str) -> bool {
+pub(super) fn is_id(text: &str) -> bool {
     text.contains('.') && text.split('.').all(|part| !part.is_empty() && part.bytes().all(is_ident))
 }
 
@@ -143,7 +248,7 @@ pub(super) fn statement(m: &[u8], at: usize) -> usize {
 mod tests {
     use super::super::command_params::Known;
     use super::super::{Ctx, Hit, finish, lint_file, touches};
-    use super::{MIRROR, is_id};
+    use super::{Ids, MIRROR, PANELS, is_id, mask, patterns, rows};
 
     /// Commands as the engine declares them.
     const COMMANDS: &str = r#"
@@ -158,10 +263,32 @@ pub fn specs() -> Vec<CommandSpec> {
 
     /// The list of the app's commands.
     const CATALOG: &str = r#"
+const EXAMPLES: &[(&str, &str, &str, &str)] = &[("window.example", "Example", "", "{}")];
 /// Commands such as `window.last`.
 pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
     ("window.next", "Next", "", "{} the next window; the same as window.cycle {back: false}. Off with one window"),
+    ("window.userBrushLibrary1", "Library 1", "", "{}"),
+    ("file.openRecent1", "Recent File 1", "", "{}"),
 ];
+"#;
+
+    /// The list of the commands of the app's panels.
+    const PANEL_TABLE: &str = r#"
+const EXAMPLES: &[(&str, &str)] = &[("ui.swatches.example", "{}")];
+const MENU: &str = "ui.swatches.menu";
+const PANEL_COMMANDS: &[(&str, &str)] = /* schema */ &[
+    ("window.panel.minimize", "{panel, minimized?: bool}"),
+    (MENU, concat!("{popup?: bool}", " of a pop-up")),
+    (
+        // A rule of the wheel.
+        "wheel.rule.triad",
+        "{}",
+    ),
+];
+
+fn first() -> Option<&str> {
+    params("ui.swatches.first")
+}
 "#;
 
     fn hits_in(path: &str, src: &str) -> Vec<Hit> {
@@ -171,7 +298,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
     /// The hits in a file that can include `tests/support.rs`, which holds `support`.
     fn hits_beside(path: &str, src: &str, support: &str) -> Vec<Hit> {
         let own = |(path, src): (&str, &str)| (path.to_owned(), src.to_owned());
-        let declaring = [("crates/engine/src/cmd/file.rs", COMMANDS), (MIRROR, CATALOG)].map(own);
+        let declaring = [("crates/engine/src/cmd/file.rs", COMMANDS), (MIRROR, CATALOG), (PANELS, PANEL_TABLE)].map(own);
         let known = Known::of(&declaring, &[own((path, src))], &|path| path.ends_with("/support.rs").then(|| support.to_owned()));
         let ctx = Ctx { params: known, ..Ctx::default() };
         lint_file(path, src, &ctx).into_iter().filter(|h| h.rule.id() == "unknown-command").collect()
@@ -195,6 +322,43 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
 
     const UNKNOWN: &str = "no command has the id `document.close`";
     const DROPPED: &str = "no command has the id `document.close`, and the refusal is dropped";
+
+    /// Each pattern of an arm is a method of the control channel: alone, beside others, with a guard, a binding or an
+    /// attribute, and after a block. A literal that a guard compares with is none, wherever it stands in the guard.
+    #[test]
+    fn a_literal_in_a_guard_is_no_pattern_of_the_control_channel() {
+        let src = r#"
+fn dispatch(method: &str) -> Reply {
+    match method {
+        "ui.first" | "ui.second" => point(),
+        "ui.guarded" if mode == "ui.compared" => text(),
+        "ui.negated" if on() && mode != "ui.refused" => { text() }
+        // Runs a menu.
+        "ui.afterBlock" if "ui.before" == mode || mode == "ui.last" => text(),
+        bound @ "ui.bound" => named(bound),
+        #[cfg(feature = "x")]
+        "ui.withAttribute" => text(),
+        _ => run(),
+    }
+}
+"#;
+        let mut found: Vec<String> = patterns(src, &mask(src)).into_iter().collect();
+        found.sort_unstable();
+        assert_eq!(found, ["ui.afterBlock", "ui.bound", "ui.first", "ui.guarded", "ui.negated", "ui.second", "ui.withAttribute"]);
+    }
+
+    #[test]
+    fn each_app_table_must_give_command_ids() {
+        let mut files = vec![(MIRROR.to_owned(), CATALOG.to_owned())];
+        assert_eq!(Ids::of(&files).missing_app_table(), Some(PANELS));
+        files.push((PANELS.to_owned(), PANEL_TABLE.to_owned()));
+        assert_eq!(Ids::of(&files).missing_app_table(), None);
+
+        let empty = "const PANEL_COMMANDS: &[(&str, &str)] = &[];";
+        assert_eq!(rows(PANELS, empty, &mask(empty)).unwrap().len(), 0);
+        let unreadable = "const PANEL_COMMANDS: &[(&str, &str)] = make_table();";
+        assert!(rows(PANELS, unreadable, &mask(unreadable)).is_none());
+    }
 
     #[test]
     fn a_run_that_has_to_succeed_with_an_unknown_id_is_reported() {
@@ -316,6 +480,18 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
     }
 
     #[test]
+    fn only_the_named_tables_declare_app_command_ids() {
+        assert_eq!(app_notes("app.run(\"window.next\", json!({})).unwrap();\napp.run(\"ui.swatches.menu\", json!({})).unwrap();"), [""; 0]);
+        assert_eq!(
+            app_notes("app.run(\"window.example\", json!({})).ok();\napp.run(\"ui.swatches.example\", json!({})).ok();"),
+            [
+                "no command has the id `window.example`, and the refusal is dropped",
+                "no command has the id `ui.swatches.example`, and the refusal is dropped",
+            ]
+        );
+    }
+
+    #[test]
     fn a_run_of_the_app_can_name_a_command_of_the_engine_or_of_the_app() {
         assert_eq!(app_notes("app.run(\"document.close\", json!({})).unwrap();"), [UNKNOWN]);
         assert_eq!(app_notes("let _ = panel.app().run(\"document.close\", Value::Null);"), [DROPPED]);
@@ -325,6 +501,19 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         assert_eq!(app_notes("let close = |app: &mut App| app.run(\"document.close\", json!({}));\nclose(&mut app).ok();"), [DROPPED]);
         assert_eq!(app_notes("app.run(\"ui.sampleColour\", json!({})).unwrap();").len(), 1, "not the id of a panel's row");
         assert_eq!(app_notes("app.run(\"ui.quickActions.ad\", json!({})).ok();").len(), 1, "a panel whose ids the list has");
+        assert_eq!(app_notes("app.run(\"ui.swatches.men\", json!({})).unwrap();").len(), 1, "a part of a panel's id");
+        assert_eq!(app_notes("app.run(\"ui.swatches.first\", json!({})).unwrap();").len(), 1, "only the code after the table names it");
+        assert_eq!(app_notes("app.run(\"wheel.rule.traid\", json!({})).ok();").len(), 1, "a misspelled id of a panel");
+        assert_eq!(app_notes("app.run(\"window.userBrushLibrary02\", json!({})).unwrap();").len(), 1, "a leading zero");
+        assert_eq!(
+            app_notes("app.run(\"window.userBrushLibrary99999999999999999999\", json!({})).ok();"),
+            ["no command has the id `window.userBrushLibrary99999999999999999999`, and the refusal is dropped"]
+        );
+        assert_eq!(
+            app_notes("app.run(\"file.openRecent31\", json!({})).ok();"),
+            ["no command has the id `file.openRecent31`, and the refusal is dropped"]
+        );
+        assert_eq!(app_notes("app.run(\"window.next2\", json!({})).unwrap();").len(), 1, "a number after an id without one");
         assert_eq!(app_notes("app.run /* set up */ (\"document.close\", json!({})).unwrap();"), [UNKNOWN]);
         let through = "let run = |app: &mut App, id: &str, p: Value| app.run(id, p).unwrap();\nrun(&mut app, \"document.close\", json!({}));";
         assert_eq!(app_notes(through), [UNKNOWN]);
@@ -335,6 +524,8 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
             "app.run(\"window.next\", json!({})).unwrap();",
             "app.run(\"window.panel.minimize\", json!({})).unwrap();",
             "app.run(\"ui.swatches.menu\", json!({})).unwrap();",
+            "app.run(\"wheel.rule.triad\", json!({})).unwrap();",
+            "app.run(\"window.userBrushLibrary12\", json!({})).unwrap();",
             "app.run(\"plugin.test.grow\", json!({})).unwrap();",
             "assert!(app.run(\"document.close\", json!({})).is_err());",
             "ctx.run(input, |ctx| show(ctx));",

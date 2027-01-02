@@ -40,6 +40,10 @@ const REPLACE: &str = "edit.replaceMatch";
 /// The switches that decide what a match is and which type is searched.
 const SWITCHES: [&str; 4] = ["matchCase", "wholeWord", "hiddenLayers", "lockedLayers"];
 
+/// The fields that [`open`] takes, as a params description.
+pub(crate) const FIELDS: &str =
+    "{find?: string, replace?: string, backwards?: bool, matchCase?: bool, wholeWord?: bool, hiddenLayers?: bool, lockedLayers?: bool}";
+
 /// The characters of a match's line shown on either side of it.
 const CONTEXT: usize = 24;
 

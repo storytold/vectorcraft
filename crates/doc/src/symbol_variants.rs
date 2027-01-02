@@ -124,10 +124,11 @@ fn unnamed_source_base<'b>(n: &Node, base: &dyn Fn(&str) -> Option<&'b str>) -> 
     base(symbol).filter(|_| n.name.as_deref().is_none_or(str::is_empty))
 }
 
-/// The symbols referenced by instances and, when requested, inline graphics, including in opacity masks.
+/// The symbols referenced by instances and, when requested, inline graphics, including in opacity masks. The
+/// references in a mask that objects share are listed once.
 pub fn art_symbol_references(n: &Node, inline_graphics: bool) -> Vec<&str> {
     let mut out = vec![];
-    crate::swatches::walk_with_masks(n, &mut |c| match &c.kind {
+    crate::swatches::walk_with_masks_once(n, &mut HashSet::new(), &mut |c| match &c.kind {
         NodeKind::SymbolInstance { symbol, .. } => out.push(symbol.as_str()),
         NodeKind::Text(t) if inline_graphics => out.extend(t.runs.iter().filter_map(|r| r.inline.as_ref()).map(|i| i.symbol.as_str())),
         _ => {}

@@ -154,8 +154,9 @@ struct Whites {
 
 /// Parsed brush library and generated brush art.
 pub(crate) struct BrushCache {
-    /// The document value the library was parsed from (`None` = defaults).
-    src: Option<Option<vectorcraft_brush::serde_json::Value>>,
+    /// What the document the library was read from stores of its brushes ([`vectorcraft_brush::stored_look`]).
+    /// `None` before the first read.
+    src: Option<[Option<vectorcraft_brush::serde_json::Value>; 2]>,
     /// Whether the library's open paths draw without their fills ([`Document::hides_open_fills`]).
     open_fills_hidden: bool,
     /// A hash of the local library and mounted reads, recorded by rasters with brushed strokes
@@ -253,19 +254,19 @@ impl BrushCache {
                 self.entries.retain(|e| e.definitions.as_ref().is_none_or(|set| kept.iter().any(|k| Arc::ptr_eq(k, set))));
             }
         }
-        let cur = doc.unknown.get(vectorcraft_brush::DOC_KEY);
+        let cur = vectorcraft_brush::stored_look(doc);
         let mounted = doc.mounted_brush_identity();
         let hidden = doc.hides_open_fills();
-        let same_source = self.src.as_ref().is_some_and(|s| s.as_ref() == cur) && self.mounted_src == mounted;
+        let same_source = self.src.as_ref().is_some_and(|s| s.each_ref().map(Option::as_ref) == cur) && self.mounted_src == mounted;
         if same_source && self.open_fills_hidden == hidden && same_fonts(self.fonts) {
             return;
         }
-        self.src = Some(cur.cloned());
+        self.src = Some(cur.map(|stored| stored.cloned()));
         self.mounted_src = mounted;
         self.open_fills_hidden = hidden;
         let mut hash = DefaultHasher::new();
         hidden.hash(&mut hash);
-        cur.map(|v| vectorcraft_brush::serde_json::to_string(v).unwrap_or_default()).hash(&mut hash);
+        cur.map(|stored| stored.map(|v| vectorcraft_brush::serde_json::to_string(v).unwrap_or_default())).hash(&mut hash);
         self.mounted_src.hash(&mut hash);
 
         self.lib = index_brushes(vectorcraft_brush::library(doc));
@@ -901,6 +902,32 @@ mod tests {
             assert_ne!(object, solid, "{name}: the path at 50% is as solid as at 100%");
             let off = object.iter().zip(&group).map(|(a, b)| a.abs_diff(*b)).max().unwrap_or(0);
             assert!(off <= 2, "{name}: the path at 50% is up to {off} levels off the group at 50%");
+        }
+    }
+
+    /// A document whose brush has another seed name draws its own random variation with a renderer that drew the same
+    /// brush list before, also where the stroke is part of an image kept for an effect.
+    #[test]
+    fn brush_art_follows_the_seed_name_of_its_brush() {
+        use vectorcraft_brush::{Brush, BrushKind, Calligraphic, set_seed_name, store};
+        for effect in [None, Some("stylize.dropShadow")] {
+            let mut plain = doc_with_line(Some("Nib"), 1.0);
+            let nib = Calligraphic { angle: 30.0, roundness: 20.0, size: 14.0, variation: [90.0, 0.0, 12.0], modes: None };
+            store(&mut plain, &[Brush { name: "Nib".into(), kind: BrushKind::Calligraphic(nib) }]);
+            if let Some(id) = effect {
+                let layer = plain.layers[0].id;
+                let node = super::Arc::make_mut(&mut plain.children_mut(Some(layer)).unwrap()[0]);
+                node.appearance.effects.push(vectorcraft_doc::Effect { id: id.into(), params: Default::default(), visible: true });
+            }
+            let mut seeded = plain.clone();
+            set_seed_name(&mut seeded, "Nib", "Pen");
+            let [of_plain, of_seeded] = [&plain, &seeded].map(|d| render(&mut Renderer::new(), d).pixels);
+            assert!(of_plain != of_seeded, "{effect:?}: the two names vary differently");
+
+            let mut r = Renderer::new();
+            for (d, own, what) in [(&plain, &of_plain, "plain"), (&seeded, &of_seeded, "seeded"), (&plain, &of_plain, "plain again")] {
+                assert!(render(&mut r, d).pixels == *own, "{effect:?}, {what}: the variation of the document drawn");
+            }
         }
     }
 

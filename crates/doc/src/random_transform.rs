@@ -467,7 +467,7 @@ fn settle_masks(n: &mut Node, room: BlendRoom, placement: &Placement<'_>) {
 /// random shares.
 fn contains_random(n: &Node, scope: Scope) -> bool {
     let mut found = false;
-    crate::swatches::walk_with_masks(n, &mut |n| found |= is_random_here(n, scope));
+    crate::swatches::walk_with_masks_once(n, &mut std::collections::HashSet::new(), &mut |n| found |= is_random_here(n, scope));
     found
 }
 

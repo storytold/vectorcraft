@@ -1166,10 +1166,8 @@ impl Session {
         self.sync_opened_composite_fonts(i);
         self.sync_front_profiles();
         self.evaluate_plugin_art(i);
-        if self.depth == 0
-            && let Some(label) = self.explicit_undo_group.clone()
-        {
-            self.begin_named_undo_group(label);
+        if self.depth == 0 {
+            self.open_explicit_undo_group();
         }
         self.plugin_events_see_new_documents();
         i
@@ -1781,9 +1779,11 @@ const SAVED_LETTERS_KEPT: &str = "The letters that a Repeater fills could not be
 /// fails and the saved letters stay.
 pub(crate) fn sample_loaded_repeaters(doc: Document) -> Result<(Document, Option<&'static str>)> {
     fn holds_text_boundary(n: &Node) -> bool {
-        matches!(&n.kind, NodeKind::Repeat(spec) if spec.boundary().is_some_and(|b| matches!(b.kind, NodeKind::Text(_))))
-            || n.extras().mask.as_ref().is_some_and(|mask| holds_text_boundary(&mask.art))
-            || n.children().is_some_and(|children| children.iter().any(|child| holds_text_boundary(child)))
+        let mut found = false;
+        vectorcraft_doc::swatches::walk_with_masks_once(n, &mut HashSet::new(), &mut |n| {
+            found |= matches!(&n.kind, NodeKind::Repeat(spec) if spec.boundary().is_some_and(|b| matches!(b.kind, NodeKind::Text(_))));
+        });
+        found
     }
 
     let in_brushes = || vectorcraft_brush::library(&doc).iter().any(|brush| brush.art().into_iter().any(holds_text_boundary));
@@ -1942,11 +1942,17 @@ pub(crate) fn text_trees_mut(doc: &mut Document) -> impl Iterator<Item = &mut Ar
     trees.chain(doc.patterns.iter_mut().flat_map(|p| p.art.iter_mut()))
 }
 
-/// Whether tree `n` (opacity mask art included) holds type that `pick` picks.
+/// Whether tree `n` (opacity mask art included) holds type that `pick` picks. `pick` gets the type in an
+/// opacity mask that objects share once.
 pub(crate) fn has_text_where(n: &Node, pick: &mut dyn FnMut(&TextObject) -> bool) -> bool {
+    has_text_outside(n, &mut HashSet::new(), pick)
+}
+
+/// [`has_text_where`], without the type in the mask art that `searched` has. The art searched is added to it.
+fn has_text_outside(n: &Node, searched: &mut HashSet<*const Node>, pick: &mut dyn FnMut(&TextObject) -> bool) -> bool {
     matches!(&n.kind, NodeKind::Text(t) if pick(t))
-        || n.extras().mask.as_deref().is_some_and(|m| has_text_where(&m.art, pick))
-        || n.children().is_some_and(|ch| ch.iter().any(|c| has_text_where(c, pick)))
+        || n.extras().mask.as_deref().is_some_and(|m| searched.insert(Arc::as_ptr(&m.art)) && has_text_outside(&m.art, searched, pick))
+        || n.children().is_some_and(|ch| ch.iter().any(|c| has_text_outside(c, searched, pick)))
 }
 
 /// Run `act` on the type in tree `n` (opacity mask art included) that `pick` picks. Only the nodes
@@ -2061,5 +2067,25 @@ mod tests {
         }
         assert_eq!([1, 2].map(|i| Arc::ptr_eq(&art(&nodes[i]), &art(&nodes[0]))), [true; 2]);
         assert_eq!(changes.get(), 2, "one change for each pass");
+    }
+
+    /// A search for type looks once at each of the opacity masks that objects share at 40 levels.
+    #[test]
+    fn type_is_searched_for_once_in_deeply_shared_masks() {
+        let text = TextObject::point(craft_geom::Point::ZERO, "Mask", Default::default());
+        let mut art = Arc::new(Node::new(NodeId(1), NodeKind::Text(Box::new(text))));
+        for id in (2..122).step_by(3) {
+            let mask = vectorcraft_doc::OpacityMask { art, clip: true, invert: false, disabled: false, linked: true };
+            let children = [id + 1, id + 2].map(|id| Arc::new(Node::group(NodeId(id), vec![]).with_mask(Some(Box::new(mask.clone())))));
+            art = Arc::new(Node::group(NodeId(id), children.into()));
+        }
+        for picked in [false, true] {
+            let mut asked = 0;
+            let found = has_text_where(&art, &mut |_| {
+                asked += 1;
+                picked
+            });
+            assert_eq!((found, asked), (picked, 1));
+        }
     }
 }

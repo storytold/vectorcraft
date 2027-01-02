@@ -452,10 +452,10 @@ pub struct Session {
     /// selection then. Until the next top-level command starts, as for `defaults_only_ran`, the weight stays beside that
     /// appearance ([`Session::inherit_new_art`]).
     pub(crate) weight_given_back: Option<(f64, cmd::newart::NewArtSource)>,
-    /// From `edit.undoGroup.begin` to `edit.undoGroup.end`: the name of the undo step (`None`: after
-    /// its first edit). Each document opened or created meanwhile opens an undo group of its own
-    /// ([`Session::add_document`]). `None` otherwise.
-    pub(crate) explicit_undo_group: Option<Option<String>>,
+    /// From `edit.undoGroup.begin` to `edit.undoGroup.end`: the group begun. Each document opened or
+    /// created meanwhile opens an undo group of its own ([`Session::add_document`]). `None` otherwise. It can be one that no
+    /// document has open yet ([`Session::begun_undo_group`]).
+    pub(crate) explicit_undo_group: Option<interaction::ExplicitUndoGroup>,
     /// While `command.batch` runs: the documents its steps closed or replaced (Revert) and the
     /// journal before they canceled an undo group, which an error brings back; `None` otherwise.
     pub(crate) batch_stash: Option<interaction::BatchStash>,

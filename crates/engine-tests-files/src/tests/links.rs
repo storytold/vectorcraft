@@ -1067,6 +1067,92 @@ fn links_commands_act_on_images_outside_the_layers_by_id() {
     assert_eq!(relinked, both, "{r}");
 }
 
+/// Two squares with one opacity mask, made of the image placed from `photo` → the squares and the image.
+fn squares_with_an_image_mask(photo: &str) -> (Session, [NodeId; 2], NodeId) {
+    let mut s = session();
+    let squares = [10.0, 90.0].map(|x| super::rect(&mut s, x, 10.0, 60.0, 60.0));
+    let image = place(&mut s, photo);
+    s.execute("transparency.makeOpacityMask", &json!({"ids": [squares[0].0, image.0]})).unwrap();
+    s.edit("Share the mask", |d, _| {
+        let shared = d.node(squares[0]).unwrap().extras().mask.clone();
+        d.node_mut(squares[1]).unwrap().extras_mut().mask = shared;
+        Ok(())
+    })
+    .unwrap();
+    (s, squares, image)
+}
+
+/// The image in the opacity mask of each of the objects `ids`, and whether the two objects share one mask.
+fn mask_images(s: &Session, ids: [NodeId; 2]) -> ([ImageObject; 2], bool) {
+    let masks = ids.map(|id| s.doc().unwrap().doc.node(id).unwrap().extras().mask.as_ref().unwrap().art.clone());
+    let images = masks.each_ref().map(|art| {
+        let mut found = vec![];
+        art.walk(&mut |n| {
+            if let NodeKind::Image(im) = &n.kind {
+                found.push((**im).clone());
+            }
+        });
+        let [image] = &found[..] else { panic!("a mask with one image: {found:?}") };
+        image.clone()
+    });
+    (images, std::sync::Arc::ptr_eq(&masks[0], &masks[1]))
+}
+
+/// Placement Options, Relink, Update Link, Embed and Unembed change an image in an opacity mask that two objects
+/// share for both of them, each command in one undo step, and the objects go on sharing the mask.
+#[test]
+fn an_image_in_a_shared_opacity_mask_changes_for_both_objects() {
+    let dir = Folder::new("shared-mask");
+    let [photo, other, written] = ["photo.png", "other.png", "written.png"].map(|name| dir.file(name));
+    write(&photo, &png(20, 10, RED));
+    write(&other, &png(20, 10, BLUE));
+    let (mut s, squares, image) = squares_with_an_image_mask(&photo);
+    let shown = |s: &Session| {
+        let ([shown, _], shared) = mask_images(s, squares);
+        assert!(shared, "the objects share the mask");
+        shown
+    };
+    let ids = json!([image.0]);
+    s.execute("links.placementOptions", &json!({"ids": ids, "preserve": "fit"})).unwrap();
+    assert_eq!(shown(&s).placement.preserve.id(), "fit");
+    let r = s.execute("links.relink", &json!({"ids": ids, "path": other})).unwrap();
+    assert_eq!(r["relinked"], ids, "{r}");
+    assert_eq!(shown(&s).link.unwrap().path, other);
+    write(&other, &png(40, 30, BLUE));
+    let r = s.execute("links.update", &json!({"ids": ids})).unwrap();
+    assert_eq!(r["updated"], ids, "{r}");
+    let updated = shown(&s);
+    assert_eq!((updated.width, updated.height), (40, 30));
+    let r = s.execute("links.embed", &json!({"ids": ids})).unwrap();
+    assert_eq!(r["embedded"], ids, "{r}");
+    assert_eq!(shown(&s).link, None);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(shown(&s), updated, "one undo step for both objects");
+    s.execute("edit.redo", &json!({})).unwrap();
+    s.execute("links.unembed", &json!({"id": image.0, "path": written})).unwrap();
+    assert_eq!(shown(&s).link.unwrap().path, written);
+}
+
+/// The mask of an object that moved alone is a copy, whose image has the id of the one in the mask that the objects
+/// shared. Placement Options and Embed by that id change the image in both masks.
+#[test]
+fn an_image_changes_in_the_opacity_mask_of_an_object_that_moved_alone_too() {
+    let dir = Folder::new("moved-mask");
+    let photo = dir.file("photo.png");
+    write(&photo, &png(20, 10, RED));
+    let (mut s, squares, image) = squares_with_an_image_mask(&photo);
+    s.execute("object.move", &json!({"ids": [squares[1].0], "dx": 40, "dy": 0})).unwrap();
+    let ([at, moved], shared) = mask_images(&s, squares);
+    assert!(!shared && at.xf != moved.xf, "the image moved with its object: {at:?}, {moved:?}");
+    // Whether the image in each mask has a link, and how it keeps its size.
+    let images = |s: &Session| mask_images(s, squares).0.map(|im| (im.link.is_some(), im.placement.preserve.id()));
+    s.execute("links.placementOptions", &json!({"ids": [image.0], "preserve": "fit"})).unwrap();
+    assert_eq!(images(&s), [(true, "fit"); 2]);
+    let r = s.execute("links.embed", &json!({"ids": [image.0]})).unwrap();
+    assert_eq!(r["embedded"], json!([image.0]), "{r}");
+    assert_eq!(images(&s), [(false, "fit"); 2]);
+}
+
 /// Opening a document reports missing and modified files that only art outside the layers shows,
 /// by their objects' ids, and those ids stay the same after the document is saved and opened again.
 #[test]
@@ -4845,8 +4931,61 @@ fn a_file_read_ahead_of_an_update_is_not_read_again() {
     }
 }
 
+/// Given objects with `changedOnly`, `links.update` reads the files that a call without `ids` reads: the changed ones and
+/// those of images that show their preview. It makes no undo step when none of them is read.
+#[test]
+fn an_update_of_changed_files_leaves_the_unchanged_ones_given_to_it() {
+    let dir = Folder::new("update-changed-only");
+    let [changed, kept, gone] = [("changed.png", 40), ("kept.png", 50), ("gone.png", 60)].map(|(name, width)| {
+        let path = dir.file(name);
+        write(&path, &png(width, 20, RED));
+        path
+    });
+    let mut s = session();
+    let [a, b, c] = [&changed, &kept, &gone].map(|path| place(&mut s, path).0);
+    let steps = |s: &Session| s.doc().unwrap().history.undo.len();
+    let before = steps(&s);
+    let r = s.execute("links.update", &json!({"ids": [a, b, c], "changedOnly": true})).unwrap();
+    assert_eq!((r, steps(&s)), (json!({"updated": [], "missing": []}), before));
+
+    write(&changed, &png(30, 30, BLUE));
+    std::fs::remove_file(&gone).unwrap();
+    let r = s.execute("links.update", &json!({"ids": [b, c], "changedOnly": true})).unwrap();
+    assert_eq!((r, steps(&s)), (json!({"updated": [], "missing": [c]}), before), "only the objects given");
+    let r = s.execute("links.update", &json!({"ids": [a, b, c], "changedOnly": true})).unwrap();
+    assert_eq!((r, steps(&s)), (json!({"updated": [a], "missing": [c]}), before + 1));
+    assert_eq!(image(&s, NodeId(a)).width, 30);
+
+    // With false, each file given is read, as in a call without it.
+    for params in [json!({"ids": [b]}), json!({"ids": [b], "changedOnly": false})] {
+        assert_eq!(s.execute("links.update", &params).unwrap()["updated"], json!([b]), "{params}");
+    }
+    for wrong in [json!(null), json!("yes")] {
+        let refused = s.execute("links.update", &json!({"ids": [b], "changedOnly": wrong})).unwrap_err().to_string();
+        assert!(refused.contains("`changedOnly` must be true or false"), "{refused}");
+    }
+
+    // In a document that was opened without the file, the image shows the preview that the document saved.
+    let poster = dir.file("poster.vectorcraft");
+    write(&kept, &png(600, 300, RED));
+    s.execute("links.update", &json!({"ids": [b]})).unwrap();
+    save(&mut s, &poster);
+    std::fs::remove_file(&kept).unwrap();
+    open(&mut s, &poster);
+    assert!(shows_preview(&s, b));
+    write(&kept, &png(600, 300, RED));
+    let r = s.execute("links.update", &json!({"ids": [b], "changedOnly": true})).unwrap();
+    assert_eq!((&r["updated"], shows_preview(&s, b)), (&json!([b]), false));
+}
+
+/// Whether image `id` shows the preview that the document saved, in place of its file.
+fn shows_preview(s: &Session, id: u64) -> bool {
+    s.doc().unwrap().doc.images[&image(s, NodeId(id)).key].is_proxy()
+}
+
 /// A file that was missing when it was read ahead is reported missing, although it is there again by
-/// then, and an unchanged one is updated only when its image is given.
+/// then, and an unchanged one is updated only when its image is given without `changedOnly`. What was read ahead for
+/// one of these calls is not used for the other.
 #[test]
 fn an_update_reports_what_the_read_ahead_found() {
     let dir = Folder::new("update-ahead-missing");
@@ -4855,15 +4994,23 @@ fn an_update_reports_what_the_read_ahead_found() {
     write(&kept, &png(40, 20, BLUE));
     let mut s = session();
     let [a, b] = [place(&mut s, &gone).0, place(&mut s, &kept).0];
-    for (call, updated) in [(json!({}), json!([])), (json!({"ids": [a, b]}), json!([b]))] {
+    let (given, changed_only) = (json!({"ids": [a, b]}), json!({"ids": [a, b], "changedOnly": true}));
+    for (call, updated) in [(&json!({}), json!([])), (&given, json!([b])), (&changed_only, json!([]))] {
         std::fs::remove_file(&gone).unwrap();
-        let job = s.prepare_update(&call).unwrap();
+        let job = s.prepare_update(call).unwrap();
         assert_eq!(job.name(), "2 files");
         let read = job.read().unwrap();
         write(&gone, &png(40, 20, RED));
         s.hand_in_update(Some(read));
-        let r = s.execute("links.update", &call).unwrap();
+        let r = s.execute("links.update", call).unwrap();
         assert_eq!((&r["updated"], &r["missing"]), (&updated, &json!([a])), "{call}");
+    }
+    // Both files are there now and unchanged.
+    for (ahead, call, updated) in [(&changed_only, &given, json!([a, b])), (&given, &changed_only, json!([]))] {
+        let read = s.prepare_update(ahead).unwrap().read().unwrap();
+        s.hand_in_update(Some(read));
+        let r = s.execute("links.update", call).unwrap();
+        assert_eq!((&r["updated"], &r["missing"]), (&updated, &json!([])), "{call}, read ahead for {ahead}");
     }
 }
 

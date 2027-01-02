@@ -43,7 +43,14 @@ pub fn open(app: &mut VectorcraftApp, f: &Format, params: Value) {
     open_with(app, f, params, false);
 }
 
-/// [`open`] for Export Selection when `selection`: the size shown is the selection's crop.
+/// The resolution that an export option `scale` sets, 72 ppi times it. `None` for a scale that is not above 0, and for one so
+/// large that the resolution is not a finite number.
+pub(crate) fn scale_ppi(scale: f64) -> Option<f64> {
+    Some(72.0 * scale).filter(|ppi| *ppi > 0.0 && ppi.is_finite())
+}
+
+/// [`open`] for Export Selection when `selection`: the size shown is the selection's crop. The Resolution field holds `ppi`,
+/// else the resolution that `scale` sets ([`scale_ppi`]), else 72. A `scale` that sets none counts as left out.
 pub(crate) fn open_with(app: &mut VectorcraftApp, f: &Format, mut params: Value, selection: bool) {
     let size = app.session.active().and_then(|st| match selection {
         true => vectorcraft_engine::cmd::fileio::selection_doc(st, "document.exportSelection", f.id).ok().map(|(_, r)| (r.width(), r.height())),
@@ -51,7 +58,8 @@ pub(crate) fn open_with(app: &mut VectorcraftApp, f: &Format, mut params: Value,
     });
     if let Some(o) = params.as_object_mut() {
         let mut initial = defaults(app, f);
-        initial.insert("ppi".into(), json!(72));
+        let ppi = o.remove("scale").as_ref().and_then(Value::as_f64).and_then(scale_ppi);
+        initial.insert("ppi".into(), ppi.map_or_else(|| json!(72), |ppi| json!(ppi)));
         for (key, value) in initial {
             if o.get(&key).is_none_or(Value::is_null) {
                 o.insert(key, value);

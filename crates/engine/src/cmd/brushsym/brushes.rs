@@ -4,6 +4,7 @@ use super::{
     owns_members_appearance, roots, selection_art, set_unknown, str_param, switch_or,
 };
 use crate::cmd::newart::NewArt;
+use crate::cmd::object::check_shared_masks;
 use crate::cmd::textwrap_results::{fit_made_wraps, note_dropped, pieces_keep, set_wrap_alone, warn_dropped, with_dropped};
 use crate::cmd::{is_reading_saved_step, stored_color_value, trimmed_param};
 use vectorcraft_doc::ClippingPathAt;
@@ -60,10 +61,19 @@ pub(super) fn brush_get(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(v)
 }
 
-/// The art `brush.new` takes from `ids` or `id`, else from the selection ([`selection_art`]), with
+/// The art `cmd` makes a brush from ([`selection_art`]). A brush is stored as JSON, which has the opacity mask
+/// of each object in full, so an error when objects share masks that would be too many objects there
+/// ([`check_shared_masks`]).
+fn brush_art(s: &mut Session, p: &Value, cmd: &str) -> Result<Option<Node>> {
+    let art = selection_art(s, p, cmd)?;
+    check_shared_masks(art.as_ref())?;
+    Ok(art)
+}
+
+/// The art `brush.new` takes from `ids` or `id`, else from the selection ([`brush_art`]), with
 /// each clipping path first, as a brush keeps its art ([`brush::store`]).
 pub(super) fn brush_selection_art(s: &mut Session, p: &Value) -> Result<Value> {
-    let art = selection_art(s, p, "brush.selectionArt")?;
+    let art = brush_art(s, p, "brush.selectionArt")?;
     Ok(json!({ "art": art.map(brush::art_json) }))
 }
 
@@ -229,7 +239,7 @@ fn art_appearances(n: &Node) -> impl Iterator<Item = &vectorcraft_doc::Appearanc
 /// also one that is never drawn.
 fn holds_brush(n: &Node, name: &str) -> bool {
     let mut hit = false;
-    vectorcraft_doc::swatches::walk_with_masks(n, &mut |m| {
+    vectorcraft_doc::swatches::walk_with_masks_once(n, &mut std::collections::HashSet::new(), &mut |m| {
         let looks = m.extras().shaper.iter().flat_map(|spec| spec.looks());
         hit |= own_appearances(m)
             .chain(looks)
@@ -418,7 +428,7 @@ pub(super) fn brush_new(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(k) = art_key
         && v.get(k).is_none()
     {
-        let art = selection_art(s, p, C)?.ok_or_else(|| bad(C, format!("{ty} brushes need selected art (or params.{k})")))?;
+        let art = brush_art(s, p, C)?.ok_or_else(|| bad(C, format!("{ty} brushes need selected art (or params.{k})")))?;
         if !has_width(&art, &s.doc()?.doc.symbol_boxes()) {
             return Err(bad(C, "the selected art has no width"));
         }
@@ -593,8 +603,9 @@ fn stroke_brushes(items: &[AppearanceItem], out: &mut Vec<String>) {
 }
 
 /// Adds the brush names used by strokes in `n`, including type paths, Shaper edits and opacity masks, to `out`.
+/// Those in an opacity mask that objects share are added once.
 fn art_brushes(n: &Node, out: &mut Vec<String>) {
-    vectorcraft_doc::swatches::walk_with_masks(n, &mut |m| {
+    vectorcraft_doc::swatches::walk_with_masks_once(n, &mut std::collections::HashSet::new(), &mut |m| {
         for appearance in art_appearances(m) {
             stroke_brushes(&appearance.items, out);
         }
@@ -1185,7 +1196,7 @@ pub(super) fn brush_replace_art(s: &mut Session, p: &Value) -> Result<Value> {
     if lib[i].art().is_empty() {
         return Err(bad(C, no_art(&name)));
     }
-    let art = selection_art(s, p, C)?.ok_or_else(|| bad(C, "nothing selected"))?;
+    let art = brush_art(s, p, C)?.ok_or_else(|| bad(C, "nothing selected"))?;
     let d = &s.doc()?.doc;
     let symbols = d.symbol_boxes();
     let check = |n: &Node| if has_width(n, &symbols) { Ok(()) } else { Err(bad(C, "the selected art has no width")) };
@@ -1596,6 +1607,24 @@ pub(super) fn brush_freehand(s: &mut Session, p: &Value) -> Result<Value> {
 mod tests {
     use super::*;
     use vectorcraft_doc::Appearance;
+
+    /// The searches for brushes in art look once at each of the opacity masks that objects share at 40 levels.
+    #[test]
+    fn brushes_are_found_below_deeply_shared_masks() {
+        let path = || craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0));
+        let mut look = Appearance::default_art();
+        look.stroke_mut().unwrap().brush = Some("Ink".into());
+        let art = (0..40).fold(Arc::new(Node::path(NodeId(1), path(), look)), |art, level| {
+            let mask = vectorcraft_doc::OpacityMask { art, clip: true, invert: false, disabled: false, linked: true };
+            let id = 2 + level * 3;
+            let masked = |id: u64| Arc::new(Node::path(NodeId(id), path(), Appearance::default_art()).with_mask(Some(Box::new(mask.clone()))));
+            Arc::new(Node::group(NodeId(id), vec![masked(id + 1), masked(id + 2)]))
+        });
+        assert_eq!(["Ink", "Nib"].map(|name| holds_brush(&art, name)), [true, false]);
+        let mut used = vec![];
+        art_brushes(&art, &mut used);
+        assert_eq!(used, ["Ink"]);
+    }
 
     /// Hidden paths join the visible art they were evaluated with, which keeps its own geometry, and
     /// join no art that is built another way.

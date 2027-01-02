@@ -442,7 +442,7 @@ fn the_toggle_command_saves_the_preference() {
     assert!(app.prefs_changed, "the host is asked to save it");
     assert_eq!(app.run(TOGGLE, json!({"key": "usePreciseCursors"})).unwrap(), json!(own));
     for params in [json!({}), json!({"key": "nothing"}), json!({"key": "constrainAngle"}), json!({"key": "usePreciseCursors", "on": true})] {
-        assert!(app.run(TOGGLE, params.clone()).is_err(), "{params}");
+        assert!(app.run_as_request(TOGGLE, params.clone()).is_err(), "{params}");
     }
     assert_eq!(app.session.prefs.use_precise_cursors, own);
 }

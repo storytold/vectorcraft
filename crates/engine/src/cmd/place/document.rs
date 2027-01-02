@@ -2505,8 +2505,7 @@ fn expand_copies(
 fn replace_placed(d: &mut Document, out: Node, dimensions: bool) -> Result<()> {
     let id = out.id;
     if d.node(id).is_none() {
-        *d.stored_node_mut(id).ok_or(EngineError::NoNode(id))? = out;
-        return Ok(());
+        return if d.change_stored(id, |n| *n = out) { Ok(()) } else { Err(EngineError::NoNode(id)) };
     }
     let (par, index, _) = d.position(id).ok_or(EngineError::NoNode(id))?;
     if needs_reinsert(d, par, index) {

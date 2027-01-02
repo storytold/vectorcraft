@@ -1,6 +1,8 @@
 //! Smooth Bridge: the outline in place of the circles or above them, one undo step, the radius or
 //! gap, many circles joined to their neighbors within reach, and what it refuses.
 
+use std::sync::Arc;
+
 use craft_geom::kurbo::Shape;
 use serde_json::{Value, json};
 use vectorcraft_doc::{LiveShape, NodeId, NodeKind};
@@ -276,6 +278,25 @@ fn a_circle_with_no_neighbor_in_reach_stays_as_it_is() {
     let mut want = vec![g[8], pair[1], far];
     want.sort();
     assert_eq!(selected, want, "the shapes and the circle left alone");
+}
+
+/// The outlines of circles that share an opacity mask share a copy of it, with ids of its own.
+#[test]
+fn kept_outlines_share_a_copy_of_the_mask_that_their_circles_share() {
+    let mut s = session();
+    let circles = [(100.0, 100.0), (122.0, 100.0), (100.0, 200.0), (122.0, 200.0)].map(|(x, y)| circle(&mut s, x, y, 10.0));
+    let art = s.execute("shape.rectangle", &json!({"x": 80, "y": 80, "width": 70, "height": 140})).unwrap()["id"].clone();
+    s.execute("transparency.makeOpacityMask", &json!({"ids": [circles[1].0, art]})).unwrap();
+    let d = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let mask = d.node(circles[1]).unwrap().extras().mask.clone();
+    d.node_mut(circles[3]).unwrap().extras_mut().mask = mask;
+
+    let r = s.execute(BRIDGE, &json!({"ids": circles.map(|id| id.0), "keepOriginals": true})).unwrap();
+    let made = ids(&r["ids"]);
+    let d = &s.doc().unwrap().doc;
+    let [first, second, kept] = [made[0], made[1], circles[1]].map(|id| &d.node(id).unwrap().extras().mask.as_deref().unwrap().art);
+    assert!(Arc::ptr_eq(first, second));
+    assert_ne!(first.id, kept.id);
 }
 
 #[test]

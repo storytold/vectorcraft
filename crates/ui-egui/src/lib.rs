@@ -282,6 +282,14 @@ pub struct VectorcraftApp {
     pub(crate) control_rotate_press: Option<control::RotateViewPress>,
     /// The `ui.pointer` replies that wait for the edit their gesture started on another thread.
     pub(crate) pointer_waits: Vec<control::PointerWait>,
+    /// When a control request last ran or waited while an undo group with an owner was open; `None` after a pass that
+    /// leaves none open ([`VectorcraftApp::end_idle_undo_group`]).
+    undo_group_heard: Option<craft::ui::runtime::motion::Instant>,
+    /// What [`Self::undo_group_heard`] was when the control request in [`Self::deferred_control`] began to wait, and when it
+    /// began to; `None` while none waits and no waited one runs, and without an undo group with an owner.
+    undo_group_wait: Option<(craft::ui::runtime::motion::Instant, craft::ui::runtime::motion::Instant)>,
+    /// When the control request that runs now arrived; `None` while none runs.
+    request_arrived: Option<craft::ui::runtime::motion::Instant>,
     /// The egui context the UI's textures were uploaded to (0: none yet; see
     /// [`Self::adopt_context`]).
     context: u64,

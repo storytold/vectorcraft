@@ -2103,9 +2103,9 @@ fn live_members_need(n: &Node, which: Which) -> bool {
     }
     let NodeKind::Blend { children: keys, spec } = &n.kind else { return false };
     // Checked first: the steps are copies.
-    let mut listed = false;
+    let (mut listed, mut masks) = (false, HashSet::new());
     for key in keys {
-        vectorcraft_doc::swatches::walk_with_masks(key, &mut |n| {
+        vectorcraft_doc::swatches::walk_with_masks_once(key, &mut masks, &mut |n| {
             listed |= !raster_fx(n).is_empty() || n.type_path_shape().is_some();
         });
     }

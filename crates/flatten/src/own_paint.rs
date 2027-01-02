@@ -18,7 +18,7 @@ use std::sync::Arc;
 
 use vectorcraft_doc::live::{self, is_live};
 use vectorcraft_doc::pattern::{RepeatKind, RepeatSpec};
-use vectorcraft_doc::{AppearanceItem, Document, Effect, Node, NodeId, NodeKind};
+use vectorcraft_doc::{AppearanceItem, ChangedMasks, Document, Effect, Node, NodeId, NodeKind};
 use vectorcraft_engine_base::{EngineError, Result};
 use vectorcraft_render::effects;
 
@@ -633,26 +633,34 @@ pub fn before_stored(d: &mut Document, n: &mut Node, replaced: &Replaced<'_>, co
 /// Does `n` hold one of `targets`, in opacity masks too?
 fn holds_any(n: &Node, targets: &HashSet<NodeId>) -> bool {
     let mut found = false;
-    vectorcraft_doc::swatches::walk_with_masks(n, &mut |c| found |= targets.contains(&c.id));
+    vectorcraft_doc::swatches::walk_with_masks_once(n, &mut HashSet::new(), &mut |c| found |= targets.contains(&c.id));
     found
 }
 
-/// [`before_stored`] for `targets` in `n` and in the art of each opacity mask in it.
-fn before_stored_in(d: &mut Document, n: &mut Node, targets: &HashSet<NodeId>, convert: bool, limit: usize) -> bool {
-    fn masks(d: &mut Document, n: &mut Node, targets: &HashSet<NodeId>, convert: bool, limit: usize) -> bool {
+/// [`before_stored`] for `targets` in `n` and in the art of each opacity mask in it. Objects that share a mask go
+/// on sharing it: `masks` has the masks looked at so far, all with the same `convert`.
+fn before_stored_in(d: &mut Document, n: &mut Node, targets: &HashSet<NodeId>, convert: bool, limit: usize, masks: &mut ChangedMasks) -> bool {
+    fn in_masks(d: &mut Document, n: &mut Node, targets: &HashSet<NodeId>, convert: bool, limit: usize, masks: &mut ChangedMasks) -> bool {
         let mut over = false;
-        if n.extras().mask.as_deref().is_some_and(|m| holds_any(&m.art, targets))
-            && let Some(mask) = n.extras_mut().mask.as_mut()
+        if let Some(mask) = n.extras_if_any().and_then(|e| e.mask.as_mut())
+            && let Some(art) = masks.changed(&mask.art, |art, masks| {
+                if !holds_any(art, targets) {
+                    return None;
+                }
+                let mut art = Node::clone(art);
+                over = before_stored_in(d, &mut art, targets, convert, limit, masks);
+                convert.then(|| Arc::new(art))
+            })
         {
-            over = before_stored_in(d, Arc::make_mut(&mut mask.art), targets, convert, limit);
+            mask.art = art;
         }
         for c in n.children_mut().into_iter().flatten().filter(|c| holds_any(c, targets)) {
-            over |= masks(d, Arc::make_mut(c), targets, convert, limit);
+            over |= in_masks(d, Arc::make_mut(c), targets, convert, limit, masks);
         }
         over
     }
     let over = before_stored(d, n, &|c| targets.contains(&c.id), convert, limit);
-    masks(d, n, targets, convert, limit) || over
+    in_masks(d, n, targets, convert, limit, masks) || over
 }
 
 /// [`before_targets`] for those of the objects `ids` that are in stored art or in opacity masks. The paint in
@@ -666,10 +674,12 @@ pub fn before_stored_targets(d: &mut Document, ids: &[NodeId], limit: usize) -> 
     let symbols = d.layers.len();
     let holding: Vec<(usize, Arc<Node>)> = d.art_roots().cloned().enumerate().filter(|(_, root)| holds_any(root, &targets)).collect();
     let mut over = false;
+    let (mut converted, mut left) = (ChangedMasks::default(), ChangedMasks::default());
     for (i, mut root) in holding {
         let symbol = i.checked_sub(symbols).and_then(|i| d.symbols.get(i));
         let convert = symbol.is_none_or(|sym| !sym.dynamic);
-        over |= before_stored_in(d, Arc::make_mut(&mut root), &targets, convert, limit);
+        let masks = if convert { &mut converted } else { &mut left };
+        over |= before_stored_in(d, Arc::make_mut(&mut root), &targets, convert, limit, masks);
         if let Some(place) = d.art_roots_mut().nth(i) {
             *place = root;
         }
@@ -981,6 +991,40 @@ mod tests {
             let returned: Vec<NodeId> = before_leaving(&mut d, &[NodeId(30)], 1_024).unwrap().into_iter().collect();
             assert_eq!(returned, left, "{what}: the command");
         }
+    }
+
+    /// The stroke of a group in an opacity mask that two objects share becomes art once, and the objects go on sharing
+    /// the mask.
+    #[test]
+    fn paint_in_a_shared_opacity_mask_becomes_art_for_both_objects() {
+        let instance = Node::new(NodeId(30), NodeKind::SymbolInstance { symbol: "Dot".into(), xf: craft_geom::Affine::IDENTITY });
+        let mask = vectorcraft_doc::OpacityMask::new(painted(20, instance), true);
+        let mut d = Document::new(100.0, 100.0);
+        let layer = d.layers[0].id;
+        for id in [11, 12] {
+            let object = Node::group(NodeId(id), vec![]).with_mask(Some(Box::new(mask.clone())));
+            d.insert(Some(layer), 0, object).unwrap();
+        }
+        d.raise_next_id(100);
+        assert!(!before_stored_targets(&mut d, &[NodeId(30)], 1_024), "no paint is left over the instance");
+        let [one, two] = [11, 12].map(|id| &d.node(NodeId(id)).unwrap().extras().mask.as_ref().unwrap().art);
+        assert!(one.appearance.stroke().is_none(), "the stroke of the group is art");
+        assert!(Arc::ptr_eq(one, two), "the objects share the mask");
+    }
+
+    /// The search for an object goes through an opacity mask once when many objects share it: 40 masks inside each
+    /// other, each on two objects, would take 2^40 visits otherwise.
+    #[test]
+    fn finds_objects_in_deeply_shared_opacity_masks() {
+        let bottom = NodeId(10);
+        let mut art = Node::group(bottom, vec![]);
+        for id in (11..131).step_by(3) {
+            let mask = vectorcraft_doc::OpacityMask::new(art, true);
+            let children = [id + 1, id + 2].map(|id| Arc::new(Node::group(NodeId(id), vec![]).with_mask(Some(Box::new(mask.clone())))));
+            art = Node::group(NodeId(id), children.into());
+        }
+        assert!(!holds_any(&art, &HashSet::from([NodeId(9)])));
+        assert!(holds_any(&art, &HashSet::from([bottom])));
     }
 
     /// The same for the art of a blend's steps and of a Repeat's copies.

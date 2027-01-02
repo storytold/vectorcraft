@@ -581,11 +581,41 @@ pub(crate) struct PreviewCopies {
     pub(crate) ids: Vec<NodeId>,
 }
 
+/// A number for an interaction, an undo group or a scope in one. No other one of this process has it.
+pub(crate) fn new_step_id() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// What `edit.undoGroup.begin` began ([`Session::explicit_undo_group`]), which opens an [`UndoGroup`] in each document it
+/// holds.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct ExplicitUndoGroup {
+    /// What tells the group from a later one ([`new_step_id`]).
+    pub(crate) id: u64,
+    /// The name of the undo step (`None`: after its first edit).
+    pub(crate) label: Option<String>,
+    /// Who began it. An `edit.undoGroup.end` that names an owner ends only the group of that owner. `None`: the begin named
+    /// none.
+    pub(crate) owner: Option<String>,
+    /// The number of the open step that its begin joined, when that step belongs to no group of a begin. Edits in that
+    /// step's document belong to the step, and the group opens only in the documents opened while the step is open. `None`:
+    /// the group holds the document that was active at the begin.
+    pub(crate) beside: Option<u64>,
+    /// Whether the journal has the begin. A group begun beside a step is recorded when it first holds a document.
+    pub(crate) recorded: bool,
+}
+
 /// An open undo group ([`Session::begin_undo_group`]): the edits made in it are one undo step.
 #[derive(Clone, Debug)]
 pub struct UndoGroup {
-    /// What tells the group from a later one in the same document.
-    pub(crate) id: Arc<()>,
+    /// What tells the group from a later one in the same document ([`new_step_id`]).
+    pub(crate) id: u64,
+    /// Whether it was opened for the group that `edit.undoGroup.begin` began ([`ExplicitUndoGroup`]).
+    pub(crate) explicit: bool,
+    /// The number of the first journal entry after the group opened, moved down when a canceled group or scope of another
+    /// document takes out entries before it.
+    pub(crate) start: usize,
     /// The new-art paints from before the group's first command.
     pub(crate) paint: vectorcraft_tools::PaintDefaults,
     /// The selected gradient stop, midpoint and freeform point when the group began.
@@ -603,11 +633,13 @@ pub struct UndoGroup {
     pub(crate) reselect_changed: bool,
     /// The numbers of the journal entries made in the group's document while it was open: a canceled
     /// group drops them. An entry that changed the active document has the index of the document it
-    /// left active, and a canceled group turns it into that change.
+    /// left active, and a canceled group turns it into that change. An `edit.undoGroup.end` that left
+    /// this group open is not among them.
     pub(crate) journal: Vec<(usize, Option<usize>)>,
     /// For each `command.batch` entry in `journal`, the steps of its `commands` that belong to the
     /// group (by number), each with the index of the document it left active when it changed the
-    /// active document: a canceled group drops those steps and keeps the batch's other ones.
+    /// active document: a canceled group drops those steps and keeps the batch's other ones, an
+    /// `edit.undoGroup.end` that left this group open included.
     pub(crate) steps: Vec<BatchSteps>,
     /// The journal entries and batch steps in which Undo or Redo moved through steps outside the group,
     /// by entry number. A canceled group keeps them. A canceled scope that puts back the document of
@@ -655,7 +687,7 @@ pub(crate) struct MovedState {
 #[derive(Clone, Debug)]
 pub(crate) struct JoinedScope {
     /// [`UndoScope::id`].
-    pub(crate) id: Arc<()>,
+    pub(crate) id: u64,
     /// The number of the scope's first journal entry, moved down when a canceled group or scope of
     /// another document takes out entries before it.
     pub(crate) journal: usize,
@@ -744,7 +776,7 @@ pub struct UndoScope {
     pub(crate) uid: u64,
     /// What tells the scope from the others that joined its undo group ([`JoinedScope::id`]), or the
     /// group the scope opened from a later one ([`UndoGroup::id`]).
-    pub(crate) id: Arc<()>,
+    pub(crate) id: u64,
     /// The group's [`UndoGroup::joined_scopes`] when the scope began.
     pub(crate) outer_scopes: Vec<JoinedScope>,
     /// The character settings for new type when the scope began, which canceling it puts back.
@@ -776,8 +808,12 @@ pub struct UndoScope {
     pub(crate) isolation: Option<NodeId>,
     pub(crate) isolation_changes: crate::doc_state::IsolationChanges,
     /// The new-art colors and the group's color-mode history metadata at the scope's start.
-    /// Only used when cancelling a joined scope that converted those colors.
+    /// A canceled joined scope that converted those colors puts them back. A scope is not taken back when an undo group
+    /// of another document ended in it with other new-art colors ([`Session::replay_paint_scope`]).
     pub(crate) paint: vectorcraft_tools::PaintDefaults,
+    /// The steps of other documents that kept new-art paints for Redo when the scope began, by
+    /// [`crate::HistoryEntry::serial`]. The steps of undo groups that were open then are left out.
+    pub(crate) paint_steps: Vec<u64>,
     pub(crate) color_mode_paints: Option<(vectorcraft_tools::PaintDefaults, vectorcraft_tools::PaintDefaults)>,
     /// The objects the group's step named at the scope's start ([`crate::HistoryEntry::subject`]),
     /// restored when a joined scope is canceled.

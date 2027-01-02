@@ -1,5 +1,6 @@
 //! File (document-level) and Edit commands, plus document queries.
 
+use crate::interaction::{ExplicitUndoGroup, new_step_id};
 use crate::swatch_state::Delivery;
 pub(super) use vectorcraft_flatten::placed::pasted_frame_ids;
 
@@ -9,7 +10,7 @@ use std::sync::Arc;
 
 use craft_geom::{Affine, Point, Rect, Vec2};
 use serde_json::{Value, json};
-use vectorcraft_doc::{Document, IdMap, IdSet, Node, NodeId, NodeKind, RulerMode, Selection, SymbolBoxes, TransformedMasks, Unit};
+use vectorcraft_doc::{ChangedMasks, Document, IdMap, IdSet, Node, NodeId, NodeKind, RulerMode, Selection, SymbolBoxes, TransformedMasks, Unit};
 use vectorcraft_tools::distort::perspective::{PerspectiveGrid, Plane};
 use vectorcraft_tools::meshedit::EditPoints;
 
@@ -186,7 +187,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Begin Undo Group",
             [],
             None,
-            "{label?: string} until edit.undoGroup.end, the edits made in the document active at the begin, and in each document opened or created before then (also when no document is open; the edits of a command that opens a document and edits it stay that command's undo step), are one undo step in that document, named `label` (else after its first edit); in a document that was open before the begin and is switched to (document.activate), each edit stays its own undo step: for automation, such as MCP command_batch with `atomic` (#1163); a preview, or a step of a command.batch that runs as a preview, cannot begin one",
+            "{label?: string, owner?: string (a name the caller makes up for this group), documents?: [index…] (the zero-based indexes of open documents the group holds in place of the active document; a recorded action leaves it out, so a begin in a batch then takes the active document;recorded for journal playback), joined?: n (the number that an earlier begin gave, without label, owner or documents: begins nothing, and `open` in the reply says whether that group or step is still open, whichever document is active)} until edit.undoGroup.end, the edits made in the document active at the begin, and in each document opened or created before then (also when no document is open; the edits of a command that opens a document and edits it stay that command's undo step), are one undo step in that document, named `label` (else after its first edit); in a document that was open before the begin and is switched to (document.activate), each edit stays its own undo step: for automation, such as MCP command_batch with `atomic` (#1163). With `owner`, an edit.undoGroup.end that names another owner leaves the group open, and the begin opens none while a group is open or while a step is being made in the active document that the edits would join (such as a number that the user drags in the Transform panel, but not typing, a drag with a tool other than the Quick Pen or a dialog's preview), so that the edits belong to that group or step → {began, number?: the number of the group that it began, joined?: the number of that group or step, when the begin opens none; a number stays the same until the group or step ends. A begin that joins a step returns both when no group is open: `number` is then that of a group for the documents opened while the step is open, whose edits are one undo step in each until the end with that owner, added?: true when the open group was begun in another document and now takes the edits of the active document too} with `owner`. A begin without an owner joins an open group, which keeps its owner. The desktop and web apps end a group with an owner when a control request begins one for another owner after they were idle for 10 seconds, and once they were idle for 60 seconds (while a request runs or waits for its answer, keys or pointer moves that a request queued wait for the window, a script or a plug-in runs, or the user drags a value in a step of the group, the group stays open and later edits join it); the desktop app also ends it when a request kept it busy until more than 60 seconds after it arrived. A preview, or a step of a command.batch that runs as a preview, cannot begin one",
             always,
             undo_group_begin
         ),
@@ -195,7 +196,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "End Undo Group",
             [],
             None,
-            "{cancel?: bool} close the undo group: its edits stay one undo step or, with `cancel`, are undone and the prior Redo steps return; a preview, or a step of a command.batch that runs as a preview, cannot close one",
+            "{cancel?: bool, owner?: string} close the undo group: its edits stay one undo step or, with `cancel`, are undone and the prior Redo steps return; with `owner`, only the group that edit.undoGroup.begin began with that owner, and with no such group open nothing changes → {closed: [the numbers of the groups and steps that it closed]}, and with `owner` {ended, closed? (left out when nothing ended)}; a preview, or a step of a command.batch that runs as a preview, cannot close one",
             always,
             undo_group_end
         ),
@@ -222,7 +223,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Paste",
             ["Edit"],
             Some("Cmd+V"),
-            "{center?: [x, y], artboardsAt?: [x, y], dx?, dy?, swatchConflict?, profileMismatch?: \"preserveNumbers\"|\"convert\"|{rgb?, cmyk?}} paste centred on `center` (the app passes the view centre) by the bounds the objects have once they are pasted, else offset by dx/dy (default: the Paste Offset preference); copied artboards and their art ignore `center`, dx and dy. Pasting brings the image blobs, symbols, patterns, global and spot swatches (with the tint swatches of the tints used), gradient swatches, graphic styles, character and paragraph styles, brushes and composite fonts the objects use; one of the same name that differs, or a composite font named like an installed font, comes in renamed. swatchConflict, for a swatch whose name the document gives another colour (clipboard.conflicts): \"merge\" (default: the objects take the document's swatch; legend labels in a pie's wedges that it turns dark or light take a redraw's contrast, unless their fill is their own, also for a pie in the art of a symbol, pattern, brush or graph design the paste brings) | \"add\" (paste renames the incoming swatch and its plate in each separated image) | {name: \"merge\"|\"add\"}. profileMismatch, for colors copied from a document whose RGB or CMYK profile is not this document's (clipboard.profileMismatch): \"preserveNumbers\" keeps their numbers, \"convert\" converts them into this document's profile with the working intent, and {rgb?, cmyk?} gives one of those for each model (default, also for a model left out and for null: as the model's policy of edit.colorSettings says; any other value is an error; colors whose source or destination profile is not available keep their numbers, also with \"convert\" (clipboard.profileMismatch's convertible: false); every paste command takes it, and the reply's profileMismatch lists [{model, clipboard, document, choice, blackPointCompensationSkipped?}] and warning reports skipped black-point compensation). In a document in CMYK mode, RGB colors of objects copied from another document or from outside one then become CMYK through its color settings, as Document Color Mode converts them, also after profileMismatch keeps their numbers and when their profile is not available; Gray, Lab and Lab spot colors keep their models, and objects pasted back into the document they were copied from keep RGB colors in RGB. Threaded type copied with every frame of its thread is linked to its own pasted frames in the same order; frames copied without the rest of their thread paste unlinked with the text they hold (every paste command). With Paste Remembers Layers on (layer.pasteRemembersLayers), objects go back into the layers and sublayers they came from (by the names of the layer and the layers around it in another document; a missing sublayer is made inside its layer; a hidden or locked one is an error and nothing is pasted, except the Screen Print Marks layer for the marks copied with their artboard). While an opacity mask is edited, objects go into the mask and art copied with artboards still goes back into its own layers. Artboards copied with artboard.copy come with their art, together right of the last artboard as they lay, or centered on `artboardsAt` (the Artboard tool's canvas menu passes the right-click point; a value that is not [x, y] is an error) (the other paste commands but Paste on All Artboards: where they were), their art back in the layers it came from, and the Artboard tool, when chosen, selects them. In Draw Inside (view.drawMode) the objects go inside the object drawn into, as new art does, and Paste Remembers Layers doesn't apply; edit.pasteInPlace and edit.pasteOnAllArtboards do the same, and in Draw Behind they go behind the selection as edit.pasteInBack puts them; edit.pasteInFront and edit.pasteInBack ignore the drawing mode. Every paste command is an error when the objects share an opacity mask, as paths copied out of a compound path do, and its copies after the first would hold more than 250,000 objects → {ids, artboard: the first new artboard's index or null, artboards: the new artboards' indices, added: resources added, merged: conflicts merged, renamed: [{kind, from, to}], warnings?: [text] (every paste command: those the clipboard.importSvg, importPdf, importEps, importEmf or importCad that loaded the objects gave, and those of clipboard.importImage's image, which each paste takes in by this document's color settings and policies; this command also warns of objects it could not center on `center`, as where the canvas has no room for them around it; pixel-aligned art counts as centered up to half a point away)}",
+            "{center?: [x, y], artboardsAt?: [x, y], dx?, dy?, swatchConflict?, profileMismatch?: \"preserveNumbers\"|\"convert\"|{rgb?, cmyk?}} paste centred on `center` (the app passes the view centre) by the bounds the objects have once they are pasted, else offset by dx/dy (default: the Paste Offset preference); copied artboards and their art ignore `center`, dx and dy. Pasting brings the image blobs, symbols, patterns, global and spot swatches (with the tint swatches of the tints used), gradient swatches, graphic styles, character and paragraph styles, brushes and composite fonts the objects use; one of the same name that differs, an image, symbol, pattern or brush whose name the document or the copied art uses for one it does not have, or a composite font named like an installed font, comes in renamed. swatchConflict, for a swatch whose name the document gives another colour (clipboard.conflicts): \"merge\" (default: the objects take the document's swatch; legend labels in a pie's wedges that it turns dark or light take a redraw's contrast, unless their fill is their own, also for a pie in the art of a symbol, pattern, brush or graph design the paste brings) | \"add\" (paste renames the incoming swatch and its plate in each separated image) | {name: \"merge\"|\"add\"}. profileMismatch, for colors copied from a document whose RGB or CMYK profile is not this document's (clipboard.profileMismatch): \"preserveNumbers\" keeps their numbers, \"convert\" converts them into this document's profile with the working intent, and {rgb?, cmyk?} gives one of those for each model (default, also for a model left out and for null: as the model's policy of edit.colorSettings says; any other value is an error; colors whose source or destination profile is not available keep their numbers, also with \"convert\" (clipboard.profileMismatch's convertible: false); every paste command takes it, and the reply's profileMismatch lists [{model, clipboard, document, choice, blackPointCompensationSkipped?}] and warning reports skipped black-point compensation). In a document in CMYK mode, RGB colors of objects copied from another document or from outside one then become CMYK through its color settings, as Document Color Mode converts them, also after profileMismatch keeps their numbers and when their profile is not available; Gray, Lab and Lab spot colors keep their models, and objects pasted back into the document they were copied from keep RGB colors in RGB. Threaded type copied with every frame of its thread is linked to its own pasted frames in the same order; frames copied without the rest of their thread paste unlinked with the text they hold (every paste command). With Paste Remembers Layers on (layer.pasteRemembersLayers), objects go back into the layers and sublayers they came from (by the names of the layer and the layers around it in another document; a missing sublayer is made inside its layer; a hidden or locked one is an error and nothing is pasted, except the Screen Print Marks layer for the marks copied with their artboard). While an opacity mask is edited, objects go into the mask and art copied with artboards still goes back into its own layers. Artboards copied with artboard.copy come with their art, together right of the last artboard as they lay, or centered on `artboardsAt` (the Artboard tool's canvas menu passes the right-click point; a value that is not [x, y] is an error) (the other paste commands but Paste on All Artboards: where they were), their art back in the layers it came from, and the Artboard tool, when chosen, selects them. In Draw Inside (view.drawMode) the objects go inside the object drawn into, as new art does, and Paste Remembers Layers doesn't apply; edit.pasteInPlace and edit.pasteOnAllArtboards do the same, and in Draw Behind they go behind the selection as edit.pasteInBack puts them; edit.pasteInFront and edit.pasteInBack ignore the drawing mode. Pasted objects that share an opacity mask, as paths copied out of a compound path do, share one copy of it. A file holds the mask once for each of them: every paste command is an error when the masks of its objects after the first would hold more than 250,000 objects there → {ids, artboard: the first new artboard's index or null, artboards: the new artboards' indices, added: resources added, merged: conflicts merged, renamed: [{kind, from, to}], warnings?: [text] (every paste command: those the clipboard.importSvg, importPdf, importEps, importEmf or importCad that loaded the objects gave, and those of clipboard.importImage's image, which each paste takes in by this document's color settings and policies; this command also warns of objects it could not center on `center`, as where the canvas has no room for them around it; pixel-aligned art counts as centered up to half a point away)}",
             has_clipboard,
             |s, p| paste(s, p, PasteMode::Offset)
         ),
@@ -276,7 +277,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Duplicate",
             ["Edit"],
             None,
-            "{ids?: [id…] (selected first; default: the selection), dx?, dy?} duplicate the selection in place (offset optional); an error when the copies of an opacity mask that the objects share would hold more than 250,000 objects, as in edit.paste",
+            "{ids?: [id…] (selected first; default: the selection), dx?, dy?} duplicate the selection in place (offset optional); the copies of objects that share an opacity mask share one copy of it",
             has_selection,
             duplicate
         ),
@@ -741,28 +742,141 @@ fn dialog_preview_open(s: &Session) -> bool {
     s.active().and_then(|d| d.interaction.as_ref()).is_some_and(|it| it.dialog_preview)
 }
 
+/// The number of the open step that the next edits in the active document belong to
+/// ([`crate::interaction::new_step_id`]), which stays the same until that step ends: the undo group that something else
+/// opened in the document, such as the one of a number that the user drags, else the group that `edit.undoGroup.begin`
+/// began, else the live preview of a panel. Typing is no such step, and neither is the interaction that a batch runs its
+/// steps in. An interaction that is set aside while the command runs ([`Session::outside_interaction`]) is none either,
+/// because edits are made outside it.
+fn open_step(s: &Session) -> Option<u64> {
+    let st = s.active();
+    let group = st.and_then(|st| st.undo_group.as_ref());
+    // A group begun beside a step takes only the edits of the documents that have it open.
+    let holds = |begun: &ExplicitUndoGroup| group.map_or(begun.beside.is_none(), |group| group.explicit);
+    if let Some(begun) = s.explicit_undo_group.as_ref().filter(|begun| holds(begun)) {
+        return Some(begun.id);
+    }
+    let preview = || st?.interaction.as_ref().filter(|it| s.batch_stash.is_none() && it.label != "Typing").map(|it| it.id);
+    group.map(|group| group.id).or_else(preview)
+}
+
 fn undo_group_begin(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "edit.undoGroup.begin";
     if s.previewing {
         return Err(bad(C, "an undo group does not begin in a preview"));
+    }
+    if let Some(joined) = p.get("joined").filter(|v| !v.is_null()) {
+        let number = joined.as_u64().ok_or_else(|| bad(C, "`joined` must be the number that an earlier begin gave"))?;
+        if ["label", "owner", "documents"].iter().any(|key| p.get(key).is_some_and(|v| !v.is_null())) {
+            return Err(bad(C, "`joined` goes without `label`, `owner` and `documents`: it begins no group"));
+        }
+        return Ok(json!({ "began": false, "open": s.step_is_open(number) }));
     }
     let label = match p.get("label") {
         None | Some(Value::Null) => None,
         Some(Value::String(l)) if !l.trim().is_empty() && l.chars().count() <= 200 => Some(l.trim().to_string()),
         Some(_) => return Err(bad(C, "`label` must be a non-empty name of at most 200 characters")),
     };
-    s.explicit_undo_group = Some(label.clone());
-    s.begin_named_undo_group(label);
-    ok()
+    let owner = undo_group_owner(p, C)?;
+    let documents = if let Some(documents) = p.get("documents").filter(|v| !v.is_null()) {
+        let indexes = documents.as_array().ok_or_else(|| bad(C, "`documents` must be a list of document indexes"))?;
+        let mut included = BTreeSet::new();
+        for index in indexes {
+            let index =
+                index.as_u64().and_then(|n| usize::try_from(n).ok()).ok_or_else(|| bad(C, "`documents` must be a list of document indexes"))?;
+            let doc = s.documents().get(index).ok_or_else(|| bad(C, format!("`documents` index {index} names no open document")))?;
+            included.insert(doc.uid);
+        }
+        Some(included)
+    } else {
+        None
+    };
+    s.forget_unused_undo_group();
+    let begun = s.explicit_undo_group.as_ref().map(|begun| begun.id);
+    if owner.is_some()
+        && let Some(joined) = open_step(s).or(begun)
+    {
+        return Ok(join_open_step(s, joined, label, owner));
+    }
+    let id = s.begun_undo_group().map_or_else(new_step_id, |begun| begun.id);
+    let reply = if owner.is_some() { json!({ "began": true, "number": id }) } else { Value::Null };
+    // A begin that names no owner joins the group that is open, which stays its owner's to end.
+    let owner = owner.or_else(|| s.undo_group_owner().map(str::to_owned));
+    s.explicit_undo_group = Some(ExplicitUndoGroup { id, label, owner, beside: None, recorded: true });
+    if let Some(documents) = documents {
+        let outside: Vec<_> = s.documents().iter().map(|st| st.uid).filter(|uid| !documents.contains(uid)).collect();
+        s.open_undo_groups_in_new_documents(&outside);
+    } else {
+        s.open_explicit_undo_group();
+    }
+    Ok(reply)
+}
+
+/// The reply to an `edit.undoGroup.begin` of `owner` whose edits belong to the open group or step with the number `joined`.
+/// The group that an earlier begin began takes in the active document. Beside another step, when no group is begun, one of
+/// `owner` begins that holds only the documents opened while the step is open, and the reply has its `number`.
+fn join_open_step(s: &mut Session, joined: u64, label: Option<String>, owner: Option<String>) -> Value {
+    let mut reply = json!({ "began": false, "joined": joined });
+    let outside = s.active().is_some_and(|st| st.undo_group.is_none());
+    match &mut s.explicit_undo_group {
+        // The open group may have begun in another document, and this one was open then.
+        Some(begun) if outside && begun.id == joined => {
+            begun.beside = None;
+            // The journal has no begin of the group yet: the entry of this one begins it in playback.
+            let first_begin = (!std::mem::replace(&mut begun.recorded, true)).then(|| (begun.label.clone(), begun.owner.clone()));
+            s.open_explicit_undo_group();
+            if let Some((first_label, first_owner)) = first_begin {
+                s.note_journal("owner", json!(first_owner));
+                if first_label.is_some() || label.is_some() {
+                    s.note_journal("label", json!(first_label));
+                }
+                // Without a list, playback opens the group in the active document, whatever list this begin gave.
+                let documents = Some(s.begun_undo_group_documents()).filter(|documents| documents.len() > 1);
+                s.note_journal("documents", json!(documents));
+            }
+            reply["added"] = json!(true);
+        }
+        Some(_) => {}
+        None => {
+            let id = new_step_id();
+            s.explicit_undo_group = Some(ExplicitUndoGroup { id, label, owner, beside: Some(joined), recorded: false });
+            reply["number"] = json!(id);
+        }
+    }
+    reply
 }
 
 fn undo_group_end(s: &mut Session, p: &Value) -> Result<Value> {
-    let cancel = switch_or(p, "cancel", false, "edit.undoGroup.end")?;
+    const C: &str = "edit.undoGroup.end";
+    let cancel = switch_or(p, "cancel", false, C)?;
+    let owner = undo_group_owner(p, C)?;
     if s.previewing {
-        return Err(bad("edit.undoGroup.end", "an undo group does not end in a preview"));
+        return Err(bad(C, "an undo group does not end in a preview"));
     }
-    s.end_undo_group(cancel);
-    ok()
+    if owner.is_none() {
+        let closed = s.undo_group_numbers();
+        s.end_undo_group(cancel);
+        return Ok(json!({ "closed": closed }));
+    }
+    if s.explicit_undo_group.as_ref().is_none_or(|begun| begun.owner != owner) {
+        return Ok(json!({ "ended": false }));
+    }
+    let Some(begun) = s.begun_undo_group().map(|begun| begun.id) else {
+        // No document opened in the group that was begun beside a step.
+        s.explicit_undo_group = None;
+        return Ok(json!({ "ended": false }));
+    };
+    s.end_explicit_undo_group(cancel);
+    Ok(json!({ "ended": true, "closed": [begun] }))
+}
+
+/// The `owner` of an undo group in the params `p` of `command`; `None` when they name none.
+fn undo_group_owner(p: &Value, command: &str) -> Result<Option<String>> {
+    match p.get("owner") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(owner)) if !owner.trim().is_empty() && owner.chars().count() <= 200 => Ok(Some(owner.clone())),
+        Some(_) => Err(bad(command, "`owner` must be a non-empty name of at most 200 characters")),
+    }
 }
 
 /// What is still in progress (typing, a drag) is a step of its own: keep it before the history
@@ -2336,8 +2450,11 @@ fn paste_clip(s: &mut Session, p: &Value, mode: PasteMode, clip: &Clipboard, cho
         let parts: Vec<Arc<Node>> = clip.nodes.iter().cloned().map(Arc::new).collect();
         for xf in placements {
             let mut frames = HashMap::new();
-            // A pasted connector is attached to the objects pasted with it.
-            let copies = d.reid_connector_parts(&parts);
+            // A pasted connector is attached to the objects pasted with it, and pasted objects share the opacity
+            // masks that the copied ones share. Each placement has masks of its own.
+            let mut copies = d.reid_connector_parts(&parts);
+            imported.apply_all(clip, &mut copies, d);
+            let mut masks = TransformedMasks::default();
             for (k, (n, mut c)) in clip.nodes.iter().zip(copies).enumerate() {
                 if !clip.text_threads.is_empty() {
                     pasted_frame_ids(n, &c, &mut frames);
@@ -2345,16 +2462,13 @@ fn paste_clip(s: &mut Session, p: &Value, mode: PasteMode, clip: &Clipboard, cho
                 // A pasted object never goes in as a clip group's clipping path, so a copied clipping
                 // path comes back as an ordinary path that the path commands work on (#9227).
                 c.set_clipping_path(false);
-                // A pasted symbol set packs from the density recorded for it at Copy.
-                d.carry_set_densities(n, &c, &clip.set_densities);
-                imported.apply(&mut c, d);
                 let marks = board_ids.iter().any(|(from, to)| super::addons::retag_screen_marks(&mut c, *from, *to));
                 let sc = vectorcraft_doc::Scaling { patterns: mode == PasteMode::Drag || clip.foreign, ..Default::default() };
                 if xf != Affine::IDENTITY {
                     // A cross-document drag carries the graphic's appearance with it,
                     // including the pattern phase, independently of transform-tool settings.
                     // So does art read from another app's data.
-                    move_pasted(&mut c, xf, sc, clip.foreign);
+                    move_pasted(&mut c, xf, sc, clip.foreign, &mut masks);
                 }
                 let layer = match remembered.get(k) {
                     Some(Some(Remembered::Layer(l))) => Some(*l),
@@ -2417,12 +2531,12 @@ fn paste_clip(s: &mut Session, p: &Value, mode: PasteMode, clip: &Clipboard, cho
                                 }
                                 None => usize::MAX,
                             };
-                            super::object::keep_pixel_aligned(&mut c, sc);
+                            super::object::keep_pixel_aligned_with(&mut c, sc, &mut masks);
                             new_ids.push(d.insert(outer_par, insert_idx, c)?);
                         }
                     }
                 } else {
-                    super::object::keep_pixel_aligned(&mut c, sc);
+                    super::object::keep_pixel_aligned_with(&mut c, sc, &mut masks);
                     super::buildcmds::clear_part_name(d, par, &mut c);
                     *placed.entry(par).or_default() += 1;
                     new_ids.push(d.insert(par, idx, c)?);
@@ -2671,12 +2785,13 @@ fn is_centered(d: &Document, ids: &[NodeId], off: Vec2) -> bool {
 }
 
 /// Moves pasted object `node` by `xf`. The unlinked opacity masks of art read from another app's data
-/// (`foreign`) move with it, as those of placed art do.
-fn move_pasted(node: &mut Node, xf: Affine, scaling: vectorcraft_doc::Scaling, foreign: bool) {
+/// (`foreign`) move with it, as those of placed art do. `masks` is for all the objects of one placement, which go on
+/// sharing their masks.
+fn move_pasted(node: &mut Node, xf: Affine, scaling: vectorcraft_doc::Scaling, foreign: bool, masks: &mut TransformedMasks) {
     if foreign {
-        vectorcraft_doc::pattern::place_art(node, xf, scaling);
+        vectorcraft_doc::pattern::place_art_with(node, xf, scaling, masks);
     } else {
-        node.transform(xf, scaling);
+        node.transform_with(xf, scaling, masks);
     }
 }
 
@@ -2927,9 +3042,10 @@ pub(crate) fn duplicate_beside(
     xf: Affine,
     below: bool,
 ) -> Result<Vec<NodeId>> {
+    let mut masks = TransformedMasks::default();
     let out = copy_beside(d, roots, below, |_, _, c| {
-        c.transform(xf, true);
-        super::object::keep_pixel_aligned(c, true.into());
+        c.transform_with(xf, true, &mut masks);
+        super::object::keep_pixel_aligned_with(c, true.into(), &mut masks);
     })?;
     sel.set(out.iter().copied());
     Ok(out)
@@ -2954,7 +3070,6 @@ pub(crate) fn copy_beside(
     mut change: impl FnMut(&mut Document, &Node, &mut Node),
 ) -> Result<Vec<NodeId>> {
     let paths = d.index_paths(roots.iter().copied());
-    super::object::check_shared_masks(roots.iter().filter_map(|id| paths.get(id)).filter_map(|p| d.node_at(p)))?;
     let mut found: Vec<_> = roots.iter().filter_map(|id| paths.get(id)).collect();
     found.sort_unstable();
     let twice = found.windows(2).any(|w| w[1] == w[0]);
@@ -2983,7 +3098,7 @@ pub(crate) fn copy_beside(
 }
 
 /// One set of [`copy_beside`]'s copies, in which a thread or a connector can only join copies of
-/// the same set.
+/// the same set. The copies of objects that share an opacity mask share one copy of it.
 fn copy_round(d: &mut Document, roots: &[NodeId], below: bool, change: &mut impl FnMut(&mut Document, &Node, &mut Node)) -> Result<Vec<NodeId>> {
     let paths = d.index_paths(roots.iter().copied());
     let mut found: Vec<_> = roots.iter().filter_map(|id| paths.get(id)).collect();
@@ -3013,11 +3128,11 @@ fn copy_round(d: &mut Document, roots: &[NodeId], below: bool, change: &mut impl
         }
         out
     } else {
-        let mut out = vec![];
+        let (mut out, mut masks) = (vec![], ChangedMasks::default());
         for id in roots {
             let Some((par, idx, _)) = d.position(*id) else { continue };
-            let Some(n) = d.node(*id).cloned() else { continue };
-            let mut c = d.reid_with_connectors(&n);
+            let Some(n) = d.node(*id).cloned().map(Arc::new) else { continue };
+            let Some(mut c) = d.reid_connector_parts_with(std::slice::from_ref(&n), &mut masks).pop() else { continue };
             pasted_frame_ids(&n, &c, &mut frames);
             c.set_clipping_path(false);
             change(d, &n, &mut c);

@@ -107,8 +107,8 @@ pub(crate) use batch::{
 };
 pub use dxf::{UNSUPPORTED, Unsupported, unsupported, write_hint};
 pub use encode::{
-    ARTBOARD_PARAMS, ArtboardPick, EDITING_LEFT_OUT, Encoded, Note, NoteKind, encode, encode_all, encode_all_with_base, encode_with_notes,
-    encode_with_warnings, export_art_bounds, note_texts, output_art_bounds, writes_native,
+    ARTBOARD_PARAMS, ArtboardPick, EDITING_LEFT_OUT, Encoded, Note, NoteKind, clamped_ppi, encode, encode_all, encode_all_with_base,
+    encode_with_notes, encode_with_warnings, export_art_bounds, note_texts, output_art_bounds, writes_native,
 };
 pub(crate) use encode::{anti_alias, background, encode_with_notes_and_base, encode_with_warnings_and_base, folder_of, with_single_artboard};
 pub(crate) use export::{
@@ -142,10 +142,10 @@ pub(crate) use load::source;
 pub(crate) use load::wait_for_native_type_fonts;
 pub use load::{
     FileBytes, KEPT_LINKS, Loaded, OLD_INK_COLORS, RasterImage, ReadFile, ReadFrom, TemplatePrefs, check_opens_placeholder,
-    check_opens_without_pdf_part, detect, detects_readable, file_name, gives_import_options, load, load_with, open_bytes, open_bytes_with, open_read,
-    open_template, raster_image, read_file_for_open, read_for_open, read_for_open_asking, read_for_template, read_input_for_open,
-    read_input_for_template, read_open_file_for_open, read_shared_for_open, read_shared_for_template, read_stamped_for_open, share_file,
-    texture_image, trimmed,
+    check_opens_without_pdf_part, check_places_placeholder, detect, detects_readable, file_name, gives_import_options, load, load_with, open_bytes,
+    open_bytes_with, open_read, open_template, raster_image, read_file_for_open, read_for_open, read_for_open_asking, read_for_template,
+    read_input_for_open, read_input_for_template, read_open_file_for_open, read_shared_for_open, read_shared_for_template, read_stamped_for_open,
+    share_file, texture_image, trimmed,
 };
 pub(crate) use load::{InkColors, kept_bytes, lost_images, with_ink_colors};
 pub(crate) use load::{KnownFiles, check_files_not_lossy_overwrite, check_not_lossy_overwrite};

@@ -15,6 +15,7 @@ use super::Result;
 use super::clipboard::Clipboard;
 use super::clipboard::resources::{Imported, SwatchChoices, same_definition};
 use super::graph::tile_fits_art;
+use super::place::adopt::{LackingNames, NamesInArt};
 use super::swatchlib::LibraryInfo;
 use super::textwrap::AddedWrap;
 use super::tile_fit::{fits_here, may_fit_here, same_options};
@@ -105,17 +106,19 @@ pub(crate) type SwatchNames = Vec<(String, String)>;
 /// to Swatches adds such a color, so that the pattern keeps the library's colors. Those colors
 /// merge instead when that reuses a pattern of `d` that keeping them would add again
 /// ([`probe_import`]). A swatch that comes in under a numbered name skips the names in
-/// `reserved`. The import's warnings go to `warnings`, and `wrap` is shared by the imports of one
-/// command.
+/// `reserved`. The import's warnings go to `warnings`. The imports of one command share `wrap` and
+/// `in_art`, the names that art gives for resources `d` does not have, with those of all the
+/// patterns that the command imports ([`lacking_names`]).
 pub(crate) fn import(
     d: &mut Document,
     lib: &Document,
     name: &str,
     reserved: &Reserved,
+    in_art: &NamesInArt,
     wrap: &mut AddedWrap,
     warnings: &mut Vec<String>,
 ) -> Result<(String, SwatchNames, SwatchNames)> {
-    let (mut imported, added, reused) = try_import(d, lib, name, reserved)?;
+    let (mut imported, added, reused) = try_import(d, lib, name, reserved, in_art)?;
     imported.lay_out_added(d, wrap);
     for warning in std::mem::take(&mut imported.warnings) {
         if !warnings.contains(&warning) {
@@ -128,16 +131,22 @@ pub(crate) fn import(
 /// [`import`] for a copy of a document that shows what it would do, whose added art keeps its type
 /// without a layout ([`Clipboard::try_import_into`]) → what the import did, and the swatches as
 /// [`import`] lists them.
-pub(crate) fn try_import(d: &mut Document, lib: &Document, name: &str, reserved: &Reserved) -> Result<(Imported, SwatchNames, SwatchNames)> {
+pub(crate) fn try_import(
+    d: &mut Document,
+    lib: &Document,
+    name: &str,
+    reserved: &Reserved,
+    in_art: &NamesInArt,
+) -> Result<(Imported, SwatchNames, SwatchNames)> {
     let gathered = gather(lib, name);
     let had: std::collections::HashSet<String> = d.swatches_iter().map(|w| w.name.clone()).collect();
     // Without a color to merge or a pattern to reuse, the document is not copied.
     let imported = if !gathered.swatches.is_empty() && has_candidate(d, lib, name) {
-        let (_, probed, imported) = probe_import(d, lib, name, &gathered, reserved)?;
+        let (_, probed, imported) = probe_import(d, lib, name, &gathered, reserved, in_art)?;
         *d = probed;
         imported
     } else {
-        gathered.try_import_into(d, &SwatchChoices::add_all().reserving(reserved), false)?
+        gathered.try_import_among(d, &SwatchChoices::add_all().reserving(reserved), false, in_art)?
     };
     // The library's name of each swatch that has another name in the document.
     let mut renamed: std::collections::HashMap<&str, &str> = std::collections::HashMap::new();
@@ -162,10 +171,21 @@ pub(crate) fn try_import(d: &mut Document, lib: &Document, name: &str, reserved:
     Ok((imported, added, reused))
 }
 
+/// An object painted with pattern `name`.
+fn painted_with(name: &str) -> Node {
+    Node::path(NodeId(0), shapes::rectangle(Rect::new(0.0, 0.0, 1.0, 1.0)), Appearance::basic(pattern_paint(name), Paint::None, 0.0))
+}
+
 /// Pattern `name` of `lib` with the resources its art uses, as an object painted with it is copied.
 pub(crate) fn gather(lib: &Document, name: &str) -> Clipboard {
-    let user = Node::path(NodeId(0), shapes::rectangle(Rect::new(0.0, 0.0, 1.0, 1.0)), Appearance::basic(pattern_paint(name), Paint::None, 0.0));
-    Clipboard::gather(lib, vec![user])
+    Clipboard::gather(lib, vec![painted_with(name)])
+}
+
+/// The names that the art of patterns `names` of `lib`, which come into `d`, gives for images,
+/// symbols, patterns and brushes that `lib` does not have. None of the resources that come in with
+/// any of them takes such a name, whichever pattern comes in first.
+pub(crate) fn lacking_names<'a>(d: &Document, lib: &Document, names: impl Iterator<Item = &'a str>) -> LackingNames {
+    Clipboard::names_lacking_in(lib, names.map(painted_with).collect(), d)
 }
 
 /// The names in `lib` of the swatches that pattern `name` of `lib` brings with its art.
@@ -192,8 +212,8 @@ pub(crate) fn imported_name(imported: &Imported, name: &str) -> String {
 /// whose graphs draw with no design, is compared as [`existing_pattern`] does. One whose art uses
 /// other resources, such as a pattern it is painted with, is imported into a copy of `d` as
 /// [`probe_import`] does, so that those resources are compared too, with numbered names skipping
-/// `reserved`.
-pub(crate) fn present_pattern(d: &Document, lib: &Document, name: &str, reserved: &Reserved) -> Option<(String, SwatchNames)> {
+/// `reserved` and added resources the names in `in_art`.
+pub(crate) fn present_pattern(d: &Document, lib: &Document, name: &str, reserved: &Reserved, in_art: &NamesInArt) -> Option<(String, SwatchNames)> {
     let gathered = gather(lib, name);
     let only_pattern = gathered.patterns.len() == 1
         && gathered.symbols.is_empty()
@@ -212,7 +232,7 @@ pub(crate) fn present_pattern(d: &Document, lib: &Document, name: &str, reserved
     if !has_candidate(d, lib, name) {
         return None;
     }
-    let (_, _, imported) = probe_import(d, lib, name, &gathered, reserved).ok()?;
+    let (_, _, imported) = probe_import(d, lib, name, &gathered, reserved, in_art).ok()?;
     if imported.added != 0 {
         return None;
     }
@@ -243,15 +263,15 @@ pub(crate) fn rename_pattern(d: &mut Document, old: &str, new: &str) {
 }
 
 /// What importing pattern `name` of `lib` into `d` under the name `held` does, when it uses pattern
-/// `held` of `d`.
-pub(crate) fn reuse_as(d: &Document, lib: &Document, name: &str, held: &str) -> Option<Imported> {
+/// `held` of `d`. `in_art`: the names that art gives for resources `d` does not have.
+pub(crate) fn reuse_as(d: &Document, lib: &Document, name: &str, held: &str, in_art: &NamesInArt) -> Option<Imported> {
     let (ours, def) = (d.pattern(held)?, lib.pattern(name)?);
     if ours.art.len() != def.art.len() || !(same_options(ours, def) || fits_here(d, ours, def)) {
         return None;
     }
     let mut lib = lib.clone();
     rename_pattern(&mut lib, name, held);
-    let (_, _, imported) = probe_import(d, &lib, held, &gather(&lib, held), &Reserved::default()).ok()?;
+    let (_, _, imported) = probe_import(d, &lib, held, &gather(&lib, held), &Reserved::default(), in_art).ok()?;
     (imported_name(&imported, held) == held).then_some(imported)
 }
 
@@ -261,7 +281,8 @@ pub(crate) fn reuse_as(d: &Document, lib: &Document, name: &str, held: &str) -> 
 /// graph with another graph design. A spot swatch of another name is another ink.
 pub(crate) fn holds_pattern_as(d: &Document, lib: &Document, name: &str, held: &str) -> bool {
     let other_ink = |r: &serde_json::Value| r["kind"] == "swatch" && r["to"].as_str().and_then(|to| d.swatch(to)).is_none_or(|w| w.spot);
-    reuse_as(d, lib, name, held).is_some_and(|i| i.added == 0 && i.merged == 0 && !i.keeps_different_design && !i.renamed.iter().any(other_ink))
+    reuse_as(d, lib, name, held, &NamesInArt::default())
+        .is_some_and(|i| i.added == 0 && i.merged == 0 && !i.keeps_different_design && !i.renamed.iter().any(other_ink))
 }
 
 /// Whether `n` is `name` or a numbered copy of it ("Dots 2").
@@ -288,21 +309,23 @@ pub(crate) fn has_candidate(d: &Document, lib: &Document, name: &str) -> bool {
 /// in again, or would be reused only by merging colors, an import that does not skip them is used
 /// if it reuses a pattern of `d` (one pasted there), without merging in the second case, and uses
 /// none of those names that `d` does not use, other than for the swatch a name is reserved for. The
-/// type of the art added to the copy is not laid out ([`Clipboard::try_import_into`]).
+/// type of the art added to the copy is not laid out ([`Clipboard::try_import_into`]). `in_art`: the
+/// names that art gives for resources `d` does not have, which nothing added takes.
 pub(crate) fn probe_import(
     d: &Document,
     lib: &Document,
     name: &str,
     gathered: &Clipboard,
     reserved: &Reserved,
+    in_art: &NamesInArt,
 ) -> Result<(SwatchChoices, Document, Imported)> {
     let reused = |i: &Imported| d.pattern(&imported_name(i, name)).is_some();
-    let found = probe_skipping(d, lib, name, gathered, reserved)?;
+    let found = probe_skipping(d, lib, name, gathered, reserved, in_art)?;
     // A reuse that merges colors gives the pattern the document's colors, so one that keeps the
     // library's is tried too.
     let merged = |i: &Imported| reused(i) && i.merged != 0;
     if found.2.reserved_named && (!reused(&found.2) || merged(&found.2)) && has_candidate(d, lib, name) {
-        let pasted = probe_skipping(d, lib, name, gathered, &Reserved::default())?;
+        let pasted = probe_skipping(d, lib, name, gathered, &Reserved::default(), in_art)?;
         let better = !reused(&found.2) || !merged(&pasted.2);
         if reused(&pasted.2) && better && !takes_reserved(d, &pasted.1, &pasted.2, gathered, reserved) {
             return Ok(pasted);
@@ -335,14 +358,15 @@ fn probe_skipping(
     name: &str,
     gathered: &Clipboard,
     reserved: &Reserved,
+    in_art: &NamesInArt,
 ) -> Result<(SwatchChoices, Document, Imported)> {
     let reused = |i: &Imported| d.pattern(&imported_name(i, name)).is_some();
     let (add, merge) = (SwatchChoices::add_all().reserving(reserved), SwatchChoices::default().reserving(reserved));
     let mut with_add = d.clone();
-    let mut added = gathered.try_import_into(&mut with_add, &add, false)?;
+    let mut added = gathered.try_import_among(&mut with_add, &add, false, in_art)?;
     if !reused(&added) && added.renamed.iter().any(|r| r["kind"] == "swatch") && has_candidate(d, lib, name) {
         let mut merged = d.clone();
-        let mut found = gathered.try_import_into(&mut merged, &merge, false)?;
+        let mut found = gathered.try_import_among(&mut merged, &merge, false, in_art)?;
         // Whether a reservation changed a name counts for either import.
         found.reserved_named |= added.reserved_named;
         if reused(&found) {

@@ -151,10 +151,12 @@ fn resolution_row() -> Param {
     .opens_with(72.0)
 }
 
-/// The pixel size the region of `w` × `h` points gives at the current resolution.
+/// The pixel size that an export of the region of `w` × `h` points has at the current resolution
+/// ([`vectorcraft_engine::cmd::fileio::clamped_ppi`]).
 fn size_row(w: f64, h: f64) -> Param {
     Param::custom("__sizeText", tl!("Size:"), move |ui, fields, _| {
-        let (pw, ph) = vectorcraft_render::region_pixels(craft_geom::Rect::new(0.0, 0.0, w, h), fields.number("ppi").unwrap_or(72.0) / 72.0);
+        let ppi = vectorcraft_engine::cmd::fileio::clamped_ppi(fields.number("ppi").unwrap_or(72.0));
+        let (pw, ph) = vectorcraft_render::region_pixels(craft_geom::Rect::new(0.0, 0.0, w, h), ppi / 72.0);
         Text::new(format!("{pw} × {ph} px")).show(ui)
     })
 }

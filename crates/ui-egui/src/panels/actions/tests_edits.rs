@@ -96,6 +96,22 @@ fn deleting_sets_moves_or_clears_the_selected_action() {
     assert_eq!(named(&app), None, "a new set starts with no action selected");
 }
 
+/// `ui.actionSet.delete` deletes the sets at the indexes `sets`, whichever set is current. An index past the last set and
+/// a value that is not a list of indexes are errors that delete nothing.
+#[test]
+fn delete_takes_the_indexes_of_sets() {
+    let mut app = app_with_sets();
+    select_set(&mut app, "Other");
+    for (sets, why) in
+        [(json!([1, 3]), "no such action set"), (json!([-1]), "no such action set"), (json!(1), "`sets` must be a list of set indexes")]
+    {
+        assert_eq!(app.run(DELETE_SETS, json!({ "sets": sets })).unwrap_err(), why, "{sets}");
+    }
+    assert_eq!(set_names(&app), ["Default Actions", "Mine", "Other"], "a refused delete keeps every set");
+    assert_eq!(app.run(DELETE_SETS, json!({"sets": [0, 1]})).unwrap(), json!({"deleted": 2}));
+    assert_eq!(set_names(&app), ["Other"]);
+}
+
 /// Delete Selection with a set selected asks first: Cancel keeps every set, Proceed deletes the
 /// selected set with its actions and keeps the others.
 #[test]
@@ -210,15 +226,15 @@ fn reset_refuses_bad_params_and_a_running_action_and_changes_nothing() {
     let mut app = app_with_sets();
     let before = saved_sets(&app);
     for (p, error) in [
-        (json!(1), "the params must be an object, not 1"),
-        (json!("append"), "the params must be an object, not \"append\""),
-        (json!([]), "the params must be an object, not []"),
+        (json!(1), "the params must be an object, not a number"),
+        (json!("append"), "the params must be an object, not a string"),
+        (json!([]), "the params must be an object, not an array"),
         (json!({"mode": null}), "mode must be replace or append"),
         (json!({"mode": 1}), "mode must be replace or append"),
         (json!({"mode": "clear"}), "mode must be replace or append"),
         (json!({"mode": "append", "set": 0}), "unknown parameter `set`; the command takes: mode"),
     ] {
-        assert_eq!(app.run(RESET, p.clone()).unwrap_err(), error, "{p}");
+        assert_eq!(app.run_as_request(RESET, p.clone()).unwrap_err(), error, "{p}");
         assert_eq!(saved_sets(&app), before, "{p} changes nothing");
         assert_eq!(current_set(&app), None);
     }
@@ -300,9 +316,9 @@ fn clear_refuses_bad_params_changed_sets_and_a_running_action() {
     let changed = "the action sets changed; nothing was deleted";
     let not_names = "the action set names are not a list";
     for (p, error) in [
-        (json!(1), "the params must be an object, not 1"),
-        (json!("all"), "the params must be an object, not \"all\""),
-        (json!([]), "the params must be an object, not []"),
+        (json!(1), "the params must be an object, not a number"),
+        (json!("all"), "the params must be an object, not a string"),
+        (json!([]), "the params must be an object, not an array"),
         (json!({"sets": [0]}), "unknown parameter `sets`; the command takes: names"),
         (json!({"names": 5}), not_names),
         (json!({"names": null}), not_names),
@@ -314,9 +330,15 @@ fn clear_refuses_bad_params_changed_sets_and_a_running_action() {
         (json!({"names": [names[0], names[1], names[2], names[2]]}), changed),
         (json!({"names": [names[0], names[1], "Gone"]}), changed),
     ] {
-        assert_eq!(app.run(CLEAR, p.clone()).unwrap_err(), error, "{p}");
+        assert_eq!(app.run_as_request(CLEAR, p.clone()).unwrap_err(), error, "{p}");
         assert_eq!(saved_sets(&app), before, "{p} changes nothing");
         assert_eq!(current_set(&app).as_deref(), Some("Mine"));
+    }
+    // The handlers refuse another key too, also in a release build, where a call of the app's own is not checked before.
+    for handler in [edits::clear, edits::reset] {
+        let error = handler(&mut app, &json!({"sets": [0]})).unwrap_err();
+        assert!(error.starts_with("unknown parameter `sets`"), "{error}");
+        assert_eq!(saved_sets(&app), before);
     }
     let asked = json!({ "names": names });
     push_set(&mut app, "Later", vec![]);
@@ -432,6 +454,8 @@ fn new_action_refuses_bad_params_and_adds_nothing() {
         (json!({"set": 1}), "name is empty"),
         (json!({"set": 1, "name": "A", "key": 16}), "no such function key"),
         (json!({"set": 1, "name": "A", "key": "F5"}), "no such function key"),
+        (json!({"set": 1, "name": "A", "key": 5, "cmd": "yes"}), "`cmd` must be true or false"),
+        (json!({"set": 1, "name": "A", "shift": 1}), "`shift` must be true or false"),
         (json!({"set": 1, "name": "A", "color": "pink"}), "no such color"),
     ] {
         assert_eq!(app.run(NEW_ACTION, p.clone()).unwrap_err(), want, "{p}");
@@ -528,9 +552,13 @@ fn action_options_sets_the_function_key_and_color_and_keeps_the_steps() {
         (json!({"set": 1, "action": 1, "name": " "}), "name is empty"),
         (json!({"set": 1, "action": 1, "color": "pink"}), "no such color"),
         (json!({"set": 1, "action": 1, "key": 99}), "no such function key"),
+        (json!({"set": 1, "action": 1, "cmd": "no"}), "`cmd` must be true or false"),
+        (json!({"set": 1, "action": 1, "key": 14, "shift": 1}), "`shift` must be true or false"),
     ] {
         assert_eq!(app.run(ACTION_OPTIONS, p.clone()).unwrap_err(), want, "{p}");
     }
+    app.run(ACTION_OPTIONS, json!({"set": 1, "action": 1, "cmd": null, "shift": null})).unwrap();
+    assert_eq!(key_of(&app, 1, 1), Some((14, true, false)), "a refused change and nulls keep the key");
 }
 
 /// Both Collect for Export choices insert engine steps without collecting until playback;

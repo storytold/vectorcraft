@@ -24,6 +24,21 @@ fn twisted(d: &mut Document, params: &Value) -> Node {
     Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), twisted_appearance(params))
 }
 
+/// The search for a Twist looks once at each of the opacity masks that objects share at 40 levels.
+#[test]
+fn a_twist_is_found_below_deeply_shared_masks() {
+    let mut d = Document::new(100.0, 100.0);
+    let found = [Node::group(d.alloc_id(), vec![]), twisted(&mut d, &json!({"angle": 30}))].map(|bottom| {
+        let art = (0..40).fold(bottom, |art, _| {
+            let mask = OpacityMask::new(art, true);
+            let masked = [(); 2].map(|()| Arc::new(Node::group(d.alloc_id(), vec![]).with_mask(Some(Box::new(mask.clone())))));
+            Node::group(d.alloc_id(), masked.into())
+        });
+        node_has_twist(&art)
+    });
+    assert_eq!(found, [false, true]);
+}
+
 /// A version 1 document with Twist effects of `params` everywhere one is stored: on a path, in a
 /// group, in an opacity mask's art, in a Shaper edit, in a symbol, a pattern swatch and a graphic
 /// style, and `brush` in a brush definition. Its first layer holds the art; its last has no

@@ -28,7 +28,8 @@ use crate::{VectorcraftApp, io};
 pub(super) const KIND: &str = "dxfOptions";
 
 /// Fields that are not remembered between exports (they belong to one export).
-const PER_EXPORT: [&str; 8] = ["format", "path", "useArtboards", "range", "artboard", "artboards", "selectedOnly", io::EXPORT_SELECTION];
+const PER_EXPORT: [&str; 9] =
+    ["format", "path", "useArtboards", "range", "artboard", "artboards", "selectedOnly", "acknowledgeLoss", io::EXPORT_SELECTION];
 
 /// The options a first DXF Options dialog starts from (the export's defaults).
 fn defaults() -> Map<String, Value> {

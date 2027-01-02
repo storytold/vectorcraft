@@ -60,19 +60,13 @@ fn ui_color_wheel_errors_are_translated() {
 fn ui_color_wheel_rejects_other_params() {
     let mut app = VectorcraftApp::new(Session::new(), Default::default());
     app.run("ui.colorWheel", json!({"view": "box", "channel": "red"})).unwrap();
-    let e = app.run("ui.colorWheel", json!("box")).unwrap_err();
-    assert_eq!(e, "the params must be an object, not \"box\"");
-    let e = app.run("ui.colorWheel", json!([1])).unwrap_err();
-    assert_eq!(e, "the params must be an object, not [1]");
-    let e = app.run("ui.colorWheel", json!({"veiw": "wheel"})).unwrap_err();
-    assert_eq!(
-        e,
-        "unknown parameter `veiw`; the command takes: view, channel, sliders, gamut, harmony, harmonyRule, opacity, hexField, contrast, contrastFor, contrastBackground, vision, documentColors"
-    );
-    let e = app.run("ui.colorWheel", json!({"view": "wheel", "chanel": "blue"})).unwrap_err();
-    assert_eq!(
-        e,
-        "unknown parameter `chanel`; the command takes: view, channel, sliders, gamut, harmony, harmonyRule, opacity, hexField, contrast, contrastFor, contrastBackground, vision, documentColors"
-    );
+    for (params, error) in [
+        (json!("box"), "the params must be an object, not a string"),
+        (json!([1]), "the params must be an object, not an array"),
+        (json!({"veiw": "wheel"}), "unknown parameter `veiw`; did you mean `view`?"),
+        (json!({"view": "wheel", "chanel": "blue"}), "unknown parameter `chanel`; did you mean `channel`?"),
+    ] {
+        assert_eq!(app.run_as_request("ui.colorWheel", params.clone()), Err(error.into()), "{params}");
+    }
     assert_eq!(app.ui.color_wheel, Settings { view: View::Box, channel: Channel::Red, ..Default::default() }, "an error changes nothing");
 }

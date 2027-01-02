@@ -355,8 +355,8 @@ struct RasterOptions {
     rich_black: Option<bool>,
 }
 
-/// `ppi` with its scale kept within 0.01–64 pixels per point.
-pub(super) fn clamped_ppi(ppi: f64) -> f64 {
+/// The resolution that a raster export for `ppi` has: `ppi` with its scale kept within 0.01–64 pixels per point.
+pub fn clamped_ppi(ppi: f64) -> f64 {
     (ppi / 72.0).clamp(0.01, 64.0) * 72.0
 }
 

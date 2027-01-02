@@ -75,8 +75,9 @@ pub(crate) struct SavePdfOpen {
     flattener_preset: Option<String>,
 }
 
-/// Open the dialog with `params` (`document.exportPdf` options and `path?`) applied over their
-/// preset. `useArtboards: false` makes the page the bounds of the visible art.
+/// Open the dialog with `params` (PDF settings as `document.exportPdf` takes them, `range`,
+/// `flattener`, `tagged` and `path?`) applied over their preset. `useArtboards: false` makes the
+/// page the bounds of the visible art.
 pub fn open(app: &mut VectorcraftApp, params: &Value) -> Result<Value, String> {
     open_with(app, params, false)
 }
@@ -84,6 +85,7 @@ pub fn open(app: &mut VectorcraftApp, params: &Value) -> Result<Value, String> {
 /// [`open`], for Export Selection when `selection` (the page is the selection's crop).
 pub(crate) fn open_with(app: &mut VectorcraftApp, params: &Value, selection: bool) -> Result<Value, String> {
     let document = app.session.active().ok_or("no document")?.uid;
+    let range = if app.session.replaying() { params.get("range").and_then(Value::as_str) } else { opt_text(params, "range")? };
     let art_bounds = match params.get("useArtboards") {
         None | Some(Value::Null) => false,
         Some(Value::Bool(b)) => !b,
@@ -119,7 +121,7 @@ pub(crate) fn open_with(app: &mut VectorcraftApp, params: &Value, selection: boo
             settings.flattener_preset = listed.name;
         }
     }
-    let artboards = match (art_bounds, s("range")) {
+    let artboards = match (art_bounds, range) {
         (true, _) => PdfArtboards::ArtBounds,
         (false, Some(range)) => PdfArtboards::Range(range.to_string()),
         (false, None) => PdfArtboards::All,

@@ -782,8 +782,8 @@ fn relink_to_folder_leaves_a_selected_image_that_the_panel_hides() {
     assert_eq!(app.run("links.info", json!({"id": linked})).unwrap()["path"], kept);
 
     // Nothing is missing now, so no folder is asked for, with that image still selected.
-    app.run("ui.links.relinkToFolder", json!({})).unwrap();
-    assert_eq!((picker.requests().len(), app.ui.status.as_str()), (1, "No linked file is missing"));
+    assert_eq!(app.run("ui.links.relinkToFolder", json!({})).unwrap_err(), "No linked file is missing");
+    assert_eq!(picker.requests().len(), 1);
 }
 
 /// Relink to Folder… takes the selected one of two missing links, also before the panel has drawn.
@@ -800,7 +800,7 @@ fn relink_to_folder_takes_the_selected_link_before_the_panel_draws() {
         std::fs::rename(dir.0.join(name), moved.join(name)).unwrap();
     }
     app.run("select.set", json!({"ids": [other]})).unwrap();
-    app.run("ui.links.relinkToFolder", json!({})).unwrap();
+    assert_eq!(app.run("ui.links.relinkToFolder", json!({})), Ok(json!({"pending": "fileDialog"})));
 
     picker.answer(&[&moved.to_string_lossy()]);
     poll(&mut app, &crate::testing::ui_context());
@@ -859,7 +859,8 @@ fn relink_to_folder_relinks_only_the_file_still_missing_after_the_pick() {
     assert!(std::path::Path::new(info["path"].as_str().unwrap()).ends_with("moved/other.png"), "{}: {info}", app.ui.status);
 }
 
-/// With nothing selected and no file missing, Relink to Folder… says so and asks for no folder.
+/// With nothing selected and no file missing, Relink to Folder… is refused and asks for no folder. Chosen in the panel's
+/// menu, it says so in the status bar.
 #[test]
 fn relink_to_folder_asks_for_no_folder_when_nothing_is_missing() {
     let dir = Folder::new("relink-folder-none-missing");
@@ -869,7 +870,8 @@ fn relink_to_folder_asks_for_no_folder_when_nothing_is_missing() {
     assert_eq!(original["status"], "ok");
     app.run("select.none", json!({})).unwrap();
 
-    app.run("ui.links.relinkToFolder", json!({})).unwrap();
+    assert_eq!(app.run("ui.links.relinkToFolder", json!({})).unwrap_err(), "No linked file is missing");
+    crate::menus::invoke(&mut app, "ui.links.relinkToFolder", json!({}));
 
     assert_eq!((picker.requests().len(), app.ui.status.as_str()), (0, "No linked file is missing"));
     assert_eq!(app.run("links.info", json!({"id": linked})).unwrap(), original);
@@ -905,10 +907,10 @@ fn relink_to_folder_keeps_to_the_selected_row_that_the_panel_shows() {
 }
 
 #[test]
-fn relink_to_folder_edit_original_and_show_in_folder_need_a_document() {
+fn commands_for_links_need_a_document() {
     let mut app = VectorcraftApp::new(Session::new(), Default::default());
     let expected = vectorcraft_engine::EngineError::NoDocument.to_string();
-    for command in ["ui.links.relinkToFolder", "links.editOriginal", "links.reveal"] {
+    for command in ["ui.links.goTo", "ui.links.update", "ui.links.embed", "ui.links.relinkToFolder", "links.editOriginal", "links.reveal"] {
         assert_eq!(app.run(command, json!({})).unwrap_err(), expected, "{command}");
     }
 }

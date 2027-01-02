@@ -31,6 +31,211 @@ fn ui_commands_refuse_an_optional_text_of_another_type() {
     assert!(app.any_dialog_open(), "the manager opened");
 }
 
+/// A command of a panel, a dialog or a window refuses an optional param of another type: no dialog opens, no window
+/// floats, and the document and the panels stay as they are. A null is a param left out, but Import and Export
+/// Workspace refuse a null path.
+#[test]
+fn panel_and_dialog_commands_refuse_a_param_of_another_type() {
+    use super::run::run_ui_command;
+    const AT: &str = "`at` must be [x, y] numbers";
+    const COLORS: &str = "`colors` must be a count of at least 1 or a list of colors";
+    const INDEX: &str = "`index` must be a whole number of 0 or more";
+    const NAME: &str = "`name` must be a string";
+    const STROKE: &str = "`stroke` must be true or false";
+    const VIEW: &str = "`view` needs the `index` of its document";
+    let mut app = crate::testing::windowed(VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default()));
+    app.run("file.new", json!({})).unwrap();
+    let id = app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap()["id"].clone();
+    let state = |app: &VectorcraftApp| {
+        let st = app.session.active().unwrap();
+        let panels = (app.ui.color_guide_limit.clone(), st.layers_open.generation());
+        (st.history.undo.len(), app.any_dialog_open(), app.ui.floating.len(), crate::workspaces::names(&app.ui), panels)
+    };
+    let before = state(&app);
+    let ids = format!("`ids` must be an array of object ids, not [{id},\"a\"]");
+    for (command, params, refused) in [
+        ("window.arrange.floatInWindow", json!({"at": "10,10"}), AT),
+        ("window.arrange.floatInWindow", json!({"at": [10, null]}), AT),
+        ("window.arrange.floatInWindow", json!({"at": [1e300, 0]}), "`at` is out of range"),
+        ("window.arrange.floatInWindow", json!({"view": "1"}), VIEW),
+        ("window.arrange.floatInWindow", json!({"index": null, "view": 1}), VIEW),
+        ("window.arrange.consolidateAllWindows", json!({"view": 1}), VIEW),
+        ("window.workspace", json!({"name": 5}), NAME),
+        ("window.workspace.new", json!({"name": 5}), NAME),
+        ("window.workspace.delete", json!({"name": 5}), NAME),
+        ("window.workspace.rename", json!({"name": 5, "to": "A"}), NAME),
+        ("window.workspace.rename", json!({"name": "Essentials", "to": ["A"]}), "`to` must be a string"),
+        ("window.workspace.export", json!({"name": 5, "path": "no-such-folder/a.vcworkspace"}), NAME),
+        ("window.workspace.import", json!({"path": null}), "`path` must be a string"),
+        ("window.workspace.export", json!({"path": null}), "`path` must be a string"),
+        ("print.printerOptions", json!({"printer": 3}), "`printer` must be a string"),
+        ("attributes.openUrl", json!({"url": ["https://example.com"]}), "`url` must be a string"),
+        ("ui.colorGuideLimit", json!({"library": 5}), "`library` must be a string"),
+        ("docInfo.save", json!({"selectionOnly": "yes"}), "`selectionOnly` must be true or false"),
+        ("docInfo.save", json!({"category": 2}), "`category` must be a string"),
+        ("ui.recolorDialog", json!({"colors": "3"}), COLORS),
+        ("ui.recolorDialog", json!({"colors": 0}), COLORS),
+        ("ui.recolorDialog", json!({"colors": ["#ff0000", 5]}), "bad color 5"),
+        ("ui.recolorDialog", json!({"colors": ["#ff0000"], "group": "Reds"}), crate::dialogs::recolor::LIST_WITH_GROUP),
+        ("ui.recolorDialog", json!({"colors": [], "group": "Reds"}), crate::dialogs::recolor::LIST_WITH_GROUP),
+        ("ui.colorPicker", json!({"stroke": "yes"}), STROKE),
+        ("ui.colorPicker", json!({"stroke": 1, "color": "#ff0000"}), STROKE),
+        ("ui.shortcutImportDialog", json!({"dataBase64": "", "name": 5}), NAME),
+        ("ui.svgFilterDialog", json!({"index": "0"}), INDEX),
+        ("effect.dialog", json!({"effect": "convertToShape.ellipse", "index": -1}), INDEX),
+        ("ui.widthPointEdit", json!({"id": id, "index": 0, "adjustAdjoining": 1}), "`adjustAdjoining` must be true or false"),
+        ("ui.layersExpand", json!({"open": "no"}), "`open` must be true or false"),
+        ("ui.layersExpand", json!({"ids": 7}), "`ids` must be an array of object ids, not 7"),
+        ("ui.layersExpand", json!({"ids": [id, "a"]}), ids.as_str()),
+        ("ui.perspectivePlane", json!({"plane": 1}), "`plane` must be a string"),
+    ] {
+        let given = run_ui_command(&mut app, command, &params);
+        assert_eq!(given.and_then(Result::err).as_deref(), Some(refused), "{command} {params}");
+        assert_eq!(state(&app), before, "{command} {params}");
+    }
+    for (command, params) in
+        [("ui.layersExpand", json!({"ids": null, "open": null})), ("window.arrange.floatInWindow", json!({"index": null, "at": null}))]
+    {
+        run_ui_command(&mut app, command, &params).unwrap().unwrap();
+    }
+    assert_eq!(app.ui.floating.len(), 1, "the active document floats");
+}
+
+/// A command of a panel's menu refuses a value of another type, or one that is none of its choices, and changes nothing. With
+/// a null it runs as it does without the param.
+#[test]
+fn a_panels_command_refuses_a_value_that_it_does_not_take() {
+    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
+    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    let rectangle = app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 30, "height": 20})).unwrap()["id"].clone();
+    app.run("ui.docInfo.category", json!({"category": "fonts"})).unwrap();
+    let state = |app: &mut VectorcraftApp| {
+        let assets = app.run("assets.list", json!({})).unwrap()["assets"].as_array().unwrap().len();
+        (app.ui.doc_info.category.clone(), app.ui.paragraph_hide_options, assets)
+    };
+    assert_eq!(state(&mut app), ("fonts".to_string(), false, 0));
+    for (id, params, refused) in [
+        ("ui.docInfo.category", json!({"category": 5}), "`category` must be a string"),
+        ("ui.paragraph.show", json!({"option": "fontHeight"}), "unknown paragraph option \"fontHeight\""),
+        ("ui.assetExport.add", json!({"multiple": "yes"}), "`multiple` must be true or false"),
+        ("ui.links.goTo", json!({"id": "1"}), "`id` must be an object id, not \"1\""),
+        ("ui.links.goTo", json!({"id": -1}), "`id` must be an object id, not -1"),
+    ] {
+        assert_eq!(app.run(id, params), Err(refused.to_string()), "{id}");
+    }
+    // An object that is no link, and one that does not exist.
+    for id in [rectangle, json!(999_999)] {
+        let refused = app.session.execute("links.goTo", &json!({"id": id})).unwrap_err().to_string();
+        assert_eq!(app.run("ui.links.goTo", json!({"id": id})), Err(refused), "{id}");
+    }
+    assert_eq!(state(&mut app), ("fonts".to_string(), false, 0), "a refused value changes nothing");
+    for (id, key) in [("ui.docInfo.category", "category"), ("ui.paragraph.show", "option"), ("ui.assetExport.add", "multiple")] {
+        assert_eq!(app.run(id, json!({key: null})), Ok(Value::Null), "{id}");
+    }
+    // No link is selected.
+    let omitted = app.run("ui.links.goTo", json!({}));
+    assert!(omitted.is_err());
+    assert_eq!(app.run("ui.links.goTo", json!({"id": null})), omitted);
+    assert_eq!(state(&mut app), (String::new(), true, 1), "all categories, no options and one asset");
+}
+
+/// The app, engine and plug-ins describe their commands. Unlisted perspective preset and user library slots use the first
+/// slot's description.
+#[test]
+fn a_command_is_described_by_the_app_the_engine_or_a_plug_in() {
+    for (id, described) in [
+        ("view.preciseCursors", true),
+        ("ui.links.show", true),
+        ("colorPanel.toggle_options", true),
+        ("select.all", true),
+        ("plugin.test.grow", true),
+        ("window.userBrushLibrary11", true),
+        ("ui.links.shw", false),
+        ("ui.links", false),
+        ("colorPanel.toggleOptions", false),
+        ("window.userBrushLibrary011", false),
+        ("file.reopenClosed6", false),
+        ("select.recall26", false),
+        ("ui.links.show1", false),
+        ("plugin.grow", false),
+    ] {
+        assert_eq!(super::run::is_described(id), described, "{id}");
+    }
+}
+
+/// A debug build panics on a command that succeeded and has no description, and on no other.
+#[cfg(debug_assertions)]
+#[test]
+#[should_panic(expected = "no params text describes `ui.links.shw`")]
+fn a_command_without_a_description_panics_when_it_succeeded() {
+    assert_described("ui.links.show", &Ok(Value::Null));
+    assert_described("ui.links.sorted", &Err("unknown command".to_string()));
+    assert_described("ui.links.shw", &Ok(Value::Null));
+}
+
+/// A number with a leading zero or a sign names no command. The sixth saved perspective preset of a kind, which the menu with
+/// its five slots leaves out, has a command, and it refuses a parameter as the ones in the menu do.
+#[test]
+fn a_numbered_command_runs_by_its_plain_numbers_only() {
+    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
+    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    app.run("perspective.grid.preset", json!({"kind": 2})).unwrap();
+    for n in 1..=6 {
+        app.run("perspective.presets.save", json!({"name": format!("Mine {n}"), "scale": [1, n + 1]})).unwrap();
+    }
+    app.ui.recent_files = vec!["/none/a.vectorcraft".to_string()];
+    app.ui.recent_fonts = vec!["Inter".to_string()];
+    let scale = |app: &mut VectorcraftApp| app.run("perspective.grid.get", json!({})).unwrap()["define"]["scale"].clone();
+    for (id, refused) in [
+        ("ui.perspectiveUserPreset2.06", "no such perspective grid preset"),
+        ("ui.perspectiveUserPreset02.6", "no such perspective grid preset"),
+        ("file.openRecent01", "no such recent file"),
+        ("type.recentFont+1", "no such recent font"),
+    ] {
+        assert_eq!(app.run(id, json!({})), Err(refused.to_string()), "{id}");
+    }
+    let refused = check_params(&app.session, "ui.perspectiveUserPreset2.6", &json!({"nme": "Mine 6"}));
+    assert_eq!(refused, Err("unknown parameter `nme`; the command takes no parameters".to_string()));
+    assert_eq!(scale(&mut app), json!([1.0, 1.0]), "no preset was applied");
+    app.run("ui.perspectiveUserPreset2.6", json!({})).unwrap();
+    assert_eq!(scale(&mut app), json!([1.0, 7.0]));
+}
+
+/// The commands of a saved view and a saved selection have a plain number too. With a leading zero or a sign the id names no
+/// command, and neither the view nor the selection changes.
+#[test]
+fn saved_views_and_selections_run_by_their_plain_numbers_only() {
+    use craft_geom::Point;
+
+    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
+    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    let id = app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 30, "height": 20})).unwrap()["id"].as_u64().unwrap();
+    let saved = Point::new(25.0, 20.0);
+    app.view_mut().unwrap().center = saved;
+    app.run("view.saved.new", json!({"name": "Detail"})).unwrap();
+    app.run("select.set", json!({"ids": [id]})).unwrap();
+    app.run("select.save", json!({"name": "Rectangle"})).unwrap();
+
+    let moved = Point::new(70.0, 60.0);
+    app.view_mut().unwrap().center = moved;
+    app.run("select.none", json!({})).unwrap();
+    let selection = |app: &VectorcraftApp| app.session.active().unwrap().selection.objects.iter().map(|id| id.0).collect::<Vec<_>>();
+    for (id, hint) in [
+        ("view.goto01", ""),
+        ("view.goto+1", ""),
+        ("select.recall01", "; did you mean `select.recall`?"),
+        ("select.recall+1", "; did you mean `select.recall`?"),
+    ] {
+        assert_eq!(app.run(id, json!({})), Err(format!("unknown command `{id}`{hint}")));
+        assert_eq!(app.view().unwrap().center, moved, "{id}");
+        assert_eq!(selection(&app).len(), 0, "{id}");
+    }
+    app.run("view.goto1", json!({})).unwrap();
+    assert_eq!(app.view().unwrap().center, saved);
+    app.run("select.recall1", json!({})).unwrap();
+    assert_eq!(selection(&app), [id]);
+}
+
 #[test]
 fn snapping_presets_apply_only_the_named_switches_and_track_custom_state() {
     let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());

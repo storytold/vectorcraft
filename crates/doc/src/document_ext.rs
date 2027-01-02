@@ -37,9 +37,11 @@ impl Document {
     pub fn adopt_pixels(&mut self, n: &mut Node) {
         // Only what holds such pixels is copied out of the art it shares.
         fn holds(n: &Node) -> bool {
-            matches!(&n.kind, NodeKind::Image(im) if im.pixels.is_some())
-                || n.extras().mask.as_ref().is_some_and(|m| holds(&m.art))
-                || n.children().into_iter().flatten().any(|c| holds(c))
+            let mut found = false;
+            crate::swatches::walk_with_masks_once(n, &mut HashSet::new(), &mut |n| {
+                found |= matches!(&n.kind, NodeKind::Image(im) if im.pixels.is_some());
+            });
+            found
         }
         if let NodeKind::Image(im) = &mut n.kind {
             self.adopt_image_pixels(im);
@@ -547,9 +549,9 @@ impl Document {
     /// any depth of symbols, and the symbols with 9-slice guides, with the symbols in their art. The
     /// guides cut the box of the whole art. Both are empty when no symbol's art holds a template layer.
     fn appearance_symbols(&self) -> (HashSet<&str>, HashSet<&str>) {
-        let mut template = false;
+        let (mut template, mut masks) = (false, HashSet::new());
         for s in &self.symbols {
-            crate::swatches::walk_with_masks(&s.art, &mut |n| template |= n.is_template());
+            crate::swatches::walk_with_masks_once(&s.art, &mut masks, &mut |n| template |= n.is_template());
         }
         if !template {
             return (HashSet::new(), HashSet::new());
@@ -592,9 +594,9 @@ impl Document {
     /// Does `wants` hold for a node anywhere in the document's art ([`Self::art_roots`]) or its
     /// opacity masks?
     pub fn any_node(&self, wants: impl Fn(&Node) -> bool) -> bool {
-        let mut any = false;
+        let (mut any, mut masks) = (false, HashSet::new());
         for root in self.art_roots() {
-            crate::swatches::walk_with_masks(root, &mut |n| any |= wants(n));
+            crate::swatches::walk_with_masks_once(root, &mut masks, &mut |n| any |= wants(n));
         }
         any
     }
@@ -857,7 +859,7 @@ fn emptied_when_read(art: &Arc<Node>) -> bool {
 
 /// Add to `found` the symbol of every instance in `n`, the art of opacity masks included.
 fn symbols_shown_in<'a>(n: &'a Node, found: &mut Vec<&'a str>) {
-    crate::swatches::walk_with_masks(n, &mut |n| {
+    crate::swatches::walk_with_masks_once(n, &mut HashSet::new(), &mut |n| {
         if let NodeKind::SymbolInstance { symbol, .. } = &n.kind {
             found.push(symbol);
         }
@@ -1383,7 +1385,7 @@ pub(crate) fn symbol_names(d: &Document) -> std::collections::HashSet<String> {
 /// Adds to `names` the names of the symbols that the instances in `root` (its opacity masks
 /// included) show, which may be missing.
 pub(crate) fn add_shown_symbol_names(root: &Node, names: &mut std::collections::HashSet<String>) {
-    crate::swatches::walk_with_masks(root, &mut |n| {
+    crate::swatches::walk_with_masks_once(root, &mut HashSet::new(), &mut |n| {
         if let NodeKind::SymbolInstance { symbol, .. } = &n.kind
             && !names.contains(symbol)
         {
@@ -1500,7 +1502,7 @@ impl<'a> crate::SymbolBoxes<'a> {
 /// tree of a document.
 pub fn edit_branches_where(n: &mut Arc<Node>, wants: &impl Fn(&Node) -> bool, f: &mut impl FnMut(&mut Node)) {
     let mut any = false;
-    crate::swatches::walk_with_masks(n, &mut |c| any |= wants(c));
+    crate::swatches::walk_with_masks_once(n, &mut HashSet::new(), &mut |c| any |= wants(c));
     if !any {
         return;
     }

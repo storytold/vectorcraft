@@ -16,8 +16,8 @@
 
 use std::borrow::Cow;
 use std::cell::RefCell;
-use std::collections::HashSet;
 use std::collections::hash_map::DefaultHasher;
+use std::collections::{BTreeMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
@@ -49,6 +49,7 @@ use craft::ui::style::DataColor;
 use craft_geom::{Affine, Point, shapes};
 use egui::{Color32, Rect, TextureHandle, Ui, pos2, vec2};
 use serde_json::{Value, json};
+use vectorcraft_brush::SEED_NAMES;
 use vectorcraft_color::{BlendMode, Color, Paint, Swatch};
 use vectorcraft_doc::inks::swatch_ink;
 use vectorcraft_doc::style_libs::STYLE_LIBRARIES;
@@ -284,6 +285,9 @@ struct Paints<'a> {
     patterns: &'a [PatternDef],
     /// The stored brush library; `None` draws with the brushes a new document has.
     brushes: Option<&'a [Value]>,
+    /// The names that the random variation of the brushes starts from, as a library lists them
+    /// ([`StyleLibrary::brush_seed_names`]); `None` for a document.
+    library_seeds: Option<&'a BTreeMap<String, String>>,
     /// The document whose spot inks gradients print over each other; `None` for a library, which
     /// stores its styles' paints without swatch links.
     inks: Option<&'a Document>,
@@ -293,12 +297,20 @@ struct Paints<'a> {
 impl<'a> Paints<'a> {
     fn of(d: &'a Document) -> Self {
         let brushes = d.unknown.get("brushes").map(|v| v.as_array().map_or(&[][..], Vec::as_slice));
-        Self { patterns: &d.patterns, brushes, inks: Some(d), mode: d.color_mode }
+        Self { patterns: &d.patterns, brushes, library_seeds: None, inks: Some(d), mode: d.color_mode }
     }
 
     /// The patterns and brushes of a library. An empty brush list uses no brushes.
     fn library(lib: &'a StyleLibrary) -> Self {
-        Self { patterns: &lib.patterns, brushes: Some(&lib.brushes), inks: None, mode: ColorMode::Rgb }
+        Self { patterns: &lib.patterns, brushes: Some(&lib.brushes), library_seeds: Some(&lib.brush_seed_names), inks: None, mode: ColorMode::Rgb }
+    }
+
+    /// What a document with the brushes stores under [`SEED_NAMES`]; `None` when each brush varies from its own name.
+    fn seed_names(self) -> Option<Value> {
+        match self.library_seeds {
+            Some(names) => (!names.is_empty()).then(|| json!(names)),
+            None => self.inks?.unknown.get(SEED_NAMES).cloned(),
+        }
     }
 
     /// The document's spot inks: of each name, the first swatch, when that is one ([`swatch_ink`]).
@@ -326,15 +338,16 @@ impl<'a> Paints<'a> {
         uses_brush(g) || !g.brushes_with_tiles(self.patterns).is_empty()
     }
 
-    /// Hash the stored brush list once for `styles`, which share it. `None` marks the default
-    /// brushes. 0 when none of `styles` draws with a brush ([`Self::draws_with_brush`]), since
-    /// [`look_hash`] then reads no hash.
+    /// Hash the stored brush list and its seed names ([`Self::seed_names`]) once for `styles`, which
+    /// share them. `None` marks the default brushes. 0 when none of `styles` draws with a brush
+    /// ([`Self::draws_with_brush`]), since [`look_hash`] then reads no hash.
     fn brush_hash(self, styles: &[GraphicStyle]) -> u64 {
         if !styles.iter().any(|g| self.draws_with_brush(g)) {
             return 0;
         }
         let mut h = DefaultHasher::new();
         self.brushes.map(|brushes| serde_json::to_vec(brushes).unwrap_or_default()).hash(&mut h);
+        self.seed_names().map(|names| serde_json::to_vec(&names).unwrap_or_default()).hash(&mut h);
         h.finish()
     }
 }
@@ -400,10 +413,10 @@ fn render(paints: Paints, g: &GraphicStyle, look: ThumbLook, px: u32) -> Option<
     // In the document's color mode, so the style shows its colors as the document's art does.
     let mut doc = Document::new_with_mode(SIDE, SIDE, paints.mode);
     doc.patterns = paints.patterns.to_vec();
-    if paints.draws_with_brush(g)
-        && let Some(b) = paints.brushes
-    {
-        doc.unknown.insert("brushes".into(), Value::Array(b.to_vec()));
+    if paints.draws_with_brush(g) {
+        let brushes = paints.brushes.map(|b| ("brushes", Value::Array(b.to_vec())));
+        let seeds = paints.seed_names().map(|names| (SEED_NAMES, names));
+        doc.unknown.extend(brushes.into_iter().chain(seeds).map(|(key, value)| (key.into(), value)));
     }
     // The spot inks and the Spot Colors option decide how a gradient between two inks shows.
     if may_mix_inks(g)
@@ -494,6 +507,7 @@ impl ThumbSource<StyleKey> for LibThumbs<'_> {
         thumb_revision(self.style.look, self.look)
     }
 
+    // test-lint: allow ignored-key a `LibThumbs` holds the one style that its key names
     fn render(&self, _: &StyleKey, request: &ThumbRequest) -> ThumbRender {
         let paints = Paints::library(&self.style.lib);
         render(paints, self.style.style(), self.look, request.side).map_or(ThumbRender::Blank, ThumbRender::Ready)
@@ -1088,10 +1102,10 @@ fn delete(app: &mut VectorcraftApp, names: &[String], now: bool) {
 // ---------- the panel menu ----------
 
 /// The id prefix of the panel menu's rows that are not catalog commands; [`run`] runs them.
-const ROW: &str = "ui.graphicStyles";
+const ROW: &str = "ui.graphicStyles.";
 
 fn id(row: &str) -> String {
-    format!("{ROW}.{row}")
+    format!("{ROW}{row}")
 }
 
 fn cmd(row: &str) -> PanelRow {
@@ -1206,7 +1220,7 @@ pub(crate) fn run(app: &mut VectorcraftApp, id: &str, params: &Value) -> Result<
 /// [`run`] for the settings in place, the panel's or the pop-up's.
 fn run_row(app: &mut VectorcraftApp, id: &str) -> Result<Value, String> {
     let sel = selected(app);
-    match id.strip_prefix(ROW).and_then(|row| row.strip_prefix('.')) {
+    match id.strip_prefix(ROW) {
         Some("new") => new_style(app, true)?,
         Some("duplicate") => duplicate(app, &sel),
         // Merged in panel order, which `selected` keeps.
@@ -1685,6 +1699,45 @@ mod tests {
         let without = StyleLibrary { brushes: vec![], ..(*lib).clone() };
         assert!(picture(Paints::library(&without), style) != own);
         assert_ne!(shown_library(lib.clone())[0].look, shown_library(Arc::new(without))[0].look);
+    }
+
+    /// The thumbnail of a style whose random brush was renamed shows the variation that the brush keeps, for a library
+    /// and for a document, and is made again when the name that the variation starts from changes.
+    #[test]
+    fn a_thumbnail_draws_the_random_variation_that_a_renamed_brush_keeps() {
+        let _steady = vectorcraft_plugins::steady::steady_plugins();
+        let app = app();
+        let look = ThumbLook::of(&app, Preview::Square);
+        let library = |brush: &str, seeds: &[(&str, &str)]| {
+            let mut stroke = StrokeLayer::new(Paint::solid(Color::BLACK), 1.0);
+            stroke.brush = Some(brush.into());
+            let inked = GraphicStyle::new("Inked", Appearance { items: vec![AppearanceItem::Stroke(stroke)], ..Default::default() });
+            let nib = json!({
+                "name": brush, "type": "calligraphic", "angle": 30.0, "roundness": 20.0, "size": 14.0, "variation": [90.0, 0.0, 12.0]
+            });
+            let brush_seed_names = seeds.iter().map(|(name, seed)| (name.to_string(), seed.to_string())).collect();
+            StyleLibrary { styles: vec![inked], brushes: vec![nib], brush_seed_names, ..Default::default() }
+        };
+        let document = |lib: &StyleLibrary| {
+            let mut d = Document::new(100.0, 100.0);
+            d.graphic_styles = lib.styles.clone().into();
+            d.unknown.insert("brushes".into(), json!(lib.brushes));
+            for (name, seed) in &lib.brush_seed_names {
+                vectorcraft_brush::set_seed_name(&mut d, name, seed);
+            }
+            d
+        };
+        let (first, plain, kept) = (library("Nib", &[]), library("Nib 2", &[]), library("Nib 2", &[("Nib 2", "Nib")]));
+        let picture = |paints: Paints, lib: &StyleLibrary| render(paints, &lib.styles[0], look, 40).unwrap().pixels;
+        let [from_first, from_plain, from_kept] = [&first, &plain, &kept].map(|lib| picture(Paints::library(lib), lib));
+        assert!(from_kept == from_first, "the variation of the first name");
+        assert!(from_plain != from_first, "the two names vary differently");
+        let (plain_doc, kept_doc) = (document(&plain), document(&kept));
+        assert!(picture(Paints::of(&kept_doc), &kept) == from_first, "a document's own style");
+
+        let hash = |paints: Paints| paints.brush_hash(&kept.styles);
+        assert_ne!(hash(Paints::of(&plain_doc)), hash(Paints::of(&kept_doc)));
+        assert_ne!(shown_library(Arc::new(plain))[0].look, shown_library(Arc::new(kept.clone()))[0].look);
     }
 
     #[test]

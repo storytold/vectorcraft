@@ -823,10 +823,23 @@ fn a_wrong_acknowledge_loss_is_refused_and_the_answer_to_the_question_is_not() {
             assert!(!new.exists(), "{id} {answer}: nothing is written");
         }
     }
-    // Without a path each of these would open a dialog or a save panel first.
-    for id in ["file.exportAs", "file.export.png", "document.exportSelection"] {
-        let e = app(false).run(id, json!({"acknowledgeLoss": "true"})).unwrap_err();
-        assert!(e.contains("`acknowledgeLoss` must be true"), "{id}: {e}");
+    // Without a path each of these would open a dialog or a save panel first. The command itself checks the value, also
+    // where the check of a call's keys, which refuses any `acknowledgeLoss` of an Export As without a path, is left out.
+    for (id, refused) in [
+        ("file.exportAs", "`acknowledgeLoss` must be true, false or a list"),
+        ("file.export.png", "`acknowledgeLoss` must be true, false or a list"),
+        ("document.exportSelection", "`acknowledgeLoss` must be true or false"),
+    ] {
+        let mut app = app(false);
+        let e = crate::menus::run_ui_command(&mut app, id, &json!({"acknowledgeLoss": "true"})).unwrap().unwrap_err();
+        assert!(e.contains(refused), "{id}: {e}");
+        assert!(!app.any_dialog_open(), "{id} opens no dialog");
+    }
+    for answer in [json!("true"), json!(true)] {
+        let mut app = app(false);
+        let e = app.run_as_request("file.exportAs", json!({"acknowledgeLoss": answer})).unwrap_err();
+        assert!(e.starts_with("`acknowledgeLoss` needs a `path`."), "{answer}: {e}");
+        assert!(!app.any_dialog_open(), "{answer} opens no dialog");
     }
     for (id, name) in [("file.exportAs", "source.svg"), ("file.export.pdf", "source.pdf")] {
         let mut app = app(false);
