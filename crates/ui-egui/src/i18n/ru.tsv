@@ -11077,7 +11077,7 @@ file-filter	Templates	Шаблоны
 	Unavailable	Недоступно
 	Add a source	Добавить источник
 	A source you add isn't reviewed: add only indexes you trust. Every font is still checked against its index before it is used.	Добавленные вами источники никто не проверяет: добавляйте только те индексы, которым доверяете. Каждый шрифт всё равно сверяется со своим индексом перед использованием.
-	Added. It downloads once downloads are allowed.	Добавлено. Источник скачается, когда скачивание будет разрешено.
+	Added. It downloads once downloads are allowed.	Источник добавлен. Загрузка начнётся после получения разрешения.
 	Allow downloads to update	Чтобы обновить, разрешите скачивание
 	Changed since added	Изменён после добавления
 	The index at this address isn't the one first downloaded from it. Check the source before installing from it.	Индекс по этому адресу отличается от того, который был скачан отсюда в первый раз. Проверьте источник, прежде чем устанавливать из него шрифты.
@@ -11095,7 +11095,7 @@ file-filter	Templates	Шаблоны
 	Allow Downloads	Разрешить скачивание
 	Allow font downloads	Разрешить скачивание шрифтов
 	Alphabet	Алфавит
-	Answer the question about downloads first.	Сначала ответьте на вопрос о скачивании.
+	Answer the question about downloads first.	Сначала укажите, разрешена ли загрузка шрифтов.
 	Any language	Любой язык
 	Any script	Любая письменность
 	Apply {family}	Применить {family}
@@ -11107,7 +11107,7 @@ file-filter	Templates	Шаблоны
 	Off: Install also copies fonts to your system's fonts folder, for all apps. Fonts already installed keep their own setting.	Выключено: кнопка «Установить» также копирует шрифты в системную папку шрифтов, для всех приложений. Уже установленные шрифты сохраняют свою настройку.
 	From each font's source, only when you install or preview a font.	Из источника каждого шрифта и только когда вы устанавливаете или просматриваете шрифт.
 	Downloads are off	Скачивание выключено
-	Fonts that aren't installed show a sample once you preview them. Nothing is downloaded until you allow it.	Образец неустановленного шрифта появится, когда вы откроете его просмотр. Пока вы не разрешите скачивание, ничего не скачивается.
+	Fonts that aren't installed show a sample once you preview them. Nothing is downloaded until you allow it.	Чтобы увидеть образец неустановленного шрифта, откройте предварительный просмотр. Загрузка выполняется только с вашего разрешения.
 	{what}: {error}	{what}: {error}
 	Filters are narrowing the list. Clear them to search every font.	Фильтры сужают список. Очистите их, чтобы искать среди всех шрифтов.
 @plural	Filters: {n} on|Filters: {n} on	Фильтры: включён {n}|Фильтры: включено {n}|Фильтры: включено {n}
@@ -11117,16 +11117,16 @@ file-filter	Templates	Шаблоны
 	Fonts you install from Browse go here, for every Craft app.	Здесь появляются шрифты, установленные на вкладке «Обзор». Они доступны всем приложениям Craft.
 	Installed from {source}	Установлено из источника {source}
 	The {source} family of this name is installed. Install offers to replace it.	Семейство с этим именем установлено из источника {source}. Кнопка «Установить» предложит заменить его.
-	Every Craft app uses the fonts in the font store. System fonts are added and removed with your system's own font tools.	Шрифты из хранилища шрифтов используют все приложения Craft. Системные шрифты добавляются и удаляются средствами самой системы.
+	Every Craft app uses the fonts in the font store. System fonts are added and removed with your system's own font tools.	Шрифты из хранилища доступны во всех приложениях Craft. Для установки и удаления системных шрифтов используйте средства операционной системы.
 	Nothing is installed until you allow downloads.	Пока вы не разрешите скачивание, ничего не устанавливается.
 	Can't open the font list	Не удаётся открыть список шрифтов
 	The list on this computer is damaged. Your installed fonts still work.	Список на этом компьютере повреждён. Установленные шрифты по-прежнему работают.
-	A newer font list couldn't be used in full, so the list in use stays.	Более новый список шрифтов не удалось использовать полностью, поэтому остаётся текущий.
-	A newer font list needs an app update.	Для более нового списка шрифтов нужно обновить приложение.
-	A newer font list failed its check, so it wasn't used.	Более новый список шрифтов не прошёл проверку и не используется.
-	The font list offered is older than the one in use, so it wasn't used.	Предложенный список шрифтов старее текущего и поэтому не используется.
-	Couldn't check for a newer font list. Showing the built-in list.	Не удалось проверить, есть ли более новый список шрифтов. Показан встроенный список.
-	Couldn't check for a newer font list. Showing the list from {date}.	Не удалось проверить, есть ли более новый список шрифтов. Показан список от {date}.
+	A newer font list couldn't be used in full, so the list in use stays.	Не удалось полностью применить обновлённый список шрифтов. Продолжает использоваться текущий список.
+	A newer font list needs an app update.	Для использования обновлённого списка шрифтов необходимо обновить приложение.
+	A newer font list failed its check, so it wasn't used.	Новый список шрифтов не прошёл проверку и не был применён.
+	The font list offered is older than the one in use, so it wasn't used.	Полученный список шрифтов устарел. Продолжает использоваться текущий список.
+	Couldn't check for a newer font list. Showing the built-in list.	Не удалось проверить наличие обновлений списка шрифтов. Отображается встроенный список.
+	Couldn't check for a newer font list. Showing the list from {date}.	Не удалось проверить наличие обновлений списка шрифтов. Отображается список от {date}.
 	Loading fonts…	Загрузка шрифтов…
 	Looking for installed fonts…	Поиск установленных шрифтов…
 	More options for {family}	Другие действия для {family}
