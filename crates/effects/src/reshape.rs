@@ -75,7 +75,21 @@ pub(crate) fn has_layered_copies(n: &Node) -> bool {
     let effects = &n.appearance.effects;
     has_transform_copies(n)
         && (opened_before_copies(effects, n)
-            || leaf_geometry(n).is_some_and(|(path, rule)| paints_copies_apart(&n.appearance, &path, rule, splits_brushes(effects))))
+            || leaf_geometry(n)
+                .is_some_and(|(path, rule)| paints_copies_apart(&n.appearance, &path, rule, splits_brushes(effects), last_copies_join(effects))))
+}
+
+/// Does something after the last visible Transform effect in `effects` that makes copies take the copies on a
+/// path together: a later effect there ([`crate::geometry::joins_copies`]), or an Offset Path on a group around it?
+fn last_copies_join(effects: &[Effect]) -> bool {
+    let last = effects.iter().rposition(|e| geometry_makes_copies(std::slice::from_ref(e)));
+    last.is_some_and(|last| later_joins_copies(effects.iter().skip(last + 1)))
+}
+
+/// Do the effects `later` than a Transform effect, or an Offset Path on a group around the path, take the
+/// copies on the path together?
+fn later_joins_copies<'a>(later: impl IntoIterator<Item = &'a Effect>) -> bool {
+    crate::raster::LaterGroups::offsets() || crate::geometry::joins_copies(later)
 }
 
 /// Does a visible Transform effect in `effects` that makes copies have an explicit `stackOrder`? Then each
@@ -100,23 +114,22 @@ fn splits_brushes(effects: &[Effect]) -> bool {
 /// ([`crate::winding::winds_both_ways`]). A stroke inside or outside a closed path keeps to one side
 /// of all that the path fills, so one path of every copy has it at twice its weight, or not at all,
 /// where copies overlap. These two do not split a fill or stroke that reshapes all copies together
-/// ([`reshapes_copies`]). Arrowheads
-/// go on the start and the end of a whole path, so one path of every copy has them on its first and
-/// last copy only. Brushed strokes split only when `split_brushes` is set (an explicit `stackOrder`
+/// ([`reshapes_copies`]), nor one whose copies a later effect takes together (`joined`,
+/// [`later_joins_copies`]). Arrowheads go on the start and the end of a whole path, so one path of
+/// every copy has them on its first and last copy only. Brushed strokes split only when `split_brushes` is set (an explicit `stackOrder`
 /// on a copying Transform), so existing documents without `stackOrder` keep painting as one path.
-fn paints_copies_apart(a: &Appearance, path: &PathData, rule: FillRule, split_brushes: bool) -> bool {
+fn paints_copies_apart(a: &Appearance, path: &PathData, rule: FillRule, split_brushes: bool, joined: bool) -> bool {
     let mut painting = a.items.iter().filter(|i| crate::draws(i));
     let (Some(one), None) = (painting.next(), painting.next()) else {
         // None draws (nothing to draw either way), or several do.
         return a.items.iter().any(crate::draws);
     };
+    let together = joined || reshapes_copies(one);
     one.opacity() < 1.0
         || one.blend() != Default::default()
         || match one {
-            AppearanceItem::Fill(_) => rule != FillRule::NonZero || (!reshapes_copies(one) && crate::winding::winds_both_ways(path)),
-            AppearanceItem::Stroke(s) => {
-                (split_brushes && s.brush.is_some()) || takes_heads(path, s) || (!reshapes_copies(one) && paints_one_side(path, s))
-            }
+            AppearanceItem::Fill(_) => rule != FillRule::NonZero || (!together && crate::winding::winds_both_ways(path)),
+            AppearanceItem::Stroke(s) => (split_brushes && s.brush.is_some()) || takes_heads(path, s) || (!together && paints_one_side(path, s)),
         }
 }
 
@@ -139,12 +152,12 @@ fn takes_heads(path: &PathData, s: &StrokeLayer) -> bool {
 /// Does each copy that a Transform effect makes of `leaf`, a path or compound path with the outline
 /// `path`, become an object of its own? It does for a leaf with its own placement for an image, a
 /// gradient or a linked mask, and where one path of the copies paints differently ([`paints_copies_apart`],
-/// which takes `split_brushes`).
-fn needs_separate_copies(leaf: &Node, path: &PathData, rule: FillRule, split_brushes: bool) -> bool {
+/// which takes `split_brushes` and `joined`).
+fn needs_separate_copies(leaf: &Node, path: &PathData, rule: FillRule, split_brushes: bool, joined: bool) -> bool {
     crate::member_images::has_place(leaf)
         || leaf.appearance.has_unplaced_gradient()
         || leaf.appearance.has_placed_gradient()
-        || paints_copies_apart(&leaf.appearance, path, rule, split_brushes)
+        || paints_copies_apart(&leaf.appearance, path, rule, split_brushes, joined)
         || leaf.extras().mask.as_ref().is_some_and(|m| m.linked)
 }
 
@@ -157,7 +170,9 @@ pub fn makes_separate_copies(effects: &[Effect], leaf: &Node) -> bool {
     geometry_makes_copies(effects)
         && (effects.iter().any(changes_paint)
             || leaf_geometry(leaf).is_some_and(|(path, rule)| {
-                !path.is_empty() && (opened_before_copies(effects, leaf) || needs_separate_copies(leaf, &path, rule, splits_brushes(effects)))
+                !path.is_empty()
+                    && (opened_before_copies(effects, leaf)
+                        || needs_separate_copies(leaf, &path, rule, splits_brushes(effects), last_copies_join(effects)))
             }))
 }
 
@@ -188,14 +203,7 @@ fn takes_copies_together(n: &Node) -> bool {
 /// compound path, an object of its own? The copies stay on one path when something after them takes them
 /// together.
 pub fn expands_to_copies(n: &Node) -> bool {
-    if !has_transform_copies(n) || takes_copies_together(n) {
-        return false;
-    }
-    let effects = &n.appearance.effects;
-    effects
-        .iter()
-        .rposition(|e| geometry_makes_copies(std::slice::from_ref(e)))
-        .is_some_and(|last| !crate::geometry::joins_copies(effects.iter().skip(last + 1)))
+    has_transform_copies(n) && !takes_copies_together(n) && !last_copies_join(&n.appearance.effects)
 }
 
 /// Does a visible Transform in `effects` make geometry copies with Transform Objects on?
@@ -11169,7 +11177,7 @@ fn as_mask_art(art: &Node, f: impl FnOnce(&Node) -> Node) -> Node {
     }
     let _mask = vectorcraft_doc::live::RepeatersInMask::enter();
     let _painted = PaintedType::members(OutlineUse::Paint);
-    let _shapes = TypeOnOnePath::separate();
+    let _apart = (TypeOnOnePath::separate(), crate::JoinedCopies::separate());
     let _instances = ReshapedInstances::leave();
     // Opacity masks take no effects of an instance around them.
     let _pending = PendingRowEffects::leave();
@@ -11404,7 +11412,6 @@ pub(crate) fn reshape_leaves_as(art: &mut Node, mut drawn: Node, fx: &[&Effect],
         let e = effect.and_then(|i| applied.get(i)).unwrap_or(e);
         let (seed, room) = (art.id.0, copy_room(art));
         let params = params_on(&applied, e, measured, seed, measure);
-        let offset_later = offset_later(fx, i);
         let step = Step {
             e,
             params: &params,
@@ -11420,7 +11427,7 @@ pub(crate) fn reshape_leaves_as(art: &mut Node, mut drawn: Node, fx: &[&Effect],
             held: false,
             strict,
             room,
-            offset_later,
+            later: fx.get(i + 1..).unwrap_or_default(),
         };
         let ran = step.run(art, max, &mut used, copy_whole, None, None, 0);
         copy_whole = copy_whole || (works_on_art(e) && pieces_copy_whole(art));
@@ -11936,7 +11943,7 @@ fn reshape_linked_leaves(
         // Its index when it is a Transform effect that moves the art once.
         let moving = index.filter(|_| e.id == "distort.transform" && !crate::raster::holds_back(e));
         let strict = complete.is_some();
-        let (room, offset_later) = (copy_room(art), offset_later(fx, i));
+        let room = copy_room(art);
         let made_of = of;
         let of_step = Cell::new(of);
         let step = Step {
@@ -11954,7 +11961,7 @@ fn reshape_linked_leaves(
             held,
             strict,
             room,
-            offset_later,
+            later,
         };
         // Art with linked masks keeps its shape under an effect that a mask in it could not take
         // as the art it masks did, so no mask is left apart from its art.
@@ -12222,13 +12229,20 @@ struct Step<'a> {
     held: bool,
     strict: bool,
     room: Cell<isize>,
-    /// Whether an Offset Path effect comes after this one.
-    offset_later: bool,
+    /// The effects after this one in the list.
+    later: &'a [&'a Effect],
 }
 
-/// Does an Offset Path come after effect `i` of `fx`, in the list or on a group around it?
-fn offset_later(fx: &[&Effect], i: usize) -> bool {
-    crate::raster::LaterGroups::offsets() || crate::offset::offsets(fx.iter().skip(i + 1).copied())
+impl Step<'_> {
+    /// Does an Offset Path come after this effect, in the list or on a group around it?
+    fn offset_later(&self) -> bool {
+        crate::raster::LaterGroups::offsets() || crate::offset::offsets(self.later.iter().copied())
+    }
+
+    /// [`GeomContext::joined`] of this effect on a path with `stroke`.
+    fn joined(&self, stroke: Option<&StrokeLayer>) -> Option<bool> {
+        crate::geometry::joins_area(self.later.iter().copied(), stroke).or_else(|| crate::raster::LaterGroups::joined(stroke))
+    }
 }
 
 /// What [`Step::run`] did to a piece of art.
@@ -12630,7 +12644,8 @@ impl Step<'_> {
                 // its own placement.
                 let rows = self.rows && copies > 0 && leaf.appearance.items.iter().any(follows_row_raster);
                 let split_brushes = crate::distort::has_stack_order(&e.params);
-                let separate = copies > 0 && (self.apart || rows || needs_separate_copies(leaf, &path, rule, split_brushes));
+                let joined = later_joins_copies(self.later.iter().copied());
+                let separate = copies > 0 && (self.apart || rows || needs_separate_copies(leaf, &path, rule, split_brushes, joined));
                 // The copies of a path replace it by a group of them, the path included. A compound
                 // path left as it is has members, not copies.
                 let copied = |leaf: &Node| if matches!(leaf.kind, NodeKind::Group { .. }) { leaf.children().map_or(0, Vec::len) } else { 0 };
@@ -12669,12 +12684,13 @@ impl Step<'_> {
                     return;
                 }
             }
-            let map = transform.as_ref().filter(|(_, copies, ..)| self.offset_later && *copies > 0).map(|(m, ..)| *m);
+            let map = transform.as_ref().filter(|(_, copies, ..)| *copies > 0 && self.offset_later()).map(|(m, ..)| *m);
             let copied = crate::geometry::Copied { map, rule };
             let whole = path;
             let path = copied.source(&whole);
             let stage = self.effect.map(|effect| vectorcraft_plugins::deferred::Stage { object: seed, effect, item: None });
-            let ctx = GeomContext { seed, stage, joined: map.is_some(), ..GeomContext::of(leaf) };
+            let ctx = GeomContext::of(leaf);
+            let ctx = GeomContext { seed, stage, joined: self.joined(ctx.stroke), ..ctx };
             let out = charging_members(|| apply_counted(&e.id, params, &path, bounds, &ctx, room, self.strict)).and_then(|out| {
                 // The subpaths that a fill of the path keeps ([`one_piece`]) take the effect with it.
                 let effect = (e.id.as_str(), params, bounds);
@@ -15276,10 +15292,9 @@ fn piece_stage(leaf: &mut Node, e: &Effect, at: &PieceStage, (appearance, index)
         AppearanceItem::Stroke(s) => Some(s),
         AppearanceItem::Fill(_) => None,
     };
+    let later = item.effects().get(at.j + 1..).unwrap_or_default();
     // With an Offset Path on a group around it, the effect below unites the copies itself.
-    let copied = !crate::raster::LaterGroups::offsets()
-        && crate::offset::offsets(item.effects().get(at.j + 1..).unwrap_or_default())
-        && crate::geometry_makes_copies(std::slice::from_ref(e));
+    let copied = !crate::raster::LaterGroups::offsets() && crate::offset::offsets(later) && crate::geometry_makes_copies(std::slice::from_ref(e));
     let outline = copied.then(|| crate::offset::to_copy(path.clone(), rule));
     let source = outline.as_ref().unwrap_or(&path);
     let ctx = GeomContext {
@@ -15290,7 +15305,7 @@ fn piece_stage(leaf: &mut Node, e: &Effect, at: &PieceStage, (appearance, index)
         item: Some(index),
         doc: at.doc,
         stage: Some(at.stage),
-        joined: copied,
+        joined: crate::geometry::joins_area(later, stroke),
         ..Default::default()
     };
     let mut carry = crate::Carry::default();
@@ -16807,7 +16822,7 @@ mod review11_marks {
                     held: no,
                     strict: no,
                     room,
-                    offset_later: no,
+                    later: &[],
                 };
                 step.run(&mut art, Budget::EFFECTS, &mut Budget { anchors: 0, lines: 0 }, false, None, None, 0);
                 counts.push(art.count_with_masks());

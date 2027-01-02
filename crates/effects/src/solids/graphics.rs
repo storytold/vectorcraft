@@ -646,7 +646,7 @@ fn pieces_in(doc: &Document, symbol: &Symbol, cx: &mut Reading<'_, '_>) -> Resul
         }
         Ok(())
     }
-    let _shapes = crate::TypeOnOnePath::separate();
+    let _apart = (crate::TypeOnOnePath::separate(), crate::JoinedCopies::separate());
     let mut out = vec![];
     walk(doc, &symbol.art, 1.0, doc.symbol_natural_xf(&symbol.name), (0, 1), &mut out, cx)?;
     Ok(out)

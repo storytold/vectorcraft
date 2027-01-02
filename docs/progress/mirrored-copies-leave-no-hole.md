@@ -6,4 +6,6 @@ A mirrored copy still runs the other way where its direction shows: along dashes
 
 Each copy of an object with a stroke aligned to the inside or the outside has a stroke of its own, as it has after Expand Appearance. An inside stroke used to be twice as wide where two copies overlapped, and an outside stroke was missing there (`overlapping_copies_look_like_objects_in_their_places`).
 
+An Outline Stroke effect that runs before an Offset Path effect draws the dashes, arrowheads or width profile along each copy, so a mirrored copy keeps its direction there (`the_first_of_outline_stroke_and_offset_path_decides_the_direction_of_mirrored_copies`). An Offset Path effect that runs after the Transform effect, on the object or on a group around it, takes the copies of a figure eight or of an inside or outside stroke as one area, and they stay on one path (`copies_that_a_later_offset_path_takes_stay_on_one_path`). The copies in a pattern tile do not follow such an effect around the object that the tile fills (`an_offset_around_a_scaled_pattern_leaves_the_copies_in_its_expanded_tiles_alone`).
+
 These rules are VectorCraft's own. A fill or stroke that uses the even-odd rule and has a Transform effect with copies of its own still has holes where the copies overlap, on the canvas and in expanded art alike.

@@ -1533,9 +1533,9 @@ impl Scratch {
     /// placement cannot. One that does not fit in the budget then stays as it is, for a placement of
     /// the file that can show.
     fn prepare_tiles(&mut self, g: &Node, prefix: &str, names: Vec<String>) {
-        // Every placement of the file paints with these tiles, so their type does not follow what
-        // takes the paths of the groups around this one.
-        let _shapes = effects::TypeOnOnePath::separate();
+        // Every placement of the file paints with these tiles, so their type and the copies in them do not
+        // follow what takes the paths of the groups around this one.
+        let _apart = (effects::TypeOnOnePath::separate(), effects::JoinedCopies::separate());
         // Resource tiles have their own coordinates and transparency context.
         let preserve_strokes = std::mem::replace(&mut self.preserve_strokes, false);
         let faces = std::mem::take(&mut self.faces);

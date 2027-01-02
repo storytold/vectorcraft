@@ -10,7 +10,7 @@ use vectorcraft_doc::color::{BlendMode, Color};
 use vectorcraft_doc::random_transform::RASTER_BEFORE;
 use vectorcraft_doc::rastersettings::MAX_ADD_AROUND;
 use vectorcraft_doc::symbol_overrides::shared_art_in_images;
-use vectorcraft_doc::{AppearanceItem, Document, Effect, ImageMarks, Node, NodeId, NodeKind, RasterColorModel};
+use vectorcraft_doc::{AppearanceItem, Document, Effect, ImageMarks, Node, NodeId, NodeKind, RasterColorModel, StrokeLayer};
 
 use craft_geom::{Affine, BezPath, FillRule, PathData, Point, Rect, Shape, Vec2};
 
@@ -2144,10 +2144,28 @@ thread_local! {
     /// the members are evaluated: the members' light and stroke directions are rounded for them as
     /// well ([`follow_transform`]).
     static LATER_GROUPS: std::cell::Cell<Affine> = const { std::cell::Cell::new(Affine::IDENTITY) };
-    /// Whether those groups, layers and live objects have an Offset Path effect ([`LaterGroups::offsets`]).
-    static LATER_OFFSET: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The Offset Path and Outline Stroke effects of those groups, layers and live objects
+    /// ([`LaterGroups::offsets`], [`LaterGroups::joined`]).
+    static LATER_OFFSET: std::cell::Cell<LaterOffset> = const { std::cell::Cell::new(LaterOffset { offsets: false, outlined: false }) };
     /// Whether the effects around the object being expanded take its copies together.
     static JOINED_COPIES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// What the effects that run later, on groups, layers and live objects around a path, do to its outline.
+#[derive(Clone, Copy, Default)]
+struct LaterOffset {
+    /// Whether an Offset Path effect is among them.
+    offsets: bool,
+    /// Whether an Outline Stroke effect runs before the first Offset Path effect, or without one.
+    outlined: bool,
+}
+
+impl LaterOffset {
+    /// These effects with `effects`, which run before them.
+    fn after(self, effects: &[Effect]) -> Self {
+        let first = effects.iter().find(|e| crate::reshape::outlines_stroke(std::slice::from_ref(*e)) || crate::offset::offsets([*e]));
+        Self { offsets: self.offsets || crate::offset::offsets(effects), outlined: first.map_or(self.outlined, |e| e.id == "path.outlineStroke") }
+    }
 }
 
 /// The Transform effects of a group, layer or live object whose members are being evaluated before
@@ -2157,7 +2175,7 @@ thread_local! {
 /// ([`crate::reshape::ReshapedInstances`]) count until then too.
 pub(crate) struct LaterGroups {
     was: Affine,
-    offset: bool,
+    offset: LaterOffset,
     _outlined: crate::reshape::OutlinedMembers,
     _instances: crate::reshape::ReshapedInstances,
 }
@@ -2179,7 +2197,7 @@ impl LaterGroups {
     /// ([`crate::reshape::ReshapedInstances`]).
     fn enter_outlined(effects: &[Effect], seed: u64, reshaping: &[Effect], outlined: crate::reshape::OutlinedMembers) -> Self {
         let (was, offset) = (LATER_GROUPS.with(|l| l.get()), LATER_OFFSET.with(|l| l.get()));
-        LATER_OFFSET.with(|l| l.set(offset || crate::offset::offsets(effects)));
+        LATER_OFFSET.with(|l| l.set(offset.after(effects)));
         if let Some(step) = contents_step(effects, seed) {
             LATER_GROUPS.with(|l| l.set(was * step));
         }
@@ -2196,7 +2214,13 @@ impl LaterGroups {
 
     /// Whether an Offset Path of one of those objects still offsets the members being evaluated.
     pub(crate) fn offsets() -> bool {
-        LATER_OFFSET.with(|l| l.get())
+        LATER_OFFSET.with(|l| l.get()).offsets
+    }
+
+    /// Do those objects take the copies on a path with `stroke` as one area ([`crate::geometry::joins_area`])?
+    pub(crate) fn joined(stroke: Option<&StrokeLayer>) -> Option<bool> {
+        let later = LATER_OFFSET.with(|l| l.get());
+        if later.outlined && stroke.is_some_and(crate::geometry::outline_shows_direction) { Some(false) } else { later.offsets.then_some(true) }
     }
 }
 
@@ -2212,7 +2236,7 @@ impl Drop for LaterGroups {
 #[must_use = "it counts only while it is held"]
 pub struct JoinedCopies {
     was: bool,
-    offset: bool,
+    offset: LaterOffset,
     _thread: PhantomData<*const ()>,
 }
 
@@ -2224,22 +2248,22 @@ impl JoinedCopies {
     /// canvas ([`LATER_OFFSET`]).
     pub fn under_ancestors_of(doc: &Document, id: NodeId) -> Self {
         let ancestry = doc.ancestry(id).unwrap_or_default();
-        let mut around = ancestry.iter().copied().filter(|&a| a != id).filter_map(|a| doc.node(a));
+        // From the outermost ancestor to the innermost one, whose effects run first.
+        let around = ancestry.iter().copied().filter(|&a| a != id).filter_map(|a| doc.node(a));
         let takes_shapes = |n: &Node| crate::has_pathfinder(n) || crate::has_vector_bevel(n);
         let reshapes = |n: &Node| crate::geometry::joins_copies(&n.appearance.effects) || crate::reshape::row_geometry_takes_copies(n);
         let joins = around.clone().any(|n| takes_shapes(n) || reshapes(n));
-        let offsets = around.any(|n| crate::offset::offsets(&n.appearance.effects));
         let was = JOINED_COPIES.get();
         let offset = LATER_OFFSET.get();
         JOINED_COPIES.set(was || joins);
-        LATER_OFFSET.set(offset || offsets);
+        LATER_OFFSET.set(around.fold(offset, |later, n| later.after(&n.appearance.effects)));
         Self { was, offset, _thread: PhantomData }
     }
 
     /// Leave copies as they are without another of these around them, for art of its own such as a pattern tile
     /// or a mask.
     pub fn separate() -> Self {
-        Self { was: JOINED_COPIES.replace(false), offset: LATER_OFFSET.replace(false), _thread: PhantomData }
+        Self { was: JOINED_COPIES.replace(false), offset: LATER_OFFSET.take(), _thread: PhantomData }
     }
 
     /// Do the copies of a path stay on one path for what is around it?

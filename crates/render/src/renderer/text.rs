@@ -322,7 +322,7 @@ impl Renderer {
                 peniko::Color::BLACK
             });
             ctx.set_fill_rule(peniko::Fill::NonZero);
-            ctx.fill_path(&p);
+            ctx.fill_path(&Outline::Fill(FillRule::NonZero).turned(Cow::Borrowed(&p)));
             ctx.set_stroke(kurbo::Stroke::new(self.hairline));
             ctx.stroke_path(&p);
             // Colour bitmap glyphs: their boxes, as images show in outline mode.
@@ -870,7 +870,7 @@ fn draw_highlights(ctx: &mut RenderContext, f: &Frame, t: &TextObject, g: &TextG
             ctx.set_transform(f.view * t.xf);
             ctx.set_fill_rule(peniko::Fill::NonZero);
             ctx.set_paint(f.editor_paint(SUBSTITUTED));
-            ctx.fill_path(path);
+            ctx.fill_path(&Outline::Fill(FillRule::NonZero).turned(Cow::Borrowed(path)));
         }
     }
 }

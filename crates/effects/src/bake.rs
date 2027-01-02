@@ -3702,8 +3702,12 @@ fn gives_other_shapes(doc: &Document, n: &Node) -> bool {
 /// the color adjustments and the traps of `n`, which its art has. Separate objects for the fills and strokes
 /// of a path give a mix the top fill of each, and the other effects the fills and strokes of one of them
 /// ([`splits_solids`]). A fill or stroke can also look different when an object has it alone
-/// ([`looks_different_alone`]). `made` is how `n` becomes art.
+/// ([`looks_different_alone`]). `made` is how `n` becomes art. An image takes no part in the effect, so it
+/// gives no paint either way.
 fn gives_other_paint(doc: &Document, n: &Node, taken: &TakenPaint, made: MadeArt) -> bool {
+    if matches!(n.kind, NodeKind::Image(_)) {
+        return false;
+    }
     let left_out = |e: &Effect| e.visible && (e.id == crate::trap::TRAP || crate::is_adjustment(&e.id));
     let mixes = matches!(taken, TakenPaint::TopFills);
     let fills = |n: &Node| n.appearance.items.iter().filter(|i| i.is_fill() && paints(i)).count();

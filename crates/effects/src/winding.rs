@@ -4,65 +4,139 @@
 //! leave a hole where they overlap. A Transform effect, which can put copies of a path on one path with
 //! it, uses these functions to keep its copies from doing that.
 
-use std::f64::consts::{PI, TAU};
+use craft_geom::kurbo::ParamCurveDeriv;
+use craft_geom::{BezPath, ParamCurve, PathData, Point, Rect, Shape, SubPath, Vec2};
+use craft_pathops::DEFAULT_PRECISION;
+use craft_pathops::addons::pathtools::crossings;
 
-use craft_geom::{FillRule, ParamCurve, PathData, Point, Rect, SubPath, Vec2};
-use craft_pathops::{BoolOp, DEFAULT_PRECISION, try_area, try_boolean};
+/// The most segments whose crossings [`winds_both_ways`] looks for.
+const MAX_CROSSED: usize = 3000;
 
-/// The most pairs of subpaths whose boxes [`winds_both_ways`] compares.
-const MAX_PAIRS: usize = 1_000_000;
+/// The most places that [`winds_both_ways`] looks at, about, on a path whose crossings it does not know.
+const PLACES: usize = 128;
 
-/// How many chords stand for a curved segment in [`winding`].
-const CHORDS: u32 = 4;
+/// The most work that [`winding_at`] does for one path: one for each outline whose box it compares, and
+/// [`ELEMENT_WORK`] for each element of an outline around the point.
+const MAX_WORK: usize = 1 << 25;
+const ELEMENT_WORK: usize = 16;
 
-/// The distance in points up to which two points are one point for [`winding`]: the direction from one to
-/// the other can be rounding alone.
+/// The distance in points up to which two points are one point.
 const SAME_POINT: f64 = 1e-6;
 
-/// Do parts of what `path` fills wind opposite ways? They do in a subpath that crosses itself like a figure
-/// eight, and where a subpath that winds against the largest one leaves the area of those that wind like the
-/// largest. A hole lies in the shape around it, so it is no such part. The boxes of the subpaths tell for
-/// most of them, and [`leaves`] for the others. The answer is no for more than [`MAX_PAIRS`] pairs of subpaths.
+/// Do parts of what `path` fills wind opposite ways, so that the turns of the path around some points add up to
+/// more than zero and around others to less? They do in a subpath that crosses itself like a figure eight, and
+/// where a hole leaves the shape around it or is in it twice. The turns only change across the path, and along
+/// it only where it crosses itself, so one place between each two crossings tells for both sides of that
+/// stretch. Open subpaths are closed by a line. A part as thin as the error of path operations can be missed,
+/// and so can any part of a path with more than [`MAX_CROSSED`] segments, whose crossings are not looked for. The
+/// answer is no for a path that takes more than [`MAX_WORK`].
 pub(crate) fn winds_both_ways(path: &PathData) -> bool {
-    let mut areas = Vec::with_capacity(path.subpaths.len());
-    for sp in &path.subpaths {
-        let (area, turns) = winding(sp);
-        if turns < 0.5 {
-            return true;
+    let closed = PathData::new(path.subpaths.iter().map(SubPath::closed_for_fill).filter(|sp| sp.segment_count() > 0).collect());
+    let outlines: Vec<Outline> = closed.subpaths.iter().map(Outline::of).collect();
+    let Some(all) = outlines.iter().map(|o| o.bounds).reduce(|a, b| a.union(b)) else { return false };
+    let aside = DEFAULT_PRECISION.min(1e-3 * all.width().max(all.height()));
+    let mut cuts = cuts(&closed);
+    let (mut left, mut with, mut against) = (MAX_WORK, false, false);
+    for (sp, cuts) in closed.subpaths.iter().zip(&mut cuts) {
+        for (place, normal) in places(sp, cuts) {
+            for side in [place + normal * aside, place - normal * aside] {
+                let Some(turns) = winding_at(&outlines, side, &mut left) else { return false };
+                with |= turns > 0;
+                against |= turns < 0;
+            }
+            if with && against {
+                return true;
+            }
         }
-        areas.push(area);
     }
-    let largest = areas.iter().copied().max_by(|a, b| a.abs().total_cmp(&b.abs())).unwrap_or(0.0);
-    let wound = |way: f64| -> Vec<SubPath> {
-        let wound = path.subpaths.iter().zip(&areas).filter(|(_, area)| **area * way > 0.0);
-        wound.map(|(sp, _)| sp.clone()).collect()
-    };
-    let against = wound(-largest.signum());
-    if against.is_empty() {
-        return false;
-    }
-    let around = wound(largest.signum());
-    if against.len().saturating_mul(around.len()) > MAX_PAIRS {
-        return false;
-    }
-    let boxes = |parts: &[SubPath]| -> Vec<Rect> { parts.iter().filter_map(|sp| PathData::single(sp.clone()).bounds()).collect() };
-    let shapes = boxes(&around);
-    let lies_in_one = |hole: &Rect| shapes.iter().any(|shape| shape.inflate(SAME_POINT, SAME_POINT).contains_rect(*hole));
-    !boxes(&against).iter().all(lies_in_one) || leaves(against, around)
+    false
 }
 
-/// Does a part of the area of the subpaths `holes` lie outside the area of the subpaths `shapes`? Open
-/// subpaths are closed by a line. The answer is no for a part as thin as the error of path operations, and for
-/// subpaths that are too complex for these.
-fn leaves(holes: Vec<SubPath>, shapes: Vec<SubPath>) -> bool {
-    let closed = |mut parts: Vec<SubPath>| {
-        parts.iter_mut().for_each(|sp| sp.closed = true);
-        PathData::new(parts)
+/// A subpath as a path of its own.
+struct Outline {
+    path: BezPath,
+    bounds: Rect,
+    /// What it takes of [`MAX_WORK`] to count its turns around a point.
+    work: usize,
+}
+
+impl Outline {
+    fn of(sp: &SubPath) -> Self {
+        let mut path = BezPath::new();
+        sp.to_bezpath_into(&mut path);
+        Self { bounds: path.bounding_box(), work: path.elements().len().saturating_mul(ELEMENT_WORK), path }
+    }
+}
+
+/// How many times `outlines` turn around `p`, those that wind one way minus those that wind the other way.
+/// `None` when that takes more than the work `left`.
+fn winding_at(outlines: &[Outline], p: Point, left: &mut usize) -> Option<i32> {
+    *left = left.checked_sub(outlines.len())?;
+    let mut turns = 0;
+    for outline in outlines.iter().filter(|o| o.bounds.contains(p)) {
+        *left = left.checked_sub(outline.work)?;
+        turns += outline.path.winding(p);
+    }
+    Some(turns)
+}
+
+/// Where each subpath of `path` crosses itself or another one, as the number of the segment plus the place on
+/// it, in order. Without the crossings of a path ([`MAX_CROSSED`]), the starts of about [`PLACES`] segments.
+fn cuts(path: &PathData) -> Vec<Vec<f64>> {
+    let mut cuts = vec![vec![]; path.subpaths.len()];
+    let count: usize = path.subpaths.iter().map(SubPath::segment_count).sum();
+    let crossed = (count <= MAX_CROSSED).then(|| crossings(&[path], true)).flatten();
+    let found: Vec<(usize, usize, f64)> = if let Some(paths) = crossed {
+        paths.into_iter().flatten().collect()
+    } else {
+        let starts = path.subpaths.iter().enumerate().flat_map(|(at, sp)| (0..sp.segment_count()).map(move |segment| (at, segment, 0.0)));
+        starts.step_by(count / PLACES + 1).collect()
     };
-    let (holes, shapes) = (closed(holes), closed(shapes));
-    let rule = FillRule::NonZero;
-    let outside = try_boolean(&holes, rule, &shapes, rule, BoolOp::Difference, DEFAULT_PRECISION);
-    outside.and_then(|outside| try_area(&outside, rule)).is_ok_and(|area| area > DEFAULT_PRECISION * holes.length())
+    for (at, segment, t) in found {
+        if let Some(cuts) = cuts.get_mut(at) {
+            cuts.push(segment as f64 + t);
+        }
+    }
+    cuts
+}
+
+/// A place on each stretch of the closed subpath `sp` between two of `cuts`, with the direction across `sp`
+/// there. A segment that starts and ends at one point is a stretch of its own.
+fn places(sp: &SubPath, cuts: &mut Vec<f64>) -> Vec<(Point, Vec2)> {
+    let count = sp.segment_count();
+    let is_loop = |segment: &usize| {
+        let curve = sp.segment(*segment);
+        curve.p0.distance(curve.p3) <= SAME_POINT
+    };
+    cuts.extend((0..count).filter(is_loop).flat_map(|segment| [segment as f64, (segment + 1) as f64]));
+    if cuts.is_empty() {
+        cuts.push(0.0);
+    }
+    cuts.sort_by(f64::total_cmp);
+    let around = cuts.first().map(|first| first + count as f64);
+    let next = cuts.iter().skip(1).copied().chain(around);
+    cuts.iter().copied().zip(next).filter_map(|(from, to)| place_between(sp, from, to)).collect()
+}
+
+/// The middle of the longest part of a segment of the closed subpath `sp` between `from` and `to`, with the
+/// direction across `sp` there. `None` when `sp` has no length there.
+fn place_between(sp: &SubPath, from: f64, to: f64) -> Option<(Point, Vec2)> {
+    let mut longest = (0.0, None);
+    for at in from.floor() as usize..to.ceil() as usize {
+        let (start, end) = ((from - at as f64).max(0.0), (to - at as f64).min(1.0));
+        if end - start <= 1e-9 {
+            continue;
+        }
+        let curve = sp.segment(at % sp.segment_count().max(1));
+        let middle = (start + end) / 2.0;
+        let place = curve.eval(middle);
+        let length = curve.eval(start).distance(place) + place.distance(curve.eval(end));
+        let along = curve.deriv().eval(middle).to_vec2();
+        if length > longest.0 && along.hypot() > 0.0 {
+            longest = (length, Some((place, Vec2::new(-along.y, along.x) / along.hypot())));
+        }
+    }
+    longest.1
 }
 
 /// Turn around every other copy in `path`, which holds copies of `each` subpaths one after another: the
@@ -73,52 +147,13 @@ pub(crate) fn turn_every_other(path: &mut PathData, each: usize) {
     }
 }
 
-/// The area of `sp`, positive when it runs clockwise on the screen, and how many times its outline turns
-/// around in the direction of that area: once for an outline that doesn't cross itself, and not at all for a
-/// figure eight. An open subpath is closed by a line.
-fn winding(sp: &SubPath) -> (f64, f64) {
-    let Some(start) = sp.anchors.first().map(|a| a.p) else { return (0.0, 1.0) };
-    let mut edges: Vec<(Point, Vec2)> = vec![];
-    let mut at = start;
-    let mut line_to = |p: Point| {
-        if at.distance(p) > SAME_POINT {
-            edges.push((at, p - at));
-            at = p;
-        }
-    };
-    for i in 0..sp.segment_count() {
-        let curve = sp.segment(i);
-        if !sp.segment_is_line(i) {
-            (1..CHORDS).for_each(|k| line_to(curve.eval(f64::from(k) / f64::from(CHORDS))));
-        }
-        line_to(curve.p3);
-    }
-    line_to(start);
-    if edges.len() < 3 {
-        return (0.0, 1.0);
-    }
-    let length: f64 = edges.iter().map(|(_, edge)| edge.hypot()).sum();
-    let area = edges.iter().map(|(from, edge)| (*from - start).cross(*edge)).sum::<f64>() / 2.0;
-    // The halves of a figure eight can have equal areas, and an outline can go out and back along one line.
-    // The sign of the sum is then rounding alone.
-    let even = area.abs() <= 1e-9 * length * length;
-    let way = if even { 1.0 } else { area.signum() };
-    let next = edges.iter().skip(1).chain(edges.first());
-    let turned = edges.iter().zip(next).map(|((_, edge), (_, next))| turn(*edge, *next, way)).sum::<f64>() / TAU;
-    if even { (0.0, turned.abs()) } else { (area, turned * way) }
-}
-
-/// The angle from `edge` to `next`, the edge after it, positive when it is clockwise on the screen. An edge
-/// that runs straight back turns half around, clockwise when `way` is 1 and counterclockwise when it is -1.
-fn turn(edge: Vec2, next: Vec2, way: f64) -> f64 {
-    let (cross, dot) = (edge.cross(next), edge.dot(next));
-    if dot < 0.0 && cross.abs() <= 1e-9 * dot.abs() { PI * way } else { cross.atan2(dot) }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::tests::svg_path as path;
+
+    /// A square twice and a hole in it three times.
+    const HOLES: &str = "M0 0h40v40h-40zM0 0h40v40h-40zM5 5v10h10v-10zM5 5v10h10v-10zM5 5v10h10v-10z";
 
     /// The path with every subpath turned around.
     fn turned(path: &PathData) -> PathData {
@@ -148,6 +183,10 @@ mod tests {
             ),
             ("two squares that wind alike", "M0 0h20v20h-20zM30 0h10v10h-10z"),
             ("a square beside a line and a point", "M0 0h20v20h-20zM30 0h10M50 0z"),
+            ("a hole in a square that is there twice", "M0 0h40v40h-40zM0 0h40v40h-40zM5 5v10h10v-10z"),
+            ("a hole that is there twice, in a square that is too", "M0 0h40v40h-40zM0 0h40v40h-40zM5 5v10h10v-10zM5 5v10h10v-10z"),
+            ("a hole that leaves one of two squares for the other", "M0 0h20v20h-20zM15 0h20v20h-20zM10 5v10h15v-10z"),
+            ("an outline that runs around twice", "M0 0h40v40h-40v-35h35v30h-30v-35z"),
         ] {
             let path = path(d);
             assert!(!winds_both_ways(&path), "{what}");
@@ -168,10 +207,30 @@ mod tests {
             ("a square between the legs of an L", "M0 0h40v10h-30v30h-10zM20 20v10h10v-10z"),
             ("a hole that leaves a leg of an L", "M0 0h40v10h-30v30h-10zM5 15v10h10v-10z"),
             ("a figure eight beside a square", "M0 0h90v90h-90zM100 0L120 20V0L100 20Z"),
+            ("a small loop that turns back in an outline that turns once", "M10 60L40 10L40 30L20 30L50 60Z"),
+            ("a hole that is there twice", "M0 0h40v40h-40zM5 5v10h10v-10zM5 5v10h10v-10z"),
+            ("two holes that overlap", "M0 0h40v40h-40zM5 5v10h10v-10zM10 10v10h10v-10z"),
+            ("a hole that is there three times, in a square that is there twice", HOLES),
         ] {
             let path = path(d);
             assert!(winds_both_ways(&path), "{what}");
             assert!(winds_both_ways(&turned(&path)), "{what}, turned around");
+        }
+    }
+
+    /// A figure eight of many short lines, and a square of them.
+    #[test]
+    fn a_path_of_many_segments_tells_which_way_its_parts_wind() {
+        let steps = |from: Point, to: Point| (0..1000).map(move |k| from.lerp(to, f64::from(k) / 1000.0));
+        for (corners, both) in
+            [([(0.0, 0.0), (20.0, 20.0), (20.0, 0.0), (0.0, 20.0)], true), ([(0.0, 0.0), (20.0, 0.0), (20.0, 20.0), (0.0, 20.0)], false)]
+        {
+            let corners = corners.map(|(x, y)| Point::new(x, y));
+            let next = corners.iter().cycle().skip(1);
+            let points: Vec<Point> = corners.iter().zip(next).flat_map(|(from, to)| steps(*from, *to)).collect();
+            let path = PathData::single(SubPath::polyline(&points, true));
+            assert!(path.subpaths[0].segment_count() > MAX_CROSSED);
+            assert_eq!(winds_both_ways(&path), both, "{corners:?}");
         }
     }
 

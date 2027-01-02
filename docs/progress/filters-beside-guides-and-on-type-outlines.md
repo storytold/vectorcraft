@@ -5,6 +5,7 @@
   - in a symbol instance or a live object inside the filtered group or layer, or in a group or layer in it that has an appearance of its own
   - beside other members of a group or layer that has Knockout Group on, or of one in the filtered art that has an opacity below 100%, a blending mode other than Normal, Isolate Blending or an opacity mask
   - between other members, where it or one of the members above it has a blending mode that reaches what is below it
+  - below a symbol instance that overrides the look of its art or is recolored, with other members below the guide
   - in a clipping group whose clipping path has a stroke, has a fill and effects, or is type with a fill
   - in art that changes more than 31 times between guides and other members, from the bottom of the stack to the top
 - Filters that lay a pattern, such as the cells of Stained Glass, the dots of Color Halftone and the grain of Grain, place it on live type by the outlines of the letters. Type keeps its cells when Create Outlines, Expand, Break Link or a Transform effect after the filter makes outlines of it. In a document from an earlier version, the cells on live type move once, to their place on the outlines. Radial Blur, De-Interlace and effects beside Rasterize or an SVG filter go by the layout box of the type.

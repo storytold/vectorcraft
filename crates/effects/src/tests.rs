@@ -93,6 +93,22 @@ pub(crate) fn svg_path(d: &str) -> PathData {
     PathData::from_bezpath(&craft_geom::BezPath::from_svg(d).unwrap())
 }
 
+/// A solid black fill.
+pub(crate) fn black_fill() -> vectorcraft_doc::AppearanceItem {
+    vectorcraft_doc::AppearanceItem::Fill(vectorcraft_doc::FillLayer::new(vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK)))
+}
+
+/// The paths of all path objects in `n`.
+pub(crate) fn paths_in(n: &vectorcraft_doc::Node) -> Vec<PathData> {
+    let mut out = vec![];
+    n.walk(&mut |c| {
+        if let vectorcraft_doc::NodeKind::Path { path, .. } = &c.kind {
+            out.push(path.clone());
+        }
+    });
+    out
+}
+
 /// The copies are squares with an anchor in the middle of the top side, or open curves for the effects that do
 /// nothing to a closed path with straight sides.
 #[test]

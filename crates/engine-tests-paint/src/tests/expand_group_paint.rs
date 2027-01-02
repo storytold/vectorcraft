@@ -1261,6 +1261,29 @@ fn objects_whose_art_gives_the_effect_around_them_the_same_expand() {
     }
 }
 
+/// An image has no shape or paint for a Pathfinder or Vector Bevel effect. Its color adjustment goes into its pixels beside
+/// the two overlapping paths that the effect takes.
+#[test]
+fn a_recolored_image_expands_beside_the_paths_that_an_effect_takes() {
+    for id in ["pathfinder.hardMix", "pathfinder.softMix", "pathfinder.add", "pathfinder.divide", "stylize.vectorBevel"] {
+        let mut s = holding(vec![Node::clone(&square(100, 60.0, 60.0))], &[100]);
+        let image = NodeId(run(&mut s, "object.rasterize", json!({"ppi": 72}))["id"].as_u64().unwrap());
+        let doc = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        let mut picture = Arc::unwrap_or_clone(doc.remove(image).unwrap());
+        assert!(matches!(picture.kind, NodeKind::Image(_)));
+        picture.appearance.effects.push(effect("adjust.hueSaturation", json!({"hue": 120})));
+        let group = group_with(id, vec![green_square(201), square(202, 30.0, 30.0), Arc::new(picture)]);
+        let layer = doc.layers[0].id;
+        doc.insert(Some(layer), 0, group).unwrap();
+        doc.fix_next_id();
+        s.select(|_, sel| sel.set([image])).unwrap();
+        let reply = expands_with_the_same_look(&mut s, EXPANDS[0], id);
+        assert!(reply["warning"].is_null(), "{id}: {reply}");
+        let made = node(&s, NodeId(reply["ids"][0].as_u64().unwrap()));
+        assert!(matches!(made.kind, NodeKind::Image(_)) && made.appearance.effects.is_empty(), "{id}: the adjustment is in the pixels");
+    }
+}
+
 /// Add takes the fill and stroke of the front object in a group inside the group with the effect. That object stays, and
 /// the one behind it expands.
 #[test]

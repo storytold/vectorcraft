@@ -1288,6 +1288,8 @@ fn pattern_tiles(d: &mut Document, def: &PatternDef, xf: Affine, bounds: Rect, b
     if !moves_only(xf) && def.art.iter().any(|a| has_instances(a)) {
         return Err(no_art(def, xf, bounds));
     }
+    // What takes the paths of the groups around the object does not take those in a tile.
+    let _apart = (vectorcraft_render::effects::TypeOnOnePath::separate(), vectorcraft_render::effects::JoinedCopies::separate());
     let stored = def;
     let def = seeds_baked(d, stored).ok_or_else(|| no_art(stored, xf, bounds))?;
     let brushes = vectorcraft_brush::library(d);

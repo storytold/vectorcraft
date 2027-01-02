@@ -6,7 +6,7 @@ use craft_geom::{Affine, PathData, Point, Rect, Vec2, shapes};
 use serde_json::{Value, json};
 use vectorcraft_doc::color::{BlendMode, Color, Gradient, GradientKind, GradientPaint, GradientStop, Paint};
 use vectorcraft_doc::text::CharStyle;
-use vectorcraft_doc::{Appearance, Document, Effect, Knockout, LayerColor, Node, NodeId, NodeKind, OpacityMask, Symbol, TextObject};
+use vectorcraft_doc::{Appearance, Document, Effect, Knockout, LayerColor, Node, NodeId, NodeKind, OpacityMask, Symbol, SymbolOverride, TextObject};
 
 use super::{LAST_PART, ShownItems, lays_patterns, painted_box, part_with_art, without_idle};
 use crate::effects::{PixelSpace, RasterFx, effect_catalog, raster_effects};
@@ -365,10 +365,28 @@ fn cover() -> Node {
     filled(Rect { x0: 50.0, ..SQUARE }, Color::BLACK)
 }
 
+/// The dynamic symbol "Cover" of [`cover`].
+fn cover_symbol() -> Symbol {
+    Symbol { dynamic: true, name: "Cover".into(), art: Arc::new(cover()) }
+}
+
+/// An instance of [`cover_symbol`], changed by `change`.
+fn cover_instance(change: impl FnOnce(&mut Node)) -> Node {
+    let mut n = Node::new(NodeId(13), NodeKind::SymbolInstance { symbol: "Cover".into(), xf: Affine::IDENTITY });
+    change(&mut n);
+    n
+}
+
+/// Shows the art of a symbol instance at half its opacity.
+fn half_override(n: &mut Node) {
+    n.extras_mut().symbol_overrides = vec![SymbolOverride { opacity: Some(0.5), ..SymbolOverride::default() }];
+}
+
 /// A layer of `members` with `filter`, as the screen shows it, with the guides in `color`, and as an export
-/// does.
+/// does. The document has the symbol [`cover_symbol`].
 fn screen_and_export(members: &[Node], filter: &Effect, color: [u8; 3]) -> [Rendered; 2] {
-    let d = page(with_effects(layer(20, members.to_vec(), true), &[filter]));
+    let mut d = page(with_effects(layer(20, members.to_vec(), true), &[filter]));
+    d.symbols.push(cover_symbol());
     let screen = RenderOptions { skip_templates: false, guide: (color, false), ..on_white() };
     [screen, on_white()].map(|opts| Renderer::new().render(&d, SIDE, SIDE, Affine::IDENTITY, &opts))
 }
@@ -431,18 +449,20 @@ fn a_filtered_path_covers_the_guide_below_it() {
 }
 
 /// The guide hides the square, so what shows through the half-transparent cover over it is the guide alone. The filter changes
-/// no pixel.
+/// no pixel. The cover is half-transparent itself or is a symbol instance that makes the art of its symbol so.
 #[test]
 fn a_see_through_cover_shows_the_guide_below_it_alone() {
-    let mut cover = cover();
-    cover.opacity = 0.5;
-    let members = [square(6.0, 10.0), middle_guide(), cover];
+    let mut path = cover();
+    path.opacity = 0.5;
     let filter = effect("sharpen.unsharpMask", json!({"amount": 1, "radius": 0.1, "threshold": 255}));
-    let [screen, _] = screen_and_export(&members, &filter, [0, 0, 255]);
-    for (x, wanted) in [(35, [0, 0, 255]), (65, [0, 0, 128])] {
-        let [r, g, b, _] = screen.pixel(x, 50);
-        let near = [r, g, b].iter().zip(wanted).filter(|(is, wanted)| is.abs_diff(*wanted) < 3).count();
-        assert_eq!(near, 3, "at {x}: {:?}, not {wanted:?}", [r, g, b]);
+    for (what, cover) in [("a path", path), ("a symbol instance", cover_instance(half_override))] {
+        let members = [square(6.0, 10.0), middle_guide(), cover];
+        let [screen, _] = screen_and_export(&members, &filter, [0, 0, 255]);
+        for (x, wanted) in [(35, [0, 0, 255]), (65, [0, 0, 128])] {
+            let [r, g, b, _] = screen.pixel(x, 50);
+            let near = [r, g, b].iter().zip(wanted).filter(|(is, wanted)| is.abs_diff(*wanted) < 3).count();
+            assert_eq!(near, 3, "{what}, at {x}: {:?}, not {wanted:?}", [r, g, b]);
+        }
     }
 }
 
@@ -485,6 +505,7 @@ fn guides_are_taken_out_of_the_art_around_them() {
     let above = Rect { y1: 40.0, ..SQUARE };
     let mut faded = filled(SQUARE, Color::BLACK);
     faded.appearance.fill_mut().unwrap().opacity = 0.5;
+    let recolored = |n: &mut Node| n.extras_mut().repeater_color = Some(Box::new(Paint::solid(Color::WHITE)));
     let cases = [
         ("none", vec![art()], false, None),
         ("hidden", vec![art(), hidden()], false, None),
@@ -498,6 +519,9 @@ fn guides_are_taken_out_of_the_art_around_them() {
         ("below a see-through cover alone", vec![line(), translucent(vec![cover()])], false, Some((true, 0))),
         ("beside a see-through cover", vec![art(), line(), translucent(vec![filled(above, Color::BLACK)])], false, Some((false, 2))),
         ("below the see-through fill of a clip", vec![art(), line(), group(21, true, vec![faded, art()])], false, None),
+        ("below a symbol instance", vec![art(), line(), cover_instance(|_| {})], false, Some((false, 2))),
+        ("below a symbol instance with an override", vec![art(), line(), cover_instance(half_override)], false, None),
+        ("below a recolored symbol instance", vec![art(), line(), cover_instance(recolored)], false, None),
         ("in a group between", vec![group(21, false, vec![art(), line()]), cover()], false, Some((false, 2))),
         ("below and between", vec![line(), art(), line(), cover()], false, Some((true, 2))),
         ("at the part limit", alternating(LAST_PART + 1), false, Some((false, LAST_PART))),
@@ -519,8 +543,10 @@ fn guides_are_taken_out_of_the_art_around_them() {
         ("in a clip with a fill alone", vec![group(21, true, vec![filled(SQUARE, Color::BLACK), line()])], false, Some((false, 1))),
     ];
     let opts = RenderOptions { skip_templates: false, ..on_white() };
+    let mut d = page(frame(SQUARE));
+    d.symbols.push(cover_symbol());
     for (name, members, enclosing, wanted) in cases {
-        let items = ShownItems::of(&page(frame(SQUARE)).symbol_boxes(), &layer(20, members, true), &opts, enclosing);
+        let items = ShownItems::of(&d.symbol_boxes(), &layer(20, members, true), &opts, enclosing);
         assert_eq!(items.map(|items| (items.under.is_some(), items.over.len())), wanted, "{name}");
     }
 }

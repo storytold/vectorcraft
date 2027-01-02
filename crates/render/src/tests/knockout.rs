@@ -88,7 +88,8 @@ fn a_blend_with_a_drop_shadow_keeps_its_steps_knocked_out() {
 /// of a symbol with effects on the blended objects is placed again in every frame.
 #[test]
 fn a_blend_that_is_all_the_art_of_a_symbol_or_a_mask_keeps_its_steps_knocked_out() {
-    use vectorcraft_doc::{BlendSpacing, BlendSpec, Effect, OpacityMask, Symbol};
+    use super::isolation::instance_of as instance;
+    use vectorcraft_doc::{BlendSpacing, BlendSpec, Effect, OpacityMask};
 
     /// An opaque red and a 20% blue rectangle with three steps between them, each with a drop
     /// shadow outside the page with `shadow`.
@@ -105,11 +106,6 @@ fn a_blend_that_is_all_the_art_of_a_symbol_or_a_mask_keeps_its_steps_knocked_out
         let mut n = Node::new(d.alloc_id(), NodeKind::Blend { children: keys.map(Arc::new).into(), spec });
         n.knockout = knockout;
         n
-    }
-    /// An instance of a new symbol of `d` with art `art`.
-    fn instance(d: &mut Document, name: &str, art: Node) -> Node {
-        d.symbols.push(Symbol { dynamic: true, name: name.into(), art: Arc::new(art) });
-        Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: name.into(), xf: Affine::IDENTITY })
     }
     type Show = fn(&mut Document, Node) -> Node;
     let places: [(&str, Show); 3] = [

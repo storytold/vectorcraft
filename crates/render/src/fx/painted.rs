@@ -79,12 +79,18 @@ struct Parts<'a, 'd> {
 }
 
 /// Can what `n` paints itself, its members left out, show what lies under it? An image, a placed file, a pattern
-/// and a brush count, since their art is not read here.
+/// and a brush count, since their art is not read here. So does a symbol instance that changes the look of its art,
+/// since only the art of the symbol is read.
 fn shows_below(n: &Node) -> bool {
     let brushed = |i: &AppearanceItem| matches!(i, AppearanceItem::Stroke(s) if s.brush.is_some());
+    let changes_art = || {
+        let extras = n.extras();
+        matches!(n.kind, NodeKind::SymbolInstance { .. }) && (!extras.symbol_overrides.is_empty() || extras.repeater_color.is_some())
+    };
     n.shows_own_transparency()
         || n.visible
             && (matches!(n.kind, NodeKind::Image(_) | NodeKind::PlacedDocument(_))
+                || changes_art()
                 || n.appearance.items.iter().any(|i| i.visible() && (matches!(i.paint(), Paint::Pattern { .. }) || brushed(i))))
 }
 

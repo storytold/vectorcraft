@@ -605,6 +605,19 @@ fn a_member_expanded_alone_keeps_its_copies_together_for_group_effects() {
     }
 }
 
+/// The pattern "Copies". Its 40 pt tile holds the path `id` with an even-odd red fill from 0 to 24 pt, whose Transform
+/// makes one copy 12 pt to the right.
+fn copies_pattern(id: NodeId) -> PatternDef {
+    let fill = Appearance::basic(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::None, 0.0);
+    let mut art = Node::path(id, shapes::rectangle(Rect::new(0.0, 0.0, 24.0, 40.0)), fill);
+    if let NodeKind::Path { rule, .. } = &mut art.kind {
+        *rule = FillRule::EvenOdd;
+    }
+    let copies = new_effect("distort.transform", &json!({"moveH": 12, "copies": 1})).unwrap();
+    art.appearance.items[0].effects_mut().push(copies);
+    PatternDef { tile: Rect::new(0.0, 0.0, 40.0, 40.0), ..PatternDef::new("Copies", vec![Arc::new(art)]) }
+}
+
 /// The even-odd rule leaves a hole where the copies in the tile overlap. The Offset Path of the group is none of the tile's
 /// effects. Each look is drawn on a thread of its own, which has drawn no tile before.
 #[test]
@@ -615,14 +628,8 @@ fn an_offset_around_a_patterned_object_leaves_the_copies_in_the_tile_alone() {
             let id = red_object(&mut s, "path");
             let group = made(&mut s, "object.group", json!({}));
             s.edit("Pattern", |d, _| {
-                let fill = Appearance::basic(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::None, 0.0);
-                let mut art = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 24.0, 40.0)), fill);
-                if let NodeKind::Path { rule, .. } = &mut art.kind {
-                    *rule = FillRule::EvenOdd;
-                }
-                let copies = new_effect("distort.transform", &json!({"moveH": 12, "copies": 1})).unwrap();
-                art.appearance.items[0].effects_mut().push(copies);
-                d.patterns.push(PatternDef { tile: Rect::new(0.0, 0.0, 40.0, 40.0), ..PatternDef::new("Copies", vec![Arc::new(art)]) });
+                let tile = d.alloc_id();
+                d.patterns.push(copies_pattern(tile));
                 let pattern = Paint::Pattern { pattern: "Copies".into(), xf: Default::default() };
                 d.node_mut(id).unwrap().appearance = Appearance::basic(pattern, Paint::None, 0.0).into();
                 Ok(())
@@ -640,6 +647,36 @@ fn an_offset_around_a_patterned_object_leaves_the_copies_in_the_tile_alone() {
         drawn.join().unwrap()
     };
     assert_eq!([look(false), look(true)], [[true, false, true]; 2], "on the canvas and expanded");
+}
+
+/// Expand Fill turns a scaled pattern into its tiles with the effects in them applied. An Offset Path on the group around
+/// the filled object takes none of the copies in a tile together.
+#[test]
+fn an_offset_around_a_scaled_pattern_leaves_the_copies_in_its_expanded_tiles_alone() {
+    let paths = |offset: bool| {
+        let mut s = session();
+        let id = red_object(&mut s, "path");
+        let group = made(&mut s, "object.group", json!({}));
+        s.edit("Pattern", |d, _| {
+            let tile = d.alloc_id();
+            d.patterns.push(copies_pattern(tile));
+            let pattern = Paint::Pattern { pattern: "Copies".into(), xf: Affine::scale(2.0) };
+            d.node_mut(id).unwrap().appearance = Appearance::basic(pattern, Paint::None, 0.0).into();
+            Ok(())
+        })
+        .unwrap();
+        if offset {
+            apply_effect(&mut s, group, None, "path.offsetPath", json!({"offset": 6}));
+        }
+        select(&mut s, &[id]);
+        run(&mut s, "object.expand", json!({}));
+        let mut paths = vec![];
+        node(&s, group).walk(&mut |n: &Node| paths.extend(n.path_data().cloned()));
+        paths
+    };
+    let plain = paths(false);
+    assert!(plain.iter().any(|path| path.subpaths.len() == 2), "a tile holds both copies: {plain:?}");
+    assert_eq!(paths(true), plain);
 }
 
 #[test]

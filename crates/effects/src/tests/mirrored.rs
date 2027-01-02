@@ -3,11 +3,9 @@
 use craft_geom::{FillRule, PathData, Point, Shape, SubPath};
 use serde_json::json;
 use vectorcraft_color::{Color, Gradient, GradientKind, GradientPaint, GradientStop, Paint};
-use vectorcraft_doc::{
-    Appearance, AppearanceItem, Arrowhead, Dash, Effect, FillLayer, Node, NodeId, NodeKind, StrokeAlign, StrokeLayer, WidthProfile,
-};
+use vectorcraft_doc::{Appearance, AppearanceItem, Arrowhead, Dash, Effect, Node, NodeId, NodeKind, StrokeAlign, StrokeLayer, WidthProfile};
 
-use super::{fx, svg_path as path};
+use super::{black_fill as fill, fx, paths_in as paths, svg_path as path};
 use crate::{GeomContext, apply_geometry_with, expand_outlined, has_transform_art};
 
 const SQUARE: &str = "M0 0h20v20h-20z";
@@ -15,10 +13,6 @@ const SQUARE: &str = "M0 0h20v20h-20z";
 const RING: &str = "M0 0h20v20h-20zM5 5v10h10v-10z";
 /// Two triangles that wind opposite ways, drawn by one line that crosses itself.
 const EIGHT: &str = "M0 0L20 20V0L0 20Z";
-
-fn fill() -> AppearanceItem {
-    AppearanceItem::Fill(FillLayer::new(Paint::solid(Color::BLACK)))
-}
 
 /// A black 2 pt stroke, changed by `style`.
 fn stroke(style: impl FnOnce(&mut StrokeLayer)) -> AppearanceItem {
@@ -53,17 +47,6 @@ fn made(n: &Node, effect: Effect, on_item: bool) -> PathData {
     let ctx = GeomContext::of(n);
     let ctx = if on_item { ctx.item(&n.appearance.items[0]) } else { ctx };
     apply_geometry_with(&[effect], path, path.bounds().unwrap(), &ctx)
-}
-
-/// The paths in `n`.
-fn paths(n: &Node) -> Vec<PathData> {
-    let mut out = vec![];
-    n.walk(&mut |c| {
-        if let NodeKind::Path { path, .. } = &c.kind {
-            out.push(path.clone());
-        }
-    });
-    out
 }
 
 /// Each copy lies over a part of the one before it. Mirrored copies fill the same points as copies that are
@@ -134,6 +117,67 @@ fn a_mirrored_copy_keeps_its_direction_where_it_shows() {
     }
 }
 
+/// Outline Stroke draws the dashes along each copy when it runs before an Offset Path, so a mirrored copy keeps its
+/// direction. An Offset Path that runs first takes the copies as one area. Both effects can follow the Transform
+/// effect in its list, be on the stroke, or be on a group around the path.
+#[test]
+fn the_first_of_outline_stroke_and_offset_path_decides_the_direction_of_mirrored_copies() {
+    let n = painted(SQUARE, vec![stroke(|s| s.dash = Some(Dash { pattern: vec![3.0], ..Dash::default() }))]);
+    let (outline, grow) = (fx("path.outlineStroke", json!({})), fx("path.offsetPath", json!({"offset": 2})));
+    let copy = fx("distort.transform", json!({"moveV": 12, "reflectX": true, "copies": 1}));
+    let square = path(SQUARE);
+    let (map, _) = crate::distort::transform_map(square.bounds().unwrap(), &copy.params, 1);
+    let run = |effects: &[Effect], path: &PathData, on_item: bool| {
+        let ctx = GeomContext::of(&n);
+        let ctx = if on_item { ctx.item(&n.appearance.items[0]) } else { ctx };
+        apply_geometry_with(effects, path, path.bounds().unwrap(), &ctx)
+    };
+    for (what, later, turned) in [("Outline Stroke first", [outline.clone(), grow.clone()], false), ("Offset Path first", [grow, outline], true)] {
+        let mut mirrored = square.transformed(map);
+        if turned {
+            mirrored.subpaths.iter_mut().for_each(SubPath::reverse);
+        }
+        let copies = PathData::new(square.subpaths.iter().chain(&mirrored.subpaths).cloned().collect());
+        let list: Vec<Effect> = std::iter::once(&copy).chain(&later).cloned().collect();
+        for on_item in [false, true] {
+            let want = run(&later, &copies, on_item);
+            assert!(!want.is_empty(), "{what}: the effects leave an outline");
+            assert_eq!(run(&list, &square, on_item).subpaths, want.subpaths, "{what} in the list, on the stroke: {on_item}");
+        }
+        let mut own = n.clone();
+        own.appearance.items[0].effects_mut().extend(later.iter().cloned());
+        assert_eq!(made(&own, copy.clone(), false).subpaths, copies.subpaths, "{what} on the stroke");
+        let _group = crate::raster::LaterGroups::enter_listed(&later.each_ref(), 9);
+        assert_eq!(made(&n, copy.clone(), false).subpaths, copies.subpaths, "{what} on a group");
+    }
+}
+
+/// An Offset Path after the Transform effect, in the list or on a group around the path, takes the copies as one
+/// area, so they stay on one path. One before the Transform effect leaves each copy an object of its own.
+#[test]
+fn copies_that_a_later_offset_path_takes_stay_on_one_path() {
+    let (copy, grow) = (fx("distort.transform", json!({"moveV": 12, "copies": 2})), fx("path.offsetPath", json!({"offset": 2})));
+    let aside = fx("distort.transform", json!({"moveH": 100, "copies": 1}));
+    for (what, d, item) in [
+        ("a figure eight", EIGHT, fill()),
+        ("a stroke inside the path", SQUARE, inside(|_| {})),
+        ("a stroke outside the path", SQUARE, stroke(|s| s.align = StrokeAlign::Outside)),
+    ] {
+        let with = |effects: &[&Effect]| {
+            let mut n = painted(d, vec![item.clone()]);
+            n.appearance.effects = effects.iter().copied().cloned().collect();
+            n
+        };
+        assert!(has_transform_art(&with(&[&copy])), "{what}: nothing takes the copies");
+        assert!(has_transform_art(&with(&[&grow, &copy])), "{what}: an Offset Path before the copies");
+        assert!(!has_transform_art(&with(&[&copy, &grow])), "{what}: an Offset Path after the copies");
+        let art = paths(&expand_outlined(None, &with(&[&copy, &grow, &aside]), None).unwrap());
+        assert_eq!(art.len(), 2, "{what}: the offset copies and the copy of them");
+        let _group = crate::raster::LaterGroups::enter_listed(&[&grow], 9);
+        assert!(!has_transform_art(&with(&[&copy])), "{what}: an Offset Path on a group");
+    }
+}
+
 /// Parts that wind opposite ways leave a hole where one copy's part overlaps another's, and a stroke inside
 /// or outside its path follows the outline of all copies. Each copy of such an object is an object of its own.
 #[test]
@@ -145,6 +189,8 @@ fn copies_that_one_path_cannot_paint_are_separate_objects() {
         ("a figure eight", EIGHT, fill(), true),
         ("a square between the legs of an L that winds the other way", between, fill(), true),
         ("squares that wind opposite ways", apart, fill(), true),
+        ("an outline with a small loop that turns back", "M10 60L40 10L40 30L20 30L50 60Z", fill(), true),
+        ("a square with a hole that is there twice", "M0 0h40v40h-40zM5 5v10h10v-10zM5 5v10h10v-10z", fill(), true),
         ("a stroke inside the path", SQUARE, inside(|_| {}), true),
         ("a stroke outside the path", SQUARE, outside(), true),
         ("a square with a hole", RING, fill(), false),
