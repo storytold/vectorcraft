@@ -400,6 +400,7 @@ mod tests {
         let heights: Vec<f64> = (0..MIN_ANCHORS / 4).map(|i| 160.0 + i as f64 / 128.0).collect();
         let (mut s, ids) = zigzags(&heights);
         let (before, steps, areas) = (document(&s), s.doc().unwrap().history.undo.len(), regions_made());
+        MADE_AHEAD.set(0);
         let reply = s.execute("object.path.outlineStroke", &json!({})).unwrap();
         assert_eq!(reply["ids"].as_array().map(Vec::len), Some(ids.len()));
         assert!(regions_made() - areas >= ids.len() as u64);
