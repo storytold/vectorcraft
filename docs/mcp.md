@@ -4236,6 +4236,11 @@ or longer than 16,382 UTF-16 code units. The annotation's `/Contents` is that te
 most 4,095 links in the tree. The other link annotations stay clickable but have no `/Link` element, so their type is
 written as plain paragraphs, and the export warns about them. Tagged or not, a page has at most 10,000 link annotations,
 or 8,191 in a PDF 1.3 or 1.4 file: the links past that are not clickable, and the export warns about them too.
+The text of a tagged paragraph has its word breaks in it (ISO 32000-1, 14.8.2.5): a space follows a word that only a
+line break, a paragraph break or a tab sets apart from the next one, and a list marker. The hyphen that the layout adds
+where a line breaks a word is read as a soft hyphen (U+00AD, 14.8.2.2.3), and a typed hyphen stays a hyphen. When a
+font has no space to write there, `/ActualText` spells the paragraph out. A file without tags has none of these.
+On import, a visible hyphen whose `/ActualText` is a single soft hyphen stays a visible hyphen.
 There are no heading levels, and a type object is one paragraph however many it holds. PDF 1.3, `pdfX1a` and `pdfX3`
 files refuse tagging. PDF presets do not keep it: `pdf.preset.save` refuses `tagged`, even when it is `false`, and saves
 nothing, so give `tagged` to the export instead. `pdf.preset.import` ignores a `tagged` in the file, and `pdf.preset.export` writes none. The Save PDF dialog has no control for it, but writes the tags it is
