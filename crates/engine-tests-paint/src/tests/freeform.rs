@@ -901,60 +901,72 @@ fn the_gradient_tool_draws_lines_through_points_added_to_each_run_of_type() {
 #[test]
 fn recorded_lines_mode_clicks_play_on_an_object_with_another_number_of_points() {
     use vectorcraft_tools::{PointerEvent, PointerKind};
-    let (mut s, id) = freeform_rect();
-    run(&mut s, "paint.editGradient", json!({"mode": "lines"}));
-    assert_eq!(points(&s, id).points.len(), 4, "the square has four automatic points");
-    let v = ViewInfo::default();
-    s.select_tool("gradient", v).unwrap();
-    let b = node(&s, id).geometric_bounds().unwrap();
-    let shown = points(&s, id);
-    let mut clicks = Vec::new();
-    'search: for j in 0..15 {
-        for i in 0..15 {
-            let p = Point::new(b.x0 + b.width() * (0.05 + 0.9 * i as f64 / 14.0), b.y0 + b.height() * (0.05 + 0.9 * j as f64 / 14.0));
-            if shown.points.iter().any(|pt| pt.at.distance(p) <= 12.0) || clicks.iter().any(|q: &Point| q.distance(p) <= 24.0) {
-                continue;
+    for with_stroke_row in [false, true] {
+        let (mut s, id) = freeform_rect();
+        run(&mut s, "paint.editGradient", json!({"mode": "lines"}));
+        if with_stroke_row {
+            run(&mut s, "appearance.addStroke", json!({}));
+            let row = node(&s, id).appearance.items.iter().position(|item| !item.is_fill()).expect("a stroke row");
+            run(&mut s, "appearance.setActiveItem", json!({"index": row}));
+            if !s.fill_active {
+                run(&mut s, "paint.toggleActive", json!({}));
             }
-            if clicks.len() == 2 {
-                let (a, c) = (clicks[0], clicks[1]);
-                let d = c - a;
-                let off = ((p.x - a.x) * d.y - (p.y - a.y) * d.x).abs() / d.length().max(1e-9);
-                if off <= 10.0 {
+            run(&mut s, "paint.editGradient", json!({"kind": "freeform"}));
+            run(&mut s, "paint.editGradient", json!({"mode": "lines"}));
+        }
+        assert_eq!(points(&s, id).points.len(), 4, "the square has four automatic points");
+        let v = ViewInfo::default();
+        s.select_tool("gradient", v).unwrap();
+        let b = node(&s, id).geometric_bounds().unwrap();
+        let shown = points(&s, id);
+        let mut clicks = Vec::new();
+        'search: for j in 0..15 {
+            for i in 0..15 {
+                let p = Point::new(b.x0 + b.width() * (0.05 + 0.9 * i as f64 / 14.0), b.y0 + b.height() * (0.05 + 0.9 * j as f64 / 14.0));
+                if shown.points.iter().any(|pt| pt.at.distance(p) <= 12.0) || clicks.iter().any(|q: &Point| q.distance(p) <= 24.0) {
                     continue;
                 }
-            }
-            clicks.push(p);
-            if clicks.len() == 3 {
-                break 'search;
+                if clicks.len() == 2 {
+                    let (a, c) = (clicks[0], clicks[1]);
+                    let d = c - a;
+                    let off = ((p.x - a.x) * d.y - (p.y - a.y) * d.x).abs() / d.length().max(1e-9);
+                    if off <= 10.0 {
+                        continue;
+                    }
+                }
+                clicks.push(p);
+                if clicks.len() == 3 {
+                    break 'search;
+                }
             }
         }
-    }
-    assert_eq!(clicks.len(), 3, "found three art clicks");
-    let click = |s: &mut Session, at: Point| {
-        for kind in [PointerKind::Down, PointerKind::Up] {
-            s.pointer(&PointerEvent::new(kind, at.x, at.y), v).unwrap();
+        assert_eq!(clicks.len(), 3, "found three art clicks");
+        let click = |s: &mut Session, at: Point| {
+            for kind in [PointerKind::Down, PointerKind::Up] {
+                s.pointer(&PointerEvent::new(kind, at.x, at.y), v).unwrap();
+            }
+        };
+        let start = s.journal.len();
+        for at in &clicks {
+            click(&mut s, *at);
         }
-    };
-    let start = s.journal.len();
-    for at in &clicks {
-        click(&mut s, *at);
+        let recorded = s.journal_for_action(start);
+        assert_eq!(recorded.len(), 3, "three clicks record three steps: {recorded:?}");
+        for (i, (cmd, params)) in recorded.iter().enumerate() {
+            assert_eq!(cmd, "paint.freeform.addPoint");
+            assert!(params.get("from").is_none() && params.get("lineIndex").is_none(), "step {i} leaves the defaults out: {params}");
+            assert_eq!(params["line"], json!(i > 0), "step {i}: {params}");
+        }
+        let mut target = session();
+        let tid = shape(&mut target, "shape.rectangle", 100.0, 100.0, 150.0, 100.0);
+        run(&mut target, "paint.editGradient", json!({"kind": "freeform"}));
+        run(&mut target, "paint.editGradient", json!({"mode": "lines"}));
+        assert_eq!(points(&target, tid).points.len(), 6, "the 1.5:1 rectangle has six automatic points");
+        for (cmd, params) in &recorded {
+            target.replay(cmd, params).unwrap();
+        }
+        assert_eq!(points(&target, tid).lines, vec![vec![6, 7, 8]], "the clicks draw one line through the rectangle's own new points");
     }
-    let recorded = s.journal_for_action(start);
-    assert_eq!(recorded.len(), 3, "three clicks record three steps: {recorded:?}");
-    for (i, (cmd, params)) in recorded.iter().enumerate() {
-        assert_eq!(cmd, "paint.freeform.addPoint");
-        assert!(params.get("from").is_none() && params.get("lineIndex").is_none(), "step {i} leaves the defaults out: {params}");
-        assert_eq!(params["line"], json!(i > 0), "step {i}: {params}");
-    }
-    let mut target = session();
-    let tid = shape(&mut target, "shape.rectangle", 100.0, 100.0, 150.0, 100.0);
-    run(&mut target, "paint.editGradient", json!({"kind": "freeform"}));
-    run(&mut target, "paint.editGradient", json!({"mode": "lines"}));
-    assert_eq!(points(&target, tid).points.len(), 6, "the 1.5:1 rectangle has six automatic points");
-    for (cmd, params) in &recorded {
-        target.replay(cmd, params).unwrap();
-    }
-    assert_eq!(points(&target, tid).lines, vec![vec![6, 7, 8]], "the clicks draw one line through the rectangle's own new points");
 }
 
 /// On a type object with two runs, a line drawn through a shared point extends the active line in
@@ -2070,6 +2082,82 @@ fn a_row_change_before_release_keeps_a_held_add_on_the_press_row() {
     assert_eq!(first_after.lines, vec![vec![a, new]], "the point joins the line from A on the pressed row");
     assert_eq!(second_after, second_before, "the other row is unchanged");
     assert_eq!(points(&s, id).points[b].at, first_before.points[b].at);
+
+    // On type with two freeform runs, holding a click on the art while the Appearance row changes
+    // to a stroke row still adds and joins the point on the pressed fill runs.
+    use vectorcraft_doc::NodeKind;
+    let mut s = session();
+    let id = NodeId(run(&mut s, "text.create", json!({"x": 100, "y": 200, "text": "Free", "size": 40}))["id"].as_u64().unwrap());
+    run(&mut s, "paint.editGradient", json!({"kind": "freeform"}));
+    let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let NodeKind::Text(t) = &mut doc.node_mut(id).unwrap().kind else { panic!("the object is type") };
+    let mut other = t.runs[0].clone();
+    other.text = "form".into();
+    t.runs.push(other);
+    run(&mut s, "appearance.addStroke", json!({}));
+    let stroke_row = node(&s, id).appearance.items.iter().position(|item| !item.is_fill()).expect("a stroke row");
+    run(&mut s, "appearance.setActiveItem", json!({"index": null}));
+    if !s.fill_active {
+        run(&mut s, "paint.toggleActive", json!({}));
+    }
+    assert!(s.fill_active, "Fill is in front");
+    run(&mut s, "paint.editGradient", json!({"kind": "freeform"}));
+    run(&mut s, "paint.editGradient", json!({"mode": "lines"}));
+    let ramps = |s: &Session| {
+        let NodeKind::Text(t) = &node(s, id).kind else { panic!("the object is type") };
+        [0, 1].map(|i| {
+            let Paint::Gradient(g) = &t.runs[i].style.fill else { panic!("run {i} has a gradient") };
+            g.freeform.clone().expect("placed freeform points")
+        })
+    };
+    let stroke = |s: &Session| node(s, id).appearance.stroke().cloned();
+    s.select_tool("gradient", v).unwrap();
+    let find_art = |s: &Session| -> Point {
+        let (shown, scale) = node(s, id).proxy_freeform(false, None).unwrap();
+        let b = node(s, id).geometric_bounds().unwrap();
+        let doc = &s.doc().unwrap().doc;
+        let hit = |p: Point| {
+            vectorcraft_doc::hit::hit_test(doc, p, vectorcraft_doc::hit::HitOptions { tol: 1.0, ..Default::default() }).is_some_and(|h| h.leaf == id)
+        };
+        for j in 0..15 {
+            for i in 0..15 {
+                let p = Point::new(b.x0 + b.width() * (0.04 + 0.92 * i as f64 / 14.0), b.y0 + b.height() * (0.04 + 0.92 * j as f64 / 14.0));
+                if shown.nearest_on_lines(p).is_some_and(|h| h.distance <= 15.0) || !hit(p) {
+                    continue;
+                }
+                let on_chip = shown.points.iter().any(|pt| {
+                    let r = pt.spread as f64 * scale;
+                    let handle = Point::new(pt.at.x + r.max(16.0), pt.at.y);
+                    p.distance(pt.at) <= 8.0 || p.distance(handle) <= 8.0 || (r > 0.0 && (p.distance(pt.at) - r).abs() <= 6.0)
+                });
+                if !on_chip {
+                    return p;
+                }
+            }
+        }
+        panic!("found no art click away from the points, rings and lines");
+    };
+    let click_at = |s: &mut Session, at: Point| {
+        s.pointer(&PointerEvent::new(PointerKind::Down, at.x, at.y), v).unwrap();
+        s.pointer(&PointerEvent::new(PointerKind::Up, at.x, at.y), v).unwrap();
+    };
+    let first_art = find_art(&s);
+    click_at(&mut s, first_art);
+    let before = ramps(&s);
+    let stroke_before = stroke(&s);
+    assert_eq!(before[0].points.len(), before[1].points.len(), "the first art click adds a point to each run");
+    let first_added = before[0].points.len() - 1;
+    let second_art = find_art(&s);
+    s.pointer(&PointerEvent::new(PointerKind::Down, second_art.x, second_art.y), v).unwrap();
+    run(&mut s, "appearance.setActiveItem", json!({"index": stroke_row}));
+    s.pointer(&PointerEvent::new(PointerKind::Up, second_art.x, second_art.y), v).unwrap();
+    let after = ramps(&s);
+    for (i, f) in after.iter().enumerate() {
+        assert_eq!(f.points.len(), before[i].points.len() + 1, "run {i} gets the held point");
+        let new = f.points.len() - 1;
+        assert_eq!(f.lines, vec![vec![first_added, new]], "run {i} joins the held point to the selected point: {:?}", f.lines);
+    }
+    assert_eq!(stroke(&s), stroke_before, "the stroke row is unchanged");
 }
 
 /// With a stroke row active and Fill in front, a click on a joined neighbor and a drag out and
@@ -2660,4 +2748,47 @@ fn a_cmd_drag_after_a_joining_click_keeps_the_join() {
     assert_eq!(points(&s, id), joined, "Undo takes back the move and keeps the join");
     run(&mut s, "edit.undo", json!({}));
     assert!(points(&s, id).lines.is_empty(), "Undo then takes back the join");
+}
+
+/// Two points at one place: the active line is found by its neighbor's place in each run.
+#[test]
+fn lines_mode_extends_the_active_line_through_a_shared_place_in_each_run() {
+    use vectorcraft_doc::NodeKind;
+    use vectorcraft_tools::{PointerEvent, PointerKind};
+    let mut s = session();
+    let id = NodeId(run(&mut s, "text.create", json!({"x": 100, "y": 200, "text": "Free", "size": 40}))["id"].as_u64().unwrap());
+    run(&mut s, "paint.editGradient", json!({"kind": "freeform"}));
+    let b = node(&s, id).geometric_bounds().unwrap();
+    // Points 0 and 1 share a place.
+    let ats: Vec<Point> = [(0.25, 0.3), (0.25, 0.3), (0.75, 0.3), (0.25, 0.7), (0.75, 0.7)]
+        .into_iter()
+        .map(|(fx, fy)| Point::new(b.x0 + b.width() * fx, b.y0 + b.height() * fy))
+        .collect();
+    let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let NodeKind::Text(t) = &mut doc.node_mut(id).unwrap().kind else { panic!("the object is type") };
+    let xf = t.xf;
+    let mut other = t.runs[0].clone();
+    other.text = "form".into();
+    t.runs.push(other);
+    for run in &mut t.runs {
+        let Paint::Gradient(g) = &mut run.style.fill else { panic!("the type has a gradient") };
+        let points =
+            ats.iter().map(|at| FreeformPoint { spread: 0.2, ..FreeformPoint::new(xf.inverse() * *at, Color::rgb(1.0, 0.0, 0.0)) }).collect();
+        g.freeform = Some(Freeform { points, lines: vec![vec![3, 2], vec![1, 2]], mode: FreeformMode::Lines, ..Default::default() });
+    }
+    let v = ViewInfo::default();
+    s.select_tool("gradient", v).unwrap();
+    let shown = node(&s, id).proxy_freeform(false, None).unwrap().0;
+    // The shared place picks point 1, the top one; then point 2 on its line, then point 4.
+    for i in [1, 2, 4] {
+        for kind in [PointerKind::Down, PointerKind::Up] {
+            s.pointer(&PointerEvent::new(kind, shown.points[i].at.x, shown.points[i].at.y), v).unwrap();
+        }
+    }
+    let NodeKind::Text(t) = &node(&s, id).kind else { panic!("the object is type") };
+    for (i, run) in t.runs.iter().enumerate() {
+        let Paint::Gradient(g) = &run.style.fill else { panic!("run {i} has a gradient") };
+        let lines = &g.freeform.as_ref().expect("freeform points").lines;
+        assert_eq!(*lines, vec![vec![3, 2], vec![1, 2, 4]], "run {i} extends the active line");
+    }
 }

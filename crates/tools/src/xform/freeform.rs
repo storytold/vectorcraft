@@ -576,12 +576,18 @@ fn select_gesture(g: &Gesture, index: usize) -> Action {
     }
 }
 
+/// Whether the pressed paint is still the paint shown now: the same object, row and Fill/Stroke.
+/// Compare with the annotator shown now rather than the raw Appearance row: an active row of the
+/// other kind falls back to the displayed paint's row.
+fn pressed_paint_shown(cx: &ToolContext, g: &Gesture) -> bool {
+    Annotator::of(cx).is_some_and(|a| g.owner == a.owner(cx))
+}
+
 /// Select the gesture's point only while the pressed paint still has the focus: `selectPoint` acts
 /// on the focused paint, so after a Fill/Stroke focus switch or an Appearance row change it would
-/// select the other paint's or row's point. Compare with the annotator shown now rather than the
-/// raw Appearance row: an active row of the other kind falls back to the displayed paint's row.
+/// select the other paint's or row's point.
 fn select_focused(cx: &ToolContext, g: &Gesture, index: usize) -> Option<Action> {
-    (Annotator::of(cx).is_some_and(|a| g.owner == a.owner(cx))).then(|| select_gesture(g, index))
+    pressed_paint_shown(cx, g).then(|| select_gesture(g, index))
 }
 
 /// Is `p` on selected art or on the object whose points the annotator shows, such as the compound
@@ -894,7 +900,7 @@ pub(super) fn release(cx: &ToolContext, g: Gesture, lines: &mut Lines) -> Vec<Ac
                     return select_focused(cx, &g, j.to).into_iter().collect();
                 }
                 let mut params = json!({ "to": j.to });
-                let same_paint = g.owner.stroke == !cx.fill_active && g.owner.item == cx.appearance_item;
+                let same_paint = pressed_paint_shown(cx, &g);
                 if j.each {
                     // Each edited gradient can have both points at another index, and the active
                     // line at another line index: give the points in document coordinates together
@@ -959,8 +965,8 @@ pub(super) fn release(cx: &ToolContext, g: Gesture, lines: &mut Lines) -> Vec<Ac
             // added to several gradients has another index in each: leave the indices out so each
             // gradient finds its own start point by the selection tag and its own line there.
             let mut params = json!({ "at": at, "line": true });
-            let same_paint = g.owner.stroke == !cx.fill_active && g.owner.item == cx.appearance_item;
-            if j.each && !j.from_added {
+            let same_paint = pressed_paint_shown(cx, &g);
+            if j.each && (!j.from_added || cx.freeform_point != Some(j.from)) {
                 // The start point exists at another index in each gradient: find it by position,
                 // preferring `from` when points share the place, and find the active line by its
                 // neighbor at `prevAt`.
