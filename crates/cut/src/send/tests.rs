@@ -51,6 +51,10 @@ struct Mock {
     holding: bool,
     /// The port holds such a piece now.
     held: bool,
+    /// The piece it holds.
+    piece: Vec<u8>,
+    /// Once it is asked what became of that piece, it took nothing of it.
+    drops_piece: bool,
     /// What is asked of `control`, and when.
     asks: Vec<(When, Ask)>,
     control: Option<std::sync::Arc<Control>>,
@@ -114,6 +118,7 @@ impl Port for &mut Mock {
         if self.idled < self.idle || self.pauses_after.is_some_and(|after| self.wrote().len() >= after) {
             self.idled += 1;
             self.held = self.holding;
+            self.piece = bytes.to_vec();
             self.at(When::Idle(self.idled));
             return Ok(0);
         }
@@ -134,6 +139,17 @@ impl Port for &mut Mock {
     }
     fn holds(&self) -> bool {
         self.held
+    }
+    fn settle(&mut self) -> io::Result<Option<usize>> {
+        if self.drops_piece {
+            self.held = false;
+        }
+        if !self.held {
+            return Ok(Some(0));
+        }
+        let piece = std::mem::take(&mut self.piece);
+        let taken = self.write(&piece)?;
+        Ok((!self.held).then_some(taken))
     }
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         self.events.push(Event::Read);
@@ -629,6 +645,35 @@ fn a_cancel_loses_no_byte_of_a_piece_the_port_holds() {
 }
 
 #[test]
+fn a_canceled_job_does_not_offer_a_piece_again_that_the_port_gave_back() {
+    let control = std::sync::Arc::new(Control::default());
+    let asking = Mock::asking(&control, &[(When::Idle(1), Control::cancel)]);
+    let mut port = Mock { idle: 1, holding: true, drops_piece: true, ..asking };
+    let sent = send(|| Ok(&mut port), Language::Hpgl, &hpgl(400), &control);
+    assert!(matches!(sent, Err(SendError::Canceled)), "{sent:?}");
+    assert_eq!(port.idled, 1, "the piece was offered once");
+    assert_eq!(port.wrote(), b"", "no byte goes out after the cancel");
+    assert_eq!((control.end(), control.program_write_attempted()), (JobEnd::NotNeeded, false));
+}
+
+#[test]
+fn a_cancel_while_the_port_opens_is_no_fault_of_the_port() {
+    for canceled in [true, false] {
+        let control = Control::default();
+        let open = || {
+            if canceled {
+                control.cancel();
+            }
+            Err::<&mut Mock, _>(io::ErrorKind::TimedOut.into())
+        };
+        let sent = send(open, Language::Hpgl, &hpgl(1), &control);
+        assert_eq!(matches!(sent, Err(SendError::Canceled)), canceled, "{sent:?}");
+        assert_eq!(matches!(sent, Err(SendError::Open(_))), !canceled, "{sent:?}");
+        assert_eq!(control.end(), JobEnd::NotNeeded);
+    }
+}
+
+#[test]
 fn a_connection_that_breaks_in_the_job_leaves_its_end_missing() {
     for write in [0, 1] {
         let control = Control::default();
@@ -656,6 +701,7 @@ fn a_send_reports_whether_the_cutter_confirmed_the_job() {
         assert_eq!(port.stages, [Stage::Closing, Stage::Confirming, Stage::Confirming, Stage::Confirming]);
         assert_eq!(control.stage(), Stage::Closing);
         assert_eq!(sent, Sent { bytes: hpgl(3).to_stream().len(), receipt });
+        assert_eq!(control.end(), JobEnd::NotNeeded, "{receipt:?}: nobody cut the end off");
         assert_eq!(port.unanswered, 0, "{receipt:?}: the send waited for the answer");
         assert_eq!(port.events.last(), Some(&Event::Closed));
     }
@@ -670,7 +716,7 @@ fn a_send_reports_whether_the_cutter_confirmed_the_job() {
         assert_eq!(sent, Sent { bytes: hpgl(3).to_stream().len(), receipt: Receipt::Unconfirmed });
         assert_eq!(port.polls, polls);
         assert!(control.waits_long());
-        assert_eq!(control.end(), JobEnd::NotNeeded, "the whole job went out");
+        assert_eq!(control.end(), JobEnd::Missing, "the commands that lift the head may be lost");
         assert_eq!(port.events.last(), Some(&Event::Closed));
     }
 }

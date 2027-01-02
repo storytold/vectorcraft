@@ -16,6 +16,14 @@
 //! User's Manual specifications, and the GX-24's widest media from its specification sheet. The
 //! Summa rows use normal-mode widths and DM/PL file support from the S Class 2 User's Manual,
 //! §§6.2.2–6.2.5. No row has been checked on the machine itself ([`Machine::verified`]).
+//!
+//! The network ports ([`Machine::network`]) and how to find a machine's address come from the makers'
+//! manuals and product pages: the CE7000 User Manual (pp. 209–215, 234, 330, 346 of the PDF), chapter 9
+//! of the CE8000 manual, the FC8600 Setup Manual (pp. 8, 11, 14), the FC9000 User's Manual (pp. 198–205,
+//! 382, 394), the Jaguar V User Manual V11.0 (pp. 36, 56–63, 102–106), GCC's product pages of the
+//! Jaguar VI and the RX II, and the S Class 2 User's Manual (pp. 30–31, 115, 119). Port 9100 comes from
+//! Summa's support article on roll cutters and the Ethernet connection, which names no model
+//! (<https://summanv.freshdesk.com/support/solutions/articles/43000480880-roll-cutter-add-a-generic-printer-to-windows-10-for-ethernet-connection>).
 
 use std::ops::RangeInclusive;
 
@@ -132,6 +140,35 @@ pub struct Machine {
     pub verified: bool,
     /// What to set on the machine, or what is not known.
     pub notes: &'static str,
+    /// How its network port takes jobs; `None` when no such port is documented.
+    pub network: Option<Network>,
+    /// What to do on the machine before a job is sent over its network port, where its manual says it.
+    pub network_notes: &'static str,
+}
+
+/// How a machine's network port takes jobs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Network {
+    /// Its maker documents a raw connection to port 9100.
+    Raw,
+    /// It has a network port whose number is not documented.
+    Ethernet,
+}
+
+impl Network {
+    pub const ALL: [Self; 2] = [Self::Raw, Self::Ethernet];
+
+    /// The `network` value of `cut.machines`.
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Raw => "raw",
+            Self::Ethernet => "ethernet",
+        }
+    }
+
+    pub fn from_id(s: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|n| n.id() == s)
+    }
 }
 
 /// The tool conditions of a Graphtec cutter: numbered sets of tool, speed, force and acceleration
@@ -253,6 +290,8 @@ const fn graphtec(id: &'static str, name: &'static str, width: f64, loads: f64, 
         conditions: Some(conditions),
         verified: false,
         notes,
+        network: None,
+        network_notes: "",
     }
 }
 
@@ -261,9 +300,28 @@ const fn graphtec_ce(id: &'static str, name: &'static str, width: f64, loads: f6
     graphtec(id, name, width, loads, conditions, CE_NOTES)
 }
 
-/// An FC series cutter.
-const fn graphtec_fc(id: &'static str, name: &'static str, width: f64, loads: f64) -> Machine {
-    graphtec(id, name, width, loads, &FC, GRAPHTEC_NOTES)
+const CE7000_NETWORK: &str = "The cutter's network port works in Normal mode only. Its address is on the panel: press PAUSE/MENU, then I/F, and choose LAN on the second screen. DHCP is off at first and the address is 192.168.0.1, which many routers use too, so give the cutter an address of its own. Set COMMAND to the job's language instead of AUTO, and send while the cutter shows READY.";
+const CE8000_NETWORK: &str = "DHCP is off at first. The wired and the wireless connection need different addresses. Whether the cutter has a wired network port depends on where it was sold.";
+const FC9000_NETWORK: &str = "The cutter's address is on the panel: press PAUSE/MENU, then I/F, and choose LAN on the second screen. DHCP is off at first and the address is 192.168.0.1, which many routers use too, so give the cutter an address of its own.";
+
+/// A CE7000 series cutter.
+const fn graphtec_ce7000(id: &'static str, name: &'static str, width: f64, loads: f64, conditions: &'static Conditions) -> Machine {
+    Machine { network: Some(Network::Ethernet), network_notes: CE7000_NETWORK, ..graphtec_ce(id, name, width, loads, conditions) }
+}
+
+/// A CE8000 series cutter.
+const fn graphtec_ce8000(id: &'static str, name: &'static str, width: f64, loads: f64, conditions: &'static Conditions) -> Machine {
+    Machine { network: Some(Network::Ethernet), network_notes: CE8000_NETWORK, ..graphtec(id, name, width, loads, conditions, GRAPHTEC_NOTES) }
+}
+
+/// An FC8600 series cutter.
+const fn graphtec_fc8600(id: &'static str, name: &'static str, width: f64, loads: f64) -> Machine {
+    Machine { network: Some(Network::Ethernet), ..graphtec(id, name, width, loads, &FC, GRAPHTEC_NOTES) }
+}
+
+/// An FC9000 series cutter.
+const fn graphtec_fc9000(id: &'static str, name: &'static str, width: f64, loads: f64) -> Machine {
+    Machine { network_notes: FC9000_NETWORK, ..graphtec_fc8600(id, name, width, loads) }
 }
 
 const GCC_NOTES: &str = "HP-GL at 40 steps to the millimeter. Force, speed and blade offset are set on the machine's panel. Which USB product id the model reports is not known.";
@@ -286,10 +344,24 @@ const fn gcc(id: &'static str, name: &'static str, width: f64) -> Machine {
         conditions: None,
         verified: false,
         notes: GCC_NOTES,
+        network: None,
+        network_notes: "",
     }
 }
 
-/// A Summa S Class 2 preset for making cut files that the machine reads from a USB flash drive.
+const JAGUAR_V_NETWORK: &str = "To see the cutter's address, press ON/OFF LINE so that the cutter is off line, then MISC, and go to IP Address with the arrow keys. DHCP is off at first. Put the cutter back on line before you send.";
+
+/// A GCC cutting plotter with a network port.
+const fn gcc_network(id: &'static str, name: &'static str, width: f64) -> Machine {
+    Machine { network: Some(Network::Ethernet), ..gcc(id, name, width) }
+}
+
+/// A GCC Jaguar V.
+const fn gcc_jaguar_v(id: &'static str, name: &'static str, width: f64) -> Machine {
+    Machine { network_notes: JAGUAR_V_NETWORK, ..gcc_network(id, name, width) }
+}
+
+/// A Summa S Class 2 preset. The cutter reads its cut files from a USB flash drive or over the network.
 const fn summa_s2(id: &'static str, name: &'static str, width: f64, loads: f64) -> Machine {
     Machine {
         id,
@@ -306,7 +378,9 @@ const fn summa_s2(id: &'static str, name: &'static str, width: f64, loads: f64) 
         usb: None,
         conditions: None,
         verified: false,
-        notes: "Export a DMPL (.dmp) file for the cutter's USB flash drive. Set the tool, force and speed on the cutter. The cutting width is for Normal mode.",
+        notes: "Send the job over the network, or export a DMPL (.dmp) file for the cutter's USB flash drive. Set the tool, force and speed on the cutter. The cutting width is for Normal mode.",
+        network: Some(Network::Raw),
+        network_notes: "To see the cutter's address, press the status bar on its screen, then LAN, then Status. DHCP is on at first, so the address can change: set a fixed one.",
     }
 }
 
@@ -340,6 +414,8 @@ const fn silhouette(
         conditions: None,
         verified: false,
         notes: "",
+        network: None,
+        network_notes: "",
     }
 }
 
@@ -373,6 +449,8 @@ const fn roland_gx(id: &'static str, name: &'static str, languages: &'static [La
         conditions: None,
         verified: false,
         notes,
+        network: None,
+        network_notes: "",
     }
 }
 
@@ -399,6 +477,8 @@ pub static MACHINES: [Machine; 70] = [
         conditions: None,
         verified: false,
         notes: "Most sign cutters read HP-GL. Force and speed are set on the machine's panel. Give the loaded media's size.",
+        network: None,
+        network_notes: "",
     },
     Machine {
         id: "generic-gpgl",
@@ -416,6 +496,8 @@ pub static MACHINES: [Machine; 70] = [
         conditions: None,
         verified: false,
         notes: "Any GP-GL cutter at 0.1 mm steps. Speed 1 to 10 is a share of the machine's top speed; force is set on its panel. Give the loaded media's size.",
+        network: None,
+        network_notes: "",
     },
     Machine {
         id: "generic-dmpl",
@@ -433,6 +515,8 @@ pub static MACHINES: [Machine; 70] = [
         conditions: None,
         verified: false,
         notes: "Any DMPL cutter or plotter at 0.001 in steps. The program has not been checked on a machine: test it on scrap first. Force and speed are set on the machine's panel. Give the loaded media's size.",
+        network: None,
+        network_notes: "",
     },
     // Appendix A.1 distinguishes the 498 mm cut width from the 478 mm precision-guaranteed width.
     // The roll's 3 m maximum cut does not set the loaded media length used for the HP-GL origin.
@@ -440,22 +524,22 @@ pub static MACHINES: [Machine; 70] = [
     graphtec_ce("graphtec-ce6000-40", "Graphtec CE6000-40", 375.0, 484.0, &CE6000_40),
     graphtec_ce("graphtec-ce6000-60", "Graphtec CE6000-60", 603.0, 712.0, &CE_64),
     graphtec_ce("graphtec-ce6000-120", "Graphtec CE6000-120", 1213.0, 1346.0, &CE_71),
-    graphtec_ce("graphtec-ce7000-40", "Graphtec CE7000-40", 375.0, 484.0, &CE7000_40),
-    graphtec_ce("graphtec-ce7000-60", "Graphtec CE7000-60", 603.0, 712.0, &CE_64),
-    graphtec_ce("graphtec-ce7000-130", "Graphtec CE7000-130", 1270.0, 1372.0, &CE_71),
-    graphtec_ce("graphtec-ce7000-160", "Graphtec CE7000-160", 1524.0, 1626.0, &CE_71),
-    graphtec("graphtec-ce8000-40", "Graphtec CE8000-40", 375.0, 484.0, &CE_64, GRAPHTEC_NOTES),
-    graphtec("graphtec-ce8000-60", "Graphtec CE8000-60", 603.0, 712.0, &CE_64, GRAPHTEC_NOTES),
-    graphtec("graphtec-ce8000-130", "Graphtec CE8000-130", 1270.0, 1372.0, &CE_71, GRAPHTEC_NOTES),
-    graphtec_fc("graphtec-fc8600-60", "Graphtec FC8600-60", 610.0, 770.0),
-    graphtec_fc("graphtec-fc8600-75", "Graphtec FC8600-75", 762.0, 920.0),
-    graphtec_fc("graphtec-fc8600-100", "Graphtec FC8600-100", 1067.0, 1224.0),
-    graphtec_fc("graphtec-fc8600-130", "Graphtec FC8600-130", 1372.0, 1529.0),
-    graphtec_fc("graphtec-fc8600-160", "Graphtec FC8600-160", 1626.0, 1850.0),
-    graphtec_fc("graphtec-fc9000-75", "Graphtec FC9000-75", 762.0, 920.0),
-    graphtec_fc("graphtec-fc9000-100", "Graphtec FC9000-100", 1067.0, 1224.0),
-    graphtec_fc("graphtec-fc9000-140", "Graphtec FC9000-140", 1372.0, 1529.0),
-    graphtec_fc("graphtec-fc9000-160", "Graphtec FC9000-160", 1626.0, 1850.0),
+    graphtec_ce7000("graphtec-ce7000-40", "Graphtec CE7000-40", 375.0, 484.0, &CE7000_40),
+    graphtec_ce7000("graphtec-ce7000-60", "Graphtec CE7000-60", 603.0, 712.0, &CE_64),
+    graphtec_ce7000("graphtec-ce7000-130", "Graphtec CE7000-130", 1270.0, 1372.0, &CE_71),
+    graphtec_ce7000("graphtec-ce7000-160", "Graphtec CE7000-160", 1524.0, 1626.0, &CE_71),
+    graphtec_ce8000("graphtec-ce8000-40", "Graphtec CE8000-40", 375.0, 484.0, &CE_64),
+    graphtec_ce8000("graphtec-ce8000-60", "Graphtec CE8000-60", 603.0, 712.0, &CE_64),
+    graphtec_ce8000("graphtec-ce8000-130", "Graphtec CE8000-130", 1270.0, 1372.0, &CE_71),
+    graphtec_fc8600("graphtec-fc8600-60", "Graphtec FC8600-60", 610.0, 770.0),
+    graphtec_fc8600("graphtec-fc8600-75", "Graphtec FC8600-75", 762.0, 920.0),
+    graphtec_fc8600("graphtec-fc8600-100", "Graphtec FC8600-100", 1067.0, 1224.0),
+    graphtec_fc8600("graphtec-fc8600-130", "Graphtec FC8600-130", 1372.0, 1529.0),
+    graphtec_fc8600("graphtec-fc8600-160", "Graphtec FC8600-160", 1626.0, 1850.0),
+    graphtec_fc9000("graphtec-fc9000-75", "Graphtec FC9000-75", 762.0, 920.0),
+    graphtec_fc9000("graphtec-fc9000-100", "Graphtec FC9000-100", 1067.0, 1224.0),
+    graphtec_fc9000("graphtec-fc9000-140", "Graphtec FC9000-140", 1372.0, 1529.0),
+    graphtec_fc9000("graphtec-fc9000-160", "Graphtec FC9000-160", 1626.0, 1850.0),
     silhouette("silhouette-portrait", "Silhouette Portrait", LEGACY, 206.0, 3000.0, 10, 33, 1, RATCHET_PEN, 0x1123),
     silhouette("silhouette-portrait-2", "Silhouette Portrait 2", LEGACY, 203.0, 3000.0, 10, 33, 1, AUTOBLADE_PEN, 0x1132),
     silhouette("silhouette-portrait-3", "Silhouette Portrait 3", CAMEO4, 203.0, 18290.0, 10, 33, 1, PORTRAIT3_TOOLS, 0x113a),
@@ -495,30 +579,32 @@ pub static MACHINES: [Machine; 70] = [
         conditions: None,
         verified: false,
         notes: "Listed by its USB ids only. No program is written for the Curio 2 yet: how it takes its bed's work area, tool height and media thickness is not known.",
+        network: None,
+        network_notes: "",
     },
     gcc("gcc-expert-ii-24", "GCC Expert II 24", 600.0),
     gcc("gcc-expert-ii-24-lx", "GCC Expert II 24 LX", 600.0),
     gcc("gcc-expert-ii-52", "GCC Expert II 52", 1320.0),
     gcc("gcc-expert-ii-52-lx", "GCC Expert II 52 LX", 1320.0),
-    gcc("gcc-jaguar-v-61", "GCC Jaguar V 61", 610.0),
-    gcc("gcc-jaguar-v-61-lx", "GCC Jaguar V 61 LX", 610.0),
-    gcc("gcc-jaguar-v-101", "GCC Jaguar V 101", 1016.0),
-    gcc("gcc-jaguar-v-101-lx", "GCC Jaguar V 101 LX", 1016.0),
-    gcc("gcc-jaguar-v-132", "GCC Jaguar V 132", 1320.0),
-    gcc("gcc-jaguar-v-132-lx", "GCC Jaguar V 132 LX", 1320.0),
-    gcc("gcc-jaguar-v-163", "GCC Jaguar V 163", 1627.0),
-    gcc("gcc-jaguar-v-163-lx", "GCC Jaguar V 163 LX", 1627.0),
-    gcc("gcc-jaguar-v-183-lx", "GCC Jaguar V 183 LX", 1830.0),
-    gcc("gcc-jaguar-vi-61", "GCC Jaguar VI 61", 618.0),
-    gcc("gcc-jaguar-vi-101", "GCC Jaguar VI 101", 1018.0),
-    gcc("gcc-jaguar-vi-137", "GCC Jaguar VI 137", 1380.0),
-    gcc("gcc-jaguar-vi-163", "GCC Jaguar VI 163", 1633.0),
-    gcc("gcc-jaguar-vi-183", "GCC Jaguar VI 183", 1838.0),
-    gcc("gcc-rx-ii-61", "GCC RX II 61", 610.0),
+    gcc_jaguar_v("gcc-jaguar-v-61", "GCC Jaguar V 61", 610.0),
+    gcc_jaguar_v("gcc-jaguar-v-61-lx", "GCC Jaguar V 61 LX", 610.0),
+    gcc_jaguar_v("gcc-jaguar-v-101", "GCC Jaguar V 101", 1016.0),
+    gcc_jaguar_v("gcc-jaguar-v-101-lx", "GCC Jaguar V 101 LX", 1016.0),
+    gcc_jaguar_v("gcc-jaguar-v-132", "GCC Jaguar V 132", 1320.0),
+    gcc_jaguar_v("gcc-jaguar-v-132-lx", "GCC Jaguar V 132 LX", 1320.0),
+    gcc_jaguar_v("gcc-jaguar-v-163", "GCC Jaguar V 163", 1627.0),
+    gcc_jaguar_v("gcc-jaguar-v-163-lx", "GCC Jaguar V 163 LX", 1627.0),
+    gcc_jaguar_v("gcc-jaguar-v-183-lx", "GCC Jaguar V 183 LX", 1830.0),
+    gcc_network("gcc-jaguar-vi-61", "GCC Jaguar VI 61", 618.0),
+    gcc_network("gcc-jaguar-vi-101", "GCC Jaguar VI 101", 1018.0),
+    gcc_network("gcc-jaguar-vi-137", "GCC Jaguar VI 137", 1380.0),
+    gcc_network("gcc-jaguar-vi-163", "GCC Jaguar VI 163", 1633.0),
+    gcc_network("gcc-jaguar-vi-183", "GCC Jaguar VI 183", 1838.0),
+    gcc_network("gcc-rx-ii-61", "GCC RX II 61", 610.0),
     // The product page's table gives 1010 mm and GCC's catalog 1016 mm: the narrower is kept.
-    gcc("gcc-rx-ii-101s", "GCC RX II 101S", 1010.0),
-    gcc("gcc-rx-ii-132s", "GCC RX II 132S", 1320.0),
-    gcc("gcc-rx-ii-183s", "GCC RX II 183S", 1830.0),
+    gcc_network("gcc-rx-ii-101s", "GCC RX II 101S", 1010.0),
+    gcc_network("gcc-rx-ii-132s", "GCC RX II 132S", 1320.0),
+    gcc_network("gcc-rx-ii-183s", "GCC RX II 183S", 1830.0),
     roland_gx("roland-gx-24", "Roland GX-24", GX24, 584.0, 700.0, 0x017d),
     roland_gx("roland-gx-300", "Roland GX-300", GX_PRO, 737.0, 915.0, 0x015e),
     roland_gx("roland-gx-400", "Roland GX-400", GX_PRO, 1000.0, 1178.0, 0x015f),

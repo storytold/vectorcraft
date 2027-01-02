@@ -386,6 +386,34 @@ fn quit_waits_for_the_end_of_a_job_that_cut_was_sending() {
     }
 }
 
+/// The prompt of a Quit that follows a file and a job of Cut tells what becomes of both, and of the file only once the
+/// job has ended.
+#[test]
+fn the_quit_prompt_warns_about_a_job_of_cut_beside_a_file() {
+    let gate = Gate::default();
+    let (mut app, _) = app(gate.clone());
+    start_save(&mut app, A);
+    let (release, hold) = std::sync::mpsc::channel::<()>();
+    app.canceled_cut_worker = Some(std::thread::spawn(move || {
+        let _ = hold.recv();
+    }));
+    let warned = |app: &VectorcraftApp| {
+        let shown = app.dialogs().unwrap().with(|h| h.get_mut::<WaitPrompt>().expect("the prompt is open").0.shown_paragraphs(&app.host));
+        assert!(shown.iter().any(|text| text.contains("files are written")), "{shown:?}");
+        shown.iter().any(|text| text.contains("the blade may still be down"))
+    };
+    assert!(matches!(app.close_decision(), CloseDecision::Hold));
+    app.now_override = Some(2.0 * export_progress::DELAY);
+    frame(&mut app);
+    assert!(warned(&app));
+    drop(release);
+    vectorcraft_testkit::wait_until("the send to end", || app.canceled_cut_worker.as_ref().unwrap().is_finished());
+    frame(&mut app);
+    frame(&mut app);
+    assert!(!warned(&app), "the job has ended");
+    gate.open();
+}
+
 /// Quit Without Waiting quits while a file never finishes, asking about the other modified documents only.
 #[test]
 fn quit_without_waiting_leaves_the_file_being_written() {

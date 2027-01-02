@@ -10,8 +10,10 @@
 //! `mediaLength` (mm; unset: the machine's), and `path` (set by automation: the file OK writes
 //! without asking). On the desktop, the Connection rows say where Send sends the job:
 //! `connection` (`usb` | `serial` | `network` | `file`), `usbDevice` (`first`: the one connected
-//! cutter with the machine's USB ids, or a cutter's USB location as listed when the dialog opened),
-//! `serialPort` and `baud`, `address` (`host` or `host:port`; port 9100 by default) and
+//! cutter with the machine's USB ids, a cutter's USB location as listed when the dialog opened, or
+//! `missing`, shown while the remembered cutter is not connected),
+//! `serialPort`, `baud` and `flow` (`none` | `software` | `hardware`: how a serial plotter holds back
+//! data), `address` (`host` or `host:port`; port 9100 by default) and
 //! `devicePath`. For a GCC machine, the Cutter Panel rows
 //! read the cutter's panel settings over that connection and write them back: `panelBladeOffset`
 //! (`keep`, or an offset the panel lists, in micrometers), `panelForce` (grams), `panelQuality`,
@@ -97,9 +99,19 @@ const CHANGED: &str = "__connectionChanged";
 /// ([`vectorcraft_cut::device::default_usb_cutter`]).
 #[cfg(not(target_arch = "wasm32"))]
 const FIRST_CUTTER: &str = "first";
+/// The `usbDevice` value of a remembered cutter with a serial number that is not connected. It sends
+/// nowhere, and is offered only while it is chosen.
+#[cfg(not(target_arch = "wasm32"))]
+const MISSING_CUTTER: &str = "missing";
+/// Why a send to [`MISSING_CUTTER`] does not start.
+#[cfg(not(target_arch = "wasm32"))]
+const CUTTER_IS_MISSING: &str = "the cutter used last is not connected: connect it and open Cut again, or choose another cutter";
 /// The serial speed by default, bits per second.
 #[cfg(not(target_arch = "wasm32"))]
 const DEFAULT_BAUD: i64 = 9600;
+/// Why the Flatpak app offers no serial port.
+#[cfg(not(target_arch = "wasm32"))]
+const SERIAL_IN_FLATPAK: &str = tl_later!("The Flatpak app cannot use serial ports. Use the Network connection instead.");
 /// How often the dialog draws again while a send runs.
 const SEND_REDRAW: std::time::Duration = std::time::Duration::from_millis(100);
 /// Why Send pressed by automation starts nothing.
@@ -142,10 +154,16 @@ const TRANSCRIPT: &str = "__transcript";
 const PATH: &str = "path";
 
 /// The connection fields, which each machine keeps for itself in the preferences too.
-const CONNECTION_KEYS: [&str; 6] = ["connection", "usbDevice", "serialPort", "baud", "address", "devicePath"];
+const CONNECTION_KEYS: [&str; 7] = ["connection", "usbDevice", "serialPort", "baud", "flow", "address", "devicePath"];
 /// The name that the cutter at `usbDevice` was listed by, kept beside it in the preferences: the
 /// system can give the same USB location to another cutter later.
 const USB_NAME: &str = "usbName";
+/// What tells the cutter at `usbDevice` from another of its model, kept beside it in the preferences
+/// when the cutter reports a serial number.
+const USB_SERIAL: &str = "usbSerial";
+/// `true` beside [`USB_SERIAL`] when another connected cutter reported the same number, which then does
+/// not tell the cutter without its USB location.
+const USB_SERIAL_SHARED: &str = "usbSerialShared";
 
 /// The fields each machine keeps for itself in the preferences.
 fn machine_keys() -> impl Iterator<Item = &'static str> {
@@ -207,6 +225,11 @@ struct MachineRow {
     file_extension: Option<String>,
     notes: String,
     verified: bool,
+    /// How its network port takes jobs, and what to do on the machine before one is sent over it.
+    #[cfg(not(target_arch = "wasm32"))]
+    network: Option<vectorcraft_cut::Network>,
+    #[cfg(not(target_arch = "wasm32"))]
+    network_notes: String,
 }
 
 /// A language as `cut.machines` lists it.
@@ -223,6 +246,17 @@ struct LanguageRow {
     depth: bool,
 }
 
+/// A USB cutter that was connected when the dialog opened.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Debug, Default)]
+struct UsbCutter {
+    /// Its USB location.
+    at: String,
+    name: String,
+    /// What tells it from another of its model, when it reports a serial number.
+    serial: Option<String>,
+}
+
 /// What `cut.machines` lists, read once when the dialog opens.
 #[derive(Debug, Default)]
 struct Catalog {
@@ -232,12 +266,15 @@ struct Catalog {
     tools: Vec<(String, String)>,
     /// Tool ids and the blade depths each takes, for the tools whose depth the machine sets.
     depths: Vec<(String, (f64, f64))>,
-    /// The USB cutters connected when the dialog opened: location and name.
+    /// The USB cutters connected when the dialog opened.
     #[cfg(not(target_arch = "wasm32"))]
-    usb: Vec<(String, String)>,
+    usb: Vec<UsbCutter>,
     /// The first serial port found when the dialog opened.
     #[cfg(not(target_arch = "wasm32"))]
     serial: Option<String>,
+    /// Whether the app runs in a Flatpak, which reaches no serial port.
+    #[cfg(not(target_arch = "wasm32"))]
+    flatpak: bool,
 }
 
 impl Catalog {
@@ -262,6 +299,10 @@ impl Catalog {
                     file_extension: m["fileExtension"].as_str().map(str::to_string),
                     notes: text(m, "notes"),
                     verified: m["verified"].as_bool().unwrap_or(false),
+                    #[cfg(not(target_arch = "wasm32"))]
+                    network: m["network"].as_str().and_then(vectorcraft_cut::Network::from_id),
+                    #[cfg(not(target_arch = "wasm32"))]
+                    network_notes: text(m, "networkNotes"),
                 })
                 .collect(),
             languages: rows("languages")
@@ -284,6 +325,8 @@ impl Catalog {
             usb: Vec::new(),
             #[cfg(not(target_arch = "wasm32"))]
             serial: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            flatpak: false,
         }
     }
 
@@ -306,18 +349,38 @@ impl Catalog {
             .unwrap_or_default()
             .into_iter()
             .filter_map(|f| match f.connection {
-                Connection::Usb { location: Some(at), .. } => Some((at, f.name)),
+                Connection::Usb { location: Some(at), .. } => Some(UsbCutter { at, name: f.name, serial: f.serial }),
                 _ => None,
             })
             .collect();
+        self.flatpak = device::in_flatpak();
         self.serial = device::serial_ports(DEFAULT_BAUD as u32).unwrap_or_default().into_iter().next().map(|f| f.name);
         self
     }
 
-    /// The name of the USB cutter listed at the location `at`.
+    /// The USB cutter listed at the location `at`.
     #[cfg(not(target_arch = "wasm32"))]
-    fn usb_name(&self, at: &str) -> Option<&str> {
-        self.usb.iter().find(|(listed, _)| listed == at).map(|(_, name)| name.as_str())
+    fn usb_at(&self, at: &str) -> Option<&UsbCutter> {
+        self.usb.iter().find(|cutter| cutter.at == at)
+    }
+
+    /// The location of the USB cutter that the connection `saved` was remembered with, if it is listed.
+    /// One with a serial number is found wherever it is plugged in. One without, and one that shares its
+    /// serial number with another, has to be listed at the same location by the same name.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn remembered_usb(&self, saved: &Map<String, Value>) -> Option<&str> {
+        let text = |key: &str| saved.get(key).and_then(Value::as_str);
+        let serial = text(USB_SERIAL);
+        let shared = saved.get(USB_SERIAL_SHARED).and_then(Value::as_bool) == Some(true);
+        if let Some(serial) = serial.filter(|_| !shared) {
+            let mut same = self.usb.iter().filter(|cutter| cutter.serial.as_deref() == Some(serial));
+            if let (Some(only), None) = (same.next(), same.next()) {
+                return Some(&only.at);
+            }
+        }
+        let cutter = self.usb_at(text("usbDevice")?)?;
+        let same = Some(cutter.name.as_str()) == text(USB_NAME) && (serial.is_none() || cutter.serial.as_deref() == serial);
+        same.then_some(cutter.at.as_str())
     }
 
     /// The machine `fields` choose, else the first.
@@ -382,9 +445,9 @@ pub(crate) struct Open {
     /// The panel request that runs, if one does.
     panel: Option<PanelJob>,
     /// Machine and connection fields last checked for stale panel values.
-    panel_target: [Option<FieldValue>; 7],
+    panel_target: [Option<FieldValue>; 8],
     /// Machine and connection fields last checked for a change by automation ([`note_target`]).
-    target: [Option<FieldValue>; 7],
+    target: [Option<FieldValue>; 8],
     /// A request of automation may have changed the fields since then.
     set_by_automation: bool,
 }
@@ -458,6 +521,11 @@ impl Drop for Sending {
 /// Whether a send or panel request still runs after Cut was closed.
 pub(crate) fn left_running(app: &VectorcraftApp) -> bool {
     app.canceled_cut_worker.as_ref().is_some_and(|worker| !worker.is_finished())
+}
+
+/// Whether the open Cut dialog sends a job.
+pub(crate) fn sends(app: &VectorcraftApp) -> bool {
+    app.cut_dialog.as_ref().is_some_and(|open| open.sending.is_some())
 }
 
 /// When Cut was closed on the send or panel request that still runs ([`left_running`]).
@@ -672,25 +740,61 @@ fn set_shown(fields: &mut DialogFields, key: &str, value: Value) -> Result<(), S
 #[cfg(not(target_arch = "wasm32"))]
 fn connection_rows(catalog: &Catalog, fields: &DialogFields) -> Vec<Param> {
     let kind = connection_kind(fields);
+    let serial = kind == "serial";
     let mut cutters = vec![(FIRST_CUTTER.to_string(), Label::from(tl!("Cutter for This Machine").to_string()))];
-    cutters.extend(catalog.usb.iter().map(|(at, name)| (at.clone(), Label::from(name.clone()))));
+    cutters.extend(catalog.usb.iter().map(|cutter| (cutter.at.clone(), Label::from(cutter.name.clone()))));
+    if fields.text("usbDevice") == Some(MISSING_CUTTER) {
+        cutters.push((MISSING_CUTTER.to_string(), Label::from(tl!("Cutter used last (not connected)").to_string())));
+    }
     // `choice_param` translates these.
     let usb = if vectorcraft_cut::device::USB { tl_later!("USB") } else { tl_later!("USB (unavailable)") };
     let kinds = [("usb", usb), ("serial", tl_later!("Serial Port")), ("network", tl_later!("Network")), ("file", tl_later!("File or Device"))];
+    let mut connection = choice_param(
+        "connection",
+        tl!("Connection:"),
+        kinds.into_iter().filter(|(id, _)| vectorcraft_cut::device::USB || kind == "usb" || *id != "usb"),
+    );
+    let mut serial_port = Param::new("serialPort", tl!("Serial Port:"), ParamKind::text(catalog.serial.clone().unwrap_or_default())).shown(serial);
+    if catalog.flatpak {
+        connection = connection.disabled_option("serial", tl!(SERIAL_IN_FLATPAK));
+        serial_port = serial_port.disabled().tooltip(tl!(SERIAL_IN_FLATPAK));
+    }
+    let network = if kind == "network" { network_text(catalog.machine(fields)) } else { None };
     vec![
         Param::section(tl!("Connection")),
-        choice_param(
-            "connection",
-            tl!("Connection:"),
-            kinds.into_iter().filter(|(id, _)| vectorcraft_cut::device::USB || kind == "usb" || *id != "usb"),
-        ),
+        connection,
         Param::new("usbDevice", tl!("Cutter:"), ParamKind::choice(cutters, Some(FIRST_CUTTER.to_string())))
             .shown(kind == "usb" && vectorcraft_cut::device::USB),
-        Param::new("serialPort", tl!("Serial Port:"), ParamKind::text(catalog.serial.clone().unwrap_or_default())).shown(kind == "serial"),
-        Param::new("baud", tl!("Speed (bits per second):"), ParamKind::int(Some(300), Some(921_600), DEFAULT_BAUD)).shown(kind == "serial"),
-        Param::new("address", tl!("Address:"), ParamKind::text("")).shown(kind == "network"),
+        serial_port,
+        Param::new("baud", tl!("Speed (bits per second):"), ParamKind::int(Some(300), Some(921_600), DEFAULT_BAUD))
+            .shown(serial && !catalog.flatpak),
+        choice_param(
+            "flow",
+            tl!("Flow Control:"),
+            [("none", tl_later!("None")), ("software", tl_later!("Software (XON/XOFF)")), ("hardware", tl_later!("Hardware (RTS/CTS)"))],
+        )
+        .tooltip(tl!("How the plotter holds back data while its buffer is full. Choose what the plotter is set to. With None, a plotter with a small buffer can lose a part of the job."))
+        .shown(serial && !catalog.flatpak),
+        Param::new("address", tl!("Address:"), ParamKind::text(""))
+            .tooltip(tl!("Give the plotter a fixed address, so that it stays the same. A box that puts a serial port on the network often takes jobs on port 4001, 10001 or 2101: type the port after the address, as host:port, and turn on flow control in the box."))
+            .shown(kind == "network"),
+        Param::read_only_text("networkNote", "", network.clone().unwrap_or_default()).full_width().shown(network.is_some()),
         Param::new("devicePath", tl!("File or Device:"), ParamKind::text("")).shown(kind == "file"),
     ]
+}
+
+/// What the dialog says about the network port of `machine`, when one is documented.
+#[cfg(not(target_arch = "wasm32"))]
+fn network_text(machine: Option<&MachineRow>) -> Option<String> {
+    use vectorcraft_cut::Network;
+    let machine = machine?;
+    let port = match machine.network? {
+        Network::Raw => tl!("This machine takes jobs on port 9100."),
+        Network::Ethernet => {
+            tl!("This machine has a network port. If its manual or its panel gives a port number, type it after the address, as host:port.")
+        }
+    };
+    Some(if machine.network_notes.is_empty() { port.to_string() } else { format!("{port} {}", tl!(machine.network_notes.as_str())) })
 }
 
 /// The kind of connection `fields` choose. When they choose none, it is `usb`, or `serial` in a build
@@ -834,21 +938,33 @@ fn panel_text(s: &Value) -> String {
 /// is written for. An error names a value that is missing or out of range.
 #[cfg(not(target_arch = "wasm32"))]
 fn connection(catalog: &Catalog, fields: &DialogFields) -> Result<vectorcraft_cut::device::Connection, String> {
-    use vectorcraft_cut::device::{BAUDS, Connection};
+    use vectorcraft_cut::device::{BAUDS, Connection, Flow};
     let text = |key: &str| fields.text(key).map(str::trim).filter(|t| !t.is_empty()).map(str::to_string);
     match connection_kind(fields) {
         // A saved choice of USB, in a build without it, until another connection is chosen.
         "usb" if !vectorcraft_cut::device::USB => Err("USB cutters are not available on this system: choose another connection".to_string()),
+        "usb" if fields.text("usbDevice") == Some(MISSING_CUTTER) => Err(CUTTER_IS_MISSING.to_string()),
         "usb" => Ok(Connection::Usb {
             location: text("usbDevice").filter(|at| at != FIRST_CUTTER),
             machine: catalog.machine(fields).map(|m| m.id.clone()),
         }),
+        // A connection saved by an app that was not in a Flatpak.
+        "serial" if catalog.flatpak => Err(SERIAL_IN_FLATPAK.to_string()),
         "serial" => {
             let path = text("serialPort").ok_or("enter the serial port the cutter is on")?;
-            let baud = fields.int("baud").unwrap_or(DEFAULT_BAUD);
-            let baud =
-                u32::try_from(baud).ok().filter(|b| BAUDS.contains(b)).ok_or("the serial speed must be from 300 to 921,600 bits per second")?;
-            Ok(Connection::Serial { path, baud })
+            // The defaults are for settings saved without the value. One of another type is refused.
+            let baud = if fields.contains("baud") { fields.int("baud") } else { Some(DEFAULT_BAUD) };
+            let baud = baud
+                .and_then(|b| u32::try_from(b).ok())
+                .filter(|b| BAUDS.contains(b))
+                .ok_or("the serial speed must be from 300 to 921,600 bits per second")?;
+            let flow = if fields.contains("flow") {
+                let id = fields.text("flow").unwrap_or_default();
+                Flow::from_id(id).ok_or_else(|| format!("unknown flow control {id:?}"))?
+            } else {
+                Flow::default()
+            };
+            Ok(Connection::Serial { path, baud, flow })
         }
         "network" => Ok(Connection::Network { address: text("address").ok_or("enter the cutter's network address")? }),
         // A file name may start or end with spaces: only a blank one is refused.
@@ -868,7 +984,7 @@ fn destination(catalog: &Catalog, connection: &vectorcraft_cut::device::Connecti
     match connection {
         Connection::Network { address } => Some(address.clone()),
         Connection::Serial { path, .. } => Some(path.clone()),
-        Connection::Usb { location: Some(at), .. } => Some(catalog.usb_name(at).unwrap_or(at).to_string()),
+        Connection::Usb { location: Some(at), .. } => Some(catalog.usb_at(at).map_or(at, |cutter| &cutter.name).clone()),
         Connection::Usb { location: None, .. } | Connection::File { .. } => None,
     }
 }
@@ -962,19 +1078,18 @@ fn opening(app: &VectorcraftApp, catalog: &Arc<Catalog>) -> DialogFields {
 }
 
 /// The tool settings and connection remembered for `machine`, with its first language and tool and the
-/// default connection where none are. A remembered USB cutter is taken only when a cutter of the same
-/// name is listed at its location.
+/// default connection where none are. A remembered USB cutter is taken only when it is listed
+/// ([`Catalog::remembered_usb`]). When one with a serial number is not, the choice is [`MISSING_CUTTER`], so
+/// that the job does not go to another one unasked.
 fn preset(app: &VectorcraftApp, catalog: &Catalog, machine: &str) -> Map<String, Value> {
     let saved = saved_settings(app);
     let mut out = saved.get("presets").and_then(|p| p[machine].as_object()).cloned().unwrap_or_default();
     #[cfg(not(target_arch = "wasm32"))]
-    {
-        let text = |key: &str| out.get(key).and_then(Value::as_str);
-        let listed = text("usbDevice").and_then(|at| catalog.usb_name(at));
-        if listed.is_none() || listed != text(USB_NAME) {
-            out.remove("usbDevice");
-        }
-    }
+    match catalog.remembered_usb(&out).map(|at| json!(at)) {
+        Some(at) => out.insert("usbDevice".into(), at),
+        None if out.contains_key(USB_SERIAL) => out.insert("usbDevice".into(), json!(MISSING_CUTTER)),
+        None => out.remove("usbDevice"),
+    };
     out.retain(|k, _| machine_keys().any(|own| own == k));
     if let Some(m) = catalog.machines.iter().find(|m| m.id == machine) {
         for (key, first) in [("language", m.languages.first()), ("tool", m.tools.first())] {
@@ -989,6 +1104,7 @@ fn preset(app: &VectorcraftApp, catalog: &Catalog, machine: &str) -> Map<String,
         ("usbDevice", json!(FIRST_CUTTER)),
         ("serialPort", json!(catalog.serial.as_deref().unwrap_or_default())),
         ("baud", json!(DEFAULT_BAUD)),
+        ("flow", json!(vectorcraft_cut::device::Flow::default().id())),
         ("address", json!("")),
         ("devicePath", json!("")),
     ] {
@@ -1110,15 +1226,33 @@ fn remember(app: &mut VectorcraftApp, catalog: &Arc<Catalog>, fields: &DialogFie
     let mut presets = saved.get("presets").and_then(Value::as_object).cloned().unwrap_or_default();
     let (mut own, mut out): (Map<String, Value>, Map<String, Value>) = json.into_iter().partition(|(k, _)| machine_keys().any(|own| own == k));
     #[cfg(not(target_arch = "wasm32"))]
-    if let Some(name) = own.get("usbDevice").and_then(Value::as_str).and_then(|at| catalog.usb_name(at)) {
-        own.insert(USB_NAME.into(), json!(name));
+    if let Some(cutter) = own.get("usbDevice").and_then(Value::as_str).and_then(|at| catalog.usb_at(at)) {
+        own.insert(USB_NAME.into(), json!(cutter.name));
+        if let Some(serial) = &cutter.serial {
+            own.insert(USB_SERIAL.into(), json!(serial));
+            // A second cutter may just have been unplugged since this serial was last saved.
+            let was_shared = presets
+                .get(&machine)
+                .is_some_and(|before| before[USB_SERIAL].as_str() == Some(serial.as_str()) && before[USB_SERIAL_SHARED].as_bool() == Some(true));
+            if was_shared || catalog.usb.iter().filter(|other| other.serial.as_ref() == Some(serial)).count() > 1 {
+                own.insert(USB_SERIAL_SHARED.into(), json!(true));
+            }
+        }
+    } else if own.get("usbDevice").and_then(Value::as_str) == Some(MISSING_CUTTER) {
+        // The cutter that is not connected stays the remembered one.
+        for key in ["usbDevice", USB_NAME, USB_SERIAL, USB_SERIAL_SHARED] {
+            own.remove(key);
+            if let Some(before) = presets.get(&machine).and_then(|p| p.get(key)) {
+                own.insert(key.into(), before.clone());
+            }
+        }
     }
     if app.automation_is_acting() {
         match saved.get("machine") {
             Some(before) => out.insert("machine".into(), before.clone()),
             None => out.remove("machine"),
         };
-        for key in CONNECTION_KEYS.into_iter().chain([USB_NAME]) {
+        for key in CONNECTION_KEYS.into_iter().chain([USB_NAME, USB_SERIAL, USB_SERIAL_SHARED]) {
             own.remove(key);
             if let Some(before) = presets.get(&machine).and_then(|p| p.get(key)) {
                 own.insert(key.into(), before.clone());
@@ -1326,7 +1460,7 @@ fn start_send(app: &mut VectorcraftApp) -> Result<(), String> {
     let thread = std::thread::Builder::new()
         .name("vectorcraft-cut-send".into())
         .spawn(move || {
-            let sent = vectorcraft_cut::send::send(|| open_send_connection(&connection, source, language), language, &program, &shared);
+            let sent = vectorcraft_cut::send::send(|| open_send_connection(&connection, source, language, &shared), language, &program, &shared);
             // The dialog may have closed, and the receiver with it.
             let _ = tell.send(sent);
             if let Some(ctx) = ctx {
@@ -1349,6 +1483,7 @@ fn open_send_connection(
     connection: &vectorcraft_cut::device::Connection,
     source: Option<fileio::LossySource>,
     language: vectorcraft_cut::Language,
+    control: &vectorcraft_cut::send::Control,
 ) -> std::io::Result<Box<dyn vectorcraft_cut::send::Port + Send>> {
     if let (vectorcraft_cut::device::Connection::File { path }, Some(source)) = (connection, source) {
         let source = source.writing(Some(language.id()));
@@ -1357,7 +1492,7 @@ fn open_send_connection(
             vectorcraft_engine::cmd::cutjob::check_send(&source, &path).map_err(|e| std::io::Error::other(e.to_string()))
         })?;
     }
-    connection.open()
+    connection.open(control)
 }
 
 /// The web build reaches no cutter, so Send starts nothing.
@@ -1590,7 +1725,7 @@ fn start_panel(app: &mut VectorcraftApp, action: &'static str) -> Result<(), Str
     let thread = std::thread::Builder::new()
         .name("vectorcraft-cut-panel".into())
         .spawn(move || {
-            let open = || connection.open();
+            let open = || connection.open(&shared);
             let result = match settings {
                 Some(settings) => panel::write(open, series, &settings, &shared).map(PanelDone::Wrote),
                 None => panel::read(open, &shared).map(PanelDone::Read),
@@ -1771,8 +1906,8 @@ fn sync_machine(app: &mut VectorcraftApp, fields: DialogFields) -> DialogFields 
 }
 
 /// Raw target fields, so an incomplete or invalid connection also invalidates panel state.
-fn panel_target(fields: &DialogFields) -> [Option<FieldValue>; 7] {
-    ["machine", "connection", "usbDevice", "serialPort", "baud", "address", "devicePath"].map(|key| fields.get(key).cloned())
+fn panel_target(fields: &DialogFields) -> [Option<FieldValue>; 8] {
+    ["machine", "connection", "usbDevice", "serialPort", "baud", "flow", "address", "devicePath"].map(|key| fields.get(key).cloned())
 }
 
 /// Clears settings and results from the previous target before another action can use them.
@@ -1799,8 +1934,8 @@ pub(crate) fn sync(app: &mut VectorcraftApp) {
     if app.cut_dialog.is_some()
         && let Some(fields) = fields_of(app)
     {
-        sync_machine(app, fields);
-        note_target(app);
+        let fields = sync_machine(app, fields);
+        note_target(app, &fields);
         let acting = app.automation_is_acting();
         if let Some(open) = app.cut_dialog.as_mut() {
             open.set_by_automation = acting;
@@ -1808,12 +1943,11 @@ pub(crate) fn sync(app: &mut VectorcraftApp) {
     }
 }
 
-/// Notes who changed the machine or the connection in the open dialog: after automation did, the
-/// dialog names the destination until the person changes one of them.
-fn note_target(app: &mut VectorcraftApp) {
-    let Some(fields) = fields_of(app) else { return };
+/// Notes who changed the machine or the connection in `fields`, those of the open dialog: after
+/// automation did, the dialog names the destination until the person changes one of them.
+fn note_target(app: &mut VectorcraftApp, fields: &DialogFields) {
     let acting = app.automation_is_acting();
-    let target = panel_target(&fields);
+    let target = panel_target(fields);
     let Some(open) = app.cut_dialog.as_mut() else { return };
     let by_automation = std::mem::take(&mut open.set_by_automation) || acting;
     if open.target == target {
@@ -1821,7 +1955,7 @@ fn note_target(app: &mut VectorcraftApp) {
     }
     open.target = target;
     let catalog = Arc::clone(&open.catalog);
-    let changed = by_automation.then(|| chosen_destination(&catalog, &fields).unwrap_or_default());
+    let changed = by_automation.then(|| chosen_destination(&catalog, fields).unwrap_or_default());
     set_field(app, CHANGED, changed.map(FieldValue::Text));
 }
 
@@ -1858,7 +1992,7 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
     };
     app.cut_dialog = Some(open);
     let fields = sync_machine(app, fields);
-    note_target(app);
+    note_target(app, &fields);
     // A Dry Run refusal stays shown when the preview below is made again in the same frame.
     let mut refused = false;
     if action.as_deref() == Some(DRY_RUN)
@@ -2132,12 +2266,16 @@ fn send_ui(
         }
     } else if let Some(s) = sent {
         if s["ok"].as_bool() == Some(true) {
-            let tone = if s["confirmed"] == false { Tone::Info } else { Tone::Good };
+            let tone = match (s["end"] == "missing", s["confirmed"] == false) {
+                (true, _) => Tone::Warn,
+                (false, true) => Tone::Info,
+                (false, false) => Tone::Good,
+            };
             Notice::new(tone, sent_text(s)).layout(NoticeLayout::Inline).announce(Politeness::Polite).show(ui);
         } else {
             Notice::new(Tone::Bad, failed_text(s)).layout(NoticeLayout::Inline).announce(Politeness::Assertive).show(ui);
             if let Some(partial) = partial_text(s) {
-                Notice::new(Tone::Warn, partial).layout(NoticeLayout::Inline).show(ui);
+                Notice::new(Tone::Warn, partial).layout(NoticeLayout::Inline).announce(Politeness::Polite).show(ui);
             }
         }
         for warning in s["warnings"].as_array().into_iter().flatten().filter(|w| !previewed.contains(w)).filter_map(Value::as_str) {
@@ -2188,8 +2326,8 @@ fn failed_text(s: &Value) -> String {
     }
 }
 
-/// What a send that ended well (`s`, the `__sent` field) reports: the bytes sent to the cutter and
-/// whether the cutter confirmed them, or the bytes written to the file or device a `file` connection
+/// What a send that ended well (`s`, the `__sent` field) reports: the bytes sent to the cutter,
+/// whether the cutter confirmed them and whether Stop Waiting may have cut off the end, or the bytes written to the file or device a `file` connection
 /// names, which may not be a cutter.
 fn sent_text(s: &Value) -> String {
     let bytes = s["bytes"].to_string();
@@ -2201,6 +2339,10 @@ fn sent_text(s: &Value) -> String {
     if s["confirmed"] == false {
         text.push(' ');
         text.push_str(tl!("The plotter has not confirmed that it took all of them."));
+    }
+    if s["end"] == "missing" {
+        text.push(' ');
+        text.push_str(tl!("The blade may still be down. Lift it on the plotter before the next job."));
     }
     text
 }

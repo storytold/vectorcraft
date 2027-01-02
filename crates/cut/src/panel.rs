@@ -72,10 +72,15 @@ pub fn read<P: Port>(open: impl FnOnce() -> io::Result<P>, control: &Control) ->
     if control.canceled() {
         return Err(PanelError::Canceled);
     }
-    let mut port = open().map_err(PanelError::Open)?;
+    let mut port = opened(open, control)?;
     let report = if port.answers() { read_on(&mut port, control) } else { Err(PanelError::NoReplies) };
     port.close();
     report
+}
+
+/// The port that `open` opens. A cancel ends the wait for a port that takes long to open.
+fn opened<P: Port>(open: impl FnOnce() -> io::Result<P>, control: &Control) -> Result<P, PanelError> {
+    open().map_err(|e| if control.canceled() { PanelError::Canceled } else { PanelError::Open(e) })
 }
 
 fn read_on<P: Port>(port: &mut P, control: &Control) -> Result<Report, PanelError> {
@@ -105,7 +110,7 @@ pub fn write<P: Port>(
     if control.canceled() {
         return Err(PanelError::Canceled);
     }
-    let mut port = open().map_err(PanelError::Open)?;
+    let mut port = opened(open, control)?;
     let taken = Cell::new(0);
     let sent = write_out(&mut port, &bytes, control, Some(IDLE_WRITES), Cancel::BeforeFirst, |n| taken.set(taken.get() + n));
     let begun = taken.get() > 0 || port.holds();

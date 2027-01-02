@@ -1,6 +1,9 @@
 //! Tests for the ports a cut job is sent through, on what this computer has without a cutter: a
 //! file, a local socket and, on Linux, a pseudo-terminal.
 
+use std::collections::VecDeque;
+use std::sync::{Condvar, MutexGuard};
+
 use super::*;
 
 fn one(address: &str) -> SocketAddr {
@@ -168,91 +171,242 @@ fn finished(port: &mut impl Port) -> Receipt {
     }
 }
 
+/// A limit that no test reaches unless the port hangs.
+const LONG: Duration = Duration::from_secs(60);
+
+/// The line of a serial port, which both handles of the port share. It sends what the system holds
+/// each time it is asked how much that is.
+#[derive(Clone, Default)]
+struct Wire(Arc<(Mutex<WireState>, Condvar)>);
+
+#[derive(Default)]
+struct WireState {
+    /// The plotter holds back data, so the system keeps what it is given.
+    paused: bool,
+    /// A write waits until the plotter goes on or the system drops what it holds.
+    stuck: bool,
+    /// Why the next writes take nothing.
+    refuses: VecDeque<io::ErrorKind>,
+    held: Vec<u8>,
+    /// The most bytes the system held.
+    most: usize,
+    sent: Vec<u8>,
+    replies: VecDeque<&'static [u8]>,
+    flushed: bool,
+}
+
+impl Wire {
+    fn lock(&self) -> MutexGuard<'_, WireState> {
+        self.0.0.lock().unwrap()
+    }
+
+    /// The plotter takes data again.
+    fn go_on(&self) {
+        let mut state = self.lock();
+        (state.paused, state.stuck) = (false, false);
+        self.0.1.notify_all();
+    }
+}
+
+impl io::Write for Wire {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let mut state = self.lock();
+        if let Some(kind) = state.refuses.pop_front() {
+            return Err(kind.into());
+        }
+        state.held.extend_from_slice(bytes);
+        state.most = state.most.max(state.held.len());
+        while state.stuck {
+            state = self.0.1.wait(state).unwrap();
+        }
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        let mut state = self.lock();
+        assert!(state.held.is_empty(), "a flush that waits cannot be stopped");
+        state.flushed = true;
+        Ok(())
+    }
+}
+
+impl io::Read for Wire {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let reply = self.lock().replies.pop_front().ok_or(io::ErrorKind::TimedOut)?;
+        buf[..reply.len()].copy_from_slice(reply);
+        Ok(reply.len())
+    }
+}
+
+impl SerialHandle for Wire {
+    fn queued(&self) -> u32 {
+        let mut guard = self.lock();
+        let state = &mut *guard;
+        if !state.paused && !state.stuck {
+            state.sent.append(&mut state.held);
+        }
+        u32::try_from(state.held.len()).unwrap()
+    }
+
+    fn discard(&self) {
+        let mut state = self.lock();
+        state.held.clear();
+        state.stuck = false;
+        self.0.1.notify_all();
+    }
+
+    fn discard_input(&self) -> io::Result<()> {
+        self.lock().replies.clear();
+        Ok(())
+    }
+}
+
+/// A port on `wire` that is given `room` bytes ahead of the line, at a `path` of its own.
+fn line(wire: &Wire, path: &str, room: usize) -> SerialPort<Wire> {
+    let handles = (wire.clone(), wire.clone());
+    SerialPort::open(path, room, LONG, &|| false, move || Ok(handles)).unwrap()
+}
+
+/// Waits until no send holds `path`.
+fn until_free(path: &str) {
+    let deadline = Instant::now() + LONG;
+    while InUse::claim(Path::new(path)).is_err() {
+        if Instant::now() >= deadline {
+            panic!("{path} is still held");
+        }
+        std::thread::yield_now();
+    }
+}
+
 #[test]
-fn a_piece_for_a_serial_port_is_on_the_line_for_a_second_at_most() {
+fn a_serial_port_is_given_what_the_line_sends_in_a_second_at_most() {
     for (baud, bytes) in [(300, 25), (9600, 800), (921_600, CHUNK_BYTES), (1, 1)] {
-        assert_eq!(serial_piece(baud), bytes, "{baud}");
+        assert_eq!(serial_room(baud), bytes, "{baud}");
     }
 }
 
 #[test]
-fn a_serial_write_goes_on_after_writes_that_take_nothing_until_it_is_stopped() {
-    /// Answers each write with the next of `answers`, and takes everything once they run out.
-    struct Line {
-        answers: std::collections::VecDeque<io::Result<usize>>,
-        got: Vec<u8>,
-        flushed: bool,
-        /// How often the system still holds bytes when it is asked.
-        held: std::cell::Cell<u32>,
-        /// Told to stop when the system is asked, which then holds bytes for good.
-        stop_held: Option<Arc<AtomicBool>>,
-        discarded: std::cell::Cell<bool>,
-    }
-    impl SerialLine for Line {
-        fn queued(&self) -> u32 {
-            if let Some(stop) = &self.stop_held {
-                stop.store(true, Ordering::SeqCst);
-                return 1;
-            }
-            self.held.replace(self.held.get().saturating_sub(1))
-        }
-        fn discard(&self) {
-            self.discarded.set(true);
-        }
-    }
-    impl io::Write for Line {
-        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-            let taken = self.answers.pop_front().unwrap_or(Ok(bytes.len()))?;
-            self.got.extend_from_slice(&bytes[..taken]);
-            Ok(taken)
-        }
-        fn flush(&mut self) -> io::Result<()> {
-            assert_eq!(self.held.get(), 0, "a flush that waits cannot be stopped");
-            self.flushed = true;
-            Ok(())
-        }
-    }
-    let line = |answers: Vec<io::Result<usize>>| Line {
-        answers: answers.into(),
-        got: Vec::new(),
-        flushed: false,
-        held: 2.into(),
-        stop_held: None,
-        discarded: false.into(),
-    };
-    let waits = [io::ErrorKind::TimedOut, io::ErrorKind::WouldBlock, io::ErrorKind::Interrupted];
+fn a_serial_port_is_opened_with_the_flow_control_chosen() {
+    use serialport::FlowControl;
 
-    let mut slow = line(waits.iter().map(|kind| Err((*kind).into())).chain([Ok(2), Ok(0), Err(waits[0].into())]).collect());
-    write_serial(&mut slow, b"IN;PU0,0;", &AtomicBool::new(false)).unwrap();
-    assert_eq!(slow.got, b"IN;PU0,0;");
-    assert!(slow.flushed, "the write waits until the line has sent its bytes");
-    assert!(!slow.discarded.get());
-
-    let mut stopped = line(Vec::new());
-    assert!(write_serial(&mut stopped, b"IN;", &AtomicBool::new(true)).is_err());
-    assert_eq!(stopped.got, b"");
-    assert!(stopped.discarded.get(), "an earlier part of the piece is not sent");
-    // Stopped while the system holds bytes that the line does not send.
-    let stop = Arc::new(AtomicBool::new(false));
-    let mut stalled = Line { stop_held: Some(Arc::clone(&stop)), ..line(Vec::new()) };
-    assert!(write_serial(&mut stalled, b"IN;", &stop).is_err());
-    assert!(stalled.discarded.get() && !stalled.flushed);
-    let mut unplugged = line(vec![Ok(1), Err(io::ErrorKind::BrokenPipe.into())]);
-    let broken = write_serial(&mut unplugged, b"IN;", &AtomicBool::new(false));
-    assert_eq!(broken.map_err(|e| e.kind()), Err(io::ErrorKind::BrokenPipe));
+    assert_eq!(Flow::default(), Flow::None);
+    for (id, flow, control) in [
+        ("none", Flow::None, FlowControl::None),
+        ("software", Flow::Software, FlowControl::Software),
+        ("hardware", Flow::Hardware, FlowControl::Hardware),
+    ] {
+        assert_eq!((Flow::from_id(id), flow.id()), (Some(flow), id));
+        let expected = serialport::new("port", 19_200).flow_control(control).timeout(READ_TIMEOUT);
+        assert_eq!(serial_settings("port", 19_200, flow), expected, "{id}");
+    }
+    for unknown in ["", "None", "xon"] {
+        assert_eq!(Flow::from_id(unknown), None, "{unknown:?}");
+    }
 }
 
 #[test]
-fn a_serial_port_returns_while_its_write_runs_and_closing_it_stops_the_write() {
-    let (tell, done) = mpsc::channel();
-    let stop = Arc::new(AtomicBool::new(false));
-    let busy = Arc::new(InUse::claim(Path::new("no-such-folder/serial-port-of-a-running-write")).unwrap());
-    let mut port = SerialPort { port: None, writing: Some((done, 3)), stop: Arc::clone(&stop), baud: 9600, busy };
-    assert_eq!(port.write(b"IN;").unwrap(), 0, "the write still runs");
-    assert_eq!(port.write(b"IN;").unwrap(), 0, "the write still runs");
+fn a_serial_plotter_that_holds_back_data_gets_the_whole_job_once_it_goes_on() {
+    let job: Vec<u8> = (0..700).map(|i| (i % 251) as u8).collect();
+    let wire = Wire::default();
+    {
+        let mut state = wire.lock();
+        state.paused = true;
+        state.refuses.extend([io::ErrorKind::TimedOut, io::ErrorKind::WouldBlock, io::ErrorKind::Interrupted]);
+    }
+    let path = "no-such-folder/serial-port-that-holds-back";
+    let mut port = line(&wire, path, 300);
+    let mut taken = 0;
+    while taken < 300 {
+        taken += port.write(&job[taken..]).unwrap();
+    }
+    assert_eq!(port.write(&job[taken..]).unwrap(), 0, "the system has no room");
+    assert!(!port.holds(), "a cancel need not wait for the plotter");
+    assert_eq!((wire.lock().held.as_slice(), taken), (&job[..300], 300));
+    wire.go_on();
+    write_whole(&mut port, &job[taken..]);
+    assert_eq!(finished(&mut port), Receipt::Written);
+    let state = wire.lock();
+    assert!(state.sent == job, "{} bytes", state.sent.len());
+    assert_eq!((state.most, state.flushed), (300, true));
+    drop(state);
     port.close();
-    assert!(stop.load(Ordering::SeqCst), "the write is told to stop");
-    assert!(tell.send(Err(closed())).is_err(), "nothing waits for the write");
+    assert!(wire.lock().sent == job, "closing drops nothing of a job that was sent");
+    until_free(path);
+}
+
+#[test]
+fn giving_up_a_serial_port_drops_what_the_system_holds_and_frees_the_port() {
+    // While a write waits for the plotter, and while the end of the job does.
+    for (path, stuck) in [("no-such-folder/serial-port-stuck-in-a-write", true), ("no-such-folder/serial-port-stuck-at-the-end", false)] {
+        let wire = Wire::default();
+        wire.lock().stuck = stuck;
+        wire.lock().paused = true;
+        let mut port = line(&wire, path, 10);
+        if stuck {
+            assert_eq!(port.write(b"IN;PD;").unwrap(), 0, "{path}");
+        } else {
+            write_whole(&mut port, b"IN;PD;");
+        }
+        assert_eq!(port.finish().unwrap(), None, "{path}");
+        assert_eq!(wire.lock().held, b"IN;PD;", "{path}");
+        assert_eq!(InUse::claim(Path::new(path)).map(drop).map_err(|e| e.kind()), Err(io::ErrorKind::ResourceBusy), "{path}");
+        port.close();
+        until_free(path);
+        wire.go_on();
+        assert_eq!(wire.queued(), 0, "{path}");
+        assert_eq!(wire.lock().sent, b"", "{path}: nothing goes out later");
+        assert_eq!(port.write(b"SP0;").unwrap_err().kind(), io::ErrorKind::NotConnected, "{path}");
+    }
+}
+
+#[test]
+fn a_serial_port_answers_through_its_second_handle() {
+    let wire = Wire::default();
+    let mut port = line(&wire, "no-such-folder/serial-port-that-answers", 10);
+    wire.lock().replies.extend([&b"old"[..], b"0\x03"]);
+    let mut buf = [0u8; 8];
+    assert_eq!((port.read(&mut buf).unwrap(), &buf[..3]), (3, &b"old"[..]));
+    port.discard_input().unwrap();
+    assert_eq!(port.read(&mut buf).unwrap(), 0, "a read that times out reads nothing");
+    port.close();
+    assert_eq!(port.read(&mut buf).unwrap_err().kind(), io::ErrorKind::NotConnected);
+    assert_eq!(port.discard_input().unwrap_err().kind(), io::ErrorKind::NotConnected);
+}
+
+#[test]
+fn a_cancel_ends_the_wait_for_a_serial_port_that_opens_late() {
+    let path = "no-such-folder/serial-port-that-opens-late";
+    let wire = Wire::default();
+    let handles = (wire.clone(), wire.clone());
+    let ((let_open, opens), (began, has_begun)) = (mpsc::channel::<()>(), mpsc::channel::<()>());
+    let control = Control::default();
+    // Canceled once the system is at work on the opening.
+    let canceled = || {
+        if has_begun.try_recv().is_ok() {
+            control.cancel();
+        }
+        control.canceled()
+    };
+    let opened = SerialPort::open(path, 10, LONG, &canceled, move || {
+        began.send(()).unwrap();
+        let _ = opens.recv();
+        Ok(handles)
+    });
+    assert_eq!(opened.err().map(|e| e.to_string()).as_deref(), Some("connecting was canceled"));
+    assert_eq!(InUse::claim(Path::new(path)).map(drop).map_err(|e| e.kind()), Err(io::ErrorKind::ResourceBusy));
+    let_open.send(()).unwrap();
+    until_free(path);
+    assert_eq!(wire.lock().sent, b"");
+}
+
+#[test]
+fn a_usb_cutter_is_told_from_another_of_its_model_by_its_serial_number() {
+    for (reported, serial) in
+        [(Some("A1"), Some("0b4d:112f:A1")), (Some(" A1 "), Some("0b4d:112f:A1")), (Some("  "), None), (Some(""), None), (None, None)]
+    {
+        assert_eq!(usb_serial(0x0b4d, 0x112f, reported).as_deref(), serial, "{reported:?}");
+    }
+    assert_ne!(usb_serial(0x0b4d, 0x112f, Some("A1")), usb_serial(0x0b4d, 0x1137, Some("A1")), "another model");
 }
 
 #[test]
@@ -337,15 +491,24 @@ fn a_network_cutter_that_is_not_reached_says_what_to_check() {
 
 #[test]
 fn a_port_tells_when_it_holds_bytes_that_it_has_not_counted() {
-    let (tell, done) = mpsc::channel();
-    let busy = Arc::new(InUse::claim(Path::new("no-such-folder/serial-port-that-holds-bytes")).unwrap());
-    let serial = SerialPort { port: None, writing: Some((done, 3)), stop: Arc::default(), baud: 9600, busy };
+    let wire = Wire::default();
+    wire.lock().stuck = true;
     // The senders of a send hold the port in a box.
-    let mut port: Box<dyn Port + Send> = Box::new(serial);
+    let mut port: Box<dyn Port + Send> = Box::new(line(&wire, "no-such-folder/serial-port-that-holds-bytes", 10));
+    assert_eq!(port.settle().unwrap(), Some(0), "nothing was offered yet");
     assert_eq!(port.write(b"IN;").unwrap(), 0);
     assert!(port.holds());
-    drop(tell);
-    assert!(port.write(b"IN;").is_err());
+    assert_eq!(port.settle().unwrap(), None);
+    assert!(port.holds());
+    wire.go_on();
+    let taken = loop {
+        if let Some(taken) = port.settle().unwrap() {
+            break taken;
+        }
+    };
+    assert_eq!((taken, port.holds()), (3, false));
+    wire.lock().refuses.push_back(io::ErrorKind::BrokenPipe);
+    assert_eq!(port.write(b"SP1;").unwrap_err().kind(), io::ErrorKind::BrokenPipe);
     assert!(!port.holds());
 }
 
@@ -381,10 +544,10 @@ fn connecting_tries_each_address_in_turn() {
 
 #[test]
 fn a_bad_serial_speed_or_an_empty_file_is_refused_before_opening() {
-    let serial = Connection::Serial { path: "unused".into(), baud: 10 };
-    assert_eq!(serial.open().err().map(|e| e.kind()), Some(io::ErrorKind::InvalidInput));
+    let serial = Connection::Serial { path: "unused".into(), baud: 10, flow: Flow::None };
+    assert_eq!(serial.open(&Control::default()).err().map(|e| e.kind()), Some(io::ErrorKind::InvalidInput));
     let file = Connection::File { path: PathBuf::new() };
-    assert_eq!(file.open().err().map(|e| e.kind()), Some(io::ErrorKind::InvalidInput));
+    assert_eq!(file.open(&Control::default()).err().map(|e| e.kind()), Some(io::ErrorKind::InvalidInput));
 }
 
 #[test]
@@ -394,11 +557,11 @@ fn a_file_port_writes_over_the_file_and_answers_nothing() {
     let path = dir.join("job.plt");
     std::fs::write(&path, b"an older and longer job").unwrap();
     // Opened and closed without a write, as when a job is refused: the file stays as it was.
-    let mut port = Connection::File { path: path.clone() }.open().unwrap();
+    let mut port = Connection::File { path: path.clone() }.open(&Control::default()).unwrap();
     assert!(!port.answers());
     port.close();
     assert_eq!(std::fs::read(&path).unwrap(), b"an older and longer job");
-    let mut port = Connection::File { path: path.clone() }.open().unwrap();
+    let mut port = Connection::File { path: path.clone() }.open(&Control::default()).unwrap();
     write_whole(&mut port, b"IN;");
     write_whole(&mut port, b"PU;");
     assert_eq!(finished(&mut port), Receipt::Written);
@@ -423,7 +586,12 @@ fn a_file_or_device_that_does_not_take_the_job_fails_instead_of_holding_the_send
 #[test]
 fn a_serial_port_stays_taken_while_a_send_or_its_drain_holds_it() {
     let path = std::env::temp_dir().join(format!("vectorcraft-cut-serial-taken-{}", std::process::id()));
-    let serial = || Connection::Serial { path: path.to_string_lossy().into_owned(), baud: 9600 }.open().map(drop).map_err(|e| e.kind());
+    let serial = || {
+        Connection::Serial { path: path.to_string_lossy().into_owned(), baud: 9600, flow: Flow::None }
+            .open(&Control::default())
+            .map(drop)
+            .map_err(|e| e.kind())
+    };
     // A drain that timed out holds the claim, so the port is refused before it is opened again.
     let busy = Arc::new(InUse::claim(&path).unwrap());
     assert_eq!(serial(), Err(io::ErrorKind::ResourceBusy));
@@ -436,8 +604,8 @@ fn a_file_stays_taken_while_its_port_or_a_timed_out_write_holds_it() {
     let dir = std::env::temp_dir().join(format!("vectorcraft-cut-file-taken-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("job.plt");
-    let open = || Connection::File { path: path.clone() }.open().map(drop).map_err(|e| e.kind());
-    let port = Connection::File { path: path.clone() }.open().unwrap();
+    let open = || Connection::File { path: path.clone() }.open(&Control::default()).map(drop).map_err(|e| e.kind());
+    let port = Connection::File { path: path.clone() }.open(&Control::default()).unwrap();
     assert_eq!(open(), Err(io::ErrorKind::ResourceBusy), "a second send while the first port is open");
     drop(port);
     // A write that timed out holds the claim until the system returns from it.
@@ -676,7 +844,7 @@ fn a_broken_network_connection_ends_the_send_with_the_reason() {
 fn a_network_address_stays_taken_while_a_port_to_it_is_open() {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap().to_string();
-    let open = || Connection::Network { address: address.clone() }.open().map_err(|e| e.kind());
+    let open = || Connection::Network { address: address.clone() }.open(&Control::default()).map_err(|e| e.kind());
     let port = open().unwrap();
     assert_eq!(open().map(drop), Err(io::ErrorKind::ResourceBusy), "a second send while the first port is open");
     drop(port);
@@ -709,8 +877,8 @@ fn a_file_is_taken_by_every_path_that_leads_to_it() {
     std::os::unix::fs::symlink(&path, &link).unwrap();
     std::fs::hard_link(&path, &hard).unwrap();
     std::os::unix::fs::symlink(&dir, &folder).unwrap();
-    let open = |p: &Path| Connection::File { path: p.to_path_buf() }.open().map(drop).map_err(|e| e.kind());
-    let port = Connection::File { path: path.clone() }.open().unwrap();
+    let open = |p: &Path| Connection::File { path: p.to_path_buf() }.open(&Control::default()).map(drop).map_err(|e| e.kind());
+    let port = Connection::File { path: path.clone() }.open(&Control::default()).unwrap();
     for other in [&link, &hard, &folder.join("job.plt"), &dir.join(".").join("job.plt")] {
         assert_eq!(open(other), Err(io::ErrorKind::ResourceBusy), "{}", other.display());
     }
@@ -718,7 +886,7 @@ fn a_file_is_taken_by_every_path_that_leads_to_it() {
     assert_eq!(open(&link), Ok(()));
     // A file not yet made is taken by where it goes, and once made, by the file itself.
     let new = dir.join("new.plt");
-    let port = Connection::File { path: new.clone() }.open().unwrap();
+    let port = Connection::File { path: new.clone() }.open(&Control::default()).unwrap();
     assert_eq!(open(&folder.join("new.plt")), Err(io::ErrorKind::ResourceBusy));
     std::fs::hard_link(&new, dir.join("new-hard.plt")).unwrap();
     assert_eq!(open(&dir.join("new-hard.plt")), Err(io::ErrorKind::ResourceBusy));
@@ -733,8 +901,8 @@ fn two_hard_links_to_one_file_do_not_both_open_it() {
     let (path, hard) = (dir.join("job.plt"), dir.join("hard.plt"));
     std::fs::write(&path, b"kept").unwrap();
     std::fs::hard_link(&path, &hard).unwrap();
-    let port = Connection::File { path: path.clone() }.open().unwrap();
-    let other = Connection::File { path: hard.clone() }.open().map(drop).map_err(|e| e.kind());
+    let port = Connection::File { path: path.clone() }.open(&Control::default()).unwrap();
+    let other = Connection::File { path: hard.clone() }.open(&Control::default()).map(drop).map_err(|e| e.kind());
     assert_eq!(other, Err(io::ErrorKind::ResourceBusy));
     drop(port);
     assert_eq!(std::fs::read(&hard).unwrap(), b"kept");
@@ -766,8 +934,8 @@ fn a_hard_link_to_a_file_in_use_is_refused() {
     std::fs::hard_link(&path, &hard).unwrap();
     assert_eq!(path_identity(&path), path_identity(&hard));
     assert!(path_identity(&path).is_some());
-    let port = Connection::File { path: path.clone() }.open().unwrap();
-    let second = Connection::File { path: hard.clone() }.open().map(drop).map_err(|e| e.kind());
+    let port = Connection::File { path: path.clone() }.open(&Control::default()).unwrap();
+    let second = Connection::File { path: hard.clone() }.open(&Control::default()).map(drop).map_err(|e| e.kind());
     assert_eq!(second, Err(io::ErrorKind::ResourceBusy));
     drop(port);
     std::fs::remove_dir_all(&dir).unwrap();
@@ -781,7 +949,7 @@ fn a_serial_port_stays_exclusive_and_taken_while_a_job_runs() {
 
     let (_cutter, terminal) = serialport::TTYPort::pair().unwrap();
     let path = terminal.name().unwrap();
-    let mut port = Connection::Serial { path: path.clone(), baud: 9600 }.open().unwrap();
+    let mut port = Connection::Serial { path: path.clone(), baud: 9600, flow: Flow::None }.open(&Control::default()).unwrap();
     write_whole(&mut port, b"IN;");
     // After a chunk has gone out, another program still cannot open the port, and a send to it
     // as a file waits for this one.
@@ -790,6 +958,5 @@ fn a_serial_port_stays_exclusive_and_taken_while_a_job_runs() {
     assert_eq!(InUse::claim(Path::new(&path)).map(drop).map_err(|e| e.kind()), Err(io::ErrorKind::ResourceBusy));
     port.close();
     drop(port);
-    let as_file = InUse::claim(Path::new(&path)).map(drop).map_err(|e| e.kind());
-    assert_eq!(as_file, Ok(()));
+    until_free(&path);
 }

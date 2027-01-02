@@ -1034,6 +1034,8 @@ fn quit_without_waiting_for_a_file_cancels_the_send() {
     frame(&mut app);
     assert_eq!(open_send_canceled(&app), Some(false), "a question can still follow the save");
 
+    let paragraphs = with(&app, |h| h.get_mut::<crate::unsaved::WaitPrompt>().expect("the prompt is open").0.shown_paragraphs(&app.host));
+    assert!(paragraphs.iter().any(|text| text.contains("the blade may still be down")), "{paragraphs:?}");
     let ctx = app.ui_ctx.clone().unwrap();
     with(&app, |h| {
         h.get_mut::<crate::unsaved::WaitPrompt>().expect("the prompt shows over Cut").0.set_choice(PromptChoice::Alternate);
@@ -1045,6 +1047,31 @@ fn quit_without_waiting_for_a_file_cancels_the_send() {
     held.open();
     drop(release);
     wait_for_left(&app);
+}
+
+#[test]
+fn quitting_after_answering_save_warns_about_the_blade() {
+    let (mut app, held) = opened_over_saved();
+    edit(&mut app);
+    let release = held_send(&mut app);
+    assert_eq!(crate::unsaved::close_all(&mut app, "quit").unwrap(), json!({"pending": crate::unsaved::KIND}));
+    frame(&mut app);
+
+    let ctx = app.ui_ctx.clone().unwrap();
+    with(&app, |h| {
+        h.get_mut::<HostedUnsavedChangesDialog>().expect("the question is open").set_answer(CloseAnswer::Save);
+        assert!(h.confirm::<HostedUnsavedChangesDialog>(&ctx));
+    });
+    frame(&mut app);
+    app.now_override = Some(2.0 * crate::export_progress::DELAY);
+    frame(&mut app);
+    assert_eq!(open_send_canceled(&app), Some(false), "the send continues while the document is being saved");
+    let paragraphs = with(&app, |h| h.get_mut::<crate::unsaved::WaitPrompt>().expect("the prompt is open").0.shown_paragraphs(&app.host));
+
+    held.open();
+    drop(release);
+    assert!(paragraphs.iter().any(|text| text.contains("files are written")), "{paragraphs:?}");
+    assert!(paragraphs.iter().any(|text| text.contains("the blade may still be down")), "{paragraphs:?}");
 }
 
 #[test]
@@ -1173,20 +1200,26 @@ fn stop_waiting_ends_a_send_whose_cutter_does_not_take_the_end() {
     show_sending(&mut app);
     let sent = reply(&app, SENT);
     assert_eq!((&sent["ok"], &sent["confirmed"]), (&json!(true), &json!(false)), "{sent}");
+    assert!(sent_text(&sent).ends_with("The blade may still be down. Lift it on the plotter before the next job."), "{sent}");
 }
 
 #[test]
 fn cancel_send_drawn_before_confirmation_lets_the_cutter_take_the_end() {
-    let mut app = opened();
-    set_field(&app, SENDING, Some(FieldValue::Json(json!({"stage": "sending"}))));
-    let (drawn_action, _) = send_button(&fields(&app));
-    assert_eq!(drawn_action, CANCEL_SEND);
-    let release = hold_confirmation(&mut app);
-    send_pressed(&mut app, drawn_action);
+    let (app, mut fixture) = clickable();
+    set_field(&app.borrow(), SENDING, Some(FieldValue::Json(json!({"stage": "sending"}))));
+    fixture.settle();
+    let at = fixture.by_label("Cancel Send").unwrap().center();
+    let button = |pressed: bool| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+    fixture.frame(vec![egui::Event::PointerMoved(at)]).frame(vec![button(true)]);
+    // The cutter has the whole job by the frame that reads the click.
+    let release = hold_confirmation(&mut app.borrow_mut());
+    fixture.frame(vec![button(false)]);
+    assert!(app.borrow().cut_dialog.as_ref().unwrap().sending.as_ref().unwrap().control.canceled(), "the click was read");
+    assert_eq!(reply(&app.borrow(), SENDING)["stage"], CONFIRMING);
     drop(release);
-    wait_for_send(&mut app);
-    show_sending(&mut app);
-    let sent = reply(&app, SENT);
+    wait_for_send(&mut app.borrow_mut());
+    fixture.settle();
+    let sent = reply(&app.borrow(), SENT);
     assert_eq!(sent["ok"], true, "{sent}");
     assert_ne!(sent["confirmed"], false, "{sent}");
 }
@@ -1253,6 +1286,20 @@ fn an_automated_destination_change_is_a_live_warning() {
             id.0 != tree.focused_key().raw() && node.label() == Some(warning) && node.live() == Some(egui::accesskit::Live::Polite)
         }),
         "{warning} should be announced without moving focus to it"
+    );
+}
+
+#[test]
+fn the_warning_to_lift_the_blade_is_live() {
+    let (app, mut fixture) = clickable();
+    let ended = json!({"ok": false, "message": "sending was canceled", "sent": 512, "total": 2048, "end": "missing"});
+    let warning = partial_text(&ended).unwrap();
+    set_field(&app.borrow(), SENT, Some(FieldValue::Json(ended)));
+    fixture.settle();
+    let tree = fixture.platform_tree();
+    assert!(
+        tree.update().nodes.iter().any(|(_, node)| { node.label() == Some(warning.as_str()) && node.live() == Some(egui::accesskit::Live::Polite) }),
+        "{warning}"
     );
 }
 
@@ -1453,7 +1500,7 @@ fn a_remembered_usb_cutter_is_chosen_only_while_it_is_listed_at_its_location() {
     let mut app = opened();
     let listing = |usb: &[(&str, &str)]| {
         let mut catalog = Catalog::read(&Session::new().execute("cut.machines", &json!({})).unwrap());
-        catalog.usb = usb.iter().map(|(at, name)| (at.to_string(), name.to_string())).collect();
+        catalog.usb = usb.iter().map(|(at, name)| UsbCutter { at: at.to_string(), name: name.to_string(), serial: None }).collect();
         Arc::new(catalog)
     };
     let chosen = |app: &VectorcraftApp, usb: &[(&str, &str)]| preset(app, &listing(usb), "generic-hpgl")["usbDevice"].clone();
@@ -1472,6 +1519,191 @@ fn a_remembered_usb_cutter_is_chosen_only_while_it_is_listed_at_its_location() {
     // A location saved without the cutter's name does not tell which cutter it was.
     app.ui.cut = json!({"machine": "generic-hpgl", "connection": "usb", "usbDevice": "1-7"});
     assert_eq!(chosen(&app, &[("1-7", "A (USB 1-7)")]), FIRST_CUTTER);
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows", target_os = "freebsd"))]
+fn usb_serial_listing(usb: &[(&str, Option<&str>)]) -> Arc<Catalog> {
+    let mut catalog = Catalog::read(&Session::new().execute("cut.machines", &json!({})).unwrap());
+    catalog.usb =
+        usb.iter().map(|(at, serial)| UsbCutter { at: (*at).into(), name: format!("A (USB {at})"), serial: serial.map(str::to_string) }).collect();
+    Arc::new(catalog)
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows", target_os = "freebsd"))]
+#[test]
+fn a_remembered_usb_cutter_is_told_from_another_of_its_model_by_its_serial_number() {
+    let mut app = opened();
+    // Each row is a location and a serial number; all the cutters are of one model.
+    let listing = usb_serial_listing;
+    let chosen = |app: &VectorcraftApp, usb: &[(&str, Option<&str>)]| preset(app, &listing(usb), "generic-hpgl")["usbDevice"].clone();
+    let mut given = fields(&app);
+    given.set("connection", "usb");
+    given.set("usbDevice", "1-7");
+    remember(&mut app, &listing(&[("1-7", Some("S1")), ("1-8", Some("S2"))]), &given);
+    assert_eq!(app.ui.cut["presets"]["generic-hpgl"][USB_SERIAL], "S1");
+    for (usb, expected) in [
+        (&[("1-7", Some("S1")), ("1-8", Some("S2"))][..], "1-7"),
+        // Plugged in the other way around, and into another place.
+        (&[("1-7", Some("S2")), ("1-8", Some("S1"))], "1-8"),
+        (&[("2-3", Some("S1"))], "2-3"),
+        // Another cutter, or one that does not tell, is at the location.
+        (&[("1-7", Some("S2"))], MISSING_CUTTER),
+        (&[("1-7", None)], MISSING_CUTTER),
+        (&[], MISSING_CUTTER),
+        // Two that report the same number are told apart by their location.
+        (&[("1-6", Some("S1")), ("1-7", Some("S1"))], "1-7"),
+        (&[("1-5", Some("S1")), ("1-6", Some("S1"))], MISSING_CUTTER),
+    ] {
+        assert_eq!(chosen(&app, usb), expected, "{usb:?}");
+    }
+    // A job does not go to the other cutter, and the missing one stays remembered.
+    let other = listing(&[("1-7", Some("S2"))]);
+    let mut missing = given.clone();
+    missing.set("usbDevice", MISSING_CUTTER);
+    assert_eq!(connection(&other, &missing), Err(CUTTER_IS_MISSING.to_string()));
+    let before = app.ui.cut["presets"]["generic-hpgl"].clone();
+    remember(&mut app, &other, &missing);
+    let kept = &app.ui.cut["presets"]["generic-hpgl"];
+    for key in ["usbDevice", USB_NAME, USB_SERIAL] {
+        assert_eq!(kept[key], before[key], "{key}");
+    }
+    for (device, offered) in [(FIRST_CUTTER, false), (MISSING_CUTTER, true)] {
+        missing.set("usbDevice", device);
+        let row = connection_row(&other, &missing, "usbDevice").unwrap();
+        let ParamKind::Choice { options, .. } = &row.kind else { panic!("a choice") };
+        assert_eq!(options.iter().any(|(id, _)| id == MISSING_CUTTER), offered, "{device}");
+    }
+    // While automation acts, the cutter remembered for the person stays, with its serial number.
+    given.set("usbDevice", "1-8");
+    app.ui.answering_control = true;
+    remember(&mut app, &listing(&[("1-7", Some("S1")), ("1-8", Some("S2"))]), &given);
+    app.ui.answering_control = false;
+    let kept = &app.ui.cut["presets"]["generic-hpgl"];
+    assert_eq!((&kept["usbDevice"], &kept[USB_SERIAL]), (&json!("1-7"), &json!("S1")));
+    // A cutter saved with no serial number keeps the rule of its name and location.
+    app.ui.cut = json!({"machine": "generic-hpgl", "presets": {"generic-hpgl": {"connection": "usb", "usbDevice": "1-7", "usbName": "A (USB 1-7)"}}});
+    assert_eq!(chosen(&app, &[("1-7", Some("S1"))]), "1-7");
+    // A cutter without one that is chosen next leaves no number behind.
+    given.set("usbDevice", "1-7");
+    remember(&mut app, &listing(&[("1-7", None)]), &given);
+    let kept = &app.ui.cut["presets"]["generic-hpgl"];
+    assert_eq!((&kept["usbDevice"], kept.get(USB_SERIAL)), (&json!("1-7"), None));
+    // A number that another connected cutter reports too tells the cutter only together with its location.
+    remember(&mut app, &listing(&[("1-7", Some("S1")), ("1-8", Some("S1"))]), &given);
+    for (usb, expected) in
+        [(&[("1-7", Some("S1"))][..], "1-7"), (&[("1-8", Some("S1"))], MISSING_CUTTER), (&[("1-7", Some("S3")), ("1-9", Some("S1"))], MISSING_CUTTER)]
+    {
+        assert_eq!(chosen(&app, usb), expected, "{usb:?}");
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows", target_os = "freebsd"))]
+#[test]
+fn saving_a_usb_cutter_again_keeps_its_shared_serial_ambiguous() {
+    let mut app = opened();
+    let mut given = fields(&app);
+    given.set("connection", "usb");
+    given.set("usbDevice", "1-7");
+    remember(&mut app, &usb_serial_listing(&[("1-7", Some("S1")), ("1-8", Some("S1"))]), &given);
+
+    let alone = usb_serial_listing(&[("1-7", Some("S1"))]);
+    let reopened = opening(&app, &alone);
+    assert_eq!(reopened.text("usbDevice"), Some("1-7"));
+    remember(&mut app, &alone, &reopened);
+
+    let other = usb_serial_listing(&[("2-3", Some("S1"))]);
+    assert_eq!(opening(&app, &other).text("usbDevice"), Some(MISSING_CUTTER));
+
+    // A different serial number can still be matched when its cutter moves.
+    remember(&mut app, &usb_serial_listing(&[("1-7", Some("S2"))]), &given);
+    let moved = usb_serial_listing(&[("2-3", Some("S2"))]);
+    assert_eq!(opening(&app, &moved).text("usbDevice"), Some("2-3"));
+}
+
+/// The row `key` of the connection that `fields` choose, when it is shown.
+#[cfg(not(target_arch = "wasm32"))]
+fn connection_row(catalog: &Catalog, fields: &DialogFields, key: &str) -> Option<Param> {
+    connection_rows(catalog, fields).into_iter().find(|row| row.key == key && row.shown)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn the_network_port_of_the_machine_is_told_only_for_a_network_connection() {
+    let catalog = Catalog::read(&Session::new().execute("cut.machines", &json!({})).unwrap());
+    let note = |machine: &str, kind: &str| {
+        let fields = DialogFields::from_pairs([("machine", machine), ("connection", kind)]);
+        connection_row(&catalog, &fields, "networkNote").map(|row| match row.kind {
+            ParamKind::ReadOnlyText { text, .. } => text.as_str().to_string(),
+            other => panic!("the note is not a text: {other:?}"),
+        })
+    };
+    let raw = note("summa-s2-75", "network").unwrap();
+    assert!(raw.starts_with("This machine takes jobs on port 9100. To see the cutter's address"), "{raw}");
+    for machine in ["graphtec-ce8000-40", "graphtec-fc8600-60", "gcc-jaguar-vi-61"] {
+        let told = note(machine, "network").unwrap();
+        assert!(told.starts_with("This machine has a network port.") && !told.contains("9100"), "{machine}: {told}");
+    }
+    assert_eq!(note("generic-hpgl", "network"), None, "no port is documented");
+    for kind in ["usb", "serial", "file"] {
+        assert_eq!(note("summa-s2-75", kind), None, "{kind}");
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn the_flow_control_chosen_is_used_and_remembered_for_the_machine() {
+    use vectorcraft_cut::device::{Connection, Flow};
+
+    let serial = |flow| Ok(Connection::Serial { path: "COM3".into(), baud: 9600, flow });
+    let mut given = DialogFields::from_pairs([("connection", "serial"), ("serialPort", "COM3")]);
+    assert_eq!(connection(&Catalog::default(), &given), serial(Flow::None), "settings saved without it");
+    for (id, flow) in [("none", Flow::None), ("software", Flow::Software), ("hardware", Flow::Hardware)] {
+        given.set("flow", id);
+        assert_eq!(connection(&Catalog::default(), &given), serial(flow), "{id}");
+    }
+    given.set("flow", "dtr");
+    assert_eq!(connection(&Catalog::default(), &given), Err("unknown flow control \"dtr\"".to_string()));
+    // A saved value of another type is no missing value.
+    for key in ["flow", "baud"] {
+        let mut wrong = DialogFields::from_pairs([("connection", "serial"), ("serialPort", "COM3")]);
+        wrong.set(key, FieldValue::Bool(true));
+        assert!(connection(&Catalog::default(), &wrong).is_err(), "{key}");
+    }
+
+    let mut app = opened();
+    assert_eq!(fields(&app).text("flow"), Some("none"));
+    set(&mut app, "connection", json!("serial"));
+    set(&mut app, "flow", json!("software"));
+    dry_run(&mut app).unwrap();
+    set(&mut app, "machine", json!("generic-gpgl"));
+    assert_eq!(fields(&app).text("flow"), Some("none"), "the other machine has its own");
+    // What automation chooses is not kept.
+    set(&mut app, "machine", json!("generic-hpgl"));
+    app.ui.answering_control = true;
+    set(&mut app, "flow", json!("hardware"));
+    dry_run(&mut app).unwrap();
+    app.ui.answering_control = false;
+    reopen(&mut app);
+    assert_eq!((fields(&app).text("connection"), fields(&app).text("flow")), (Some("serial"), Some("software")));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn the_flatpak_app_offers_no_serial_port_and_says_why() {
+    let given = DialogFields::from_pairs([("connection", "serial"), ("serialPort", "/dev/ttyS0")]);
+    for flatpak in [false, true] {
+        let catalog = Catalog { flatpak, ..Catalog::default() };
+        let choice = connection_row(&catalog, &given, "connection").unwrap();
+        assert_eq!(choice.option_enabled("serial"), !flatpak);
+        assert!(choice.option_enabled("network") && choice.option_enabled("file"), "{flatpak}");
+        let port = connection_row(&catalog, &given, "serialPort").unwrap();
+        assert_eq!(port.enabled(&given), !flatpak);
+        for key in ["baud", "flow"] {
+            assert_eq!(connection_row(&catalog, &given, key).is_some(), !flatpak, "{key}");
+        }
+        let sent = connection(&catalog, &given);
+        assert_eq!(sent.as_ref().err().map(String::as_str), flatpak.then_some(SERIAL_IN_FLATPAK), "{sent:?}");
+    }
 }
 
 #[test]
@@ -1549,13 +1781,14 @@ fn the_progress_and_the_result_of_a_send_name_the_cutter() {
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn a_destination_is_named_by_its_address_port_or_usb_device() {
-    use vectorcraft_cut::device::Connection;
+    use vectorcraft_cut::device::{Connection, Flow};
 
-    let catalog = Catalog { usb: vec![("1-7".into(), "Cutter (USB 1-7)".into())], ..Catalog::default() };
+    let cutter = UsbCutter { at: "1-7".into(), name: "Cutter (USB 1-7)".into(), serial: None };
+    let catalog = Catalog { usb: vec![cutter], ..Catalog::default() };
     let usb = |location: Option<&str>| Connection::Usb { location: location.map(str::to_string), machine: None };
     for (connection, name) in [
         (Connection::Network { address: "10.0.0.1:9100".into() }, Some("10.0.0.1:9100")),
-        (Connection::Serial { path: "/dev/ttyUSB0".into(), baud: 9600 }, Some("/dev/ttyUSB0")),
+        (Connection::Serial { path: "/dev/ttyUSB0".into(), baud: 9600, flow: Flow::None }, Some("/dev/ttyUSB0")),
         (usb(Some("1-7")), Some("Cutter (USB 1-7)")),
         (usb(Some("2-1")), Some("2-1")),
         (usb(None), None),
@@ -1660,7 +1893,8 @@ fn send_refuses_a_late_link_to_the_drawing() {
         std::fs::hard_link(&drawing, &target).unwrap();
 
         let connection = Connection::File { path: target };
-        let sent = send(|| open_send_connection(&connection, source, plan.language), plan.language, &program, &Control::default());
+        let control = Control::default();
+        let sent = send(|| open_send_connection(&connection, source, plan.language, &control), plan.language, &program, &control);
         assert!(matches!(sent, Err(SendError::Open(ref e)) if e.to_string().contains(refusal)), "{refusal}: {sent:?}");
         assert_eq!(std::fs::read(&drawing).unwrap(), ORIGINAL, "{refusal}");
     }
@@ -2129,6 +2363,7 @@ fn changing_the_panel_target_clears_completed_values_before_write() {
         ("connection", json!("serial")),
         ("serialPort", json!("/dev/other")),
         ("baud", json!(19200)),
+        ("flow", json!("software")),
         ("usbDevice", json!("other")),
         ("devicePath", json!("other.plt")),
     ] {
@@ -2140,7 +2375,7 @@ fn changing_the_panel_target_clears_completed_values_before_write() {
         // Unrelated edits and another frame preserve values for the same target.
         set(&mut app, "copies", json!(2));
         assert_eq!(fields(&app).number("panelForce"), Some(120.0));
-        if matches!(key, "serialPort" | "baud" | "usbDevice" | "devicePath") {
+        if matches!(key, "serialPort" | "baud" | "flow" | "usbDevice" | "devicePath") {
             // Seed inactive connection fields directly; their rows reject input while hidden.
             let value = match value.as_str() {
                 Some(text) => FieldValue::Text(text.to_string()),

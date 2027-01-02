@@ -1157,6 +1157,35 @@ fn a_machine_sets_the_language_and_media_and_checks_the_tool() {
 }
 
 #[test]
+fn a_machine_lists_its_network_port_and_names_port_9100_only_where_it_is_documented() {
+    let listed = session().execute("cut.machines", &json!({})).unwrap();
+    let machine = |id: &str| listed["machines"].as_array().unwrap().iter().find(|m| m["id"] == id).unwrap().clone();
+    for (id, network, notes) in [
+        ("summa-s2-120", json!("raw"), Some("Status")),
+        ("graphtec-ce7000-60", json!("ethernet"), Some("Normal mode")),
+        ("graphtec-fc9000-140", json!("ethernet"), Some("192.168.0.1")),
+        ("gcc-jaguar-v-132-lx", json!("ethernet"), Some("on line before you send")),
+        ("graphtec-fc8600-60", json!("ethernet"), None),
+        ("gcc-rx-ii-61", json!("ethernet"), None),
+        // No network port is documented for these.
+        ("graphtec-ce6000-60", Value::Null, None),
+        ("gcc-expert-ii-24", Value::Null, None),
+        ("roland-gx-24", Value::Null, None),
+        ("silhouette-cameo-4", Value::Null, None),
+        ("generic-hpgl", Value::Null, None),
+    ] {
+        let m = machine(id);
+        assert_eq!(m["network"], network, "{id}");
+        assert_eq!(m.get("network").is_some(), !network.is_null(), "{id}");
+        let given = m["networkNotes"].as_str();
+        assert_eq!(given.is_some(), notes.is_some(), "{id}: {given:?}");
+        if let (Some(given), Some(part)) = (given, notes) {
+            assert!(given.contains(part) && !given.contains("9100"), "{id}: {given}");
+        }
+    }
+}
+
+#[test]
 fn cut_preview_refuses_a_silhouette_force_outside_the_generation_range_without_a_machine() {
     let mut s = session();
     let l = line(&mut s, &[(0.0, 0.0), (72.0, 0.0)]);

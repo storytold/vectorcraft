@@ -90,8 +90,8 @@ pub(crate) struct Waiting {
     prompt: Option<Subject>,
     /// The open prompt is about a font being installed or removed, and no file.
     prompt_font: bool,
-    /// The open prompt is about the end of a job that Cut was sending, and no file.
-    prompt_cut: bool,
+    /// What [`cut_waits`] told when the open prompt was made.
+    prompt_cut: Option<bool>,
     /// What Continue in Background hid the prompt of.
     hidden: Option<Subject>,
     /// Quit Without Waiting: the window closes at the host's next request.
@@ -266,12 +266,15 @@ fn waiting_since(app: &VectorcraftApp, about: Subject) -> Option<f64> {
     let front = app.session.active().map(|d| d.uid);
     let compared = about.1.filter(|uid| front == Some(*uid) && !io::save::held(app, *uid));
     let compared = compared.and_then(|uid| io::save::checking_since(app, uid)).or_else(|| app.background.oldest());
-    compared.or_else(|| cut::left_since(app).filter(|_| cut_waits(app, about)))
+    compared.or_else(|| cut::left_since(app).filter(|_| cut_waits(app, about) == Some(true)))
 }
 
-/// Whether the end of a job that Cut was sending is all that the close `about` still waits for.
-fn cut_waits(app: &VectorcraftApp, about: Subject) -> bool {
-    about == (Then::Quit, None) && app.background.idle() && cut::left_running(app)
+/// Whether the end of a job that Cut was sending is all that the close `about` still waits for; `None`
+/// when no such job runs. One that the open dialog still sends is not waited for yet, but Quit Without
+/// Waiting cuts it off as well.
+fn cut_waits(app: &VectorcraftApp, about: Subject) -> Option<bool> {
+    let left = cut::left_running(app);
+    (about.0 == Then::Quit && (left || cut::sends(app))).then(|| about.1.is_none() && left && app.background.idle())
 }
 
 /// Whether the close in progress, which waits for a save of document `doc` or asks about it, already
@@ -420,7 +423,7 @@ pub(crate) fn pump_waiting(app: &mut VectorcraftApp, ctx: &egui::Context) {
     if cut::left_running(app) && app.close_waits.all == Some(Then::Quit) {
         ctx.request_repaint_after(std::time::Duration::from_millis(100));
     }
-    // Once only a font or a job of Cut is left, the prompt opens again to say so.
+    // Once only a font or a job of Cut is left, or the job has ended, the prompt opens again to say so.
     let font = app.background.only_awaits();
     let other = |shown: Subject| app.close_waits.prompt_font != font || app.close_waits.prompt_cut != cut_waits(app, shown);
     if app.close_waits.prompt.is_some_and(|shown| now != Some(shown) || other(shown)) {
@@ -531,11 +534,12 @@ fn show_prompt(app: &mut VectorcraftApp, ctx: &egui::Context) {
 }
 
 /// The prompt of the waiting close `about`, naming the first document it waits for, or a font or a job of Cut when that
-/// is all.
+/// is all. A job of Cut that is not all it waits for has a paragraph of its own.
 fn wait_prompt(app: &VectorcraftApp, about: Subject) -> StandardPrompt {
     let waits = |d: &&DocState| about.1.map_or_else(|| app.background.writes_for(d.uid), |uid| uid == d.uid);
     let font = app.background.only_awaits();
-    let cut = cut_waits(app, about);
+    let cut_waits = cut_waits(app, about);
+    let cut = cut_waits == Some(true);
     let message = match app.session.documents().iter().find(waits) {
         Some(doc) => crate::i18n::fmt(tl!("“{name}” is still being saved or exported."), &[("name", &doc.title())]),
         None if font => tl!("A font is still being installed or removed.").to_owned(),
@@ -556,7 +560,15 @@ fn wait_prompt(app: &VectorcraftApp, about: Subject) -> StandardPrompt {
             tl!("The app quits once the files are written. If you quit without waiting, changes that are not written yet may be lost.")
         }
     };
-    let prompt = StandardPrompt::custom(message).paragraph(what).button(PromptChoice::Proceed, tl!("Continue in Background"));
+    let prompt = StandardPrompt::custom(message).paragraph(what);
+    let prompt = if cut_waits == Some(false) {
+        prompt.paragraph(tl!(
+            "The plotter has not taken the end of the job yet. If you quit without waiting, the end of the job may be lost and the blade may still be down."
+        ))
+    } else {
+        prompt
+    };
+    let prompt = prompt.button(PromptChoice::Proceed, tl!("Continue in Background"));
     let prompt = if quits { prompt.button(PromptChoice::Alternate, tl!("Quit Without Waiting")) } else { prompt };
     prompt.button(PromptChoice::Cancel, tl!("Cancel"))
 }

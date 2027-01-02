@@ -59,6 +59,16 @@ pub trait Port {
     fn holds(&self) -> bool {
         false
     }
+    /// Waits about [`PORT_WAIT`] at most for the bytes the port [holds](Port::holds), and offers it no
+    /// others. Returns how many of the bytes offered last were taken, `None` while that is not known,
+    /// and 0 when the port holds none.
+    fn settle(&mut self) -> io::Result<Option<usize>> {
+        if !self.holds() {
+            return Ok(Some(0));
+        }
+        // A port at work on bytes goes on with them, whatever it is offered.
+        self.write(&[]).map(|taken| (taken > 0).then_some(taken))
+    }
     /// The network address the port is connected to.
     fn peer(&self) -> Option<IpAddr> {
         None
@@ -96,11 +106,14 @@ pub enum Receipt {
     Unconfirmed,
 }
 
-/// A job that was sent.
+/// A job whose bytes the connection took. A send also ends this way when the cutter did not confirm the
+/// job, which [`Sent::receipt`] tells.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Sent {
     /// The program's length in bytes.
     pub bytes: usize,
+    /// What is known of the bytes that arrived. Even [`Receipt::Confirmed`] does not prove that the cutter
+    /// carried the job out: a cutter closes its side also when it drops a job.
     pub receipt: Receipt,
 }
 
@@ -110,6 +123,9 @@ impl<P: Port + ?Sized> Port for Box<P> {
     }
     fn holds(&self) -> bool {
         (**self).holds()
+    }
+    fn settle(&mut self) -> io::Result<Option<usize>> {
+        (**self).settle()
     }
     fn peer(&self) -> Option<IpAddr> {
         (**self).peer()
@@ -162,7 +178,8 @@ impl Stage {
     }
 }
 
-/// Whether a send that did not send its whole job left the head lifted.
+/// Whether a send that did not send its whole job, or stopped waiting for the end of it, left the head
+/// lifted.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum JobEnd {
     /// The whole job went out, or nothing of it.
@@ -329,7 +346,8 @@ pub fn send<P: Port>(open: impl FnOnce() -> io::Result<P>, language: Language, p
     if control.canceled() {
         return Err(SendError::Canceled);
     }
-    let mut port = open().map_err(SendError::Open)?;
+    // A cancel ends the wait for a port that takes long to open, which is no fault of the port.
+    let mut port = open().map_err(|e| if control.canceled() { SendError::Canceled } else { SendError::Open(e) })?;
     *control.peer.lock().unwrap_or_else(PoisonError::into_inner) = port.peer();
     let sent = session(&mut port, language, &parts, control).and_then(|bytes| {
         control.set_stage(Stage::Closing);
@@ -342,6 +360,8 @@ pub fn send<P: Port>(open: impl FnOnce() -> io::Result<P>, language: Language, p
         Err(SendError::Write(_) | SendError::Read(_) | SendError::Close(_)) if control.program_write_attempted() => {
             control.set_end(JobEnd::Missing);
         }
+        // Closing the connection drops what the cutter has not taken of the end.
+        Ok(Sent { receipt: Receipt::Unconfirmed, .. }) if control.gives_up() => control.set_end(JobEnd::Missing),
         _ => {}
     }
     control.set_stage(Stage::Closing);
@@ -359,6 +379,10 @@ fn end_canceled<P: Port>(port: &mut P, language: Language, parts: &[Vec<u8>; 2],
     if sent == 0 && !port.holds() {
         // A write that was attempted took nothing.
         control.flags.fetch_and(!PROGRAM_WRITE_ATTEMPTED, Ordering::SeqCst);
+        return;
+    }
+    if control.gives_up() {
+        control.set_end(JobEnd::Missing);
         return;
     }
     control.set_stage(Stage::Stopping);
@@ -484,7 +508,13 @@ pub(crate) fn write_out<P: Port>(
             return Err(Stopped::Canceled);
         }
         let piece = rest.get(..CHUNK_BYTES).unwrap_or(rest);
-        let n = port.write(piece).map_err(Stopped::WriteFailed)?.min(piece.len());
+        // A canceled job waits for the piece that the port holds, and hands over nothing more.
+        let taken_now = if cancel == Cancel::InProgram && control.canceled() && port.holds() {
+            port.settle().map(Option::unwrap_or_default)
+        } else {
+            port.write(piece)
+        };
+        let n = taken_now.map_err(Stopped::WriteFailed)?.min(piece.len());
         idle = if n == 0 { idle.saturating_add(1) } else { 0 };
         control.waited(idle);
         if idle_limit.is_some_and(|limit| idle >= limit) {

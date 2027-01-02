@@ -27,7 +27,9 @@ use nusb::{
     transfer::{Bulk, Direction, In, Out},
 };
 
-use crate::send::{CHUNK_BYTES, PORT_WAIT, Port, Receipt};
+use crate::send::{CHUNK_BYTES, Control, PORT_WAIT, Port, Receipt};
+
+mod serial;
 
 #[cfg(target_os = "freebsd")]
 mod libusb;
@@ -58,6 +60,12 @@ const SEND_BUFFER: usize = 16 * 1024;
 const CLOSING_BYTES: usize = 1024 * 1024;
 /// How long to wait before a network connection or a serial port that was not ready is tried again.
 const RETRY_WAIT: Duration = Duration::from_millis(10);
+/// How long opening a serial port may take. A paired Bluetooth device connects only then.
+pub const SERIAL_OPEN_TIMEOUT: Duration = Duration::from_secs(20);
+/// How often a serial port that is given up is told to drop the bytes it holds, and how long each
+/// time waits for its thread to close it.
+const GIVE_UP_TRIES: usize = 5;
+const GIVE_UP_WAIT: Duration = Duration::from_millis(50);
 /// How long resolving and connecting to a network address may take in total.
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// The USB transfer size.
@@ -69,6 +77,34 @@ const SERIAL_BITS_PER_BYTE: u32 = 12;
 /// The most unread input dropped before a status query.
 const DISCARD_BYTES: usize = 64 * 1024;
 
+/// How a serial plotter says that its buffer is full, so that the computer waits.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Flow {
+    /// It does not.
+    #[default]
+    None,
+    /// With the XON and XOFF characters.
+    Software,
+    /// With the RTS and CTS lines.
+    Hardware,
+}
+
+impl Flow {
+    pub const ALL: [Self; 3] = [Self::None, Self::Software, Self::Hardware];
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Software => "software",
+            Self::Hardware => "hardware",
+        }
+    }
+
+    pub fn from_id(s: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|f| f.id() == s)
+    }
+}
+
 /// Where a cut job is sent.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Connection {
@@ -77,7 +113,7 @@ pub enum Connection {
     /// [`crate::MACHINES`] id).
     Usb { location: Option<String>, machine: Option<String> },
     /// A serial port at `baud` bits per second.
-    Serial { path: String, baud: u32 },
+    Serial { path: String, baud: u32, flow: Flow },
     /// A raw socket at `host` or `host:port`.
     Network { address: String },
     /// A file, written over, or a device file.
@@ -89,31 +125,42 @@ pub enum Connection {
 pub struct Found {
     pub connection: Connection,
     pub name: String,
+    /// What tells a USB cutter from another of its model, as [`usb_serial`] gives it; `None` for one
+    /// that reports no serial number, and for a serial port.
+    pub serial: Option<String>,
+}
+
+/// Whether the app runs in a Flatpak, which reaches no serial port and no USB cutter.
+pub fn in_flatpak() -> bool {
+    Path::new("/.flatpak-info").exists()
 }
 
 impl Connection {
-    /// Opens the port.
-    pub fn open(&self) -> io::Result<Box<dyn Port + Send>> {
-        self.open_port().map_err(|e| match self {
-            Self::Usb { .. } | Self::Serial { .. } => explained(e, Path::new("/.flatpak-info").exists()),
+    /// Opens the port for the send or panel request of `control`. A cancel ends the wait for a serial
+    /// port that takes long to open.
+    pub fn open(&self, control: &Control) -> io::Result<Box<dyn Port + Send>> {
+        self.open_port(control).map_err(|e| match self {
+            Self::Usb { .. } | Self::Serial { .. } => explained(e, in_flatpak()),
             Self::Network { .. } => not_reached(e, cfg!(target_os = "macos")),
             Self::File { .. } => e,
         })
     }
 
-    fn open_port(&self) -> io::Result<Box<dyn Port + Send>> {
+    fn open_port(&self, control: &Control) -> io::Result<Box<dyn Port + Send>> {
         match self {
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows", target_os = "freebsd"))]
             Self::Usb { location, machine } => Ok(Box::new(UsbPort::open(location.as_deref(), machine.as_deref())?)),
             #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows", target_os = "freebsd")))]
             Self::Usb { .. } => Err(no_usb()),
-            Self::Serial { path, baud } => {
+            Self::Serial { path, baud, flow } => {
                 check_baud(*baud)?;
-                // Held until the port and every write it started have ended: a write still running
-                // after a cancel keeps the port, so a second send to it is refused until it ends.
-                let busy = Arc::new(InUse::claim(Path::new(path))?);
-                let port = serialport::new(path, *baud).timeout(READ_TIMEOUT).open().map_err(io::Error::from)?;
-                Ok(Box::new(SerialPort { port: Some(port), writing: None, stop: Arc::default(), baud: *baud, busy }))
+                let settings = serial_settings(path, *baud, *flow);
+                let canceled = || control.canceled();
+                Ok(Box::new(SerialPort::open(path, serial_room(*baud), SERIAL_OPEN_TIMEOUT, &canceled, move || {
+                    let port = settings.open()?;
+                    let second = port.try_clone()?;
+                    Ok((port, second))
+                })?))
             }
             Self::Network { address } => {
                 let address = address.clone();
@@ -572,9 +619,17 @@ pub fn usb_cutters() -> io::Result<Vec<Found>> {
         .map(|d| {
             let location = location(&d);
             let product = usb_name(d.vendor_id(), d.product_id(), d.product_string());
-            Found { name: format!("{product} (USB {location})"), connection: Connection::Usb { location: Some(location), machine: None } }
+            let serial = usb_serial(d.vendor_id(), d.product_id(), d.serial_number());
+            Found { name: format!("{product} (USB {location})"), connection: Connection::Usb { location: Some(location), machine: None }, serial }
         })
         .collect())
+}
+
+/// What tells a USB cutter from another of its model, wherever it is plugged in: its vendor and product
+/// ids in hexadecimal and the serial number it `reported`. `None` when it reported none.
+pub fn usb_serial(vendor: u16, product: u16, reported: Option<&str>) -> Option<String> {
+    let serial = reported.map(str::trim).filter(|s| !s.is_empty())?;
+    Some(format!("{vendor:04x}:{product:04x}:{serial}"))
 }
 
 /// The name a USB cutter is listed by: the product name it reports, else the name of the machine
@@ -589,10 +644,11 @@ pub fn usb_name(vendor: u16, product: u16, reported: Option<&str>) -> String {
     }
 }
 
-/// The serial ports on this computer, at `baud`.
+/// The serial ports on this computer, at `baud` and with no flow control.
 pub fn serial_ports(baud: u32) -> io::Result<Vec<Found>> {
     let ports = serialport::available_ports().map_err(io::Error::from)?;
-    Ok(ports.into_iter().map(|p| Found { name: p.port_name.clone(), connection: Connection::Serial { path: p.port_name, baud } }).collect())
+    let found = |path: String| Found { name: path.clone(), connection: Connection::Serial { path, baud, flow: Flow::None }, serial: None };
+    Ok(ports.into_iter().map(|p| found(p.port_name)).collect())
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
@@ -708,37 +764,45 @@ impl Port for UsbPort {
     }
 }
 
-/// An open serial port and its claim. The port is closed before the claim is let go.
-type HeldSerialPort = (Box<dyn serialport::SerialPort>, Arc<InUse>);
-
-struct SerialPort {
-    /// The port, except while a write runs on it and once it is closed.
-    port: Option<Box<dyn serialport::SerialPort>>,
-    /// The write that runs on a thread of its own, which brings the port back, and its length.
-    writing: Option<(mpsc::Receiver<io::Result<HeldSerialPort>>, usize)>,
-    /// Tells the write that runs to give up.
-    stop: Arc<AtomicBool>,
-    /// The speed, bits per second.
-    baud: u32,
-    /// The port's claim, shared with the write that runs on it.
-    busy: Arc<InUse>,
+/// The settings a serial port is opened with.
+fn serial_settings(path: &str, baud: u32, flow: Flow) -> serialport::SerialPortBuilder {
+    let flow = match flow {
+        Flow::None => serialport::FlowControl::None,
+        Flow::Software => serialport::FlowControl::Software,
+        Flow::Hardware => serialport::FlowControl::Hardware,
+    };
+    serialport::new(path, baud).flow_control(flow).timeout(READ_TIMEOUT)
 }
 
-impl Drop for SerialPort {
-    fn drop(&mut self) {
-        self.close();
-    }
+/// A serial port. A thread of its own opens it, writes to it and closes it, so that a port the system
+/// holds up does not hold up the send.
+struct SerialPort<H: SerialHandle> {
+    /// The thread's work, until the port is closed.
+    worker: Option<serial::Worker>,
+    /// Another handle of the same port. It reads, and it drops the bytes the system holds while the
+    /// thread waits for them to go out.
+    second: Option<H>,
+    /// Tells the thread to send no more.
+    given_up: Arc<AtomicBool>,
+    /// Whether the thread is at work on bytes that were not counted yet.
+    held: bool,
+    /// Whether the system has sent the whole job out.
+    ended: bool,
+    /// The port's claim, shared with the thread.
+    busy: Option<Arc<InUse>>,
 }
 
-/// What [`write_serial`] needs of a serial port.
-trait SerialLine: io::Write {
+/// A handle of an open serial port.
+trait SerialHandle: io::Read + io::Write + Send + 'static {
     /// The bytes written that the system still holds, 0 when it does not tell.
     fn queued(&self) -> u32;
     /// Drops the bytes written that have not been sent.
     fn discard(&self);
+    /// Drops the bytes that have arrived and not been read.
+    fn discard_input(&self) -> io::Result<()>;
 }
 
-impl SerialLine for Box<dyn serialport::SerialPort> {
+impl SerialHandle for Box<dyn serialport::SerialPort> {
     fn queued(&self) -> u32 {
         // A port that is gone fails the flush that follows.
         self.bytes_to_write().unwrap_or(0)
@@ -747,88 +811,150 @@ impl SerialLine for Box<dyn serialport::SerialPort> {
         // The port is given up, and a failure changes nothing about that.
         let _ = self.clear(serialport::ClearBuffer::Output);
     }
+    fn discard_input(&self) -> io::Result<()> {
+        self.clear(serialport::ClearBuffer::Input).map_err(io::Error::from)
+    }
 }
 
-/// Writes `bytes` to a serial port and waits until the port has sent them. At `stop`, it drops what
-/// the port has not sent and fails.
-fn write_serial(port: &mut impl SerialLine, mut bytes: &[u8], stop: &AtomicBool) -> io::Result<()> {
-    while !bytes.is_empty() {
-        if stop.load(Ordering::SeqCst) {
-            port.discard();
-            return Err(closed());
-        }
-        match port.write(bytes) {
-            Ok(0) => std::thread::sleep(RETRY_WAIT),
-            Ok(n) => bytes = bytes.get(n..).unwrap_or_default(),
-            // The port's own timeout ended before it took any byte.
-            Err(e) if matches!(e.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted) => {}
-            Err(e) => return Err(e),
-        }
-    }
-    // A flush cannot be stopped, so it starts once the system holds nothing more.
-    while port.queued() > 0 {
-        if stop.load(Ordering::SeqCst) {
-            port.discard();
-            return Err(closed());
-        }
-        std::thread::sleep(RETRY_WAIT);
-    }
-    port.flush()
+/// The handle that the thread of a serial port writes to. It gives the system few bytes ahead of the
+/// line, and drops them when the port is given up.
+struct SerialLine<H: SerialHandle> {
+    // The fields are dropped in this order, so the port is closed before its claim is let go.
+    port: H,
+    /// The most bytes the system holds.
+    room: usize,
+    given_up: Arc<AtomicBool>,
+    _busy: Arc<InUse>,
 }
 
-/// The most bytes written at a time to a serial port at `baud`: what the line sends in one second, so
-/// that a slow port is not taken for one that stopped.
-fn serial_piece(baud: u32) -> usize {
+impl<H: SerialHandle> io::Write for SerialLine<H> {
+    /// Writes as many of `bytes` as the system has room for, without waiting for room.
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if self.given_up.load(Ordering::SeqCst) {
+            return Err(closed());
+        }
+        let queued = usize::try_from(self.port.queued()).unwrap_or(usize::MAX);
+        match self.room.saturating_sub(queued) {
+            0 => Err(io::ErrorKind::WouldBlock.into()),
+            room => self.port.write(bytes.get(..room).unwrap_or(bytes)),
+        }
+    }
+
+    /// Waits until the line has sent every byte, or the port is given up.
+    fn flush(&mut self) -> io::Result<()> {
+        // The system's own flush cannot be stopped, so it starts once the system holds nothing more.
+        while self.port.queued() > 0 {
+            if self.given_up.load(Ordering::SeqCst) {
+                return Err(closed());
+            }
+            std::thread::sleep(RETRY_WAIT);
+        }
+        self.port.flush()
+    }
+}
+
+impl<H: SerialHandle> Drop for SerialLine<H> {
+    fn drop(&mut self) {
+        // Closing a port can wait for the bytes it still holds.
+        if self.given_up.load(Ordering::SeqCst) {
+            self.port.discard();
+        }
+    }
+}
+
+/// The most bytes the system is given ahead of a serial line at `baud`: what the line sends in one
+/// second, so that the progress follows the plotter and a cancel reaches it soon.
+fn serial_room(baud: u32) -> usize {
     usize::try_from(baud / SERIAL_BITS_PER_BYTE).unwrap_or(usize::MAX).clamp(1, CHUNK_BYTES)
 }
 
-impl Port for SerialPort {
+impl<H: SerialHandle> SerialPort<H> {
+    /// Opens the port at `path`, which is given `room` bytes ahead of the line at most. `open` gives two
+    /// handles of it. Waits at most `limit`, or until `canceled` says so.
+    fn open(
+        path: &str,
+        room: usize,
+        limit: Duration,
+        canceled: &dyn Fn() -> bool,
+        open: impl FnOnce() -> io::Result<(H, H)> + Send + 'static,
+    ) -> io::Result<Self> {
+        let given_up = Arc::new(AtomicBool::new(false));
+        let (tell, opened) = mpsc::channel();
+        let (claimed, stop) = (path.to_owned(), Arc::clone(&given_up));
+        let worker = serial::Worker::open(path, limit, canceled, move || {
+            // Held until the thread has closed the port, so a second send to a port that the system
+            // still holds up is refused. Finding what the path leads to can block like the opening.
+            let claim = Arc::new(InUse::claim(Path::new(&claimed))?);
+            if stop.load(Ordering::SeqCst) {
+                return Err(closed());
+            }
+            let (port, second) = open()?;
+            // The send may have stopped waiting, and the receiver with it.
+            let _ = tell.send((second, Arc::clone(&claim)));
+            Ok(SerialLine { port, room, given_up: stop, _busy: claim })
+        })
+        .inspect_err(|_| given_up.store(true, Ordering::SeqCst))?;
+        let (second, busy) = opened.try_recv().map_err(|_| closed())?;
+        Ok(Self { worker: Some(worker), second: Some(second), given_up, held: false, ended: false, busy: Some(busy) })
+    }
+}
+
+impl<H: SerialHandle> Drop for SerialPort<H> {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+impl<H: SerialHandle> Port for SerialPort<H> {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        let (done, len) = match self.writing.take() {
-            Some(writing) => writing,
-            None => {
-                let port = self.port.take().ok_or_else(closed)?;
-                let piece = bytes.get(..serial_piece(self.baud)).unwrap_or(bytes).to_vec();
-                let (len, held, stop) = (piece.len(), Arc::clone(&self.busy), Arc::clone(&self.stop));
-                let done = start_io(move || {
-                    // The port comes first, so that it is closed before its claim is let go.
-                    let mut open: HeldSerialPort = (port, held);
-                    write_serial(&mut open.0, &piece, &stop)?;
-                    Ok(open)
-                })?;
-                (done, len)
-            }
-        };
-        match ended_within(PORT_WAIT, "writing to the serial port stopped", &done)? {
-            Some((port, _)) => {
-                self.port = Some(port);
-                Ok(len)
-            }
-            None => {
-                self.writing = Some((done, len));
-                Ok(0)
-            }
+        self.held = false;
+        let worker = self.worker.as_mut().ok_or_else(closed)?;
+        let taken = worker.write(bytes, PORT_WAIT)?;
+        if taken > 0 {
+            return Ok(taken);
         }
+        // Nothing was taken, or it is not known yet.
+        let settled = worker.settle(Duration::ZERO)?;
+        self.held = settled.is_none();
+        Ok(settled.unwrap_or(0))
     }
     fn holds(&self) -> bool {
-        self.writing.is_some()
+        self.held
+    }
+    fn settle(&mut self) -> io::Result<Option<usize>> {
+        self.held = false;
+        let settled = self.worker.as_mut().ok_or_else(closed)?.settle(PORT_WAIT)?;
+        self.held = settled.is_none();
+        Ok(settled)
     }
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let port = self.port.as_mut().ok_or_else(closed)?;
-        timed_out_is_empty(port.read(buf))
+        timed_out_is_empty(self.second.as_mut().ok_or_else(closed)?.read(buf))
     }
     fn discard_input(&mut self) -> io::Result<()> {
-        self.port.as_mut().ok_or_else(closed)?.clear(serialport::ClearBuffer::Input).map_err(io::Error::from)
+        self.second.as_ref().ok_or_else(closed)?.discard_input()
     }
     fn finish(&mut self) -> io::Result<Option<Receipt>> {
-        // The port has sent the bytes of each write before the write ends.
-        Ok(Some(Receipt::Written))
+        self.ended = self.worker.as_mut().ok_or_else(closed)?.finish(PORT_WAIT)?;
+        Ok(self.ended.then_some(Receipt::Written))
     }
+    /// Closes the port. Bytes that the system still holds are dropped, which ends a write or a flush
+    /// that waits for the plotter. A thread that the system does not let go of keeps the claim.
     fn close(&mut self) {
-        // A write still running keeps the port and its claim until the system returns from it.
-        self.stop.store(true, Ordering::SeqCst);
-        self.writing = None;
-        self.port = None;
+        let Some(mut worker) = self.worker.take() else { return };
+        self.held = false;
+        if !self.ended {
+            self.given_up.store(true, Ordering::SeqCst);
+            for _ in 0..GIVE_UP_TRIES {
+                if let Some(second) = &self.second {
+                    second.discard();
+                }
+                if matches!(worker.finish(GIVE_UP_WAIT), Ok(true)) {
+                    break;
+                }
+            }
+        }
+        self.second = None;
+        self.busy = None;
     }
 }
 

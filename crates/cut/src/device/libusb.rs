@@ -10,7 +10,7 @@ use rusb::{Direction, GlobalContext, TransferType};
 
 use super::{
     Connection, Found, READ_TIMEOUT, USB_BUFFER, UsbEndpoint, bulk_pair, closed, default_usb_cutter, drain, is_usb_cutter, timed_out_is_empty,
-    usb_location, usb_name,
+    usb_location, usb_name, usb_serial,
 };
 use crate::send::{PORT_WAIT, Port, Receipt};
 
@@ -27,10 +27,17 @@ pub fn usb_cutters() -> io::Result<Vec<Found>> {
             continue;
         }
         let location = usb_location(device.bus_number(), device.address());
-        // The product name is read from the device, which a user without access to it cannot open.
-        let reported = device.open().ok().and_then(|h| h.read_product_string_ascii(&d).ok());
+        // The product name and the serial number are read from the device, which a user without access
+        // to it cannot open.
+        let handle = device.open().ok();
+        let reported = handle.as_ref().and_then(|h| h.read_product_string_ascii(&d).ok());
         let product = usb_name(d.vendor_id(), d.product_id(), reported.as_deref());
-        found.push(Found { name: format!("{product} (USB {location})"), connection: Connection::Usb { location: Some(location), machine: None } });
+        let number = handle.as_ref().and_then(|h| h.read_serial_number_string_ascii(&d).ok());
+        found.push(Found {
+            name: format!("{product} (USB {location})"),
+            connection: Connection::Usb { location: Some(location), machine: None },
+            serial: usb_serial(d.vendor_id(), d.product_id(), number.as_deref()),
+        });
     }
     Ok(found)
 }

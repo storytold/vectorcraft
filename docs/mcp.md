@@ -26645,7 +26645,9 @@ CE7000-40 that cuts 375 mm), and its cut is still refused past the cutting width
 (`steps`, mm), the `speed` and `force` ranges a program may set in the machine's own steps (absent: they are set on
 the machine's panel), for a Graphtec machine its tool conditions (`conditions`, the count, numbered from 1), the
 `speeds` it takes in cm/s and its `acceleration` range, its `holders` count, its `tools` for a job in tool holder 1 (the default first), its USB ids where known,
-`notes`, and `verified`, which is false for every machine: the list follows storytold/stencilcraft's machine table
+its `network` port where one is documented (`raw`: the maker documents a raw connection to port 9100; `ethernet`: a
+network port whose number is not documented) with `networkNotes` on what to do on the machine before a job is sent over
+it, `notes`, and `verified`, which is false for every machine: the list follows storytold/stencilcraft's machine table
 ([`crates/machine/machines.toml`](https://github.com/storytold/stencilcraft/blob/main/crates/machine/machines.toml)),
 and the GCC Expert II, Jaguar V, Jaguar VI and RX II rows (HP-GL, with the cutting width from GCC's product pages:
 [Expert II](https://www.gccworld.com/product/cutting-plotter-standard/expert-ii),
@@ -26776,8 +26778,12 @@ allows, writes the program made when OK was pressed, whichever document or selec
 first 500 lines, then how many more lines the program has. OK, Dry Run and Send remember the settings in the
 preferences, the tool settings, the media size and the connection under the machine. OK and Dry Run by a control or MCP
 request leave the machine that Cut opens with and the remembered connection as they were, so a request does not change
-where the person's next Send goes after the dialog is opened again. A remembered USB cutter is chosen again only when a
-cutter of the same name is listed at its USB location; otherwise `usbDevice` is `first`.
+where the person's next Send goes after the dialog is opened again. A remembered USB cutter that reports a serial number
+is chosen again wherever it is plugged in, and never another of its model. When it reports the same number as another
+connected cutter, it is chosen again only at its USB location. While it is not connected, `usbDevice` is `missing`, shown
+as Cutter used last (not connected), and Send is refused until Cut is opened with it connected or another cutter is
+chosen. A cutter that reports no number is chosen again only when it is listed by the same name at its USB location.
+Otherwise `usbDevice` is `first`.
 
 Send, in the desktop app only, sends the program `cut.export` would write to a connected cutter. It is experimental:
 it has not been tried on a machine. The Connection rows choose where it goes: `connection` is `usb` (`usbDevice`:
@@ -26788,8 +26794,9 @@ several of the connected cutters have the machine's ids;
 or one of the USB cutters with Graphtec's vendor id 0B4D or the vendor and product ids of a machine in
 `cut.machines` (a device with Roland DG's vendor id 0B75 or the CAMEO 5 Alpha line's 3844 is listed only when its
 product id is in the table) connected when the dialog opened, each named by the
-product name it reports, else by the machine in `cut.machines` with its USB ids), `serial` (`serialPort` and
-`baud`, 9600 by default), `network` (`address`: `host` or `host:port`, port 9100 by default, a raw socket) or `file`
+product name it reports, else by the machine in `cut.machines` with its USB ids), `serial` (`serialPort`,
+`baud`, 9600 by default, and `flow`, how the plotter holds back data while its buffer is full: `none`, the default,
+`software` for XON/XOFF or `hardware` for RTS/CTS, as it is set on the plotter), `network` (`address`: `host` or `host:port`, port 9100 by default, a raw socket) or `file`
 (`devicePath`: a file, written over, or a device file). `usb` is offered, and is the default, on Linux, Windows,
 macOS and FreeBSD only (on FreeBSD through the system's libusb); on other systems the dialog does not offer it, `serial`
 is the default, and a `usb` send fails with an error. The job goes out in the background while the dialog shows its
@@ -26817,7 +26824,15 @@ took all the bytes, as it does when the plotter closed its side before the end o
 follows; `tcp://` before it is left out. Any other address is refused before anything is opened. When a name was given,
 the dialog also shows the address it is connected to. An error names the address, and says what to check when the
 plotter refuses the connection or cannot be reached.
-In the Flatpak app, `usb` and `serial` cannot be opened, and the error says to use `network`.
+With `network`, the dialog says what is documented of the machine's network port and how to find its address. It names
+port 9100 only for a machine whose maker documents it.
+In the Flatpak app, Serial Port is turned off with the reason, and a `serial` connection that was saved is refused. A
+`usb` connection cannot be opened there, and the error says to use `network`.
+Opening a serial port ends with an error after 20 seconds, and a cancel ends the wait for it at once. The system is given
+at most what the line sends in one second ahead of the plotter, so a cancel takes effect while the plotter holds back
+data. After the last byte the send waits until the line has sent everything. Stop Waiting drops the bytes that the line
+has not sent, which can include the commands that lift the head. A port that the system does not let go of takes no other
+job until it does.
 A second send to a `network` address that an earlier send, from this dialog or one closed since, still has a
 connection open to is refused until that connection closes.
 Send becomes Cancel Send while a job goes out. The send checks for a cancel once the port opens, before each piece of at
