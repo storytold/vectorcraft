@@ -37,6 +37,27 @@ impl Drop for Reporting {
     }
 }
 
+/// What [`with_dropped`] keeps on a thread, carried to another thread that does part of the work of its `run`
+/// ([`vectorcraft_doc::depth::with_deep_stack`]): the losses noted so far, and whether they are reported.
+#[derive(Clone, Copy)]
+pub struct Carried {
+    dropped: bool,
+    reporting: bool,
+}
+
+/// The state of this thread.
+pub fn carried() -> Carried {
+    Carried { dropped: DROPPED.get(), reporting: REPORTING.get() }
+}
+
+impl Carried {
+    /// Puts this state on the calling thread.
+    pub fn set(self) {
+        DROPPED.set(self.dropped);
+        REPORTING.set(self.reporting);
+    }
+}
+
 /// Whether the running command reports losses of text wrap options ([`with_dropped`]), so its edit
 /// can take options off art that is too much work to wrap type around.
 pub fn reports_losses() -> bool {

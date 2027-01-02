@@ -8917,14 +8917,15 @@ proptest! {
 //
 // The tree is walked by recursion, so a file nested deeply enough overflowed the stack: an abort,
 // which nothing catches. Every reader caps what it reads, and no document is deeper than
-// `MAX_DEPTH`. These run on a thread with the stack of a Windows main thread (1 MB), where an
-// overflow ends the test run.
+// `MAX_DEPTH`. These run on a thread with the stack of a Windows main thread (1 MB) or, on the other
+// systems, with less, where an overflow ends the test run.
 
 use vectorcraft_doc::MAX_DEPTH;
 
-/// `f` on a thread with a 1 MB stack.
-fn on_a_small_stack(f: impl FnOnce() + Send + 'static) {
-    std::thread::Builder::new().stack_size(1 << 20).spawn(f).unwrap().join().unwrap();
+/// `f` on a thread with a 1 MB stack on Windows, and with less on the other systems
+/// ([`vectorcraft_testkit::with_stack`]).
+fn on_a_small_stack(f: impl FnOnce() + Send) {
+    vectorcraft_testkit::with_stack(1 << 20, f);
 }
 
 /// Open `bytes` as the file `name`: an error, or a document within the cap that renders and
@@ -9621,9 +9622,9 @@ fn deeply_nested_dxf_blocks_are_read_within_the_cap() {
 
 #[test]
 fn placed_eps_files_included_in_each_other_open_on_a_small_stack() {
+    // A session reads placed documents' files when they are drawn.
+    let _ = vectorcraft_engine::Session::new();
     on_a_small_stack(|| {
-        // A session reads placed documents' files when they are drawn.
-        let _ = vectorcraft_engine::Session::new();
         let (doc, _) = open_deep("deep.eps", vectorcraft_testkit::ai::nested_included_eps(300).as_bytes()).expect("opens");
         let mut placed = 0;
         doc.visit_placed(|_, _| placed += 1);
@@ -9984,13 +9985,9 @@ fn symbols_in_symbols_are_drawn_only_so_deep() {
     });
 }
 
-/// Art as deep as it may be is exported from a thread with a 640 KB stack. A document that draws deeper
-/// than a small stack is sized for is exported on a thread of its own with room for its recursion (the
-/// engine's `on_deep_stack`), so this test guards that hop: exporting such a document on the caller's
-/// stack overflows here. It does not measure the frames of the PDF writer, which run on that 16 MB thread
-/// for these documents.
-#[test]
-fn art_as_deep_as_it_is_drawn_exports_to_pdf_on_a_small_stack() {
+/// Documents with art as deep as it is drawn, each with the name of what is nested in it. Only the deepest
+/// object of each is green.
+fn art_as_deep_as_it_is_drawn() -> Vec<(&'static str, Document)> {
     use vectorcraft_color::{Color, Paint};
     use vectorcraft_doc::depth::MAX_DRAWN_DEPTH;
     use vectorcraft_doc::{Appearance, CharStyle, InlineArt, Knockout, MAX_INLINE_DEPTH, Node, NodeKind, PatternDef, Symbol, TextObject, TextRun};
@@ -10001,7 +9998,6 @@ fn art_as_deep_as_it_is_drawn_exports_to_pdf_on_a_small_stack() {
     fn red() -> Paint {
         Paint::solid(Color::rgb8(200, 0, 0))
     }
-    // Only the deepest object is green.
     fn green() -> Paint {
         Paint::solid(Color::rgb8(0, 255, 0))
     }
@@ -10070,7 +10066,7 @@ fn art_as_deep_as_it_is_drawn_exports_to_pdf_on_a_small_stack() {
     let layer = lines.layers[0].id;
     lines.insert(Some(layer), usize::MAX, first).unwrap();
     lines.resolve_inline_art();
-    for (what, doc) in [
+    let documents = vec![
         ("instances", nested(0, &plain)),
         // Six symbols, each one's art 21 deep, under the layer and an instance: all 128 levels.
         ("groups", nested(20, &plain)),
@@ -10079,12 +10075,141 @@ fn art_as_deep_as_it_is_drawn_exports_to_pdf_on_a_small_stack() {
         ("knockout groups", nested(20, &knockout)),
         ("patterns", patterns),
         ("symbols in lines of type", lines),
-    ] {
+    ];
+    for (what, doc) in &documents {
         assert!(!doc.clone().limit_depth(), "{what}: within the caps");
-        let export = move || vectorcraft_engine::export_pdf(&doc, &vectorcraft_pdf::PdfOptions::uncompressed()).unwrap();
-        let pdf = std::thread::Builder::new().stack_size(640 << 10).spawn(export).unwrap().join().unwrap();
-        let pdf = String::from_utf8_lossy(&pdf);
-        assert!(pdf.contains(" 0 1 0 rg "), "{what}: the deepest object is written");
+    }
+    documents
+}
+
+/// Whether `pdf` paints the green object of [`art_as_deep_as_it_is_drawn`].
+fn paints_green(pdf: &[u8]) -> bool {
+    String::from_utf8_lossy(pdf).contains(" 0 1 0 rg ")
+}
+
+/// A document that draws deeper than a small stack is sized for is exported on a thread of its own with room
+/// for its recursion (the engine's `on_deep_stack`), so its export takes little of the stack of the thread
+/// that asks for it.
+#[test]
+fn art_as_deep_as_it_is_drawn_exports_to_pdf_on_a_small_stack() {
+    let opts = vectorcraft_pdf::PdfOptions::uncompressed();
+    for (what, doc) in art_as_deep_as_it_is_drawn() {
+        let pdf = vectorcraft_testkit::with_stack(640 << 10, || vectorcraft_engine::export_pdf(&doc, &opts).unwrap());
+        assert!(paints_green(&pdf), "{what}: the deepest object is written");
+    }
+}
+
+/// Object › Flatten Transparency and the Flattener Preview plan on a thread of their own with room for the
+/// recursion, so they take little of the stack of the thread that asks for them.
+#[test]
+fn art_as_deep_as_it_is_drawn_is_flattened_on_a_small_stack() {
+    use std::sync::Arc;
+    use vectorcraft_doc::{Knockout, Node, NodeKind};
+    let documents = art_as_deep_as_it_is_drawn();
+    let (_, mut doc) = documents.into_iter().find(|(what, _)| *what == "groups").expect("symbols in groups");
+    let children = Arc::make_mut(&mut doc.layers[0]).children_mut().unwrap();
+    let instance = children.last().unwrap().id;
+    Arc::make_mut(children.last_mut().unwrap()).opacity = 0.5;
+    // The instance in a plain group of a knockout group, above art that hides what is below it in another way:
+    // the group is opened, which plans its objects first.
+    let mut knockout = doc.clone();
+    let (plain, around) = (knockout.alloc_id(), knockout.alloc_id());
+    let children = Arc::make_mut(&mut knockout.layers[0]).children_mut().unwrap();
+    let above = children.pop().unwrap();
+    let mut below = children.pop().unwrap();
+    let shaped = Arc::make_mut(&mut below);
+    (shaped.opacity, shaped.knockout_shape) = (0.5, true);
+    let mut group = Node::group(around, vec![Arc::new(Node::group(plain, vec![below, above]))]);
+    group.knockout = Knockout::On;
+    children.push(Arc::new(group));
+    // The first symbol has two groups less, for the two around its instance.
+    for _ in 0..2 {
+        let inner = knockout.symbols[0].art.children().unwrap()[0].clone();
+        knockout.symbols[0].art = inner;
+    }
+    assert!(!knockout.clone().limit_depth(), "the instance is kept in the knockout group");
+    // The pixel in the middle of the green object.
+    let drawn = |doc: &Document| {
+        vectorcraft_testkit::raster::render_region(doc, craft_geom::Rect::new(0.0, 0.0, 20.0, 20.0), 1.0).over_white(15, 15).map(i32::from)
+    };
+    for (what, doc, id) in [("an instance", doc, instance), ("a group of a knockout group", knockout, plain)] {
+        let before = drawn(&doc);
+        assert!(before[1] > before[0] && before[1] > before[2], "{what}: {before:?} is green");
+        let flat = vectorcraft_testkit::with_stack(480 << 10, || {
+            let mut s = Box::new(vectorcraft_engine::Session::new());
+            s.add_document(doc, None);
+            let mut regions = |params: Value| s.execute("flattener.preview", &params).unwrap()["regions"].as_array().unwrap().clone();
+            let given = regions(json!({"ids": [id.0], "highlight": "transparentObjects"}));
+            assert!(given.iter().any(|region| region["id"] == json!(instance.0)), "{what}: {given:?}");
+            let whole = regions(json!({"highlight": "transparentObjects"}));
+            assert!(!whole.is_empty(), "{what}: the whole document has transparent objects");
+            s.execute("object.flattenTransparency", &json!({"ids": [id.0]})).unwrap();
+            s.doc().unwrap().doc.clone()
+        });
+        assert!(flat.node(instance).is_none_or(|n| n.opacity >= 1.0), "{what}: the instance is flat");
+        let mut instances = 0;
+        flat.layers.iter().for_each(|layer| {
+            vectorcraft_doc::swatches::walk_with_masks(layer, &mut |n| {
+                instances += usize::from(matches!(n.kind, NodeKind::SymbolInstance { .. }));
+            });
+        });
+        assert_eq!(instances, 0, "{what}: the symbols are flat art");
+        let after = drawn(&flat);
+        assert!(before.iter().zip(after).all(|(b, a)| (b - a).abs() <= 2), "{what}: {before:?} is drawn as {after:?} when flat");
+    }
+}
+
+/// Whether the layers of `doc` lead to a green object, also through the symbols and patterns that they use.
+fn leads_to_green(doc: &Document) -> bool {
+    use vectorcraft_color::Paint;
+    use vectorcraft_doc::{Node, NodeKind};
+    let mut green = false;
+    let mut left: Vec<&Node> = doc.layers.iter().map(|layer| &**layer).collect();
+    let mut seen = std::collections::HashSet::new();
+    while let Some(next) = left.pop() {
+        vectorcraft_doc::swatches::walk_with_masks(next, &mut |n| {
+            if let NodeKind::SymbolInstance { symbol, .. } = &n.kind
+                && seen.insert((false, symbol.as_str()))
+            {
+                left.extend(doc.symbol(symbol).map(|symbol| &*symbol.art));
+            }
+            for paint in vectorcraft_doc::swatches::node_paints(n) {
+                match paint {
+                    Paint::Solid { color, .. } => {
+                        let [r, g, b] = color.to_rgb();
+                        green |= r < 0.01 && g > 0.99 && b < 0.01;
+                    }
+                    Paint::Pattern { pattern, .. } if seen.insert((true, pattern.as_str())) => {
+                        left.extend(doc.pattern(pattern).into_iter().flat_map(|pattern| &pattern.art).map(|art| &**art));
+                    }
+                    _ => {}
+                }
+            }
+        });
+    }
+    green
+}
+
+/// The writers of PDF and of editable art run on the stack of the thread that calls them, so what they need for
+/// each level of the art stays small. Symbols in lines of type are drawn deeper than other art
+/// ([`vectorcraft_doc::MAX_INLINE_DEPTH`]), so the engine alone exports them, on a thread with more room.
+#[test]
+fn art_as_deep_as_it_is_drawn_is_written_on_a_small_stack() {
+    let opts = vectorcraft_pdf::PdfOptions::uncompressed();
+    for (what, doc) in art_as_deep_as_it_is_drawn().into_iter().filter(|(what, _)| *what != "symbols in lines of type") {
+        let pdf = vectorcraft_testkit::with_stack(640 << 10, || vectorcraft_pdf::export(&doc, &opts).unwrap());
+        assert!(paints_green(&pdf), "{what}: the deepest object is written");
+        let editable = vectorcraft_testkit::with_stack(640 << 10, || vectorcraft_eps::export_ai_editing(&doc, &Default::default()).unwrap());
+        let program = String::from_utf8_lossy(&editable.program);
+        assert!(program.lines().any(|line| line.ends_with(" 0 1 0 Xa")), "{what}: the deepest object is written as editable art");
+        // The program holds the symbols and patterns that no layer uses too, so the green object also has to be
+        // reached from the layers. The writer follows only so many symbols in one another, and "instances" has
+        // more of them.
+        if what != "instances" {
+            let (data, _) = vectorcraft_eps::ai_private_data(&doc, &Default::default()).unwrap();
+            let (read, _) = vectorcraft_eps::ai_alone(&data.data).unwrap();
+            assert!(leads_to_green(&read), "{what}: the layers lead to the deepest object");
+        }
     }
 }
 

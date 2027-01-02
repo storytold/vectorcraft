@@ -1,8 +1,8 @@
 use std::borrow::Cow;
 
 use craft_geom::PathData;
-use vectorcraft_doc::Appearance;
 use vectorcraft_doc::symbol_overrides::{instance_art, keeps_plate_paints, with_kept_paints};
+use vectorcraft_doc::{Appearance, ImageObject};
 
 use super::painted::outline_node;
 use super::{
@@ -1579,9 +1579,7 @@ impl Renderer {
         // A layer with effects of its own draws them in the mode its Layer Options give it, as
         // `draw_node` draws any other layer.
         if let Some(mode) = self.layer_mode(f).inside(a) {
-            let opts = RenderOptions { outline: mode.outline, ..f.opts.clone() };
-            let _mode = mode.enter();
-            return self.draw_arc_now(ctx, &Frame { opts: &opts, ..*f }, a);
+            return self.draw_arc_in(mode, ctx, f, a);
         }
         // Fast path for plain paths: cached geometry, opacity folded into the paint.
         // A blend mode on a single plain fill applies per draw (exact for one paint operation);
@@ -1626,15 +1624,7 @@ impl Renderer {
             && !a.isolate
             && !fx::has_fx(a)
         {
-            self.draw_type_path(ctx, f, a);
-            let t = &*f.doc.inline_resolved(t);
-            let (g, kept) = match f.text_snap(t) {
-                Some(xf) => (Arc::new(text_geom_snapped(t, Some(xf))), false),
-                None => self.text_geom_of(a, t),
-            };
-            self.draw_text_geom(ctx, f, a, t, &g, kept);
-            self.stats.drawn += 1;
-            return;
+            return self.draw_plain_type(ctx, f, a, t);
         }
         if vectorcraft_doc::live::is_drawn_live(a) || effects::has_pathfinder(a) {
             return self.draw_live(ctx, f, a);
@@ -1644,6 +1634,27 @@ impl Renderer {
         let outer = self.fx_owner.replace(a.clone());
         self.draw_node(ctx, f, a, true);
         self.fx_owner = outer;
+    }
+
+    /// [`Self::draw_arc_now`] in the mode that the Layer Options of layer `a` give it.
+    #[inline(never)]
+    fn draw_arc_in(&mut self, mode: LayerMode, ctx: &mut RenderContext, f: &Frame, a: &Arc<Node>) {
+        let opts = RenderOptions { outline: mode.outline, ..f.opts.clone() };
+        let _mode = mode.enter();
+        self.draw_arc_now(ctx, &Frame { opts: &opts, ..*f }, a);
+    }
+
+    /// Draw the type `t` of `a`, which has no transparency or effects of its own.
+    #[inline(never)]
+    fn draw_plain_type(&mut self, ctx: &mut RenderContext, f: &Frame, a: &Arc<Node>, t: &vectorcraft_doc::TextObject) {
+        self.draw_type_path(ctx, f, a);
+        let t = &*f.doc.inline_resolved(t);
+        let (g, kept) = match f.text_snap(t) {
+            Some(xf) => (Arc::new(text_geom_snapped(t, Some(xf))), false),
+            None => self.text_geom_of(a, t),
+        };
+        self.draw_text_geom(ctx, f, a, t, &g, kept);
+        self.stats.drawn += 1;
     }
 
     pub(crate) fn draw_node(&mut self, ctx: &mut RenderContext, f: &Frame, n: &Node, force: bool) {
@@ -1857,119 +1868,15 @@ impl Renderer {
                 self.warp_tiles.truncate(read);
             }
             NodeKind::Group { children, clip: true } | NodeKind::Layer { children, clip: true, .. } if f.opts.outline => {
-                // Inside live type (a color glyph's clip box), the clipping path draws hollow and
-                // clips the filled layers, as it does in Preview.
-                if self.outline_type {
-                    let Some((clip, rest)) = vectorcraft_doc::split_clipping_path(children) else { return };
-                    // A mask without a clipping outline hides all glyph layers.
-                    let Some(region) = self.frame_clip_of(f, clip) else { return };
-                    self.outline_type = false;
-                    self.draw_outline_member(ctx, f, clip);
-                    self.outline_type = true;
-                    let comp = Composite { clip: Some((&region.0, region.1)), ..Default::default() };
-                    self.group(ctx, f, comp, &mut |r, c, fr| {
-                        for m in rest.clone() {
-                            r.draw_outline_member(c, fr, m);
-                        }
-                    });
-                    return;
-                }
-                // A piece of a mesh-warped image: the copy of the image it clips is not crossed.
-                let piece = n.warp_piece_image();
-                for c in children {
-                    let outer = self.in_warp_piece;
-                    self.in_warp_piece = piece.is_some_and(|image| std::ptr::eq(image, &**c));
-                    // A clipping path only bounds what the type draws (a color glyph's clip box),
-                    // so it stays hollow inside live type.
-                    let type_outer = self.outline_type;
-                    self.outline_type &= !matches!(c.kind, NodeKind::Path { clipping: true, .. });
-                    self.draw_outline_member(ctx, f, c);
-                    self.outline_type = type_outer;
-                    self.in_warp_piece = outer;
-                }
+                self.draw_outline_clip(ctx, f, n, children);
             }
             NodeKind::Group { children, clip: true } | NodeKind::Layer { children, clip: true, .. } => {
-                let (background, fill, stroke) = n.clipping_path().map(|clip| self.clip_parts(f, clip)).unwrap_or_default();
-                if !knockout && self.clip_draws_nothing_strictly(f, n, [&background, &fill, &stroke]) {
-                    return;
-                }
-                // Outlined clipping type uses the source inks of the same painted part.
-                let source = [&fill, &stroke]
-                    .into_iter()
-                    .flatten()
-                    .find(|part| fx::draws_type_rows(part))
-                    .and_then(|part| f.unseparated_node(part.id))
-                    .map(Node::clip_paint);
-                let mut shared = self.shared_masks_of(ctx, f, [&background, &fill, &stroke].into_iter().flatten());
-                if let Some(background) = &background {
-                    self.draw_clip_part(ctx, f, background, &mut shared, None);
-                }
-                // Nothing to clip by hides the clipped art (as in the SVG and PDF output). A clip
-                // group doesn't isolate: blending inside it reaches the art below. The clipping
-                // path's fill paints behind the clipped art and its stroke over it, unclipped. In a
-                // knockout group the fill is the lowest element, and the background and the stroke
-                // are outside the group of the elements.
-                if let Some((clip, rest)) = split_clip(children)
-                    && let Some(region) = self.frame_clip_of(f, clip)
-                {
-                    let outer_piece = std::mem::replace(&mut self.in_warp_piece, n.extras().warp_piece);
-                    // An image inside its own frame painted straight into the clipping path, without
-                    // a clip layer (envelopes cut distorted images into many such pieces).
-                    if let ([image], None, None) = (&*rest, &fill, &stroke)
-                        && let NodeKind::Image(im) = &image.kind
-                        && !crate::node_checks::left_out(f.opts, f.doc, image)
-                        && !self.is_around_isolated(f, image)
-                        && !image.is_distorted_image()
-                        && plain_image(image, im, (!self.in_warp_run).then_some(&region.0))
-                    {
-                        let im = f.doc.shown_image(image, im);
-                        self.stacked = self.stack_of(f, image);
-                        self.draw_image_in(ctx, f, &im, Some(&region), images::frame_image_tint(f, image), image.extras());
-                        self.in_warp_piece = outer_piece;
-                        self.stats.drawn += 1;
-                        return;
-                    }
-                    let blends = self.blends_through(f.symbols, n);
-                    let bounds = if blends { Some(region.0.bounding_box()) } else { None };
-                    let comp = Composite { clip: Some((&region.0, region.1)), blends, bounds, ..Default::default() };
-                    // A piece at the edge of a mesh-warped image reaches past the image's frame, so it
-                    // is no [`plain_image`]. Only the pixels under its clip are taken, when nothing
-                    // but the image itself draws in it.
-                    let piece = rest.len() == 1 && n.warp_piece_image().is_some_and(|image| image.has_default_transparency() && only_pixels(image));
-                    self.clipped_group(ctx, f, comp, (knockout, background.is_some()), &mut |r, c, fr| {
-                        if let Some(fill) = &fill {
-                            r.draw_clip_part(c, fr, fill, &mut shared, source.as_ref().and_then(|p| p.fill.as_ref()));
-                        }
-                        r.piece_clip = piece.then(|| region.0.clone());
-                        r.draw_children(c, fr, &rest, knockout);
-                        r.piece_clip = None;
-                    });
-                    self.in_warp_piece = outer_piece;
-                    self.draw_clip_stroke(ctx, f, stroke.as_ref(), &mut shared, source.as_ref());
-                } else {
-                    self.draw_stroke_without_region(ctx, f, n, stroke.as_ref(), &mut shared, source.as_ref());
-                }
+                self.draw_clip_content(ctx, f, n, children, knockout);
             }
             NodeKind::Path { path, rule, guide, .. } => {
                 let bp = self.outline_path(f, n).unwrap_or_else(|| Arc::new(path.to_bezpath()));
                 if *guide {
-                    let ([r, g, b], dots) = f.opts.guide;
-                    let mut screen = BezPath::clone(&bp);
-                    screen.apply_affine(f.view);
-                    // The rasterizer makes every dash of the whole path before clipping: a guide
-                    // running far off screen (from a file) asked for millions of them. Past
-                    // [`MAX_GUIDE_DASHES`] (by its control polygon, which is at least as long) it
-                    // is drawn solid.
-                    let h = self.hairline;
-                    let stroke = if dots && polygon_length(&screen) / (4.0 * h) <= MAX_GUIDE_DASHES {
-                        kurbo::Stroke::new(1.5 * h).with_dashes(0.0, [1.5 * h, 2.5 * h])
-                    } else {
-                        kurbo::Stroke::new(h)
-                    };
-                    ctx.set_transform(Affine::IDENTITY);
-                    ctx.set_stroke(stroke);
-                    ctx.set_paint(f.editor_paint([r, g, b, 255]));
-                    ctx.stroke_path(&screen);
+                    self.draw_guide_path(ctx, f, &bp);
                 } else {
                     self.draw_shape(ctx, f, n, &bp, *rule);
                 }
@@ -1984,12 +1891,7 @@ impl Renderer {
                 }
             }
             NodeKind::Text(t) => self.draw_text(ctx, f, n, t),
-            NodeKind::Image(im) if !n.is_distorted_image() => {
-                self.stacked = self.stack_of(f, n);
-                self.draw_image_in(ctx, f, &f.doc.shown_image(n, im), None, images::frame_image_tint(f, n), n.extras());
-                // Crossed by the node's own link: a color mask's copy of the image has none.
-                self.cross_linked_image(ctx, f, n);
-            }
+            NodeKind::Image(im) if !n.is_distorted_image() => self.draw_image_content(ctx, f, n, im),
             NodeKind::SymbolInstance { symbol, xf } => self.draw_symbol_instance(ctx, f, n, symbol, *xf),
             NodeKind::Blend { .. }
             | NodeKind::Envelope { .. }
@@ -2004,6 +1906,137 @@ impl Renderer {
             // The canvas draws ruler guides over the art; the renderer draws nothing for them.
             NodeKind::RulerGuide { .. } => {}
         }
+    }
+
+    /// [`Self::draw_content`] of a clip group or a clipping layer, with its `children`, in Outline mode.
+    #[inline(never)]
+    fn draw_outline_clip(&mut self, ctx: &mut RenderContext, f: &Frame, n: &Node, children: &[Arc<Node>]) {
+        // Inside live type (a color glyph's clip box), the clipping path draws hollow and
+        // clips the filled layers, as it does in Preview.
+        if self.outline_type {
+            let Some((clip, rest)) = vectorcraft_doc::split_clipping_path(children) else { return };
+            // A mask without a clipping outline hides all glyph layers.
+            let Some(region) = self.frame_clip_of(f, clip) else { return };
+            self.outline_type = false;
+            self.draw_outline_member(ctx, f, clip);
+            self.outline_type = true;
+            let comp = Composite { clip: Some((&region.0, region.1)), ..Default::default() };
+            self.group(ctx, f, comp, &mut |r, c, fr| {
+                for m in rest.clone() {
+                    r.draw_outline_member(c, fr, m);
+                }
+            });
+            return;
+        }
+        // A piece of a mesh-warped image: the copy of the image it clips is not crossed.
+        let piece = n.warp_piece_image();
+        for c in children {
+            let outer = self.in_warp_piece;
+            self.in_warp_piece = piece.is_some_and(|image| std::ptr::eq(image, &**c));
+            // A clipping path only bounds what the type draws (a color glyph's clip box),
+            // so it stays hollow inside live type.
+            let type_outer = self.outline_type;
+            self.outline_type &= !matches!(c.kind, NodeKind::Path { clipping: true, .. });
+            self.draw_outline_member(ctx, f, c);
+            self.outline_type = type_outer;
+            self.in_warp_piece = outer;
+        }
+    }
+
+    /// [`Self::draw_content`] of a clip group or a clipping layer, with its `children`, in Preview.
+    #[inline(never)]
+    fn draw_clip_content(&mut self, ctx: &mut RenderContext, f: &Frame, n: &Node, children: &[Arc<Node>], knockout: bool) {
+        let (background, fill, stroke) = n.clipping_path().map(|clip| self.clip_parts(f, clip)).unwrap_or_default();
+        if !knockout && self.clip_draws_nothing_strictly(f, n, [&background, &fill, &stroke]) {
+            return;
+        }
+        // Outlined clipping type uses the source inks of the same painted part.
+        let source = [&fill, &stroke]
+            .into_iter()
+            .flatten()
+            .find(|part| fx::draws_type_rows(part))
+            .and_then(|part| f.unseparated_node(part.id))
+            .map(Node::clip_paint);
+        let mut shared = self.shared_masks_of(ctx, f, [&background, &fill, &stroke].into_iter().flatten());
+        if let Some(background) = &background {
+            self.draw_clip_part(ctx, f, background, &mut shared, None);
+        }
+        // Nothing to clip by hides the clipped art (as in the SVG and PDF output). A clip
+        // group doesn't isolate: blending inside it reaches the art below. The clipping
+        // path's fill paints behind the clipped art and its stroke over it, unclipped. In a
+        // knockout group the fill is the lowest element, and the background and the stroke
+        // are outside the group of the elements.
+        if let Some((clip, rest)) = split_clip(children)
+            && let Some(region) = self.frame_clip_of(f, clip)
+        {
+            let outer_piece = std::mem::replace(&mut self.in_warp_piece, n.extras().warp_piece);
+            // An image inside its own frame painted straight into the clipping path, without
+            // a clip layer (envelopes cut distorted images into many such pieces).
+            if let ([image], None, None) = (&*rest, &fill, &stroke)
+                && let NodeKind::Image(im) = &image.kind
+                && !crate::node_checks::left_out(f.opts, f.doc, image)
+                && !self.is_around_isolated(f, image)
+                && !image.is_distorted_image()
+                && plain_image(image, im, (!self.in_warp_run).then_some(&region.0))
+            {
+                let im = f.doc.shown_image(image, im);
+                self.stacked = self.stack_of(f, image);
+                self.draw_image_in(ctx, f, &im, Some(&region), images::frame_image_tint(f, image), image.extras());
+                self.in_warp_piece = outer_piece;
+                self.stats.drawn += 1;
+                return;
+            }
+            let blends = self.blends_through(f.symbols, n);
+            let bounds = if blends { Some(region.0.bounding_box()) } else { None };
+            let comp = Composite { clip: Some((&region.0, region.1)), blends, bounds, ..Default::default() };
+            // A piece at the edge of a mesh-warped image reaches past the image's frame, so it
+            // is no [`plain_image`]. Only the pixels under its clip are taken, when nothing
+            // but the image itself draws in it.
+            let piece = rest.len() == 1 && n.warp_piece_image().is_some_and(|image| image.has_default_transparency() && only_pixels(image));
+            self.clipped_group(ctx, f, comp, (knockout, background.is_some()), &mut |r, c, fr| {
+                if let Some(fill) = &fill {
+                    r.draw_clip_part(c, fr, fill, &mut shared, source.as_ref().and_then(|p| p.fill.as_ref()));
+                }
+                r.piece_clip = piece.then(|| region.0.clone());
+                r.draw_children(c, fr, &rest, knockout);
+                r.piece_clip = None;
+            });
+            self.in_warp_piece = outer_piece;
+            self.draw_clip_stroke(ctx, f, stroke.as_ref(), &mut shared, source.as_ref());
+        } else {
+            self.draw_stroke_without_region(ctx, f, n, stroke.as_ref(), &mut shared, source.as_ref());
+        }
+    }
+
+    /// Draw the guide along `path` as Preferences shows guides.
+    #[inline(never)]
+    fn draw_guide_path(&self, ctx: &mut RenderContext, f: &Frame, path: &BezPath) {
+        let ([r, g, b], dots) = f.opts.guide;
+        let mut screen = path.clone();
+        screen.apply_affine(f.view);
+        // The rasterizer makes every dash of the whole path before clipping: a guide
+        // running far off screen (from a file) asked for millions of them. Past
+        // [`MAX_GUIDE_DASHES`] (by its control polygon, which is at least as long) it
+        // is drawn solid.
+        let h = self.hairline;
+        let stroke = if dots && polygon_length(&screen) / (4.0 * h) <= MAX_GUIDE_DASHES {
+            kurbo::Stroke::new(1.5 * h).with_dashes(0.0, [1.5 * h, 2.5 * h])
+        } else {
+            kurbo::Stroke::new(h)
+        };
+        ctx.set_transform(Affine::IDENTITY);
+        ctx.set_stroke(stroke);
+        ctx.set_paint(f.editor_paint([r, g, b, 255]));
+        ctx.stroke_path(&screen);
+    }
+
+    /// Draw the image `im` of `n`, and the cross of its link.
+    #[inline(never)]
+    fn draw_image_content(&mut self, ctx: &mut RenderContext, f: &Frame, n: &Node, im: &ImageObject) {
+        self.stacked = self.stack_of(f, n);
+        self.draw_image_in(ctx, f, &f.doc.shown_image(n, im), None, images::frame_image_tint(f, n), n.extras());
+        // Crossed by the node's own link: a color mask's copy of the image has none.
+        self.cross_linked_image(ctx, f, n);
     }
 
     /// Place a symbol instance and draw its art with the corresponding source paints.

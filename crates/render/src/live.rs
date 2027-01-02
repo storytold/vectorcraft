@@ -1059,42 +1059,46 @@ impl Renderer {
             | NodeKind::Repeat(_)
             | NodeKind::Intertwine { .. }
             | NodeKind::Group { .. }
-            | NodeKind::Layer { .. } => {
-                // Outline view evaluates the object from sources without their effects.
-                let plain = self.sources_plain_in(self.outline_for(f, a), a);
-                let a = plain.as_ref().unwrap_or(a);
-                let type_outer = self.outline_type_ids.len();
-                // In Outline view, a copy whose converted type is marked as such is made, and
-                // evaluated, again each frame.
-                let retagged = if f.opts.outline { crate::fx::outline_type_art(f.symbols, a, &mut self.outline_type_ids) } else { None };
-                let (a, cache) = retagged.as_ref().map_or((a, cache), |r| (r, false));
-                let (items, kept) = self.live_art_for_plates(f, a, cache);
-                let outer = self.made_again;
-                self.made_again = outer || !kept;
-                self.with_placed_resources(f, a, |r, f| {
-                    r.drawing_made_art(|r| {
-                        // The flag holds while this blend is drawn (see `draw_live`).
-                        if r.knockout && matches!(a.kind, NodeKind::Blend { .. }) {
-                            r.draw_knockout(ctx, f, &items);
-                            if !kept {
-                                items.iter().for_each(|c| r.forget_made(c));
-                            }
-                        } else {
-                            for c in items.iter() {
-                                r.draw_arc(ctx, f, c);
-                                if !kept {
-                                    r.forget_made(c);
-                                }
-                            }
-                        }
-                    });
-                });
-                self.made_again = outer;
-                self.ask_for_placed_files(f, a, &items);
-                self.outline_type_ids.truncate(type_outer);
-            }
+            | NodeKind::Layer { .. } => self.draw_evaluated(ctx, f, a, cache),
             _ => {}
         }
+    }
+
+    /// [`Self::draw_live_body`] of an object that draws the objects it evaluates to.
+    #[inline(never)]
+    fn draw_evaluated(&mut self, ctx: &mut RenderContext, f: &Frame, a: &Arc<Node>, cache: bool) {
+        // Outline view evaluates the object from sources without their effects.
+        let plain = self.sources_plain_in(self.outline_for(f, a), a);
+        let a = plain.as_ref().unwrap_or(a);
+        let type_outer = self.outline_type_ids.len();
+        // In Outline view, a copy whose converted type is marked as such is made, and
+        // evaluated, again each frame.
+        let retagged = if f.opts.outline { crate::fx::outline_type_art(f.symbols, a, &mut self.outline_type_ids) } else { None };
+        let (a, cache) = retagged.as_ref().map_or((a, cache), |r| (r, false));
+        let (items, kept) = self.live_art_for_plates(f, a, cache);
+        let outer = self.made_again;
+        self.made_again = outer || !kept;
+        self.with_placed_resources(f, a, |r, f| {
+            r.drawing_made_art(|r| {
+                // The flag holds while this blend is drawn (see `draw_live`).
+                if r.knockout && matches!(a.kind, NodeKind::Blend { .. }) {
+                    r.draw_knockout(ctx, f, &items);
+                    if !kept {
+                        items.iter().for_each(|c| r.forget_made(c));
+                    }
+                } else {
+                    for c in items.iter() {
+                        r.draw_arc(ctx, f, c);
+                        if !kept {
+                            r.forget_made(c);
+                        }
+                    }
+                }
+            });
+        });
+        self.made_again = outer;
+        self.ask_for_placed_files(f, a, &items);
+        self.outline_type_ids.truncate(type_outer);
     }
 
     fn draw_mesh(&mut self, ctx: &mut RenderContext, f: &Frame, a: &Arc<Node>, m: &GradientMesh, cache: bool) {

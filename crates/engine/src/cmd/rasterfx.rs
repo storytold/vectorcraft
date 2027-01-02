@@ -3954,13 +3954,15 @@ fn flatten_in_rgb(doc: &Document, clips: bool) -> (Option<Document>, LostImages)
     })
 }
 
-/// What the engine and the crates below it count on a thread for the warnings and output of an export,
-/// carried to the thread that [`on_deep_stack`] runs the export on, and read back when it ends.
+/// What the engine and the crates below it count on a thread for the warnings and output of an export or of
+/// Flatten Transparency, carried to the thread that [`on_deep_stack`] runs the work on, and read back when it
+/// ends.
 #[derive(Clone)]
 struct Carried {
     effects: vectorcraft_render::effects::carry::Carried,
     render: vectorcraft_render::carry::Carried,
     brush: vectorcraft_brush::Carried,
+    wraps: vectorcraft_flatten::wraps::Carried,
     held: super::fileio::HiddenArtwork,
     output_files: Option<super::links::OutputFiles>,
     read_limit: Option<usize>,
@@ -3973,6 +3975,7 @@ impl Carried {
             effects: vectorcraft_render::effects::carry::carried(),
             render: vectorcraft_render::carry::carried(),
             brush: vectorcraft_brush::carried(),
+            wraps: vectorcraft_flatten::wraps::carried(),
             held: hidden::held_artwork(),
             output_files: super::links::captured_output_files(),
             read_limit: super::fileio::read_limit(),
@@ -3984,6 +3987,7 @@ impl Carried {
         self.effects.set();
         self.render.set();
         self.brush.set();
+        self.wraps.set();
         hidden::set_held_artwork(self.held);
         super::links::set_captured_output_files(self.output_files.clone());
         super::fileio::set_read_limit(self.read_limit);
@@ -4011,10 +4015,11 @@ impl Drop for OnDeepStack {
     }
 }
 
-/// Runs the work of an export of `doc` on a deep stack when `doc` draws deeper than a small stack is
-/// sized for ([`vectorcraft_doc::depth::draws_past_max_depth`]): the recursion of such a document needs the
-/// room of a thread of its own. Any other document runs where it is asked for, as it always has.
-fn on_deep_stack<T: Send>(doc: &Document, work: impl Fn() -> T + Sync) -> T {
+/// Runs the work of an export of `doc`, or of planning to flatten its transparency, on a deep stack when `doc`
+/// draws deeper than a small stack is sized for ([`vectorcraft_doc::depth::draws_past_max_depth`]): the recursion
+/// of such a document needs the room of a thread of its own. Any other document runs where it is asked for, as it
+/// always has.
+pub(super) fn on_deep_stack<T: Send>(doc: &Document, work: impl Fn() -> T + Sync) -> T {
     let deep = !ON_DEEP_STACK.get() && vectorcraft_doc::depth::draws_past_max_depth(doc);
     on_deep_stack_if(deep, work)
 }
@@ -4391,6 +4396,32 @@ mod tests {
             restore_strokes_cut(4);
         });
         assert_eq!(strokes_cut(), 4);
+    }
+
+    /// A loss of text wrap options that the work notes on a deep stack is reported by the command that asked for
+    /// it, and the work sees that the command reports such losses.
+    #[test]
+    fn a_wrap_loss_noted_on_a_deep_stack_is_reported_by_the_command() {
+        use vectorcraft_flatten::wraps::{note_dropped, reports_losses, with_dropped};
+
+        let noting = |loss: bool| {
+            with_dropped(|| {
+                Ok(super::on_deep_stack_if(true, || {
+                    note_dropped(loss);
+                    reports_losses()
+                }))
+            })
+        };
+        assert_eq!(noting(true).unwrap(), (true, true));
+        assert_eq!(noting(false).unwrap(), (true, false));
+        // A loss from before the work is still there after it.
+        let earlier = with_dropped(|| {
+            note_dropped(true);
+            super::on_deep_stack_if(true, || note_dropped(false));
+            Ok(())
+        });
+        assert_eq!(earlier.unwrap(), ((), true));
+        assert!(!super::on_deep_stack_if(true, reports_losses), "no command reports losses here");
     }
 
     /// A document nested `levels` groups deep in its first layer, built without the checks of an edit.

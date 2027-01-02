@@ -191,8 +191,7 @@ pub fn refresh(app: &mut VectorcraftApp) -> Result<Value, String> {
             return Err(error);
         }
     };
-    let mut out = report.to_json(&st.doc, set.highlight);
-    out["options"] = serde_json::to_value(&o).unwrap_or_default();
+    let out = app.session.flattener_answer(&o, &report, set.highlight).map_err(|e| e.to_string())?;
     let mut fit = st.doc.artboards.iter().map(|a| a.rect).reduce(|a, b| a.union(b)).unwrap_or(DRect::new(0.0, 0.0, 612.0, 792.0));
     // The picture draws no template layer.
     if let Some(b) = st.doc.art_bounds_without_template_layers() {

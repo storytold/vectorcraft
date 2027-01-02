@@ -221,8 +221,20 @@ fn opened_document_art(
     // what its PostScript draws.
     // Reading an EPS file can draw the placed documents in it, each read here in turn: what is read
     // is kept on the heap, and shown by a function of its own, so that a level takes little stack.
-    let l = Box::new(fileio::load(name, bytes)?);
+    let l = boxed(loaded_on_heap(name, bytes))?;
     loaded_art(l, &file, base.map(|base| (base, hash_bytes(bytes))), page, bounding, cmd)
+}
+
+/// What [`fileio::load`] gives for the file `name` (`bytes`), on the heap.
+#[inline(never)]
+fn loaded_on_heap(name: &str, bytes: &[u8]) -> Box<Result<fileio::Loaded>> {
+    Box::new(fileio::load(name, bytes))
+}
+
+/// The document of `read`, on the heap. [`loaded_on_heap`] has ended when it is moved there.
+#[inline(never)]
+fn boxed(read: Box<Result<fileio::Loaded>>) -> Result<Box<fileio::Loaded>> {
+    (*read).map(Box::new)
 }
 
 /// [`document_art`] of the VectorCraft document at `path`, whose reader takes the parts it needs of the
@@ -402,10 +414,23 @@ pub(crate) fn read_document(p: &PlacedDocument, bytes: &Arc<Vec<u8>>) -> Option<
     let _fonts = vectorcraft_text::FontWait::current().waiting().enter();
     #[cfg(test)]
     DOCUMENT_READS.with(|n| n.set(n.get() + 1));
-    let a = document_art(p.link.name(), bytes, Some(&p.link.path), p.page(), p.bounding, p.page_box, "draw").ok()?;
-    let (doc, art) = for_drawing(a.doc, group(a.nodes, a.clip));
+    Some(shown_by(placed_file_art(p, bytes)?))
+}
+
+/// The art of `p`'s file (`bytes`), on the heap: reading it can draw the placed documents in it, each read in
+/// turn.
+#[inline(never)]
+fn placed_file_art(p: &PlacedDocument, bytes: &Arc<Vec<u8>>) -> Option<Box<DocumentArt>> {
+    document_art(p.link.name(), bytes, Some(&p.link.path), p.page(), p.bounding, p.page_box, "draw").ok().map(Box::new)
+}
+
+/// What [`read_document`] gives for the art `a` of a file.
+#[inline(never)]
+fn shown_by(a: Box<DocumentArt>) -> (Document, Node, Rect) {
+    let DocumentArt { doc, nodes, clip, frame, .. } = *a;
+    let (doc, art) = for_drawing(doc, group(nodes, clip));
     let (doc, art) = doc.read_with_open_fills_hidden(art);
-    Some((doc, art, a.frame))
+    (doc, art, frame)
 }
 
 #[cfg(test)]
