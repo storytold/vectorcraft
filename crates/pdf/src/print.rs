@@ -239,6 +239,9 @@ struct SeparationLosses {
     /// Placement expanded a distorted Repeater that baking left live, so the PDF writer no longer
     /// sees it ([`vectorcraft_effects::REPEATER_UNDISTORTED`]).
     undistorted: bool,
+    /// Placement expanded placed files without what baking made of their art, which did not fit
+    /// ([`vectorcraft_effects::ART_LEFT_OUT`]).
+    art_left_out: bool,
     /// Art made of gradient meshes prints without a spot ink that the meshes mix
     /// ([`MESH_INKS_LOST`]).
     mesh_inks: bool,
@@ -248,8 +251,9 @@ impl SeparationLosses {
     fn warnings(self) -> Vec<String> {
         let placement = self.placement_limited.then_some(SEPARATION_PLACEMENT_WARNING);
         let distortion = self.undistorted.then_some(vectorcraft_effects::REPEATER_UNDISTORTED);
+        let art = self.art_left_out.then_some(vectorcraft_effects::ART_LEFT_OUT);
         let mesh_inks = self.mesh_inks.then_some(MESH_INKS_LOST);
-        placement.into_iter().chain(distortion).chain(mesh_inks).map(str::to_owned).collect()
+        placement.into_iter().chain(distortion).chain(art).chain(mesh_inks).map(str::to_owned).collect()
     }
 }
 
@@ -350,7 +354,8 @@ fn overprint_black_spots(doc: &Document) -> Vec<String> {
 /// Once the layers and patterns, with the art placed for symbols already, hold
 /// [`vectorcraft_doc::MAX_SYMBOL_NODES`] objects, the remaining instances stay as they are, and so
 /// do instances whose art would draw deeper than [`vectorcraft_doc::depth::MAX_DRAWN_DEPTH`].
-/// Returns whether a limit prevented placement and whether placement lost a Repeater's distortion.
+/// Returns whether a limit prevented placement, and whether placement lost a Repeater's distortion or other
+/// effects in placed files.
 /// Art from placed files the layers show, including through brushes, counts as more layers.
 fn place_repainted_instances(doc: &mut Document, overprint_black: bool) -> SeparationLosses {
     let placed = plates::used_placed_art_with_brushes(doc);
@@ -385,6 +390,7 @@ fn place_repainted_instances_bounded(doc: &mut Document, overprint_black: bool, 
         generation_left: limit,
         limited: false,
         undistorted: false,
+        art_left_out: false,
     };
     let mut counted_patterns = PatternCharges::default();
     let mut refused_definitions = HashSet::new();
@@ -428,7 +434,7 @@ fn place_repainted_instances_bounded(doc: &mut Document, overprint_black: bool, 
         }
     }
     let placement_limited = placing.limited || placing.heights.definition_roots().iter().any(|root| refused_definitions.contains(root));
-    SeparationLosses { placement_limited, undistorted: placing.undistorted, mesh_inks: false }
+    SeparationLosses { placement_limited, undistorted: placing.undistorted, art_left_out: placing.art_left_out, mesh_inks: false }
 }
 
 /// Must the art of symbol instance `n` be placed before the inks are separated? A generated Repeater
@@ -514,6 +520,9 @@ struct Placing {
     /// Whether an arrangement was expanded with a distorted Repeater that baking left live, or with one of
     /// a placed file whose baked art did not fit ([`vectorcraft_effects::REPEATER_UNDISTORTED`]).
     undistorted: bool,
+    /// Whether an arrangement was expanded with a placed file that lost other effects, as its baked art did not
+    /// fit ([`vectorcraft_effects::art_left_out`]).
+    art_left_out: bool,
 }
 
 #[derive(Default)]
@@ -760,6 +769,7 @@ impl Placing {
             let drawn = |at| self.heights.deepest(doc, g, at) <= vectorcraft_doc::depth::MAX_DRAWN_DEPTH;
             g.count_with_masks() as i128 <= self.budget && level.is_none_or(drawn)
         };
+        let left_out = vectorcraft_effects::art_left_out();
         let (expanded, undistorted) = vectorcraft_effects::expand_finding_undistorted(doc, n, Default::default(), || {
             vectorcraft_doc::with_mesh_sources(|| {
                 vectorcraft_doc::symbol_overrides::with_source_inks(|| {
@@ -771,6 +781,7 @@ impl Placing {
         let mut g = self.check_limit(expanded)?;
         self.budget -= g.count_with_masks() as i128;
         self.undistorted |= undistorted;
+        self.art_left_out |= vectorcraft_effects::art_left_out() != left_out;
         g.take_effects_as_group(n);
         if vectorcraft_doc::live::draws_as_one_element(n) || vectorcraft_effects::draws_without_knockout(doc, n, &g) {
             g.knockout = vectorcraft_doc::Knockout::Off;
@@ -1846,6 +1857,7 @@ mod repeater_review_tests {
                 generation_left: usize::MAX,
                 limited: false,
                 undistorted: false,
+                art_left_out: false,
             };
             depth::SUMMARIES.with(|count| count.set(0));
             let roots = placing.heights.definition_roots().to_vec();
@@ -1893,6 +1905,7 @@ mod repeater_review_tests {
             generation_left: cost,
             limited: false,
             undistorted: false,
+            art_left_out: false,
         };
         assert!(!placing.definitions(&mut doc, &[DefinitionRoot::Pattern(0, 0)]));
         assert_eq!(placing.budget, cost as i128, "discarded art does not take retained capacity");
@@ -1982,6 +1995,7 @@ mod repeater_review_tests {
             generation_left: usize::MAX,
             limited: false,
             undistorted: false,
+            art_left_out: false,
         };
         let place = |placing: &mut Placing, doc: &mut Document| placing.definitions(doc, &test_definition_roots(doc, inline));
         if independent {
@@ -2066,6 +2080,7 @@ mod repeater_review_tests {
             generation_left: usize::MAX,
             limited: false,
             undistorted: false,
+            art_left_out: false,
         };
         assert!(placing.subtree(&doc, &n, Some(1)).is_none());
         assert!(placing.limited, "a sampled Repeater left live must flag the placement limit");
@@ -2110,6 +2125,7 @@ mod repeater_review_tests {
                 generation_left: usize::MAX,
                 limited: false,
                 undistorted: false,
+                art_left_out: false,
             };
             assert!(placing.subtree(&doc, &outer, Some(1)).is_none());
             assert!(!placing.limited, "a hidden Repeat source cannot require placement");
@@ -2157,6 +2173,7 @@ mod repeater_review_tests {
                 generation_left: room,
                 limited: false,
                 undistorted: false,
+                art_left_out: false,
             };
             let placed = placing.subtree(&doc, &blend, Some(1));
             (placed, room - placing.generation_left, placing.limited)
@@ -2217,6 +2234,7 @@ mod repeater_review_tests {
                 generation_left: room,
                 limited: false,
                 undistorted: false,
+                art_left_out: false,
             };
             let placed = placing.subtree(&doc, &envelope, Some(level)).map(|n| n.count());
             (placed, room - placing.generation_left, placing.limited)
@@ -2272,6 +2290,7 @@ mod repeater_review_tests {
             generation_left: usize::MAX,
             limited: false,
             undistorted: false,
+            art_left_out: false,
         };
         let placed = placing.subtree(&doc, &group, Some(1)).unwrap();
         let children = placed.children().unwrap();
@@ -2400,6 +2419,63 @@ mod repeater_review_tests {
         shape.appearance.set_fill(vectorcraft_doc::pattern::pattern_paint("Tile"));
         *tiled.node_mut(NodeId(910)).unwrap() = shape;
         assert_eq!(with_repeater_allowance(0, || warned(&tiled, OutputMode::Separations)), 1, "the pattern's Repeater prints undistorted");
+    }
+
+    /// Separations expand an envelope that holds a recolored symbol instance. A placed file in it whose baked art
+    /// does not fit is expanded as the file has it, and the job says that its effects can be missing.
+    #[test]
+    fn separations_warn_of_placed_file_effects_that_do_not_fit() {
+        use craft_geom::{Affine, Rect, shapes};
+        use vectorcraft_color::{Color, Paint};
+        use vectorcraft_doc::symbol_overrides::SymbolOverride;
+        use vectorcraft_doc::{Appearance, Effect, EnvelopeKind, ImageBlob, LinkInfo, NodeId, PlacedDocument, Symbol};
+        const KEY: &str = "separated-file-effects";
+        let square = |id, size| Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, size, size)), Appearance::default_art());
+        let frame = Rect::new(0.0, 0.0, 100.0, 100.0);
+        let mut doc = Document::new(100.0, 100.0);
+        doc.raise_next_id(10_000);
+        doc.symbols.push(Symbol { name: "Ink".into(), dynamic: true, art: Arc::new(square(900, 10.0)) });
+        let mut instance = Node::new(NodeId(901), NodeKind::SymbolInstance { symbol: "Ink".into(), xf: Affine::IDENTITY });
+        instance.extras_mut().symbol_overrides.push(SymbolOverride { fill: Some(Paint::solid(Color::BLACK)), ..Default::default() });
+
+        let mut moved = square(902, 10.0);
+        moved.appearance.effects.push(Effect { id: "distort.transform".into(), params: serde_json::json!({"moveH": 20}), visible: true });
+        let placed = PlacedDocument {
+            link: LinkInfo::new("placed.vectorcraft"),
+            key: KEY.into(),
+            bounding: false,
+            page_box: Default::default(),
+            width: 100.0,
+            height: 100.0,
+            xf: Affine::IDENTITY,
+            placement: Default::default(),
+        };
+        let blob = ImageBlob::new("application/json", vec![48]);
+        let read = (Document::new(100.0, 100.0), Node::group(NodeId(0), vec![Arc::new(moved)]), frame);
+        vectorcraft_doc::placed_document::prime(&placed, blob.bytes.clone(), read);
+        doc.images.insert(KEY.into(), blob);
+        let file = Node::new(NodeId(903), NodeKind::PlacedDocument(Box::new(placed)));
+        let envelope = NodeKind::Envelope {
+            content: vec![Arc::new(Node::group(NodeId(904), vec![Arc::new(file), Arc::new(instance)]))],
+            kind: Box::new(EnvelopeKind::Warp { style: "arc".into(), bend: 20.0, h: 0.0, v: 0.0, horizontal: true, version: 1 }),
+            frame: Box::new(Affine::IDENTITY),
+            options: vectorcraft_doc::live::EnvelopeOptions { distort_appearance: true, ..Default::default() },
+            fidelity: 50.0,
+            editing: false,
+        };
+        doc.insert(doc.default_layer(), 0, Node::new(NodeId(905), envelope)).unwrap();
+        let mut doc = doc.with_placed_art().into_owned();
+        // More objects than the smaller limit below.
+        doc.bake_placed_art(KEY, Node::group(NodeId(0), (0..1000).map(|i| Arc::new(square(1000 + i, 5.0))).collect()));
+
+        let warnings = |limit| {
+            let mut placed = doc.clone();
+            let losses = place_repainted_instances_bounded(&mut placed, true, limit);
+            assert!(matches!(placed.node(NodeId(905)).unwrap().kind, NodeKind::Group { .. }), "expanded within {limit}");
+            losses.warnings()
+        };
+        assert_eq!(warnings(1_000_000), Vec::<String>::new(), "the baked art fits");
+        assert_eq!(warnings(900), [vectorcraft_effects::ART_LEFT_OUT], "the file shows its own art");
     }
 
     #[test]
