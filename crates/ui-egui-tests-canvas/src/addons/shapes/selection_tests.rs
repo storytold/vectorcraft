@@ -113,6 +113,67 @@ fn a_canceled_scrub_leaves_the_selected_shape_as_it_was() {
     assert_eq!((sides(&panel, id), steps(&panel)), (5, before));
 }
 
+/// A count typed over a shape's and then cleared puts the shape and the tool's option back at Enter, with the Selection
+/// tool and with a shape tool, and leaves no preview open and no undo step.
+#[test]
+fn a_shape_field_left_blank_puts_the_shape_back() {
+    for tool in ["selection", "star"] {
+        let (mut app, [id]) = drawn([star(100.0, 5)]);
+        app.run("tool.select", json!({ "tool": tool })).unwrap();
+        let mut panel = bar(app);
+        select(&mut panel, &[id]);
+        let (before, options) = (steps(&panel), panel.app().session.tool_options_of("star"));
+        panel.click_role("Points", Role::SPIN_BUTTON);
+        panel.key(Key::A, Modifiers::COMMAND);
+        panel.type_text("7");
+        assert_eq!(sides(&panel, id), 7, "{tool}: the typed count shows at once");
+        panel.key(Key::A, Modifiers::COMMAND);
+        panel.key(Key::Backspace, Modifiers::NONE);
+        panel.key(Key::Enter, Modifiers::NONE);
+        panel.frame();
+        assert_eq!((sides(&panel, id), steps(&panel)), (5, before), "{tool}");
+        assert!(panel.app().session.active().unwrap().interaction.is_none(), "{tool}: no preview is left open");
+        assert_eq!(panel.app().session.tool_options_of("star"), options, "{tool}: the tool's options");
+    }
+}
+
+/// A count of the Star tool set outside the field during an edit stays when the emptied field is left with Enter or
+/// Escape. It can come before the field is emptied, after it, or both, and it can equal the typed count.
+#[test]
+fn an_emptied_shape_field_keeps_a_count_set_outside_it() {
+    let sets = [(Some(9), None), (None, Some(7)), (Some(9), Some(7))];
+    for ((early, late), end) in sets.into_iter().flat_map(|counts| [(counts, Key::Enter), (counts, Key::Escape)]) {
+        let case = format!("{early:?} before and {late:?} after the field is emptied, {end:?}");
+        let (mut app, []) = drawn([]);
+        app.run("tool.select", json!({"tool": "star"})).unwrap();
+        let mut panel = bar(app);
+        let options = |panel: &Panel| panel.app().session.tool_options_of("star");
+        let opening = options(&panel);
+        // Sets both counts of the tool, as the field does → its options then.
+        let set_outside = |panel: &mut Panel, count: i32| {
+            for key in ["sides", "points"] {
+                panel.app().run("tool.setOption", json!({ "key": key, "value": count })).unwrap();
+            }
+            panel.frame();
+            let set = options(panel);
+            assert_eq!((&set["sides"], &set["points"]), (&json!(count), &json!(count)), "{case}");
+            set
+        };
+        panel.click_role("Points", Role::SPIN_BUTTON);
+        panel.key(Key::A, Modifiers::COMMAND);
+        panel.type_text("7");
+        assert_eq!(options(&panel)["points"], 7, "{case}: the tool takes the typed count");
+        let emptied = early.map_or(opening, |count| set_outside(&mut panel, count));
+        panel.key(Key::A, Modifiers::COMMAND);
+        panel.key(Key::Backspace, Modifiers::NONE);
+        assert_eq!(options(&panel), emptied, "{case}: only the typed count goes when the field is emptied");
+        let left = late.map_or(emptied, |count| set_outside(&mut panel, count));
+        panel.key(end, Modifiers::NONE);
+        panel.frame();
+        assert_eq!(options(&panel), left, "{case}: the options stay as they were set");
+    }
+}
+
 /// The old field's cancellation leaves a preview started for the new selection running.
 #[test]
 fn a_shape_field_target_change_keeps_another_gestures_preview() {

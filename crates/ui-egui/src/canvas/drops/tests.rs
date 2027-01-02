@@ -1115,6 +1115,9 @@ fn a_linked_paint_drag_keeps_its_colors_in_another_document() {
     assert_eq!(dropped.gradient.stops[0].color.to_hex(), red.to_hex(), "the stop keeps the color it showed");
     assert!(dropped.gradient.stops.iter().all(|s| s.swatch.is_none()), "no stop links to this document's Ink");
 
+    // The row's gradient looks as the one dropped before it, so the art takes another paint in between.
+    app.run("paint.setFill", json!({"color": "#00ff00"})).unwrap();
+    assert!(matches!(fill(&app, target), Paint::Solid { .. }), "the art no longer has the gradient");
     drop_at(&mut app, grad_row, at, DropOperation::Move).unwrap();
     let Paint::Gradient(row) = fill(&app, target) else { panic!("a gradient swatch fill") };
     assert_eq!(row.gradient.stops[0].color, red);

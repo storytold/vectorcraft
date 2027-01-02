@@ -258,6 +258,8 @@ pub struct Pending {
     select_on_failure: Option<Reselect>,
     /// What runs when the read is canceled ([`cancel_all`]) while its document is still there.
     on_cancel: Option<OnCancel>,
+    /// The message with notes that the status bar shows again at its end ([`show_notes_again`]).
+    notes: Option<ShownNotes>,
 }
 
 /// What a canceled read still does in the app ([`Pending::on_cancel`]).
@@ -767,8 +769,14 @@ pub(crate) fn update(
     let name = job.name();
     let label = format!("Updating {name}");
     let notes = app.ui.status_notes.clone().filter(|(status, _)| keeps_notes && *status == app.ui.status);
-    let notes = notes.map(|(status, notes)| ShownNotes { status, notes, startup_text: app.ui.status_startup_note_text.clone() });
-    let (notes_on_cancel, sets) = (notes.clone(), app.ui.status_sets);
+    let notes = notes.map(|(status, notes)| ShownNotes {
+        status,
+        notes,
+        startup_text: app.ui.status_startup_note_text.clone(),
+        sets: app.ui.status_sets,
+        dropped: Arc::default(),
+    });
+    let (notes_on_cancel, kept) = (notes.clone(), notes.clone());
     let read = move || {
         let read = job.read().map_err(|e| e.to_string())?;
         let links = read.links().cloned();
@@ -781,14 +789,15 @@ pub(crate) fn update(
             if let Err(e) = run(app, p) {
                 app.status(e);
             }
-            show_notes_again(app, notes, sets);
+            show_notes_again(app, notes);
         };
         Ok(Read::Update(Box::new(read), Box::new(run)))
     };
     spawn_labeled(app, name, label, false, None, read)?;
     if let Some(started) = app.placing.pending.last_mut() {
         started.update = true;
-        started.on_cancel = Some(Box::new(move |app| show_notes_again(app, notes_on_cancel, sets)));
+        started.notes = kept;
+        started.on_cancel = Some(Box::new(move |app| show_notes_again(app, notes_on_cancel)));
     }
     Ok(())
 }
@@ -900,13 +909,28 @@ struct ShownNotes {
     notes: Vec<String>,
     /// [`crate::state::UiState::status_startup_note_text`] of the notes.
     startup_text: Vec<Option<crate::script_runs::StartupNoteText>>,
+    /// [`crate::state::UiState::status_sets`] from when they were shown: what clears the message once it is out of date
+    /// looks for it ([`crate::io::clear_notes_left`]).
+    sets: u64,
+    /// Whether the message is out of date ([`drop_notes`]). The copies of these notes share it.
+    dropped: Arc<AtomicBool>,
 }
 
-/// The status bar shows the message and notes of `notes` again, unless it shows another message. `sets` is
-/// [`crate::state::UiState::status_sets`] from when they were shown: what clears the message once it is
-/// out of date looks for it ([`crate::io::clear_notes_left`]).
-fn show_notes_again(app: &mut VectorcraftApp, notes: Option<ShownNotes>, sets: u64) {
-    if let Some(ShownNotes { status, notes, startup_text }) = notes.filter(|_| app.ui.status.is_empty()) {
+/// No pending update shows the message `status` again, which is out of date. `sets` is
+/// [`crate::state::UiState::status_sets`] from when it was shown.
+pub(crate) fn drop_notes(app: &VectorcraftApp, status: &str, sets: u64) {
+    for notes in app.placing.pending.iter().filter_map(|p| p.notes.as_ref()) {
+        if notes.sets == sets && notes.status == status {
+            notes.dropped.store(true, Ordering::Release);
+        }
+    }
+}
+
+/// The status bar shows the message and notes of `notes` again, unless it shows another message or they are out of date
+/// ([`drop_notes`]).
+fn show_notes_again(app: &mut VectorcraftApp, notes: Option<ShownNotes>) {
+    let notes = notes.filter(|notes| app.ui.status.is_empty() && !notes.dropped.load(Ordering::Acquire));
+    if let Some(ShownNotes { status, notes, startup_text, sets, .. }) = notes {
         crate::io::show_with_notes(app, status, notes);
         app.ui.status_startup_note_text = startup_text;
         app.ui.status_sets = sets;
@@ -1074,6 +1098,7 @@ fn new_read(
         _keep: None,
         select_on_failure: None,
         on_cancel: None,
+        notes: None,
     })
 }
 
@@ -1286,6 +1311,7 @@ fn decode_again(app: &mut VectorcraftApp) -> bool {
     let Some(again) = again else { return false };
     let Some(r) = p.ready.take() else { return false };
     let (scope, token) = (p.scope.clone(), p.token.clone());
+    let converts = matches!(&again, Again::Images(now, _) if !now.keep_all());
     let done = read_on_lane(app, &app.placing.lane, true, scope, token, move || {
         let read = r?;
         if cancel::is_cancelled() {
@@ -1294,7 +1320,7 @@ fn decode_again(app: &mut VectorcraftApp) -> bool {
         made_again(read, again)
     });
     if let Some(p) = app.placing.pending.first_mut() {
-        p.done = done;
+        (p.done, p.converts) = (done, converts);
     }
     true
 }
@@ -1856,6 +1882,7 @@ fn decode_answered(app: &mut VectorcraftApp, question: Question, answer: Value) 
         _keep: None,
         select_on_failure: None,
         on_cancel: None,
+        notes: None,
     };
     app.placing.pending.insert(0, pending);
     None

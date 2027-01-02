@@ -134,6 +134,30 @@ fn the_status_bar_counts_what_a_successful_retype_left_out() {
     }
 }
 
+/// A Retype that leaves nothing out clears what an earlier one left in the status bar, and no other message.
+#[test]
+fn a_complete_retype_clears_the_notice_of_an_earlier_one() {
+    for (newer, shown) in [(None, ""), (Some("Ready"), "Ready")] {
+        let (mut app, g) = outlined();
+        app.retype_runs.off_the_ui_thread = false;
+        let star = json!({"cx": 400, "cy": 300, "radius1": 40, "radius2": 13, "points": 11});
+        let star = app.session.execute("shape.star", &star).unwrap()["id"].clone();
+        let retype = |app: &mut VectorcraftApp, ids: serde_json::Value| {
+            app.session.execute("select.set", &json!({ "ids": ids })).unwrap();
+            retype_runs::start(app, "type.retype", json!({"installed": false}), false).unwrap();
+        };
+        retype(&mut app, json!([g, star]));
+        assert!(app.ui.status.contains("left 1 shape "), "{}", app.ui.status);
+        app.session.execute("edit.undo", &json!({})).unwrap();
+        if let Some(newer) = newer {
+            app.status(newer);
+        }
+        retype(&mut app, json!([g]));
+        assert!(has_type(&app));
+        assert_eq!(app.ui.status, shown);
+    }
+}
+
 /// A run that reached a limit and left a shape out shows both messages, the limit first.
 #[test]
 fn the_status_bar_shows_a_limit_before_what_retype_left_out() {

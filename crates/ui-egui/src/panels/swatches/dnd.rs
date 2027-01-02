@@ -274,6 +274,18 @@ pub(crate) fn follow(app: &mut VectorcraftApp, r: &SwatchRows) -> Vec<String> {
     names
 }
 
+/// Whether the active document still holds the swatch grabbed for drag `r` unchanged ([`follow`]) and shows the color
+/// for it that the drag started with. A tint swatch stays unchanged when its base swatch gets another color, while the
+/// color it shows changes.
+pub(crate) fn holds_grabbed(app: &mut VectorcraftApp, r: &SwatchRows) -> bool {
+    if !follow(app, r).contains(&r.grabbed) {
+        return false;
+    }
+    let Some(st) = app.session.active() else { return false };
+    let index = app.ui.swatches_panel.index(&st.doc);
+    index.swatch(&st.doc, &r.grabbed).and_then(|swatch| shown_color(&st.doc, &index, swatch)) == r.held.shown
+}
+
 /// Checks the rows being dragged from the list against the active document after a command ran
 /// ([`follow`]), so that the commands after it cannot replace one unseen.
 pub(crate) fn follow_drag(app: &mut VectorcraftApp) {

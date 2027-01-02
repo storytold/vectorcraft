@@ -54,6 +54,9 @@ pub struct RetypeRuns {
     pub running: Option<Running>,
     /// Set by unit tests whose app searches off the UI thread.
     pub(crate) off_the_ui_thread: bool,
+    /// The notice the last Type › Retype left in the status bar and [`crate::state::UiState::status_sets`] when it was
+    /// shown. The next run that leaves nothing out clears the notice if the status bar still shows it.
+    notice: Option<(String, u64)>,
 }
 
 /// Does `app` search off the UI thread? Where documents open off it ([`crate::opening::available`]),
@@ -122,9 +125,12 @@ pub fn start(app: &mut VectorcraftApp, command: &str, p: Value, from_panel: bool
 }
 
 /// Runs Type › Retype's `command` with params `p`. The status bar says when a limit left shapes or
-/// parts of an image as they were, or kept a letter off its line, and what else the command left out.
+/// parts of an image as they were, or kept a letter off its line, and what else the command left out. A run that did
+/// none of this clears what an earlier run said.
 fn run_command(app: &mut VectorcraftApp, command: &str, p: Value) -> Result<Value, String> {
     let r = app.run(command, p)?;
+    let left = app.retype_runs.notice.take();
+    crate::io::clear_notes_left(app, left);
     let mut notes = left_out(&r);
     if r["truncated"] == json!(true) {
         app.status("Retype reached a processing limit: some shapes or image parts may be left as they were, and some lines may be split");
@@ -132,6 +138,7 @@ fn run_command(app: &mut VectorcraftApp, command: &str, p: Value) -> Result<Valu
     }
     if !notes.is_empty() {
         app.status_with_command_warnings(&notes.iter().map(String::as_str).collect::<Vec<_>>());
+        app.retype_runs.notice = Some((app.ui.status.clone(), app.ui.status_sets));
     }
     Ok(r)
 }

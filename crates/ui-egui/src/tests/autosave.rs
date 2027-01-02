@@ -665,13 +665,14 @@ fn an_automatic_save_does_not_ask_about_a_file_read_from_with_losses() {
     app.session.prefs.save_to_file_automatically = true;
     app.session.prefs.save_to_file_interval = 1;
     tick(&mut app, 0.0);
-    for now in [60.0, 120.0] {
+    for (now, reports) in [(60.0, 1), (120.0, 0)] {
         tick(&mut app, now);
         assert_eq!(crate::dialogs::confirm::open_replace_files(&app), None);
         assert!(files() == before && dirty(&app), "nothing is written");
-        while let Some(top) = super::picks::open_dialogs(&app).pop() {
-            assert_eq!(now, 60.0, "the refusal is reported once");
-            super::picks::cancel_dialog(&mut app, top.id);
+        let open = super::picks::open_dialogs(&app);
+        assert_eq!(open.len(), reports, "the refusal is reported at the first save only: {now}");
+        for report in open {
+            super::picks::cancel_dialog(&mut app, report.id);
         }
     }
     let _ = app.run("file.save", json!({}));

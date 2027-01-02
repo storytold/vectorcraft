@@ -1347,6 +1347,20 @@ fn shared_points_outline_no_object_under_the_pointer() {
     }
 }
 
+/// While Cmd lends Shared Points to the Selection tool, the object under the pointer is outlined as it is without Cmd.
+#[test]
+fn shared_points_lent_by_cmd_outline_the_object_under_the_pointer() {
+    let mut app = hover_scene();
+    app.select_tool(vectorcraft_tools::shared::ID);
+    app.select_tool("selection");
+    let over = Point::new(150.0, 150.0);
+    let cmd = held(false, false, true, false);
+    let view = app.view_info();
+    assert_eq!(app.session.hover_tool_at(Some(over), &cmd, view), vectorcraft_tools::shared::ID, "Cmd lends the tool used last");
+    let outline = outline_box(&mut app, over, cmd).expect("the rectangle under the pointer is outlined");
+    assert!(same_box(Some(craft_geom::Rect::new(100.0, 100.0, 200.0, 200.0)), outline), "{outline:?}");
+}
+
 #[test]
 fn the_hover_outline_is_rebuilt_only_when_its_source_changes() {
     let cache = HoverOutlineCache::default();

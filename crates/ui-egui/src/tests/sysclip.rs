@@ -312,6 +312,28 @@ fn a_copy_that_shares_too_large_an_opacity_mask_offers_only_the_text_of_type() {
     assert_eq!(app.ui.status, format!("Copied with 1 note: {note}"));
 }
 
+/// When the system clipboard cannot be emptied for a Copy that has no formats, Paste takes that copy and leaves the text
+/// that another app copied before. Once that app copies again, Paste takes the new text.
+#[test]
+fn a_copy_without_formats_is_pasted_when_the_clipboard_cannot_be_emptied() {
+    let (mut app, board) = app();
+    copy_rect(&mut app);
+    copy_elsewhere(&board, vec![(TEXT, b"Old".to_vec())]);
+    app.session.clipboard.shared_mask_objects = 250_001;
+    refuse_writes(&board, true);
+    app.publish_clipboard(false);
+    background::wait_all(&mut app);
+    refuse_writes(&board, false);
+    assert_eq!(written(&board), [TEXT], "the other app's text is still there");
+    let refused = app.run("edit.paste", json!({})).unwrap_err();
+    assert!(refused.contains("would hold too many objects"), "{refused}");
+
+    copy_elsewhere(&board, vec![(TEXT, b"New".to_vec())]);
+    run(&mut app, "edit.paste", json!({}));
+    let NodeKind::Text(text) = &pasted(&app)[0].kind else { panic!("the other app's new text") };
+    assert_eq!(text.plain_text(), "New");
+}
+
 /// Where the clipboard is read only inside a paste event, type that shares too large an opacity mask
 /// offers its text in place of the SVG, and the status bar says why.
 #[test]

@@ -1732,6 +1732,7 @@ fn write_step(app: &mut VectorcraftApp, uid: u64, path: &str, target: SaveTarget
     let unasked = app.saves.flows.get(&uid).is_some_and(SaveFlow::write_unasked);
     // The flow ends here: the questions and options dialogs that follow run on the path alone.
     app.saves.release(uid);
+    app.saves.done.remove(&uid);
     if portal_renamed(&answered, &path) {
         let name = confirm_portal_name(app, &answered, &path);
         let folder = Path::new(&answered).parent().map(Path::to_path_buf);
@@ -3747,9 +3748,12 @@ pub(crate) fn show_with_notes(app: &mut VectorcraftApp, status: String, notes: V
 
 /// Clear the status bar's message and its hover notes when `left` is still what the status bar
 /// shows: a message with notes, and [`crate::state::UiState::status_sets`] when it was shown.
-/// A message set since stays, one with the same text included.
+/// A message set since stays, one with the same text included. An update of links that is still read does not show the
+/// message of `left` again once it ends.
 pub(crate) fn clear_notes_left(app: &mut VectorcraftApp, left: Option<(String, u64)>) {
-    if left.is_some_and(|(status, sets)| status == app.ui.status && sets == app.ui.status_sets) {
+    let Some((status, sets)) = left else { return };
+    crate::placing::drop_notes(app, &status, sets);
+    if status == app.ui.status && sets == app.ui.status_sets {
         app.status("");
         app.ui.status_notes = None;
         app.ui.status_startup_note_text.clear();
