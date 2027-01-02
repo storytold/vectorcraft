@@ -196,8 +196,8 @@ fn move_back(other: &Path, tmp: &Path) -> Result<(), Stopped> {
 
 /// A new file `tmp` that is about to replace `target`, with what [`keep_permissions`] keeps except the
 /// named streams, which [`put`] gives it, so that a private document is not readable beside `target` while
-/// it is written. A file that can't have them
-/// is a plain new file, with the permissions its folder gives it until [`put`].
+/// it is written. A file that can't have them is a plain new file, with the permissions its folder gives it
+/// until [`put`].
 pub(crate) fn create_like(tmp: &Path, target: &Path) -> io::Result<File> {
     drop(create_private(tmp)?);
     match take_over(target, tmp, true) {

@@ -3,9 +3,9 @@
 - A file named after an artboard, an asset, a slice, a library or a recovered document keeps the
   combining marks of its letters, and a zero-width joiner or non-joiner between two letters. So does a
   packaged font that is named after its family and style. Characters that no file name takes are still
-  replaced, or left out of a font's name. In Export for Screens and in a package, the second
-  of two names that differ only in a composed and a decomposed accent gets a number, as for two that
-  differ only in case.
+  replaced, or left out of a font's name. In Export for Screens, in a package, in an export of 3D
+  assets and in the destination folder of a batch, the second of two names that differ only in a
+  composed and a decomposed accent gets a number, as for two that differ only in case.
 - A WebP file that ends in its picture, or in the first frame of an animation, opens with the warning
   that a part of its picture may be missing, when enough of it is there to open it.
 - A save, a copy or an export to a path that ends in a slash, or that is a folder, is refused, and the

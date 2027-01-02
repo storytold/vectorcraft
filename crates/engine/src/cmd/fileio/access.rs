@@ -1260,9 +1260,9 @@ pub fn refuse_folder(path: &str) -> Result<()> {
 }
 
 /// An [`EngineError::ReadOnlyLocation`] when the file at `path` is read-only, and an error when `path` is the path
-/// of a folder. The atomic writers put a
-/// new file at the path, which the folder allows for a read-only file too. The writers of saves and exports
-/// ask this themselves: a caller that writes several files asks it about all of them before the first one.
+/// of a folder. The atomic writers put a new file at the path, which the folder allows for a read-only file
+/// too. The writers of saves and exports ask this themselves: a caller that writes several files asks it about
+/// all of them before the first one.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn refuse_read_only(path: &str) -> Result<()> {
     refuse_read_only_at(path, path)

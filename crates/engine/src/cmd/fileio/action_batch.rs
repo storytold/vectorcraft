@@ -25,6 +25,8 @@ use serde_json::json;
 use super::super::{ParamsPlace, check_switches, find_command, switch_or};
 use super::super::{Result, Session, bad, text_param};
 #[cfg(not(target_arch = "wasm32"))]
+use super::screens::fold;
+#[cfg(not(target_arch = "wasm32"))]
 use crate::EngineError;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::cmd::swatchlib::{concealed_file_name, concealed_library_ids};
@@ -532,8 +534,8 @@ impl ExistingFile {
     /// Whether the file is in the folder of `path`, with its extension and its name, then `-` or `_` and more. The
     /// artboard files of an export to `path` are named so, whatever extension that is.
     fn is_named_after(&self, path: &Path) -> bool {
-        let lower = |text: &std::ffi::OsStr| text.to_string_lossy().to_lowercase();
-        let parts = |file: &Path| Some((lower(file.file_stem()?), file.extension().map(lower)));
+        let folded = |text: &std::ffi::OsStr| fold(&text.to_string_lossy());
+        let parts = |file: &Path| Some((folded(file.file_stem()?), file.extension().map(folded)));
         let (Some((stem, ext)), Some(folder)) = (parts(path), path.parent()) else { return false };
         let follows = |name: &Path| {
             parts(name).is_some_and(|(name, of)| of == ext && name.strip_prefix(&stem).is_some_and(|rest| rest.starts_with(['-', '_'])))
@@ -1258,7 +1260,7 @@ fn batch_datasets(s: &mut Session, cmd: &str, run: &Run<'_>, log: Option<&ErrorL
     let stems = dataset_stems(&names, &doc_stem, run.dataset_file_naming, run, &st.doc, &saved)?;
     let outputs = dataset_output_extensions(run, &st.doc, &saved, "vectorcraft");
     // Reserve every planned stem and output so replacement stems leave later passes room.
-    let mut taken: HashSet<_> = stems.iter().map(|stem| stem.to_lowercase()).collect();
+    let mut taken: HashSet<_> = stems.iter().map(|stem| fold(stem)).collect();
     let mut reserved: HashSet<_> = stems.iter().flat_map(|stem| output_names(run.dest_folder, stem, &outputs, &st.doc)).collect();
     let doc_stem = safe_dataset_doc_stem(&doc_stem);
     // The document's own file may be saved over; no other file that was in the destination folder
@@ -1283,11 +1285,11 @@ fn batch_datasets(s: &mut Session, cmd: &str, run: &Run<'_>, log: Option<&ErrorL
                 let base = dataset_stem_base(name, &doc_stem, run.dataset_file_naming, i);
                 replacement = free_dataset_stem(&base, |candidate| {
                     candidate == base.as_str()
-                        || taken.contains(&candidate.to_lowercase())
+                        || taken.contains(&fold(candidate))
                         || output_names(candidate).iter().any(|name| reserved.contains(name) || written.contains(name))
                         || dataset_output_exists(run.dest_folder, candidate, &outputs, doc)
                 })?;
-                taken.insert(replacement.to_lowercase());
+                taken.insert(fold(&replacement));
                 reserved.extend(output_names(&replacement));
                 stem = &replacement;
                 planned_folder = outputs.iter().any(|output| output.folder);
@@ -1296,8 +1298,9 @@ fn batch_datasets(s: &mut Session, cmd: &str, run: &Run<'_>, log: Option<&ErrorL
         if let Some(log) = log {
             log.start(name);
         }
-        let lower = stem.to_lowercase();
-        let reserved_folder = |name: &str| (name != lower && taken.contains(name)) || (reserved.contains(name) && !(name == lower && planned_folder));
+        let own_name = fold(stem);
+        let reserved_folder =
+            |name: &str| (name != own_name && taken.contains(name)) || (reserved.contains(name) && !(name == own_name && planned_folder));
         let mut pass = || process_one_dataset(s, &run, &places, key, name, (stem, &reserved_folder), &mut written);
         let (selected, result) = match &kept {
             Some(kept) => crate::file_access::with_write_guard(KeptFiles::guard(kept, own.as_deref()), pass),
@@ -1336,9 +1339,9 @@ fn batch_datasets(s: &mut Session, cmd: &str, run: &Run<'_>, log: Option<&ErrorL
 }
 
 /// Whether `a` and `b` name the same directory entry: the same name listed in the same folder
-/// ([`listed_name`]). A file whose name differs from the other's only in case is another file on
-/// a case-sensitive file system, and a link to a file, hard or symbolic, is an entry of its own;
-/// two spellings of one name on a case-insensitive volume are the same entry.
+/// ([`listed_name`]). Two names with the same key ([`fold`]) are two files on a file system that
+/// tells them apart, and one entry on a volume that takes both for one name. A link to a file, hard
+/// or symbolic, is an entry of its own.
 #[cfg(not(target_arch = "wasm32"))]
 fn same_entry(a: &std::path::Path, b: &std::path::Path) -> bool {
     let (Some((dir, a)), Some((other, b))) = (named_entry(a), named_entry(b)) else { return false };
@@ -1360,20 +1363,26 @@ fn named_entry(path: &std::path::Path) -> Option<(std::path::PathBuf, &std::ffi:
 }
 
 /// The name the folder `dir` lists for the entry `name` names in it: `name` itself when the folder
-/// lists it, else the one listed name that differs from it only in case (on a volume that ignores
-/// case); none when there is no entry, a link that leads nowhere included, by that name.
+/// lists it, else the one listed name with the same key ([`fold`]), on a volume that ignores case or
+/// takes a composed and a decomposed accent for one. Where the folder lists several with that key, the
+/// one that differs from `name` only in case. None when there is no entry by that name. A link that
+/// leads nowhere is an entry.
 #[cfg(not(target_arch = "wasm32"))]
 fn listed_name(dir: &std::path::Path, name: &std::ffi::OsStr) -> Option<std::ffi::OsString> {
     dir.join(name).symlink_metadata().ok()?;
-    let lower = name.to_string_lossy().to_lowercase();
+    let key = fold(&name.to_string_lossy());
     let mut others = Vec::new();
     for listed in std::fs::read_dir(dir).ok()?.flatten().map(|entry| entry.file_name()) {
         if listed == name {
             return Some(listed);
         }
-        if listed.to_string_lossy().to_lowercase() == lower {
+        if fold(&listed.to_string_lossy()) == key {
             others.push(listed);
         }
+    }
+    if others.len() > 1 {
+        let lower = name.to_string_lossy().to_lowercase();
+        others.retain(|listed| listed.to_string_lossy().to_lowercase() == lower);
     }
     if others.len() == 1 { others.pop() } else { None }
 }
@@ -1451,11 +1460,11 @@ impl KeptFiles {
     }
 
     /// Whether the batch wrote the file `key` names: by that name, or by another spelling of it
-    /// that differs only in case and names the same entry ([`same_entry`]).
+    /// with the same key ([`fold`]) that names the same entry ([`same_entry`]).
     fn wrote(&self, key: &std::path::Path) -> bool {
         let written = self.written.borrow();
-        let lower = |path: &std::path::Path| path.to_string_lossy().to_lowercase();
-        written.contains(key) || written.iter().any(|w| lower(w) == lower(key) && same_entry(w, key))
+        let folded = |path: &std::path::Path| fold(&path.to_string_lossy());
+        written.contains(key) || written.iter().any(|w| folded(w) == folded(key) && same_entry(w, key))
     }
 }
 
@@ -1469,24 +1478,21 @@ fn source_stem(stem: &str) -> String {
     if stem.is_empty() { "file".to_string() } else { stem }
 }
 
-/// The names in lower case of the files and folders that a source with the stem `stem` writes
-/// into the destination folder ([`dataset_output_paths`]), artboard files included.
+/// The keys ([`fold`]) of the names of the files and folders that a source with the stem `stem`
+/// writes into the destination folder ([`dataset_output_paths`]), artboard files included.
 #[cfg(not(target_arch = "wasm32"))]
 fn output_names(folder: Option<&str>, stem: &str, outputs: &[DatasetOutput], doc: &vectorcraft_doc::Document) -> Vec<String> {
-    dataset_output_paths(folder, stem, outputs, doc)
-        .iter()
-        .filter_map(|path| path.file_name().and_then(|name| name.to_str()).map(str::to_lowercase))
-        .collect()
+    dataset_output_paths(folder, stem, outputs, doc).iter().filter_map(|path| path.file_name().and_then(|name| name.to_str()).map(fold)).collect()
 }
 
-/// When the file at `path` is inside `folder`: the name in lower case of the file, when it is
+/// When the file at `path` is inside `folder`: the key ([`fold`]) of the name of the file, when it is
 /// directly inside, or of the subfolder of `folder` that holds it, and whether it is the file's own.
 #[cfg(not(target_arch = "wasm32"))]
 fn name_in_folder(path: &str, folder: Option<&str>) -> Option<(String, bool)> {
     let folder = std::fs::canonicalize(folder?).ok()?;
     let path = std::fs::canonicalize(path).ok()?;
     let mut parts = path.strip_prefix(&folder).ok()?.components();
-    let first = parts.next()?.as_os_str().to_str()?.to_lowercase();
+    let first = fold(parts.next()?.as_os_str().to_str()?);
     Some((first, parts.next().is_none()))
 }
 
@@ -1495,8 +1501,8 @@ fn name_in_folder(path: &str, folder: Option<&str>) -> Option<(String, bool)> {
 /// or folder an earlier source wrote (`a.svg` writes the file `a.svg`, so the Export for Screens
 /// folder of `a.svg.svg` is `a.svg-2`), a name in `written` from the start (the source files and
 /// subfolders in the destination folder) other than its own file's, or the name of a file or folder
-/// already in the destination folder other than the source file itself. Names are compared without
-/// case.
+/// already in the destination folder other than the source file itself. Names are compared by their
+/// keys ([`fold`]).
 #[cfg(not(target_arch = "wasm32"))]
 struct StemPicker {
     stems: std::collections::HashSet<String>,
@@ -1505,17 +1511,17 @@ struct StemPicker {
 
 #[cfg(not(target_arch = "wasm32"))]
 impl StemPicker {
-    /// `names` gives the names in lower case of what a stem writes, `existing` whether one of them,
-    /// other than the source file itself, is already in the destination folder; `own` is the
-    /// source's own name.
+    /// `names` gives the keys ([`fold`]) of the names a stem writes, `existing` whether one of them,
+    /// other than the source file itself, is already in the destination folder; `own` is the key of
+    /// the source's own name.
     fn pick(&mut self, base: &str, names: impl Fn(&str) -> Vec<String>, existing: impl Fn(&str) -> bool, own: Option<&str>) -> String {
         let mut name = base.to_string();
         let mut n = 1usize;
         loop {
-            let lower = name.to_lowercase();
+            let key = fold(&name);
             let outputs = names(&name);
-            if !self.stems.contains(&lower) && outputs.iter().all(|f| !self.written.contains(f) || own == Some(f.as_str())) && !existing(&name) {
-                self.stems.insert(lower);
+            if !self.stems.contains(&key) && outputs.iter().all(|f| !self.written.contains(f) || own == Some(f.as_str())) && !existing(&name) {
+                self.stems.insert(key);
                 self.written.extend(outputs);
                 return name;
             }
@@ -1798,9 +1804,10 @@ fn process_one_file(
     let ext = super::extension(path);
     let pass = || -> Result<Value> {
         let (stem, planned_folder) = stem_for(s.doc()?, picker);
-        let lower = stem.to_lowercase();
-        let reserved =
-            |name: &str| (name != lower && picker.stems.contains(name)) || (picker.written.contains(name) && !(name == lower && planned_folder));
+        let own_name = fold(&stem);
+        let reserved = |name: &str| {
+            (name != own_name && picker.stems.contains(name)) || (picker.written.contains(name) && !(name == own_name && planned_folder))
+        };
         let names = PassNames::new(s, &stem, &ext, &reserved);
         let batch = play_steps(s, run, places, path, &names, written)?;
         // Folder sources open a file per pass: close after Save and Close / Folder.
@@ -1923,11 +1930,11 @@ fn dataset_stems(
     for (i, name) in names.iter().enumerate() {
         let base = dataset_stem_base(name, &doc_stem, naming, i);
         let candidate = free_dataset_stem(&base, |candidate| {
-            taken.contains(&candidate.to_lowercase())
+            taken.contains(&fold(candidate))
                 || output_names(run.dest_folder, candidate, &outputs, doc).iter().any(|name| reserved.contains(name))
                 || dataset_output_exists(run.dest_folder, candidate, &outputs, doc)
         })?;
-        taken.insert(candidate.to_lowercase());
+        taken.insert(fold(&candidate));
         reserved.extend(output_names(run.dest_folder, &candidate, &outputs, doc));
         stems.push(candidate);
     }
@@ -2386,10 +2393,10 @@ impl DatasetOutput {
         Self { ext, step_number: 1, artboards: false, joiner: "-", folder, picked: Vec::new(), map: None }
     }
 
-    /// The output file names in lower case for collision checks, image maps included.
+    /// The keys ([`fold`]) of the output file names for collision checks, image maps included.
     fn file_names(&self, stem: &str, parts: &[String]) -> Vec<String> {
         let stems = self.file_stems(stem, parts);
-        self.extensions().flat_map(|ext| stems.iter().map(move |stem| format!("{stem}.{ext}").to_lowercase())).collect()
+        self.extensions().flat_map(|ext| stems.iter().map(move |stem| fold(&format!("{stem}.{ext}")))).collect()
     }
 
     /// The paths of the output files in `folder`, image maps included.
@@ -2414,7 +2421,7 @@ impl DatasetOutput {
         taken_path: impl Fn(&Path) -> bool,
     ) -> Vec<String> {
         loop {
-            let base_name = format!("{}.{}", file_step_stem(stem, self.step_number), self.ext).to_lowercase();
+            let base_name = fold(&format!("{}.{}", file_step_stem(stem, self.step_number), self.ext));
             if taken(&base_name) {
                 self.step_number += 1;
                 continue;
@@ -2510,7 +2517,7 @@ pub(crate) fn normalized_absolute_path(path: &Path) -> Option<PathBuf> {
 }
 
 /// The assigned file name for a single write, or the reported files beside it for a multi-artboard write,
-/// then the linked images and image maps the write put beside them (`linked`).
+/// then the linked images and image maps the write put beside them (`linked`), each as its key ([`fold`]).
 /// A web font package writes one archive, and its `files` lists the archive's members.
 #[cfg(not(target_arch = "wasm32"))]
 fn written_names(assigned: &Path, result: &Value) -> Vec<String> {
@@ -2519,25 +2526,25 @@ fn written_names(assigned: &Path, result: &Value) -> Vec<String> {
     let beside = |key: &str| -> Option<Vec<String>> {
         let files = result.get(key)?.as_array()?.iter().filter_map(Value::as_str).map(Path::new).filter_map(normalized_absolute_path);
         let files = files.filter(|path| path.parent().is_some_and(|dir| Some(dir) == parent));
-        Some(files.filter_map(|path| path.file_name().and_then(|name| name.to_str()).map(str::to_lowercase)).collect())
+        Some(files.filter_map(|path| path.file_name().and_then(|name| name.to_str()).map(fold)).collect())
     };
     let web_package = result.get("format").and_then(Value::as_str) == Some("web");
     let files = if web_package { None } else { beside("files") };
     let mut names = files.unwrap_or_else(|| {
         let name = assigned.file_name().and_then(|name| name.to_str());
-        result.get("path").and_then(Value::as_str).and(name).map(str::to_lowercase).into_iter().collect()
+        result.get("path").and_then(Value::as_str).and(name).map(fold).into_iter().collect()
     });
     names.extend(beside("linked").unwrap_or_default());
     names
 }
 
-/// The names in lower case of the file at `path` and of the file it leads to through links, each
+/// The keys ([`fold`]) of the names of the file at `path` and of the file it leads to through links, each
 /// when it is directly inside `folder`, the destination folder: the folder holding it is `folder`
 /// with links followed ([`same_folder`]).
 #[cfg(not(target_arch = "wasm32"))]
 fn names_in_destination(path: &Path, folder: &Path) -> Vec<String> {
     let name = |path: &Path| {
-        let name = path.file_name()?.to_str()?.to_lowercase();
+        let name = fold(path.file_name()?.to_str()?);
         let parent = path.parent().filter(|parent| !parent.as_os_str().is_empty()).unwrap_or(Path::new("."));
         same_folder(parent, folder).then_some(name)
     };
@@ -2588,7 +2595,7 @@ fn file_identity(path: &Path) -> Option<FileIdentity> {
     crate::cmd::findfiles::real_path(path).ok()
 }
 
-/// The lowercase file name of `source` when it is in `folder`. Font and specimen exports protect
+/// The key ([`fold`]) of the file name of `source` when it is in `folder`. Font and specimen exports protect
 /// each open drawing's own file and the file it was read from.
 #[cfg(not(target_arch = "wasm32"))]
 fn open_font_source(source: &Path, folder: &str) -> Option<String> {
@@ -2597,7 +2604,7 @@ fn open_font_source(source: &Path, folder: &str) -> Option<String> {
     let parent = source.parent()?;
     let parent = if parent.as_os_str().is_empty() { Path::new(".") } else { parent };
     let parent = resolve_folder(parent)?;
-    (parent == folder).then(|| source.file_name().map(|name| name.to_string_lossy().to_lowercase())).flatten()
+    (parent == folder).then(|| source.file_name().map(|name| fold(&name.to_string_lossy()))).flatten()
 }
 
 /// What the files of a pass are named by: the stem picked for its source file or data set, the
@@ -2608,7 +2615,7 @@ struct PassNames<'a> {
     stem: &'a str,
     ext: &'a str,
     saved: serde_json::Map<String, Value>,
-    /// Whether a lowercase folder name is reserved by another pass.
+    /// Whether a folder name, given as its key ([`fold`]), is reserved by another pass.
     reserved: &'a dyn Fn(&str) -> bool,
 }
 
@@ -2640,7 +2647,7 @@ fn web_folder(folder: &str, pass: &PassNames<'_>, step: &Value, written: &mut Ha
     let first = if nested { 2 } else { 1 };
     for number in first.. {
         let stem = file_step_stem(pass.stem, number);
-        let name = stem.to_lowercase();
+        let name = fold(&stem);
         let path = output_folder(&parent, &stem)?;
         if (!nested && ((pass.reserved)(&name) || written.contains(&name))) || !existing_outputs(folder, vec![path.clone()]).is_empty() {
             continue;
@@ -3587,9 +3594,9 @@ mod tests {
         let next = if cfg!(unix) { 4 } else { 3 };
         let mut output =
             DatasetOutput { ext: "jpg".into(), step_number: 1, artboards: false, joiner: "-", folder: false, picked: Vec::new(), map: Some("html") };
-        let names = output.number_export("a", &[], Some(&dest.to_string_lossy()), |name| name == "a.jpg", |_| false);
+        let names = output.number_export("a", &[], Some(&dest.to_string_lossy()), |name| name == "A.JPG", |_| false);
         assert_eq!(output.step_number, next);
-        assert_eq!(names, [format!("a-{next}.jpg"), format!("a-{next}.html")]);
+        assert_eq!(names, [format!("A-{next}.JPG"), format!("A-{next}.HTML")]);
     }
 
     /// Override Export writes an Export 3D Assets step's mesh files into a folder for each data set
@@ -4133,7 +4140,7 @@ mod tests {
             assert_eq!(planned_steps(&run, &doc, "Alpha", "vectorcraft"), redirected, "{id} {ext}");
             assert_eq!(planned_steps(&Run { override_export: false, ..run }, &doc, "Alpha", "vectorcraft"), steps);
             let outputs = dataset_output_extensions(&run, &doc, &Default::default(), "vectorcraft");
-            assert_eq!(output_names(Some(&folder), "Alpha", &outputs, &doc), [format!("alpha.{ext}")], "{id} {ext}");
+            assert_eq!(output_names(Some(&folder), "Alpha", &outputs, &doc), [fold(&format!("Alpha.{ext}"))], "{id} {ext}");
             std::fs::write(&expected, b"keep").unwrap();
             let stems = dataset_stems(&["Alpha".into()], "source", "dataSetName", &run, &doc, &Default::default());
             assert_eq!(stems.unwrap(), ["Alpha-2"], "{id} {ext}");
@@ -4242,23 +4249,23 @@ mod tests {
 
         for (assigned, path) in [(via_parent.join("Batch.pdf"), dest.join("Proof.pdf")), (dest.join("Batch.pdf"), via_parent.join("Proof.pdf"))] {
             let result = json!({"files": [path]});
-            assert_eq!(written_names(&assigned, &result), ["proof.pdf"], "{assigned:?}: {result}");
+            assert_eq!(written_names(&assigned, &result), ["PROOF.PDF"], "{assigned:?}: {result}");
         }
     }
 
     #[test]
     fn written_names_uses_the_assigned_file_name_for_a_single_write() {
         let result = json!({"path": "Exports/Proof.pdf"});
-        assert_eq!(written_names(Path::new("exports/Proof.pdf"), &result), ["proof.pdf"]);
+        assert_eq!(written_names(Path::new("exports/Proof.pdf"), &result), ["PROOF.PDF"]);
     }
 
     #[test]
     fn written_names_include_linked_files_in_the_same_folder() {
         let folder = Path::new("out");
         let single = json!({"path": folder.join("a.svg"), "linked": [folder.join("Img1.png"), Path::new("other").join("img2.png")]});
-        assert_eq!(written_names(&folder.join("a.svg"), &single), ["a.svg", "img1.png"]);
+        assert_eq!(written_names(&folder.join("a.svg"), &single), ["A.SVG", "IMG1.PNG"]);
         let several = json!({"files": [folder.join("a-X.svg"), folder.join("a-Y.svg")], "linked": [folder.join("img1.png")]});
-        assert_eq!(written_names(&folder.join("a.svg"), &several), ["a-x.svg", "a-y.svg", "img1.png"]);
+        assert_eq!(written_names(&folder.join("a.svg"), &several), ["A-X.SVG", "A-Y.SVG", "IMG1.PNG"]);
     }
 
     /// [`writes_one_file`] gives what each format's export writes for the same options.
@@ -4350,7 +4357,7 @@ mod tests {
         let mut s = batch_document_with_link(&alias, &target);
         batch_export_after_link_write(&mut s, &dest, &alias);
         // Unix checked writes report the resolved path; also check the names from the link itself.
-        assert_eq!(names_in_destination(&alias, &dest), ["alias.svg", "alpha-a.svg"]);
+        assert_eq!(names_in_destination(&alias, &dest), ["ALIAS.SVG", "ALPHA-A.SVG"]);
         assert!(std::fs::symlink_metadata(&alias).unwrap().file_type().is_symlink());
         assert_eq!(file_names(&dest), ["Alpha-2-A.svg", "Alpha-2-C.svg", "Alpha-A.svg", "alias.svg"]);
     }
@@ -4427,6 +4434,21 @@ mod tests {
         std::os::unix::fs::symlink(dir.join("missing"), dir.join("dangling")).unwrap();
         let same = |name: &str| same_entry(&dir.join(name), &dir.join(name));
         assert_eq!(["missing", "dangling"].map(same), [false, true]);
+    }
+
+    /// A folder on Windows can hold one name with a composed and one with a decomposed accent. Each is
+    /// found by its own spelling in other letter case.
+    #[cfg(windows)]
+    #[test]
+    fn same_entry_tells_two_spellings_of_an_accent_apart() {
+        let dir = vectorcraft_testkit::TempDir::new("batch-same-entry-accent");
+        for name in ["\u{e9}.SVG", "e\u{301}.SVG"] {
+            std::fs::write(dir.join(name), b"old").unwrap();
+        }
+        let same = |a: &str, b: &str| same_entry(&dir.join(a), &dir.join(b));
+        assert!(same("\u{e9}.svg", "\u{e9}.SVG"));
+        assert!(same("e\u{301}.svg", "e\u{301}.SVG"));
+        assert!(!same("\u{e9}.svg", "e\u{301}.SVG"));
     }
 
     /// The file the document's link leads to may be replaced when its real path is spelled
@@ -4533,7 +4555,7 @@ mod tests {
             assert_eq!(results[index]["path"], json!((folder.join(name))));
             assert!(std::fs::read(dest.join(name)).unwrap().starts_with(b"%PDF-"), "{name}");
         }
-        assert_eq!(written_names(&dest.join("Alpha.pdf"), &results[0]), ["alpha.pdf"]);
+        assert_eq!(written_names(&dest.join("Alpha.pdf"), &results[0]), ["ALPHA.PDF"]);
     }
 
     #[test]
@@ -4562,7 +4584,7 @@ mod tests {
             assert_eq!(results[index]["path"], json!((dest.join(name))), "{result}");
             assert!(std::fs::read(dest.join(name)).unwrap().starts_with(b"PK"), "{name}");
         }
-        assert_eq!(written_names(&dest.join("Alpha.zip"), &results[0]), ["alpha.zip"]);
+        assert_eq!(written_names(&dest.join("Alpha.zip"), &results[0]), ["ALPHA.ZIP"]);
     }
 
     #[test]
@@ -4655,7 +4677,7 @@ mod tests {
         let rewritten = planned_steps(&run, &doc, "Alpha", "pdf");
         assert_eq!(rewritten[0]["params"]["path"], json!(std::path::Path::new("out").join("Alpha-2.pdf")));
         let outputs = dataset_output_extensions(&run, &doc, &Default::default(), "pdf");
-        assert_eq!(output_names(run.dest_folder, "Alpha", &outputs, &doc), ["alpha.pdf", "alpha-2.pdf"]);
+        assert_eq!(output_names(run.dest_folder, "Alpha", &outputs, &doc), ["ALPHA.PDF", "ALPHA-2.PDF"]);
     }
 
     #[test]

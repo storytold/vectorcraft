@@ -12321,7 +12321,8 @@ already walks Image Trace. Short agent entry points:
   from the one before there. A step without a folder writes no files: its entry in the `results` of that source file or
   data set holds them as `dataBase64`. When two source files have the same name without the extension
   (`a.svg` and `sub/a.svg`, `a.svg` and `a.ai`, or `a.svg` and `a..svg`), the folder destination and the overrides
-  add `-2`, `-3`… to the name for each later file (compared without case), as for data sets. They also add it when a
+  add `-2`, `-3`… to the name for each later file (compared without case, and with a composed and a
+  decomposed accent taken for one), as for data sets. They also add it when a
   later file's folder or file would have the name of a file or folder an earlier one wrote: with the folder
   destination, `a.svg` is saved as `a.svg`, so the Export for Screens folder of `a.svg.svg` is `a.svg-2`. When
   `destinationFolder` holds source files, only a file's own output takes its name, and no export folder takes the
@@ -20650,7 +20651,7 @@ destination and overridden Save/Export paths use the chosen stem with the output
 steps and the Folder destination's final output reserve the unnumbered name for their extensions, regardless of step
 order. Before each redirected export runs, Batch tries the unnumbered name, then `-2`, `-3`, and so on before the
 extension. It uses the current artboard names, numbered in the order the step exports its artboards, and compares file
-names without case. It skips names reserved for saves
+names without case, with a composed and a decomposed accent taken for one. It skips names reserved for saves
 or the Folder destination and names that redirected steps or the Folder destination wrote earlier in the batch, including per-artboard files,
 linked images and image maps. An image map's name counts when the exported artboard or `rect` shows an object with a
 URL and an Image Map shape. A visible object of that kind anywhere in the document, outside the artboards too, counts
@@ -20671,7 +20672,7 @@ up front when choosing stems for later sources and data sets, and moves a later 
 would write a name already written in the batch to the next free `-2`, `-3` suffix. An empty data
 set name under Data Set Name falls back to the document stem plus its three-digit ordinal. Batch writes `/`, `\`,
 `:`, `<`, `>`, `"`, `|`, `?`, `*` and control characters in the data set's name as `-`, and adds the next free `-2`,
-`-3` suffix to a stem already used in the batch (compared without case). An output already in a destination folder
+`-3` suffix to a stem already used in the batch (compared in the same way). An output already in a destination folder
 gets the next free suffix only when the batch may write that folder before it starts. A save in VectorCraft,
 template, AI or AIT format counts artboard file names when the document has any artboard; a per-artboard export
 counts them when the document has several artboards.
@@ -27292,7 +27293,8 @@ Inflate's puffed front and back: there the normals are smoothed, and an app that
 puff without facets ([three-d.md](three-d.md#3d-meshes)). Every corner also has texture coordinates from 0 to 1
 (`vt`, `TEXCOORD_0`, `primvars:st`), laid out for each kind of face as three-d.md describes. A mesh whose lists do not
 match, or that holds a value that is not a number, stops the export with "The 3D object's mesh is incomplete or holds a
-value that is not a number", and nothing is written. Files that would share a name get `-2`, `-3` and so on.
+value that is not a number", and nothing is written. Files that would share a name get `-2`, `-3` and so on,
+also when their names differ only in case or in a composed and a decomposed accent.
 A solid painted with a gradient or a pattern gets a PNG texture of that paint as it lies on the art before the 3D
 effect, flat and unlit. Every face shows the point of the art it is made from: a wall or bevel the point in front of it,
 with the twist and taper undone, a Revolve's surface the point of the profile that sweeps through it, and a Revolve's

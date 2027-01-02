@@ -44,7 +44,7 @@ pub struct RasterImage {
     /// [`psdread::ink_profile_note`]), the extra channels of a TIFF besides its alpha
     /// ([`vectorcraft_doc::cmyk::tiff_channels_left_out`]), the strips or tiles of a TIFF whose file is
     /// cut short, or the layer transparency of one past the limit ([`super::large_tiff::note`]), and that
-    /// a PNG, JPEG or GIF file ([`super::cut_short`]) or the merged image of a PSD or PSB file
+    /// a PNG, JPEG, GIF or WebP file ([`super::cut_short`]) or the merged image of a PSD or PSB file
     /// ([`psdread::MERGED_CUT_SHORT`]) ends early. Also that the resolution of a JPEG XL file was not
     /// looked for in all of it.
     pub note: Option<String>,

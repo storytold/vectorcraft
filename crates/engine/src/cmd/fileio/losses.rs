@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::load::{KnownFiles, ResolvedFile, file_identity};
+use super::screens::fold;
 use super::{absolute_path, format, format_for_name};
 use crate::DocState;
 use crate::cmd::{Result, bad, is_reading_saved_step};
@@ -154,8 +155,8 @@ impl OpenDrawing {
     }
 
     /// Whether `target`, which leads to the drawing, is the path of the drawing itself: the same name
-    /// in the same folder, also in other letter case where the folder has one entry for both
-    /// ([`is_one_entry`]).
+    /// in the same folder, also in other letter case or with its accents composed otherwise where the
+    /// folder has one entry for both ([`is_one_entry`]).
     fn is_own_path(&self, target: &str) -> bool {
         let (own, target) = (absolute_path(&self.file), absolute_path(target));
         let (own, target) = (Path::new(&own), Path::new(&target));
@@ -168,11 +169,11 @@ impl OpenDrawing {
 }
 
 /// Whether `a` and `b`, two paths in one folder that lead to one file, are one entry of that folder
-/// under two spellings: their names differ in letter case alone, neither is a symbolic link, and the
+/// under two spellings: their names have the same key ([`fold`]), neither is a symbolic link, and the
 /// file has one name. A file with more names (hard links) counts as two entries, since the system does
 /// not tell which of them a path uses.
 fn is_one_entry(a: &Path, b: &Path) -> bool {
-    let folded = |path: &Path| path.file_name().map(|name| name.to_string_lossy().to_lowercase());
+    let folded = |path: &Path| path.file_name().map(|name| fold(&name.to_string_lossy()));
     let is_no_link = |path: &Path| std::fs::symlink_metadata(path).is_ok_and(|meta| !meta.file_type().is_symlink());
     folded(a) == folded(b) && is_no_link(a) && is_no_link(b) && file_identity(a).is_some_and(|(_, names)| names == 1)
 }

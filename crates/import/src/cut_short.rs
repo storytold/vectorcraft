@@ -33,13 +33,18 @@ pub(super) fn note(bytes: &[u8]) -> Option<&'static str> {
 
 /// Does the WebP file `b` end before the data of its picture, or of its first frame, does? `None` when it
 /// ends before that part starts. The chunks are those of
-/// <https://developers.google.com/speed/webp/docs/riff_container>.
+/// <https://developers.google.com/speed/webp/docs/riff_container>. A file that starts with a `VP8X`
+/// chunk also ends at the size in its header for chunks that start there or later, which are not
+/// drawn. A chunk that starts before that is drawn whole when its data is there.
 fn webp_ends_early(b: &[u8]) -> Option<bool> {
     let size = usize::try_from(u32::from_le_bytes(*b.get(4..)?.first_chunk()?)).ok()?;
-    let b = b.get(..b.len().min(size.saturating_add(8)))?;
+    let limit = if b.get(12..16)? == b"VP8X" { size.saturating_add(8) } else { usize::MAX };
     // After `RIFF`, the size of the file and `WEBP`.
     let mut at = 12usize;
     loop {
+        if at >= limit {
+            return None;
+        }
         let (name, rest) = b.get(at..)?.split_first_chunk::<4>()?;
         let len = usize::try_from(u32::from_le_bytes(*rest.first_chunk()?)).ok()?;
         let end = at.checked_add(8)?.checked_add(len)?;
@@ -151,11 +156,20 @@ mod tests {
             for n in [end - 1, head.len() + 8, head.len() + 6, head.len() + 2, head.len(), head.len() - 1, 20, 12] {
                 assert_eq!(note(&file[..n]), Some(WEBP), "{before} {n} bytes");
             }
-            let cut_size = u32::try_from(end - 1 - 8).unwrap().to_le_bytes();
-            file[4..8].copy_from_slice(&cut_size);
-            assert_eq!(note(&file), Some(WEBP), "{before}");
+            // The size in the header ends in the picture, and then before it.
+            for (size, whole) in [(end - 1 - 8, None), (head.len() - 8, Some(WEBP)), (0, Some(WEBP))] {
+                file[4..8].copy_from_slice(&u32::try_from(size).unwrap().to_le_bytes());
+                assert_eq!(note(&file), whole, "{before} size {size}");
+                assert_eq!(note(&file[..end - 1]), Some(WEBP), "{before} size {size}");
+            }
         }
-        // The ICCP chunk declares more bytes than the container holds.
+        // A file of the picture alone is drawn whatever size its header gives.
+        for picture in [b"VP8 ", b"VP8L"] {
+            let file = [b"RIFF\0\0\0\0WEBP".to_vec(), chunk(picture, &[9; 21])].concat();
+            let end = 12 + 8 + 21;
+            assert_eq!((note(&file), note(&file[..end]), note(&file[..end - 1])), (None, None, Some(WEBP)));
+        }
+        // The ICCP chunk declares more bytes than the file holds.
         let huge = [&b"RIFF"[..], &52u32.to_le_bytes(), b"WEBPICCP", &[0xff; 4], &[0; 40]].concat();
         assert_eq!(note(&huge), Some(WEBP));
     }

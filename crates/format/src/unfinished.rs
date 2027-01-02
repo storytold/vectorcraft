@@ -189,10 +189,10 @@ pub fn copies_left_by_a_save(path: &Path, may_read: impl Fn(&Path) -> bool) -> V
 /// process has ended and neither an `.old` copy nor a `.keep` file, which marks content that an error named,
 /// exists. The names that `ReplaceFileW` left for the same mark go too, and then the mark. A mark whose
 /// process has ended also goes when it has no file and the whole folder could be looked at. A file without
-/// the `.unfinished` mark, or with an empty one, can be the only whole copy and stays. A candidate must be more than an hour older than the saved file.
-/// The first call for a file in this process looks at its folder. Nothing is removed unless `may_read`
-/// allows the file itself and the system's temporary folder, where the old content can be, and
-/// `may_write` is asked about each file. Best effort.
+/// the `.unfinished` mark, or with an empty one, can be the only whole copy and stays. A candidate must be
+/// more than an hour older than the saved file. The first call for a file in this process looks at its
+/// folder. Nothing is removed unless `may_read` allows the file itself and the system's temporary folder,
+/// where the old content can be, and `may_write` is asked about each file. Best effort.
 pub fn remove_unfinished(path: &Path, may_read: impl Fn(&Path) -> bool, may_write: impl Fn(&Path) -> bool) {
     static LOOKED: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
     let Ok(target) = file_there(path) else { return };

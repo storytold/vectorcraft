@@ -16,7 +16,7 @@ use vectorcraft_render::effects::{SolidMesh, exports_three_d};
 use super::edit::{refuse_symbol_part, roots_in_paint_order, selected_roots};
 use super::fileio::{
     DEFAULT_FORMAT_3D, FORMATS_3D, LibrarySurfaces, OutputCrops, SCREEN_SETTINGS_KEYS, TEXTURE_SIZE, TEXTURE_SIZES, Texture, TextureBudget,
-    TextureReads, check_files_not_lossy_overwrite, check_replaceable, check_screen_settings, create_dir, export_screens, first_screen_folders,
+    TextureReads, check_files_not_lossy_overwrite, check_replaceable, check_screen_settings, create_dir, export_screens, first_screen_folders, fold,
     image_maps, lossy_source, may_match_larger, mesh_file_names, mesh_files_in, readable_screen_settings, replaced, replaces_reply, safe_file_name,
     screen_file_names_of, store_screen_settings, textures, with_screen_export_preset,
 };
@@ -588,7 +588,7 @@ fn meshes_3d(d: &Document, ids: &[u64], size: u32, budget: &mut TextureBudget) -
     let shown = ids.iter().filter_map(|id| d.asset(*id)).flat_map(|a| &a.nodes).filter_map(|node| d.node(*node));
     // The steps that reading placed files reports are not assets.
     let d = &*cancel::quiet(|| vectorcraft_render::effects::three_d_document(d, shown));
-    // Every file's name, compared without case: a later file that would take one gets -2, -3…
+    // The key of every file's name ([`fold`]): a later file with the key of one of them gets -2, -3…
     let mut taken: HashSet<String> = HashSet::new();
     let mut reads = TextureReads::default();
     let mut files: NamedFiles = vec![];
@@ -602,13 +602,13 @@ fn meshes_3d(d: &Document, ids: &[u64], size: u32, budget: &mut TextureBudget) -
         let (made, warnings) = cancel::quiet(|| mesh_3d(d, a, size, budget, &mut reads, &taken))
             .map_err(|e| if cancel::is_cancelled() { EngineError::Cancelled } else { e })?;
         material_warnings.extend(warnings);
-        taken.extend(made.iter().map(|(n, _)| n.to_lowercase()));
+        taken.extend(made.iter().map(|(n, _)| fold(n)));
         files.extend(made);
     }
     Ok((files, material_warnings))
 }
 
-/// The files of the 3D asset `a`, with names that are not in `taken`, and the warnings of its
+/// The files of the 3D asset `a`, with names whose keys are not in `taken`, and the warnings of its
 /// library materials ([`meshes_3d`]).
 fn mesh_3d<'a>(
     d: &'a Document,
@@ -635,7 +635,7 @@ fn mesh_3d<'a>(
     let mut k = 1;
     loop {
         let names = mesh_file_names(&stem, format, &images).map_err(|e| bad(C, e))?;
-        if names.iter().all(|n| !taken.contains(&n.to_lowercase())) {
+        if names.iter().all(|n| !taken.contains(&fold(n))) {
             break;
         }
         k += 1;
