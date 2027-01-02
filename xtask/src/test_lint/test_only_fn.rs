@@ -206,7 +206,7 @@ fn is_restricted(mut head: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::super::loaded::Modules;
-    use super::super::{finish, git, is_scanned, mask};
+    use super::super::{finish, git, is_scanned, mask, places};
     use super::*;
 
     const LIB: &str = "crates/x/src/lib.rs";
@@ -228,10 +228,6 @@ mod tests {
         let changed: BTreeSet<String> = changed.map(|(path, _)| (*path).to_owned()).collect();
         let old = owned(before).into_iter().filter(|(path, _)| changed.contains(path)).collect();
         newly_left(&owned(now), &old, &changed, (&HashMap::new(), &HashMap::new()), &LintsOff::default())
-    }
-
-    fn places(hits: &[Hit]) -> Vec<(&str, usize)> {
-        hits.iter().map(|h| (h.path.as_str(), h.line)).collect()
     }
 
     #[test]

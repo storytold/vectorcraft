@@ -10,7 +10,7 @@
 //! params texts cannot read it ([`command_specs`]). The text can be in a constant or in a macro away from the
 //! command, so a change of any line of the file counts.
 
-use super::{File, Hit, Rule, command_params, command_specs, in_regions, item_at, words};
+use super::{File, Hit, Rule, command_params, command_specs, item_at, words};
 
 /// Whether the file can declare commands.
 pub(super) fn concerns(path: &str, src: &str) -> bool {
@@ -24,15 +24,10 @@ pub(super) fn hits(file: &File) -> Vec<Hit> {
     }
     let (codes, found) = command_specs::declared_in(&[(file.path.to_owned(), src.into_owned())]);
     let hit = |(code, declared): (usize, command_specs::Declared)| {
-        // What a macro stands for has offsets of its own, so its use counts by the line.
-        let used_at = codes[code].used_at;
-        let in_test = match used_at {
-            Some(line) => file.regions.iter().any(|&(from, to)| (file.lines.of(from)..=file.lines.of(to)).contains(&line)),
-            None => in_regions(&file.regions, declared.at),
-        };
-        if in_test {
+        if codes[code].is_test(declared.at) {
             return None;
         }
+        let used_at = codes[code].used_at;
         let why = match &declared.text {
             Some(text) => command_params::unread(text)?,
             // The uses of the macro give the text.
@@ -132,6 +127,9 @@ mod tests {
         let made = MADE.replace("set: \"attrs: {…}\"", "set: \"in any order\"");
         assert_eq!(shown(&made).len(), 1);
         assert_eq!(shown(&made.replace("\npub fn specs", "\n#[cfg(test)]\npub fn specs")), [], "a use of a macro in a test");
+        let made = MADE.replace("set: \"attrs?: {…}, charAttrs?: {…}\"", "set: \"in any order\"");
+        assert_eq!(shown(&made).len(), 1);
+        assert_eq!(shown(&made.replace("    v.extend(", "    #[cfg(test)]\n    v.extend(")), [], "a use of a macro in a statement of a test");
     }
 
     #[test]

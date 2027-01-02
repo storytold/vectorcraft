@@ -26,13 +26,14 @@
 //! It misses a test that has only a part of the message, and a text with an escape or a `{…}`. `--all` has no
 //! base and leaves this rule out.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 
+use super::loaded::included;
 use super::{
-    File, Hit, Overrides, Rule, allows, cached_read, changed_files, discover_path_overrides, enclosing_open, git, git_search, in_regions, is_allowed,
-    is_ident, is_scanned, is_test_file, literals_in, loops, mask, matching, module_cfgs, parallel, path_overrides, read_small, skip_ws, split_args,
-    texts_at, unescape, with_root_routes,
+    File, Hit, Overrides, Rule, Via, allows, cached_read, changed_files, crate_of, discover_path_overrides, enclosing_open, git, git_search,
+    in_regions, is_allowed, is_ident, is_scanned, is_test_file, literals_in, loops, mask, matching, module_cfgs, module_gate, module_parent,
+    parallel, path_overrides, read_small, skip_ws, split_args, texts_at, unescape, with_root_routes,
 };
 
 /// The fewest words of a message. The code can put a shorter one together from single words.
@@ -41,6 +42,8 @@ const WORDS: usize = 4;
 const LONGEST: usize = 200;
 /// How many messages one `git grep` looks for.
 const GREPPED: usize = 50;
+/// How many `include!`s a file is followed through.
+const INCLUDES: usize = 16;
 
 /// The messages that the change removed, each with a file that had it.
 type Removed = BTreeMap<String, String>;
@@ -99,13 +102,9 @@ pub(super) fn since(root: &Path, base: &str, files: &[String]) -> Result<Vec<Hit
     Ok(hits.into_iter().filter(|(text, _)| removed.contains_key(text)).map(|(_, hit)| hit).collect())
 }
 
-/// Those of the files `found`, each with texts of it, that code which ships can load: no `cfg` on a `mod`
-/// declaration above them keeps them to test builds.
-fn that_ship(
-    found: Vec<(String, Vec<String>)>,
-    read: &dyn Fn(&str) -> Option<String>,
-    overrides: &Overrides,
-) -> impl Iterator<Item = (String, Vec<String>)> {
+/// Those of the files `found`, each with what was found in it, that code which ships can load: no `cfg` on a
+/// `mod` declaration above them keeps them to test builds.
+fn that_ship<T>(found: Vec<(String, T)>, read: &dyn Fn(&str) -> Option<String>, overrides: &Overrides) -> impl Iterator<Item = (String, T)> {
     let paths: Vec<String> = found.iter().map(|(path, _)| path.clone()).collect();
     let of_tests = kept_to_tests(&paths, read, overrides);
     found.into_iter().filter(move |(path, _)| !of_tests.contains(path))
@@ -115,6 +114,60 @@ fn that_ship(
 fn kept_to_tests(paths: &[String], read: &dyn Fn(&str) -> Option<String>, overrides: &Overrides) -> HashSet<String> {
     let is_kept = |preds: &[String]| preds.iter().any(|pred| loops::test_only(pred));
     module_cfgs(paths, read, overrides).into_iter().filter(|(_, preds)| is_kept(preds)).map(|(path, _)| path).collect()
+}
+
+/// Those of `paths` that only test builds read: a `cfg` on a `mod` declaration above them keeps them to test builds, and
+/// every `include!` of them is in test code. `sources` has the path and the text of each file.
+pub(super) fn kept_to_tests_in(paths: &[String], sources: &[(String, String)]) -> HashSet<String> {
+    let by_path: HashMap<&str, &str> = sources.iter().map(|(path, src)| (path.as_str(), src.as_str())).collect();
+    let read = cached_read(|path| by_path.get(path).map(|src| (*src).to_owned()));
+    let overrides = path_overrides(sources.iter().map(|(path, src)| (path.as_str(), src.as_str())));
+    let ways = Ways { read: &read, overrides: &overrides, includes: includes(sources) };
+    paths.iter().filter(|path| ways.are_of_tests(path, INCLUDES)).cloned().collect()
+}
+
+/// The `include!`s of each file that one takes: the file with the `include!`, and whether it is in test code there.
+type Includes = HashMap<String, BTreeSet<(String, bool)>>;
+
+fn includes(sources: &[(String, String)]) -> Includes {
+    let with_include: Vec<&(String, String)> = sources.iter().filter(|(_, src)| src.contains("include")).collect();
+    let found = parallel::map(&with_include, |(path, src)| {
+        let loads = included(path, &crate_of(path), src, &mask(src));
+        if loads.is_empty() {
+            return vec![];
+        }
+        // The code without its tests has a space in place of an `include!` in test code.
+        let shipped = if is_test_file(path) { None } else { Some(loops::without_tests(&File::new(path, src))) };
+        let is_tested = |at: usize| shipped.as_ref().is_none_or(|m| m[at] == b' ');
+        loads.into_iter().map(|load| (load.file, (path.clone(), is_tested(load.at)))).collect::<Vec<_>>()
+    });
+    let mut includes = Includes::new();
+    for (file, place) in found.into_iter().flatten() {
+        includes.entry(file).or_default().insert(place);
+    }
+    includes
+}
+
+/// The ways in which a crate takes a file: a `mod`, with the `#[path]`s in `overrides`, and an `include!`.
+struct Ways<'a> {
+    read: &'a dyn Fn(&str) -> Option<String>,
+    overrides: &'a Overrides,
+    includes: Includes,
+}
+
+impl Ways<'_> {
+    /// Whether only test builds read the file `path`. A file with an `include!` of it is followed in turn, through `steps`
+    /// files.
+    fn are_of_tests(&self, path: &str, steps: usize) -> bool {
+        let gates = module_gate(path, self.read, self.overrides, 0, Via::Any);
+        let is_gated = gates.preds.iter().any(|pred| loops::test_only(pred));
+        let Some(places) = self.includes.get(path) else { return is_gated };
+        // The first file of a target has no `mod`, and the target reads it.
+        if steps == 0 || module_parent(path).is_none() {
+            return false;
+        }
+        (is_gated || gates.sources.is_empty()) && places.iter().all(|(file, is_tested)| *is_tested || self.are_of_tests(file, steps - 1))
+    }
 }
 
 /// Whether `new` has a line that names a crate of craft-libs and that `old` does not have.

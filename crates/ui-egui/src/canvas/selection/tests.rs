@@ -1188,22 +1188,33 @@ fn hidden_anchors_leave_the_marks_of_picked_anchors_and_segments() {
 /// while their lines stay.
 #[test]
 fn the_selection_tool_hides_the_points_of_meshes_envelopes_and_spines() {
-    let rectangle = json!({"x": 100, "y": 100, "width": 100, "height": 50});
-    let mut mesh = blank();
-    mesh.run("shape.rectangle", rectangle.clone()).unwrap();
-    mesh.run("object.mesh.create", json!({"rows": 2, "cols": 2})).unwrap();
-    let mut envelope = blank();
-    let art = id_of(&envelope.run("shape.rectangle", rectangle.clone()).unwrap());
-    let top = id_of(&envelope.run("path.create", json!({"d": "M100 100 L150 80 L200 100 L200 150 L100 150 Z"})).unwrap());
-    envelope.run("select.set", json!({"ids": [art.0, top.0]})).unwrap();
-    envelope.run("object.envelope.makeWithTopObject", json!({})).unwrap();
-    let mut warp = blank();
-    warp.run("shape.rectangle", rectangle).unwrap();
-    warp.run("object.envelope.makeWithWarp", json!({"style": "arc", "bend": 20})).unwrap();
-    let mut blend = blank();
-    let (whole, _) = turned_bar(&mut blend);
-    blend.run("select.set", json!({"ids": [whole.0]})).unwrap();
-    for (mut app, what) in [(mesh, "a mesh"), (envelope, "an envelope"), (warp, "a warp"), (blend, "a blend")] {
+    type Change = fn(&mut VectorcraftApp);
+    fn rectangle(app: &mut VectorcraftApp) -> NodeId {
+        id_of(&app.run("shape.rectangle", json!({"x": 100, "y": 100, "width": 100, "height": 50})).unwrap())
+    }
+    let cases: [(&str, Change); 4] = [
+        ("a mesh", |app| {
+            rectangle(app);
+            app.run("object.mesh.create", json!({"rows": 2, "cols": 2})).unwrap();
+        }),
+        ("an envelope", |app| {
+            let art = rectangle(app);
+            let top = id_of(&app.run("path.create", json!({"d": "M100 100 L150 80 L200 100 L200 150 L100 150 Z"})).unwrap());
+            app.run("select.set", json!({"ids": [art.0, top.0]})).unwrap();
+            app.run("object.envelope.makeWithTopObject", json!({})).unwrap();
+        }),
+        ("a warp", |app| {
+            rectangle(app);
+            app.run("object.envelope.makeWithWarp", json!({"style": "arc", "bend": 20})).unwrap();
+        }),
+        ("a blend", |app| {
+            let (whole, _) = turned_bar(app);
+            app.run("select.set", json!({"ids": [whole.0]})).unwrap();
+        }),
+    ];
+    for (what, draw) in cases {
+        let mut app = blank();
+        draw(&mut app);
         app.select_tool("selection");
         let outlined = seen(&app);
         assert!(!outlined.is_empty() && shown_paths(&marks(&app)).is_empty(), "{what} shows its lines without its points");

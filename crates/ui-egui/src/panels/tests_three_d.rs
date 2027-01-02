@@ -1914,7 +1914,9 @@ fn the_single_lines_box_sets_the_preference() {
 fn the_single_lines_box_shows_without_a_3d_object_first() {
     use crate::tests::panel_harness::Panel;
 
+    type Make = fn() -> VectorcraftApp;
     const BOX: &str = "Trace Strokes as Single Lines";
+    let no_document = || VectorcraftApp::new(Session::new(), Services::default());
     let unselected = || {
         let mut app = app();
         app.run("select.none", json!({})).unwrap();
@@ -1928,11 +1930,10 @@ fn the_single_lines_box_shows_without_a_3d_object_first() {
         app.run("select.set", json!({ "ids": [plain, solid] })).unwrap();
         app
     };
-    let no_document = VectorcraftApp::new(Session::new(), Services::default());
-    for (case, app, expands) in
-        [("no document", no_document, false), ("no selection", unselected(), false), ("no effect", app(), false), ("mixed", plain_first(), true)]
-    {
-        let mut panel = Panel::new(app, show);
+    let cases: [(&str, Make, bool); 4] =
+        [("no document", no_document, false), ("no selection", unselected, false), ("no effect", app, false), ("mixed", plain_first, true)];
+    for (case, make, expands) in cases {
+        let mut panel = Panel::new(make(), show);
         assert_eq!(panel.enabled("Expand as Wireframes"), expands, "{case}");
         panel.click(BOX);
         panel.frame();
