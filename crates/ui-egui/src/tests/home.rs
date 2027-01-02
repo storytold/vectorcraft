@@ -187,6 +187,23 @@ fn a_frame_reveals_a_document_edited_through_the_session() {
     assert!(app.ui.home_document.is_none(), "the covered copy is dropped once the Home screen closes");
 }
 
+/// Entering opacity mask editing under the Home screen shows the document, though it leaves nothing to save, and so
+/// does leaving it.
+#[test]
+fn entering_and_leaving_mask_editing_reveal_the_document() {
+    let mut app = app_with_doc();
+    app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 50, "height": 50})).unwrap();
+    app.run("shape.ellipse", json!({"x": 20, "y": 20, "width": 20, "height": 20})).unwrap();
+    app.run("select.all", json!({})).unwrap();
+    let mask = json!({"id": app.run("transparency.makeOpacityMask", json!({})).unwrap()["id"]});
+    for (command, params) in [("transparency.editOpacityMask", mask), ("transparency.stopEditingOpacityMask", json!({}))] {
+        app.run("app.home", json!({})).unwrap();
+        assert!(app.ui.home.is_some());
+        app.run(command, params).unwrap();
+        assert!(app.ui.home.is_none() && shows_document(&mut app), "{command} shows the document");
+    }
+}
+
 /// General › Show The Home Screen When No Documents Are Open (#394): off, an app with no document
 /// shows an empty window instead of the Home screen, and the Home button still opens it.
 #[test]

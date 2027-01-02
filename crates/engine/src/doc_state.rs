@@ -825,50 +825,71 @@ impl RecalledSelection {
     }
 }
 
-/// The documents that changes that are not edits to save (Puppet Warp pins dropped, Edit Text ended,
-/// type laid out again after a font change) replaced, each counted as having the content of the
-/// document it was replaced by ([`DocState::change_unsaved`]). Each chain of such changes is kept
-/// while its last document is held: type measured again in a state Undo brought back does not
-/// forget the state Redo returns to, which a save taken before may name. A document that nothing
-/// holds any more is dropped the next time one is added.
+/// Changes without an edit to save (including entering or leaving a mask,
+/// laying out type and stamping dates) put both snapshots in the same group.
+/// Undo can branch from any of them. Keep the parent as well for callers
+/// that need to know which document a change came from.
 #[derive(Clone, Debug, Default)]
 struct SameContent {
-    /// Each chain: the document its last change made, and the documents with its content that its
-    /// changes replaced, oldest first.
-    chains: Vec<(std::sync::Weak<Document>, Vec<std::sync::Weak<Document>>)>,
+    groups: Vec<Vec<Version>>,
+}
+
+#[derive(Clone, Debug)]
+struct Version {
+    doc: std::sync::Weak<Document>,
+    parent: Option<usize>,
 }
 
 impl SameContent {
-    /// Note that `now` replaced `before` without a change to its content.
     fn replaced(&mut self, before: std::sync::Weak<Document>, now: &Arc<Document>) {
-        self.chains.retain(|(last, _)| last.strong_count() > 0);
-        let at = self.chains.iter().position(|(last, _)| last.ptr_eq(&before));
-        let (last, replaced) = match at {
-            Some(i) => &mut self.chains[i],
-            None => {
-                self.chains.push((before.clone(), vec![]));
-                let Some(chain) = self.chains.last_mut() else { return };
-                chain
+        let mut added = false;
+        let mut remap = Vec::new();
+        self.groups.retain_mut(|group| {
+            // Find the parent before pruning. Arc::make_mut may just have
+            // released it, but its other descendants still belong together.
+            if let Some(i) = group.iter().position(|v| v.doc.ptr_eq(&before)) {
+                group.push(Version { doc: Arc::downgrade(now), parent: Some(i) });
+                added = true;
             }
-        };
-        replaced.retain(|d| d.strong_count() > 0);
-        if before.strong_count() > 0 {
-            replaced.push(before);
+            remap.clear();
+            let mut next = 0;
+            group.retain_mut(|v| {
+                v.parent = v.parent.and_then(|i| remap[i]);
+                let live = v.doc.strong_count() != 0;
+                remap.push(if live { Some(next) } else { v.parent });
+                next += usize::from(live);
+                live
+            });
+            group.len() > 1
+        });
+        if !added && before.strong_count() != 0 {
+            self.groups.push(vec![Version { doc: before, parent: None }, Version { doc: Arc::downgrade(now), parent: Some(0) }]);
         }
-        *last = Arc::downgrade(now);
     }
-    /// Whether `doc` is one of the documents with the content of `now`.
+
+    /// Whether changes without an edit led from `doc` to `now`.
     fn holds(&self, now: &Arc<Document>, doc: &Arc<Document>) -> bool {
-        self.chains.iter().any(|(last, replaced)| {
-            std::ptr::eq(last.as_ptr(), Arc::as_ptr(now)) && replaced.iter().any(|d| std::ptr::eq(d.as_ptr(), Arc::as_ptr(doc)))
-        })
+        for group in &self.groups {
+            let Some(v) = group.iter().find(|v| v.doc.as_ptr() == Arc::as_ptr(now)) else { continue };
+            let mut parent = v.parent;
+            while let Some(i) = parent {
+                if group[i].doc.as_ptr() == Arc::as_ptr(doc) {
+                    return true;
+                }
+                parent = group[i].parent;
+            }
+            return false;
+        }
+        false
     }
-    /// Whether `a` and `b` have the same content: they are one document, or one chain holds both.
+
+    /// Check a tab's saved state without allocating or walking its history.
     fn same(&self, a: &Arc<Document>, b: &Arc<Document>) -> bool {
-        let holds = |(last, replaced): &(std::sync::Weak<Document>, Vec<std::sync::Weak<Document>>), doc: &Arc<Document>| {
-            std::iter::once(last).chain(replaced).any(|d| std::ptr::eq(d.as_ptr(), Arc::as_ptr(doc)))
-        };
-        Arc::ptr_eq(a, b) || self.chains.iter().any(|chain| holds(chain, a) && holds(chain, b))
+        Arc::ptr_eq(a, b)
+            || self
+                .groups
+                .iter()
+                .any(|group| group.iter().any(|v| v.doc.as_ptr() == Arc::as_ptr(a)) && group.iter().any(|v| v.doc.as_ptr() == Arc::as_ptr(b)))
     }
 }
 
@@ -1265,7 +1286,7 @@ impl DocState {
     /// Unsaved changes: the document differs from the saved one (selection changes and changes that
     /// are not edits to save don't count, [`DocState::same_content`]).
     pub fn is_dirty(&self) -> bool {
-        !self.same_content(&self.saved_doc)
+        !self.is_saved(&self.doc)
     }
     /// Whether `doc`, the document now or the one a preview on show started from, has the content of
     /// the saved one.
@@ -1285,6 +1306,10 @@ impl DocState {
     /// that changes that are not edits to save replaced since ([`DocState::change_unsaved`]).
     pub fn same_content(&self, doc: &Arc<Document>) -> bool {
         Arc::ptr_eq(&self.doc, doc) || self.unsaved_changes.holds(&self.doc, doc)
+    }
+    /// Unchanged art, even if Undo forked the history before a date stamp.
+    pub(crate) fn same_art(&self, doc: &Arc<Document>) -> bool {
+        self.unsaved_changes.same(&self.doc, doc)
     }
     /// Whether the document has the same content and the same layer object for each id, or the
     /// same node if it has no layer object. A member edit or layout replaces its enclosing object,
@@ -1315,16 +1340,36 @@ impl DocState {
     /// Auto Size area type). A saved document stays saved, and a save or recovery copy taken of the
     /// document before counts as having its content ([`DocState::same_content`]).
     pub(crate) fn change_unsaved(&mut self, f: impl FnOnce(&mut Arc<Document>)) {
-        let saved = !self.is_dirty();
+        // A relayout during a mask visit must not look like a save made
+        // in that visit. Leaving an untouched mask restores parked Redo.
+        let saved = Arc::ptr_eq(&self.doc, &self.saved_doc);
         let before = Arc::downgrade(&self.doc);
         f(&mut self.doc);
         if !std::ptr::eq(before.as_ptr(), Arc::as_ptr(&self.doc)) {
+            // Redo of an entry after a relayout must return to this version.
+            self.history.symbol_edit_return.rebind(before.as_ptr(), &self.doc);
             self.unsaved_changes.replaced(before, &self.doc);
         }
         if saved {
             self.mark_saved();
         }
     }
+    /// Note that the edit that replaced `before` changed nothing to save, though it keeps its undo
+    /// step: entering or leaving opacity mask editing, whose temporary layer no save writes. The two
+    /// documents count as having the same content ([`DocState::same_content`]).
+    pub(crate) fn note_same_content(&mut self, before: &Arc<Document>) {
+        if !Arc::ptr_eq(before, &self.doc) {
+            self.unsaved_changes.replaced(Arc::downgrade(before), &self.doc);
+        }
+    }
+    /// A background save can stamp the dialog baseline separately from
+    /// the document on show. Undo still leads back through that baseline.
+    pub(crate) fn note_stamped_preview(&mut self, before: std::sync::Weak<Document>) {
+        if let Some(it) = &self.interaction {
+            self.unsaved_changes.replaced(before, &it.doc);
+        }
+    }
+
     /// Change the dates a save stamps with `f`, which is not an edit: an interaction that has not
     /// changed the document goes on from the stamped one, so it records no undo step for the dates,
     /// and the document before counts as having the content of the one now
@@ -1356,9 +1401,11 @@ impl DocState {
         self.unsaved_changes.replaced(before, &self.doc);
     }
     /// The document an undo step brings back for `start`, a document from before: the saved one
-    /// when a save stamped its dates on `start` without an edit between, else `start`.
+    /// when a save stamped its dates on `start` without an edit between, else `start`. A state saved
+    /// in opacity mask editing does not stand for the one before it.
     pub(crate) fn saved_from(&self, start: &Arc<Document>) -> Arc<Document> {
-        if self.unsaved_changes.holds(&self.saved_doc, start) { self.saved_doc.clone() } else { start.clone() }
+        let stamped = self.saved_doc.mask_edit == start.mask_edit && self.unsaved_changes.holds(&self.saved_doc, start);
+        if stamped { self.saved_doc.clone() } else { start.clone() }
     }
 
     /// Record `command` with `params` in the Action Studio list under `label`. `ran_on_stroke` is the
@@ -1503,7 +1550,7 @@ impl DocState {
     /// `gradient_marks`, the selected gradient stop, midpoint and freeform point from before the edit,
     /// with default-paint marks taken from the start of the undo group when one is open. It also keeps
     /// what Transform Again repeats before the edit ([`HistoryEntry::transform_again`]). When it enters
-    /// symbol editing, its original serial identifies the return to the saved redo steps.
+    /// symbol or opacity mask editing, its original serial identifies the return to the saved redo steps.
     pub(crate) fn push_undo(
         &mut self,
         label: String,
@@ -1551,7 +1598,10 @@ impl DocState {
         };
         let mut e = HistoryEntry::kept(group_label.unwrap_or(label), doc, selection, &self.doc);
         let back = &mut self.history.symbol_edit_return;
-        if back.entry.is_none() && self.doc.symbol_edit.is_some() && back.before.as_ref().is_some_and(|before| Arc::ptr_eq(before, &e.doc)) {
+        if back.entry.is_none()
+            && crate::history::in_editing_mode(&self.doc)
+            && back.before.as_ref().is_some_and(|before| Arc::ptr_eq(before, &e.doc))
+        {
             back.entry = Some(e.serial());
         }
         e.effect = effect.filter(|id| crate::history::effect_step_label(id) == Some(e.label.as_str()));
@@ -1564,7 +1614,7 @@ impl DocState {
         self.trim_history();
     }
 
-    /// Marks the newest undo step ([`HistoryEntry::edited_after_entry`]) when it is the one that entered symbol editing
+    /// Marks the newest undo step ([`HistoryEntry::edited_after_entry`]) when it is the one that entered symbol or opacity mask editing
     /// and the document has changed since `was` in a way that stays when the mode is left. Called for each edit that
     /// joins the newest step, with the document from before that edit, and for the step of a batch, a plug-in run or a
     /// script run, with the state right after entering.
@@ -1712,6 +1762,7 @@ impl DocState {
     /// End the interaction in progress, undoing what it changed.
     pub(crate) fn undo_interaction(&mut self) {
         if let Some(it) = self.discard_interaction() {
+            self.history.put_back_symbol_edit_return(&it.symbol_edit_return);
             if !Arc::ptr_eq(&self.doc, &it.doc) {
                 self.rollbacks += 1;
             }

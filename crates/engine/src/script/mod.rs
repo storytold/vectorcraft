@@ -840,7 +840,9 @@ fn script_changed_document(st: &mut crate::DocState, start: &mut crate::DocState
     // command in the run recorded a step. The working copy starts with no undo steps (`World::working`),
     // so any step it holds now was recorded in the run.
     let recorded = !st.history.undo.is_empty();
-    if st.same_content(&start.doc) || (!recorded && cmd::distortcmds::only_grid_view_changed(&st.doc, &start.doc)) {
+    // A run that only entered or left opacity mask editing changed nothing to save, but is a step.
+    let same = st.same_content(&start.doc) && st.doc.mask_edit == start.doc.mask_edit;
+    if same || (!recorded && cmd::distortcmds::only_grid_view_changed(&st.doc, &start.doc)) {
         return false;
     }
     if beside_art || script_changed_new_art(&st.history) {
@@ -2268,7 +2270,7 @@ impl Session {
                 if let Some(text) = self.script_user_text.as_mut().filter(|text| text.uid == st.uid) {
                     text.run_step = Some(before.clone());
                 }
-                // When the run entered symbol editing from the state it began in, the run's step is the
+                // When the run entered symbol or opacity mask editing from the state it began in, the run's step is the
                 // entering step from now on, with the edits the run made after entering.
                 let back = &mut st.history.symbol_edit_return;
                 if back.before.as_ref().is_some_and(|d| Arc::ptr_eq(d, &before)) {
