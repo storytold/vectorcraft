@@ -1515,9 +1515,15 @@ impl Outline {
         }
         let far = REACH + walls.margin + STEP;
         let mut outer = if near.walls.is_empty() { vec![] } else { meeting(&near.walls, Rect::from_points(p, q).inflate(far, far), work) };
-        // A wall behind both ends, by more than the curve between them turns, is ahead of no place on it.
-        let bow = if from.out == to.out { 0.0 } else { FLAT + base * (to.out - from.out).hypot() / 4.0 };
-        outer.retain(|(a, b)| [from, to].iter().any(|at| [a, b].into_iter().any(|end| (*end - at.p).dot(at.out) > -bow)));
+        if !outer.is_empty() {
+            // A wall behind the ends and the middle, by more than the curve turns between them, is ahead of no
+            // place on it. The middle counts where a curve turns one way and back.
+            let middle = self.side(curve, f64::midpoint(from.t, to.t));
+            let turn = (middle.1 - from.out).hypot().max((to.out - middle.1).hypot());
+            let bow = if turn == 0.0 { 0.0 } else { FLAT + base * turn / 2.0 };
+            let places = [(from.p, from.out), middle, (to.p, to.out)];
+            outer.retain(|(a, b)| places.iter().any(|(p, out)| [a, b].into_iter().any(|end| (*end - *p).dot(*out) > -bow)));
+        }
         if near.sparse && outer.is_empty() && near.evenly(&from, &to, work) {
             places.push(to);
             return;

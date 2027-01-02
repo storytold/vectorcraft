@@ -15,6 +15,7 @@
 //! its subpaths is thin for its length, and hard edges otherwise.
 
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -62,6 +63,10 @@ const MAX_LINES: usize = 1 << 17;
 
 /// The lines that a curve always gets when it needs them. A quarter of a small dot needs fewer.
 const CURVE_LINES: u32 = 8;
+
+/// The most that a curve can bend ([`bend`]), in pixels, for the drawing library to make it into lines: a
+/// thousand of them. The number of lines that [`craft_geom::flatten`] makes of a longer one is limited.
+const MAX_BEND: f64 = COARSE * 1024.0 * 1024.0;
 
 /// The most subpaths of a path whose holes are looked for. In a path with more of them that run both
 /// ways, those that run against the largest one stay as they are.
@@ -255,8 +260,9 @@ fn bend(from: Point, el: PathEl) -> f64 {
 
 /// `path`, in pixels, with its curves as lines. `tolerances` has how far those of each element can be from
 /// it, and [`FINE`] applies to elements without one. A curve that can be [`COARSE`] away stays a curve, which
-/// the drawing library makes into its own lines. `None` when all curves stay. When they need more than
-/// [`MAX_LINES`], those that need more than [`CURVE_LINES`] get fewer: all of them get twice the limit at most.
+/// the drawing library makes into its own lines, up to [`MAX_BEND`]. `None` when all curves stay. When they
+/// need more than [`MAX_LINES`], those that need more than [`CURVE_LINES`] get fewer: all of them get twice the
+/// limit at most.
 fn in_lines(path: &BezPath, tolerances: &[f64]) -> Option<BezPath> {
     let edges = || {
         let tolerances = tolerances.iter().copied().chain(std::iter::repeat(FINE));
@@ -265,7 +271,7 @@ fn in_lines(path: &BezPath, tolerances: &[f64]) -> Option<BezPath> {
     let (mut curves, mut lines) = (0_usize, 0.0_f64);
     for (_, _, bend, tolerance) in edges().filter(|(_, _, bend, _)| *bend > 0.0) {
         curves += 1;
-        lines += (bend / tolerance).sqrt().ceil();
+        lines += (bend / tolerance).sqrt().ceil().min(craft_geom::MAX_FLATTEN_PER_CURVE);
     }
     // The number of lines changes with the root of the tolerance.
     let wider = (lines / curves.saturating_mul(CURVE_LINES as usize).max(MAX_LINES) as f64).powi(2);
@@ -274,7 +280,7 @@ fn in_lines(path: &BezPath, tolerances: &[f64]) -> Option<BezPath> {
     for (el, from, bend, tolerance) in edges() {
         let few = tolerance.max(bend / f64::from(CURVE_LINES * CURVE_LINES));
         let tolerance = if wider > 1.0 { few.min(tolerance * wider) } else { tolerance };
-        if bend > 0.0 && tolerance < COARSE {
+        if (bend > 0.0 && tolerance < COARSE) || bend > MAX_BEND || bend.is_nan() {
             divided = true;
             craft_geom::flatten([PathEl::MoveTo(from), el], tolerance, |line| {
                 if matches!(line, PathEl::LineTo(_)) {
@@ -366,6 +372,28 @@ impl<'p> Shapes<'p> {
             let tolerance = within(whole(shape.iter().map(|&i| (self.rings[i].area, self.rings[i].length)), self.outline));
             for &i in shape {
                 out[self.rings[i].elements.clone()].fill(tolerance);
+            }
+        }
+        // Curves with the same ends can be the edge that two shapes share. They get the same lines, so no gap
+        // opens between the shapes.
+        if out.iter().any(|tolerance| *tolerance != FINE) {
+            let curves = || {
+                let ends = self.path.elements().iter().zip(starts(self.path)).map(|(el, from)| match *el {
+                    PathEl::QuadTo(_, to) | PathEl::CurveTo(_, _, to) => {
+                        let [a, b] = [from, to].map(|p| (p.x.to_bits(), p.y.to_bits()));
+                        Some((a.min(b), a.max(b)))
+                    }
+                    _ => None,
+                });
+                ends.enumerate().filter_map(|(i, ends)| Some((i, ends?)))
+            };
+            let mut closest = HashMap::new();
+            for (i, ends) in curves() {
+                let tolerance = closest.entry(ends).or_insert(COARSE);
+                *tolerance = out[i].min(*tolerance);
+            }
+            for (i, ends) in curves() {
+                out[i] = closest.get(&ends).copied().unwrap_or(out[i]);
             }
         }
         out
@@ -1925,15 +1953,42 @@ mod tests {
         }
     }
 
-    /// A curve with a control point too far away to measure stays a curve.
+    /// A curve with a control point far away gets a limited number of lines, also where others stay curves. One
+    /// too far away to measure is a line to its end.
     #[test]
-    fn a_curve_without_a_finite_length_stays() {
-        let mut path = dot(0.5);
-        path.move_to((0.0, 0.0));
-        path.curve_to((f64::MAX, f64::MAX), (-f64::MAX, f64::MAX), (1.0, 0.0));
-        let lines = in_lines(&path, &[]).expect("the dot is made into lines");
-        assert_eq!(curves(&lines), 1);
-        assert_eq!(lines.elements().last(), path.elements().last());
+    fn a_curve_with_a_far_control_point_gets_limited_lines() {
+        let most = 3 * craft_geom::MAX_FLATTEN_PER_CURVE as usize;
+        for (far, lines) in [(1e9, 100..most), (f64::MAX, 1..2)] {
+            let mut path = BezPath::new();
+            path.move_to((0.0, 0.0));
+            path.curve_to((far, far), (-far, far), (1.0, 0.0));
+            for tolerance in [FINE, COARSE] {
+                let drawn = in_lines(&path, &[tolerance; 2]).expect("it is made into lines");
+                assert_eq!((curves(&drawn), drawn.elements().last()), (0, Some(&PathEl::LineTo(Point::new(1.0, 0.0)))), "{far}");
+                let count = drawn.elements().len() - 1;
+                assert!(lines.contains(&count), "{count} lines for a point {far} away");
+            }
+        }
+    }
+
+    /// Two bands of different widths that share a curved edge get the same lines along it.
+    #[test]
+    fn shapes_that_share_an_edge_have_the_same_lines_there() {
+        let band = |from: f64, to: f64| {
+            let mut band = BezPath::new();
+            band.move_to((0.0, from));
+            band.curve_to((10.0, from + 8.0), (30.0, from + 8.0), (40.0, from));
+            band.line_to((40.0, to));
+            band.curve_to((30.0, to + 8.0), (10.0, to + 8.0), (0.0, to));
+            band.close_path();
+            band
+        };
+        let (thin, wide) = (band(0.0, 0.3), band(0.3, 6.3));
+        let path: BezPath = thin.iter().chain(wide.iter()).collect();
+        let tolerances = Shapes::new(&path, Outline::Fill(FillRule::EvenOdd)).tolerances();
+        let curved: Vec<f64> = path.iter().zip(tolerances).filter(|(el, _)| matches!(el, PathEl::CurveTo(..))).map(|(_, t)| t).collect();
+        let [outer, shared, same, far] = curved[..] else { panic!("four curves, not {curved:?}") };
+        assert!(outer == shared && shared == same && same < far, "{curved:?}");
     }
 
     /// A dot in the corner between four pixels covers half of each.
