@@ -11,12 +11,13 @@ use craft::ui::canvas::ViewCommands;
 use craft::ui::contract::Bind;
 use craft::ui::patterns::form_dialogs::{DialogFields, Param, ParamDialog, ParamKind};
 use craft::ui::runtime::env::{LengthUnits, UnitKind};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 use super::dialogs::Spec;
 use crate::VectorcraftApp;
 use crate::canvas::rulers::general_lengths;
-use crate::dialogs::form;
+use crate::dialogs::form::{self, RecordedColors};
+use crate::dialogs::row_color::ColorForm;
 use crate::dialogs::tool_options::reference_param;
 use crate::menus::{Sep, c, cp};
 
@@ -225,8 +226,19 @@ fn marks_rows(lengths: LengthUnits) -> Vec<Param> {
     ]
 }
 
+/// The values Mark Bounds of Each opens on.
+fn marks_opening() -> Map<String, Value> {
+    let values =
+        [("style", json!("corners")), ("bounds", json!("geometric")), ("length", json!(10)), ("weight", json!(1)), ("color", json!("#ff0000"))];
+    values.map(|(key, value)| (key.to_owned(), value)).into_iter().collect()
+}
+
+/// Mark Bounds of Each's params from the dialog, with the opening color until the row shows another.
 fn marks_params(fields: &DialogFields) -> Value {
-    Value::Object(form::json_of(&marks_rows(POINTS), fields))
+    let rows = marks_rows(POINTS);
+    let mut params = form::json_of(&rows, fields);
+    RecordedColors::of(ColorForm::Working, &rows, &marks_opening()).restore(&mut params, fields);
+    Value::Object(params)
 }
 
 fn grid_params(fields: &DialogFields) -> Value {
@@ -343,7 +355,7 @@ pub(crate) fn open(app: &mut VectorcraftApp, id: &str) -> Option<Result<Value, S
                 "artboardId": st.doc.artboards.get(crate::panels::artboards::selected(app, st.doc.artboards.len())).map(|a| a.id),
             }),
         ),
-        MARKS => (marks_rows(lengths), json!({ "style": "corners", "bounds": "geometric", "length": 10, "weight": 1, "color": "#ff0000" })),
+        MARKS => (marks_rows(lengths), Value::Object(marks_opening())),
         // The first selected object's size, as the command measures it (a side it lacks: the least).
         _ => {
             let (w, h) = st.selection.objects.first().and_then(|id| app.session.transform_box(&[*id])).map_or((100.0, 100.0), |b| {

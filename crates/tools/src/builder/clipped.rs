@@ -193,9 +193,11 @@ pub struct ShownPath<'a> {
 }
 
 /// Paths and compound paths (as one shape) of a subtree in paint order, cut to where the clipping
-/// masks in the subtree show them. Guides, clipping paths, hidden objects and paths that a mask
-/// hides are skipped. A Live Paint group contributes its faces and edges. Inline graphics in the type
-/// of a mask are measured from the symbols of `doc`, which does not have to hold `n`.
+/// masks in the subtree show them. Guides, hidden objects, paths that a mask hides and the clipping
+/// path of each clip in the subtree are skipped. A clipping path whose clip is not in the subtree counts
+/// as any path does: `n` itself, or a path that left its clip and still has the mark
+/// ([`Node::is_clipping_path`]). A Live Paint group contributes its faces and edges. Inline graphics in
+/// the type of a mask are measured from the symbols of `doc`, which does not have to hold `n`.
 pub fn shown_paths<'a>(doc: &Document, n: &'a Node, out: &mut Vec<ShownPath<'a>>) {
     visit_shown(doc, n, &mut vec![], 1.0, &mut |path| {
         out.push(path);
@@ -220,7 +222,7 @@ fn visit_shown<'a>(doc: &Document, n: &'a Node, masks: &mut Vec<Area>, opacity: 
         return n.children().into_iter().flatten().skip(1).any(|c| visit_shown(doc, c, masks, within(c), visit));
     }
     match &n.kind {
-        NodeKind::Path { guide: true, .. } | NodeKind::Path { clipping: true, .. } => false,
+        NodeKind::Path { guide: true, .. } => false,
         NodeKind::Path { .. } | NodeKind::Compound { .. } => shown_path(n, masks, opacity).is_some_and(visit),
         NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => {
             let Some((mask, area)) = mask_of(doc, n) else {
@@ -291,6 +293,32 @@ mod tests {
             let whole: Vec<_> = shown.iter().filter(|s| !s.cut).map(|s| s.leaf.id).collect();
             assert_eq!(whole, if shows { vec![art_id] } else { vec![] });
             assert_eq!(shows_an_outline(doc, &clip), shows);
+        }
+    }
+
+    /// A clip leaves out its own clipping path. By itself, and in a group that does not clip, a path with the
+    /// clipping path mark gives its outline, as a compound path with it does.
+    #[test]
+    fn a_clipping_path_is_left_out_only_of_the_clip_it_clips() {
+        use vectorcraft_doc::Appearance;
+
+        let doc = Document::new(100.0, 100.0);
+        let square = |id, side| Node::path(NodeId(id), craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, side, side)), Appearance::default_art());
+        let compound = Node::new(NodeId(4), NodeKind::Compound { children: vec![Arc::new(square(5, 20.0))], rule: FillRule::NonZero });
+        // The paths that `n` shows, each with whether a mask cuts it.
+        let shown = |n: &Node| {
+            let mut shown = vec![];
+            shown_paths(&doc, n, &mut shown);
+            shown.iter().map(|s| (s.leaf.id.0, s.cut)).collect::<Vec<_>>()
+        };
+        for (mut mask, id) in [(square(2, 20.0), 2), (compound, 4)] {
+            mask.set_clipping_path(true);
+            assert_eq!(shown(&mask), [(id, false)]);
+            assert!(shows_an_outline(&doc, &mask), "{id}");
+            let mut group = Node::group(NodeId(3), vec![Arc::new(square(1, 40.0)), Arc::new(mask)]);
+            assert_eq!(shown(&group), [(1, false), (id, false)]);
+            group.set_clips(true);
+            assert_eq!(shown(&group), [(1, true)]);
         }
     }
 

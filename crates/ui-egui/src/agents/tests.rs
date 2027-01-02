@@ -257,6 +257,161 @@ fn serving(base: &Path) -> (VectorcraftApp, Option<ControlClient>) {
     (app, Some(client))
 }
 
+/// Runs the command `id` as an agent's request.
+fn run_as_agent(app: &mut VectorcraftApp, client: &mut Option<ControlClient>, id: &str, params: Value) {
+    agent_request(app, client, "engine.execute", json!({"command": id, "params": params})).unwrap();
+}
+
+/// One frame of the whole app.
+fn frame(app: &mut VectorcraftApp) {
+    let ctx = app.ui_ctx.clone().unwrap_or_default();
+    crate::testing::app_frame(app, &ctx, egui::RawInput::default());
+}
+
+/// Advances the running script until `done`.
+fn run_until(app: &mut VectorcraftApp, done: impl Fn(&Session) -> bool) {
+    for _ in 0..1000 {
+        if done(&app.session) {
+            return;
+        }
+        crate::script_runs::poll(app);
+    }
+    panic!("the script did not get there");
+}
+
+/// A script that runs until it is stopped.
+const ENDLESS: &str = "while (true) $.sleep(1000);";
+
+// Turning Allow Agent Control off stops the scripts that an agent started: with a command, with the Startup Scripts folder
+// or with a click on a palette. A script that the person started goes on, and so does an agent's after a change of
+// another setting.
+#[test]
+fn turning_agent_control_off_stops_the_scripts_that_an_agent_started() {
+    type Start = fn(&mut VectorcraftApp, &mut Option<ControlClient>, &Path);
+    let by_command: Start = |app, client, _| run_as_agent(app, client, "script.run", json!({"source": ENDLESS}));
+    let by_person: Start = |app, _, _| drop(app.run("script.run", json!({"source": ENDLESS})).unwrap());
+    let startup_scripts: Start = |app, client, base| {
+        let scripts = base.join("in/Startup Scripts");
+        std::fs::create_dir(&scripts).unwrap();
+        for name in ["a.jsx", "b.jsx"] {
+            std::fs::write(scripts.join(name), ENDLESS).unwrap();
+        }
+        app.session.attach_startup_scripts_dir(scripts);
+        app.session.prefs.run_startup_scripts = true;
+        run_as_agent(app, client, "script.startup.run", json!({"reason": "menu"}));
+    };
+    let palette_click: Start = |app, client, _| {
+        let source = format!(
+            "#targetengine tools\nvar p = new Window('palette', 'Tools'); var go = p.add('button', undefined, 'Go'); \
+             go.onClick = function () {{ {ENDLESS} }}; p.show();"
+        );
+        app.run("script.run", json!({"source": source})).unwrap();
+        run_until(app, |s| !s.script_running());
+        let palette = app.session.script_palettes()[0].id;
+        run_as_agent(app, client, "script.palette.event", json!({"palette": palette, "event": "click", "control": "Go"}));
+        run_until(app, Session::script_running);
+    };
+    let off = json!({"allowAgentControl": false});
+    let other = json!({"whenAppClosed": "error"});
+    let cases = [
+        ("an agent's command", by_command, &off, false),
+        ("the startup scripts an agent runs", startup_scripts, &off, false),
+        ("an agent's click on a palette", palette_click, &off, false),
+        ("the person's script", by_person, &off, true),
+        ("an agent's command and another setting", by_command, &other, true),
+    ];
+    for (what, start, change, goes_on) in cases {
+        let base = folders("script-stops");
+        let (mut app, mut client) = serving(&base);
+        start(&mut app, &mut client, &base);
+        assert!(app.session.script_running(), "{what}");
+        app.run("prefs.agents", change.clone()).unwrap();
+        for _ in 0..5 {
+            frame(&mut app);
+        }
+        assert_eq!(app.session.script_running(), goes_on, "{what}");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+}
+
+// Turning Allow Agent Control off between two startup scripts that an agent runs stops the next one before it edits the
+// document.
+#[test]
+fn turning_agent_control_off_between_startup_scripts_stops_the_next_run() {
+    let base = folders("between-startup-scripts");
+    let (mut app, mut client) = serving(&base);
+    let scripts = base.join("in/Startup Scripts");
+    std::fs::create_dir(&scripts).unwrap();
+    std::fs::write(scripts.join("a.jsx"), "1;").unwrap();
+    std::fs::write(scripts.join("b.jsx"), "vc.run('shape.rectangle', {x: 0, y: 0, width: 5, height: 5});").unwrap();
+    app.session.attach_startup_scripts_dir(scripts);
+    app.session.prefs.run_startup_scripts = true;
+    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    let objects = |app: &VectorcraftApp| app.session.active().unwrap().doc.node_count();
+    let before = objects(&app);
+
+    run_as_agent(&mut app, &mut client, "script.startup.run", json!({"reason": "menu"}));
+    run_until(&mut app, |s| s.script_report().is_some() && s.script_name().is_none());
+    assert!(app.session.script_running(), "the next startup script is still queued");
+    app.run("prefs.agents", json!({"allowAgentControl": false})).unwrap();
+    crate::script_runs::poll(&mut app);
+    assert!(app.session.script_interrupt().is_set(), "the queued run gets the stop before its first slice");
+    frame(&mut app);
+    run_until(&mut app, |s| !s.script_running());
+    assert_eq!(objects(&app), before);
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+// The settings are read again before each slice of an agent's script. The slice that would end the script undoes it once
+// another window has saved that agents may no longer control the window.
+#[test]
+fn a_script_about_to_end_is_undone_once_agents_may_no_longer_control_the_window() {
+    let base = folders("script-ends");
+    let (mut app, mut client) = serving(&base);
+    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    let objects = |app: &VectorcraftApp| app.session.active().unwrap().doc.node_count();
+    let before = objects(&app);
+    let source = "vc.run('shape.rectangle', {x: 0, y: 0, width: 5, height: 5}); alert('drawn');";
+    run_as_agent(&mut app, &mut client, "script.run", json!({"source": source}));
+    run_until(&mut app, |s| s.script_dialog().is_some());
+    assert!(app.session.script_answer(vectorcraft_engine::script::DialogAnswer::Ok));
+    let Some(agents) = app.agents.as_mut() else { panic!("the app has its agents link") };
+    let mut settings = agents.settings().clone();
+    settings.allow_agent_control = false;
+    let saved_elsewhere = std::cell::Cell::new(Some((settings, true)));
+    agents.reload = Some(Box::new(move || saved_elsewhere.take()));
+    frame(&mut app);
+    assert!(!app.session.script_running());
+    assert_eq!(objects(&app), before, "what the script drew is undone");
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+// A window started with `--control` serves requests whatever Allow Agent Control is set to, so turning it off leaves the
+// script that a request started there running.
+#[test]
+fn a_script_goes_on_in_a_window_started_with_control() {
+    let base = folders("script-control");
+    let roots = AutomationRoots::new(&[&base.join("in")], &[&base.join("out")]).unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let save: super::SaveFn = Box::new(|_, _| Ok(()));
+    let agents = Agents::new(None, "VectorCraft test".into(), AgentSwitch::fixed(true, true), AgentSettings::default(), save);
+    let app = VectorcraftApp::new(Session::new(), Services::default()).with_control(rx).with_automation_roots(roots);
+    let mut app = crate::testing::windowed(app.with_agents(agents.launched_with_control(Some(1))));
+    let ctx = app.ui_ctx.clone().unwrap_or_default();
+    let params = json!({"command": "script.run", "params": {"source": ENDLESS}});
+    let (req, reply) = craft::automation::ControlRequest::new("engine.execute", params);
+    tx.send(req).unwrap();
+    app.run_control(&ctx);
+    assert_eq!(reply.try_recv().unwrap()["ok"], true);
+    assert!(app.session.script_started_confined());
+    app.run("prefs.agents", json!({"allowAgentControl": false})).unwrap();
+    for _ in 0..5 {
+        frame(&mut app);
+    }
+    assert!(app.session.script_running());
+    let _ = std::fs::remove_dir_all(&base);
+}
+
 fn refused(answer: &Result<Value, String>, why: &str) -> bool {
     answer.as_ref().is_err_and(|e| e.contains(why))
 }

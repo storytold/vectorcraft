@@ -1,8 +1,8 @@
 use super::super::{brush, plates};
-use super::art::{SymbolPdfs, element_name, sane};
+use super::art::{SymbolPdfs, element_name, links_by_object, sane};
 use super::containers::drop_commented_copies;
 use super::legacy_object::{LEGACY_TEXT, is_legacy_text, name_legacy_slots};
-use super::ops::{OwnBrushes, StyleBrushes, StyleParts, appearance_from_art_style, part_of_art_style, same_fitted_place};
+use super::ops::{Dictionaries, OwnBrushes, StyleBrushes, StyleParts, appearance_from_art_style, part_of_art_style, same_fitted_place};
 use super::placed_pdf::{PaintsUsed, PlacedInk, PlacedParts};
 use super::profile::IntoProfile;
 use super::types::{
@@ -10,14 +10,16 @@ use super::types::{
     settle_black,
 };
 use super::{
-    Affine, Arc, Artboard, BTreeSet, CANVAS_CENTRE, ColorMode, Document, FilePaints, Global, HashMap, Node, NodeId, NodeKind, Obj, OpacityMask,
-    Paint, Point, Reader, Rect, Structure, Swatch, Tok, TypePaint, Unit, Unread, V, obj,
+    Affine, Arc, Artboard, BTreeSet, CANVAS_CENTRE, ColorMode, Document, FilePaints, Global, HashMap, Lexer, Node, NodeId, NodeKind, Obj,
+    OpacityMask, Paint, Point, Reader, Rect, Structure, Swatch, Tok, TypePaint, Unit, Unread, V, obj,
 };
 use crate::import::ai::envelope::compared_pages;
 use crate::import::ai::obj::{Names, ReadAs};
 use crate::import::ai::style::ArtStyle;
 use crate::import::ai::type_paint::{Apart, NewNames};
 use crate::import::ai::{EVEN_ALONG_CURVES_KEY, NameEncoding, StepRoom, for_copies};
+use memchr::memmem;
+use std::borrow::Cow;
 use vectorcraft_color::GradientKind;
 use vectorcraft_doc::graph::{MAX_GRAPH_CATEGORIES, MAX_GRAPH_CSV, MAX_GRAPH_SERIES, drop_blank_data, value_csv};
 use vectorcraft_doc::separated::MAX_NAME;
@@ -529,6 +531,51 @@ pub(crate) fn program_artboard(ps: &[u8]) -> Option<Rect> {
     header.first_board().filter(|board| board.width() > 0.0 && board.height() > 0.0)
 }
 
+/// The large canvas scale that the editing data `data` declares before its layers
+/// ([`Reader::scale_for_definitions`]), 1 when it declares none.
+pub(crate) fn canvas_scale(data: &[u8]) -> f64 {
+    Reader::new(data).scale_for_definitions()
+}
+
+/// How many points a unit of editing data with the large canvas scale `canvas` ([`canvas_scale`]) can be on
+/// pages whose units are `pages` points: as many as one of those, or that scale.
+pub(crate) fn data_units(pages: &[f64], canvas: f64) -> Vec<f64> {
+    pages.iter().copied().chain((!pages.contains(&canvas)).then_some(canvas)).collect()
+}
+
+/// The editing data without included documents ([`Tok::Document`]).
+pub(super) fn own_data(data: &[u8]) -> Cow<'_, [u8]> {
+    let marker = memmem::Finder::new(b"%%BeginDocument");
+    if marker.find(data).is_none() {
+        return Cow::Borrowed(data);
+    }
+    let mut lex = Lexer::new(data);
+    let mut dictionaries = Dictionaries::default();
+    let (mut own, mut kept) = (Vec::new(), 0);
+    loop {
+        let before = lex.offset();
+        let Some(t) = lex.next_token() else { break };
+        dictionaries.pass(&t.tok, &mut lex, None);
+        if !matches!(t.tok, Tok::Document(_)) {
+            continue;
+        }
+        let line = marker.find_iter(lex.slice(before, lex.offset())).find_map(|comment| {
+            let before = data.get(..before + comment)?;
+            let line = before.strip_suffix(b"%_").unwrap_or(before);
+            line.last().is_none_or(|b| matches!(b, b'\n' | b'\r')).then_some(line.len())
+        });
+        if let Some(line) = line {
+            own.push(lex.slice(kept, line));
+            kept = lex.offset();
+        }
+    }
+    if own.is_empty() {
+        return Cow::Borrowed(data);
+    }
+    own.push(lex.slice(kept, data.len()));
+    Cow::Owned(own.concat())
+}
+
 /// The artboards (names, and rects in art space) of the editing data `data` that [`read`] can't
 /// read as a whole, as far as it gets: where to put the pages of its PDF part instead, and what to
 /// call them (#1068); and the index among them of the active artboard (`CropAreaActive`). `names`
@@ -572,7 +619,8 @@ type ArtboardsRead = (Vec<(String, Rect)>, Option<usize>);
 /// The `ArtboardArray` entry of the editing data `data` ([`artboard_array`]), with the
 /// `CropAreaActive` entry beside it, read on their own as [`artboards_read`] reads them.
 fn artboard_array_read(data: &[u8], names: &mut obj::Names) -> Option<ArtboardsRead> {
-    let (array, active) = artboard_array(data)?;
+    let data = own_data(data);
+    let (array, active) = artboard_array(&data)?;
     let mut alone = b"%_/Document :\n%_/Dictionary :\n".to_vec();
     alone.extend_from_slice(array);
     if let Some(active) = active {
@@ -946,7 +994,7 @@ pub struct Brushes {
 /// names and keeps the notes on those it brings in.
 pub fn brushes(data: &[u8], patterns: &[PatternDef], mode: ColorMode, names: &mut obj::Names) -> Option<Brushes> {
     // Brush objects are plug-in objects: data without one isn't read again.
-    memchr::memmem::find(data, b"BeginPluginObject")?;
+    memmem::find(data, b"BeginPluginObject")?;
     let mut r = read_definitions(data, mode, names.encoding, false, false);
     let (mut lib, mut notes) = r.brush_library()?;
     r.settle_definitions(&mut lib);
@@ -1672,7 +1720,7 @@ pub fn variables(data: &[u8], names: &mut obj::Names) -> VariableRead {
         }
     }
     // Reading can stop before the library: read its node on its own.
-    variable_sets_node(data).map_or(r.variables, |node| {
+    variable_sets_node(&own_data(data)).map_or(r.variables, |node| {
         let mut alone = b"%_/Document :\n%_/Dictionary :\n%_/Array :\n".to_vec();
         alone.extend_from_slice(node);
         alone.extend_from_slice(b"\n%_; (xmlnode-children) ,\n%_; /Recorded ,\n%_;\n");
@@ -2042,7 +2090,7 @@ impl<'a> Reader<'a> {
             // It had no object to go to, and what it doesn't read matters to none.
         } else if self.leave_out_unread && enabled && (mask.art.is_none() || !mask.unread.is_empty()) {
             return self.leave_out_mask_owner(mask, owner_shows);
-        } else if self.leave_out_unread && self.after_unread_object {
+        } else if self.leave_out_unread && self.after_unread_object && !self.after_object {
             // It goes with its owner, which isn't read.
             return Ok(());
         } else if let Some(art) = &mask.art {
@@ -2128,7 +2176,7 @@ impl<'a> Reader<'a> {
         if mask.art.is_none() {
             kinds.push("opacity masks without readable art".into());
         }
-        if self.after_unread_object {
+        if self.after_unread_object && !self.after_object {
             self.record_unread_mask(kinds, owner_shows);
             return Ok(());
         }
@@ -2145,6 +2193,10 @@ impl<'a> Reader<'a> {
             return Err(super::super::unread_error(kinds.iter()));
         }
 
+        // What the owner is in, when that is a copy, lacks it once the frame closes.
+        if owner_shows && self.reads_copies(self.hidden_ids.contains(&owner.id)) {
+            self.missing.objects += 1;
+        }
         // Keep the owner in its frame until it closes so trailing state still refers to it.
         self.unread_mask_owners.insert(owner.id, kinds.clone());
         self.skip_if(owner_shows);
@@ -2156,7 +2208,7 @@ impl<'a> Reader<'a> {
     /// Record the unread art of a mask that was left out.
     fn record_unread_mask(&mut self, kinds: Vec<String>, owner_shows: bool) {
         for kind in kinds {
-            if !owner_shows || !self.shown() {
+            if !owner_shows || !self.containers_show() {
                 self.hidden_unread.insert(kind);
             } else if !self.defer_to_mask(&kind) && !self.mark_unread(kind.clone()) {
                 if let Some(op) = kind.strip_prefix('`').and_then(|op| op.strip_suffix('`')) {
@@ -2287,7 +2339,7 @@ impl<'a> Reader<'a> {
     }
 
     /// The first artboard: the `/Document`'s first, else the crop marks, else [`Self::sized_board`].
-    fn first_board(&self) -> Option<Rect> {
+    pub(super) fn first_board(&self) -> Option<Rect> {
         self.artboards.first().map(|b| b.rect).or(self.cropmarks).or_else(|| self.sized_board())
     }
 
@@ -3400,6 +3452,7 @@ impl<'a> Reader<'a> {
             unread: if left_out_kinds.is_some() { vec![] } else { self.unread.into_marks() },
             left_out_kinds,
             unread_elsewhere: self.unread_elsewhere,
+            unread_links: links_by_object(self.unread_links, &self.unlinked),
             type_fills: self.type_fills,
             slot_names: self.slot_names,
             slot_frames: self.slot_frames,
@@ -4485,6 +4538,57 @@ mod tests {
             // Of two creator lines, the last one counts.
             assert_eq!(boards("14.0\n%%Creator: Some App 13.0"), (vec![], None), "{before}");
             assert_eq!(boards("13.0\n%%Creator: Some App 14.0"), one, "{before}");
+        }
+    }
+
+    /// A placed file can have a `/Document` of its own in the data that includes it. Its artboards and its
+    /// variables aren't those of this data, also when reading stops before both.
+    #[test]
+    fn the_document_of_a_placed_file_is_not_the_datas() {
+        use vectorcraft_testkit::ai::variable_library;
+
+        // The end of a layer that didn't start stops the reading.
+        let data = |documents: &[&str]| format!("%!PS\n%%EndComments\nLB\n{}", documents.concat());
+        let placed = |document: &str| format!("%%BeginDocument: a\n{document}%%EndDocument\n");
+
+        let board_at = |x: i32| {
+            format!(
+                "%_/Document :\n%_/Dictionary :\n%_/Array :\n%_/Dictionary :\n%_{x} 100 /RealPointRelToROrigin\n%_ (PositionPoint1) ,\n\
+                 %_{} 0 /RealPointRelToROrigin\n%_ (PositionPoint2) ,\n%_; ,\n%_; (ArtboardArray) ,\n%_0 /Int (CropAreaActive) ,\n\
+                 %_; /NotRecorded ,\n%_;\n",
+                x + 100
+            )
+        };
+        let boards = |documents: &[&str]| artboards(data(documents).as_bytes(), &mut obj::Names::default());
+        let (own, other) = (board_at(0), placed(&board_at(200)));
+        let one = (vec![("Artboard 1".to_string(), Rect::new(0.0, 0.0, 100.0, 100.0))], Some(0));
+        assert_eq!(boards(&[&own, &other]), one);
+        assert_eq!(boards(&[&other]), (vec![], None));
+
+        let named = |documents: &[&str]| {
+            let library = variables(data(documents).as_bytes(), &mut obj::Names::default()).variables;
+            library.variables.iter().map(|v| v.name.clone()).collect::<Vec<_>>()
+        };
+        let (own, other) = (variable_library(&["Own"], &["Set"]), placed(&variable_library(&["Other"], &["Set"])));
+        assert_eq!(named(&[&other, &own]), ["Own"]);
+        assert!(named(&[&other]).is_empty());
+    }
+
+    /// Removes included documents and borrows data without them.
+    #[test]
+    fn included_documents_are_left_out_of_the_data() {
+        let own = |data: &str| String::from_utf8(own_data(data.as_bytes()).into_owned()).unwrap();
+        assert_eq!(own("a\n%%BeginDocument: x\nb\n%%EndDocument\nc\n"), "a\nc\n");
+        assert_eq!(own("%_a\r%_%%BeginDocument: x\r%_b\r%_%%EndDocument\r%_c\r"), "%_a\r%_c\r");
+        let nested = "%%BeginDocument: x\n%%BeginDocument: y\nb\n%%EndDocument\nc\n%%EndDocument\n";
+        assert_eq!(own(&format!("{nested}d\n{nested}e")), "d\ne");
+        assert_eq!(own("a\n%%BeginDocument: x\nb\n"), "a\n");
+        let string = "(a\n%%BeginDocument: in a string\nb) % trailing comment\n\n";
+        assert_eq!(own(&format!("{string}{nested}c\n")), format!("{string}c\n"));
+        let binary = "%_/Document :\n%_/Binary : /ASCII85Decode ,\n%_(]<[%\n%;;;~>\n%_; (Profile) ,\n%_;\n";
+        assert_eq!(own(&format!("{binary}{nested}c\n")), format!("{binary}c\n"));
+        for none in ["", "a\nb %%BeginDocument: x\nc\n%%EndDocument\n", string] {
+            assert!(matches!(own_data(none.as_bytes()), Cow::Borrowed(data) if data == none.as_bytes()), "{none}");
         }
     }
 

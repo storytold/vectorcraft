@@ -70,6 +70,35 @@ fn guides_follow_the_objects_a_paste_centers_on_a_point() {
     }
 }
 
+/// Guides pasted with an object have to fit within the largest coordinate too. When the object has room around the point
+/// and its guide does not, both go to the nearest place where they fit, as far apart as they were, and the reply has a
+/// warning. An object as wide as the canvas and a guide on its edge go to the one place where they fit.
+#[test]
+fn a_paste_at_a_point_keeps_its_guides_within_the_largest_coordinate() {
+    let limit = vectorcraft_doc::Document::new(400.0, 300.0).coord_limit();
+    // The left edge and the width of the object, how far right of its center the guide is, the point and the object's place.
+    for (x, width, guide, point, place) in [(10.0, 20.0, 100.0, limit - 50.0, limit - 100.0), (-limit, 2.0 * limit, limit, 100.0, 0.0)] {
+        let mut s = Session::new();
+        run(&mut s, "file.new", json!({"width": 400, "height": 300}));
+        run(&mut s, "guide.add", json!({"vertical": true, "pos": x + width / 2.0 + guide}));
+        let rect = run(&mut s, "shape.rectangle", json!({"x": x, "y": 10, "width": width, "height": 20}))["id"].as_u64().unwrap();
+        run(&mut s, "select.set", json!({"ids": [rect]}));
+        run(&mut s, "guide.select", json!({"indexes": [0], "toggle": true}));
+        run(&mut s, "edit.copy", json!({}));
+        run(&mut s, "file.new", json!({"width": 400, "height": 300}));
+        let steps = s.doc().unwrap().history.undo.len();
+        let reply = run(&mut s, "edit.paste", json!({"center": [point, 150]}));
+        assert_eq!(reply["warnings"], json!([PASTE_NOT_CENTERED]), "{width} pt wide");
+        let st = s.doc().unwrap();
+        let center = st.doc.bounds_of(&[NodeId(reply["ids"][0].as_u64().unwrap())], false).unwrap().center();
+        assert!((center.x - place).abs() < 0.01 && (center.y - 150.0).abs() < 1e-6, "{width} pt wide: {center:?}");
+        let at = guides(&s);
+        assert_eq!(at.len(), 1);
+        assert!(at[0].0 && (at[0].1 - center.x - guide).abs() < 1e-6 && at[0].1 <= limit, "{width} pt wide: {at:?}");
+        assert_eq!(s.doc().unwrap().history.undo.len(), steps + 1);
+    }
+}
+
 #[test]
 fn guides_paste_in_place_onto_another_artboard_and_cut_removes_them() {
     let mut s = Session::new();

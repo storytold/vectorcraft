@@ -19,6 +19,9 @@ use vectorcraft_tools::meshedit::EditPoints;
 pub(crate) enum EditValidation<'a> {
     /// Check an outline replacement before Global Edit applies it and snaps the result.
     GlobalEditOutline { peer: &'a Node, replacement: &'a Node },
+    /// The settled edit `doc` is refused with the error [`OUT_OF_RANGE`], as when it reaches past the canvas. It is taken
+    /// back after this.
+    OutOfRange { doc: &'a Document },
     BeforeCommit {
         before: &'a Document,
         doc: &'a Document,
@@ -583,9 +586,11 @@ pub(crate) struct Settled {
 
 /// Settles `doc` after `edit`: Global Edit passes it on to the other members, checking each outline
 /// with `check_outline`, and what follows other art follows it ([`refresh_after_edit`]). Refuses a
-/// result too deep or off the canvas, or a pattern being edited whose tile art comes to paint the
-/// pattern itself. For [`Session::edit`], and for `document.patch` beneath an interaction, which
-/// edits the interaction's documents itself.
+/// result too deep or off the canvas, a pattern being edited whose tile art comes to paint the
+/// pattern itself, art that the opacity mask being edited can't hold or that would go with its
+/// editing layer, and a member of the Global Edit moved off the drawing area. For
+/// [`Session::edit`], and for `document.patch` beneath an interaction, which edits the
+/// interaction's documents itself.
 pub(crate) fn settle(
     doc: &mut Arc<Document>,
     selection: &mut Selection,
@@ -613,6 +618,8 @@ pub(crate) fn settle(
     // The whole key moves, with the objects in it that the edit did not name. A clipping
     // group measures as its mask, so each object inside the key is checked on its own.
     let held_ids = held_keys.map(|keys| keys.hold(Arc::make_mut(doc))).unwrap_or_default();
+    // Before the refresh, which deletes the editing layer once the masked object or its mask is gone.
+    cmd::maskedit::check_edited_mask(before, doc)?;
     let (inline, snapped, wrap_warnings) = refresh_after_edit(before, before_sel, doc, selection, inline, placed_backdrops)?;
     // Art made again above can leave a Template Repeater without the source the edit kept.
     doc.recheck_template_sources()?;
@@ -632,6 +639,7 @@ pub(crate) fn settle(
     {
         return Err(out_of_range());
     }
+    cmd::globaledit::check_members_on_drawing_area(before, doc, &spread.edited)?;
     Ok(Settled { spread, snapped, wrap_warnings, inline })
 }
 
@@ -1191,7 +1199,11 @@ impl Session {
             let settled =
                 settle(&mut st.doc, &mut st.selection, &edit, st.global_edit.as_ref(), st.inline_resolved.as_ref(), &|peer, replacement| {
                     validate(EditValidation::GlobalEditOutline { peer, replacement })
-                })?;
+                });
+            if matches!(&settled, Err(EngineError::Other(message)) if message == OUT_OF_RANGE) {
+                validate(EditValidation::OutOfRange { doc: &st.doc })?;
+            }
+            let settled = settled?;
             (spread, snapped) = (settled.spread, settled.snapped);
             // Each object is measured once, however many of its points the edit names, and `settle`
             // has measured the selected ones.
@@ -1204,6 +1216,7 @@ impl Session {
                 }
             }
             if !objects_in_range(&st.doc, &Vec::from_iter(edited)) {
+                validate(EditValidation::OutOfRange { doc: &st.doc })?;
                 return Err(out_of_range());
             }
             validate(EditValidation::BeforeCommit {

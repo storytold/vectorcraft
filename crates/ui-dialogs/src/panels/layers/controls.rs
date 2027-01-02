@@ -149,7 +149,7 @@ fn items(app: &VectorcraftApp) -> Vec<Item> {
         save_selection(app),
         Item::Separator,
         command("layer.merge", json!({}), tl!("Merge Selected"), taken.is_some_and(|t| t.merge)),
-        command("layer.flatten", json!({}), tl!("Flatten Artwork"), true),
+        command("layer.flatten", json!({}), tl!("Flatten Artwork"), doc.mask_edit.is_none()),
         command("layer.collectInNew", collect, tl!("Collect in New Layer"), collect_ok),
         Item::Submenu(
             tl!("Collect for Export").to_string(),
@@ -706,8 +706,12 @@ fn listed_current_layer(st: &vectorcraft_engine::DocState) -> Option<NodeId> {
 /// In isolation mode, whether the layer that New Layer (`sublayer` false; `top`: on top of every
 /// layer) or New Sublayer makes would be outside the isolated art, where the panel does not list
 /// it. New Layer goes beside the current layer, New Sublayer into the layer of the last highlighted
-/// row, else into the current layer, as `layer.new` and `layer.newSublayer` place them.
+/// row, else into the current layer, as `layer.new` and `layer.newSublayer` place them. Both are refused
+/// while an opacity mask is edited: the isolated layer of the mask takes no sublayer.
 pub fn new_layer_unlisted(st: &vectorcraft_engine::DocState, sublayer: bool, top: bool) -> bool {
+    if st.doc.mask_edit.is_some() {
+        return true;
+    }
     let Some(root) = st.isolation.filter(|i| st.doc.node(*i).is_some()) else { return false };
     if sublayer {
         let row = st.highlighted_rows().last().and_then(|r| st.doc.layer_containing(*r));

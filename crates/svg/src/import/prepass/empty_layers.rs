@@ -13,6 +13,7 @@ use crate::import::{
     depth::by_id,
     foreign_object::usvg_reads,
     layers::marked_layer,
+    text::uses_of_texts,
 };
 use craft_svg::tree::usvg;
 
@@ -416,8 +417,9 @@ fn top_layers<'a, 'input>(
         open.extend(inside.map(|around| (g.id(), Open { around, holds_one })));
     }
     let tops = layers.iter().flat_map(|(g, around)| read_from(*g, *around, &open)).map(|n| n.id()).collect();
-    let places = layer_places(xml, css, &open, &tops, left_out);
-    let has_loose = xml.descendants().any(|n| is_loose(n, &open) && !left_out.holds(n, css));
+    let text_uses = uses_of_texts(xml);
+    let places = layer_places(xml, css, &open, &tops, &text_uses, left_out);
+    let has_loose = xml.descendants().any(|n| is_loose(n, &open, &text_uses) && !left_out.holds(n, css));
     layers.retain(|(g, around)| {
         let place = read_from(*g, *around, &open).last().and_then(|n| n.parent_element());
         place.is_some_and(|p| places.contains(&p.id())) && !(has_loose && composited.contains(&g.id()))
@@ -450,13 +452,14 @@ struct Place {
 }
 
 /// The elements in `open` in which import reads layers: those that hold only layers (`tops`) and what
-/// joins one, with nothing beside the groups around them. usvg puts what a plain `<switch>` holds in the
-/// place of the `<switch>`, and leaves out what is `left_out`.
+/// joins one, with nothing beside the groups around them. The `<use>`s of `text_uses` join one as texts do.
+/// usvg puts what a plain `<switch>` holds in the place of the `<switch>`, and leaves out what is `left_out`.
 fn layer_places(
     xml: &roxmltree::Document,
     css: &css::Styles,
     open: &Opened,
     tops: &HashSet<roxmltree::NodeId>,
+    text_uses: &HashSet<roxmltree::NodeId>,
     left_out: &LeftOut,
 ) -> HashSet<roxmltree::NodeId> {
     let is_plain = |n: XNode, name: &str, plain: &str| css.own_as(n, name, |v| (v.trim() != plain).then_some(())).is_none();
@@ -475,7 +478,8 @@ fn layer_places(
         if !is_wrapper && !is_shape(n) || !is_top && left_out.holds(n, css) {
             continue;
         }
-        let joins = matches!(name, "text" | "flowRoot") || is_wrapper && css.display_in_usvg(n) == "none";
+        let is_text = matches!(name, "text" | "flowRoot") || text_uses.contains(&n.id());
+        let joins = is_text || is_wrapper && css.display_in_usvg(n) == "none";
         if let Some(place) = places.get_mut(outer) {
             place.objects += 1;
             place.is_mixed |= !is_top && !joins;
@@ -495,11 +499,12 @@ fn layer_places(
     place_of.into_iter().filter(|(_, place)| reads(*place)).map(|(id, _)| id).collect()
 }
 
-/// Is `n` art beside the layers in the elements `open` that import adds to one of them? With such art
-/// beside a layer with opacity, a blend mode, a mask or a filter, import makes one layer of all art.
-fn is_loose(n: XNode, open: &Opened) -> bool {
+/// Is `n` art beside the layers in the elements `open` that import adds to one of them, such as a `<use>` of
+/// `text_uses`? With such art beside a layer with opacity, a blend mode, a mask or a filter, import makes one
+/// layer of all art.
+fn is_loose(n: XNode, open: &Opened, text_uses: &HashSet<roxmltree::NodeId>) -> bool {
     is_drawn(n)
-        && matches!(n.tag_name().name(), "text" | "flowRoot" | "svg" | "switch")
+        && (matches!(n.tag_name().name(), "text" | "flowRoot" | "svg" | "switch") || text_uses.contains(&n.id()))
         && !open.contains_key(&n.id())
         && n.parent_element().is_some_and(|p| open.contains_key(&p.id()))
 }

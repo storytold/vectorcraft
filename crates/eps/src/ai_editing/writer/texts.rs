@@ -350,17 +350,33 @@ fn has_words(t: &TextObject) -> bool {
     t.runs.iter().any(|r| r.text.chars().any(|c| !c.is_whitespace()))
 }
 
-/// Is type `t` without words ([`has_words`]) area type or type on a path that draws nothing: no
-/// painted frame or path, and no line, tab leader or list marker on its white space? The reader makes
-/// an empty frame or path of such a story, and leaves blank point type out.
-fn blank_frame(t: &TextObject) -> bool {
-    if matches!(t.kind, TextKind::Point) || has_words(t) || t.type_path_appearance().is_some() {
-        return false;
-    }
-    let lined = |r: &TextRun| !r.text.is_empty() && (r.style.underline || r.style.strikethrough);
-    let (characters, tabbed) = (has_characters(t), t.runs.iter().any(|r| r.text.contains('\t')));
-    let marked = |p: &ParaStyle| (characters && p.list.is_some()) || (tabbed && p.tabs.iter().any(|s| !s.leader.is_empty()));
-    !t.runs.iter().any(lined) && !stored_paras(t).iter().any(marked)
+/// Has type `t` an underline or a strikethrough on a space or a tab ([`crate::import::takes_line`])?
+fn has_lines(t: &TextObject) -> bool {
+    t.runs.iter().any(|r| (r.style.underline || r.style.strikethrough) && r.text.chars().any(crate::import::takes_line))
+}
+
+/// Has type `t` without words ([`has_words`]) a list marker, or a tab that draws the leader of the stop it
+/// reaches? Both are glyphs with art or an outline of their own in its layout.
+fn has_markers(t: &TextObject) -> bool {
+    let paras = stored_paras(t);
+    let listed = || paras.iter().any(|p| p.list.is_some());
+    let led = || t.runs.iter().any(|r| r.text.contains('\t')) && paras.iter().any(|p| p.tabs.iter().any(|s| !s.leader.is_empty()));
+    has_characters(t)
+        && (listed() || led())
+        && vectorcraft_text::laid_out(t).glyphs.iter().any(|g| g.image.is_some() || g.colour.is_some() || !g.outline.elements().is_empty())
+}
+
+/// Does `n`, type `t`, draw something whatever its fills and strokes are: words, or a line, a tab leader, a
+/// list marker or a painted frame on its white space?
+pub(super) fn draws(n: &Node, t: &TextObject) -> bool {
+    has_words(t) || !crate::import::shows_nothing(n)
+}
+
+/// Is type `t` without words ([`has_words`]) written as type: area type, type on a path, or point type
+/// with a line on its white space ([`has_lines`]), without a painted frame or path, a tab leader or a
+/// list marker? The reader makes the same type of such a story, and leaves other blank point type out.
+fn holds_blank(t: &TextObject) -> bool {
+    (!matches!(t.kind, TextKind::Point) || has_lines(t)) && !has_markers(t) && t.type_path_appearance().is_none()
 }
 
 /// The fills and strokes of the runs of `texts`, one text object or the frames of a thread, patterns
@@ -406,8 +422,8 @@ pub(in crate::ai_editing) fn holds(n: &Node, t: &TextObject, wrap_held: bool) ->
 /// Can the text document hold type `t`, whatever the appearance of its object: point type that isn't
 /// mirrored, or area type or type on a path that is only moved ([`shape`]); characters other than
 /// inline graphics and ruby; solid, pattern or gradient fills and strokes (each pattern and gradient
-/// needs an art style too, [`TextDoc::places_held`]); some text, or an empty frame or path that draws
-/// nothing ([`blank_frame`])? Area type with wrap shapes only when `wrap_held` ([`wraps_held`]).
+/// needs an art style too, [`TextDoc::places_held`]); words, or white space written as type
+/// ([`holds_blank`])? Area type with wrap shapes only when `wrap_held` ([`wraps_held`]).
 pub(in crate::ai_editing) fn holds_type(t: &TextObject, wrap_held: bool) -> bool {
     let xf = t.xf.as_coeffs();
     let shape_ok = match &t.kind {
@@ -425,7 +441,7 @@ pub(in crate::ai_editing) fn holds_type(t: &TextObject, wrap_held: bool) -> bool
         && (t.wrap.is_empty() || wrap_held)
         && t.ruby.is_empty()
         && !t.stacks_warichu()
-        && (has_words(t) || blank_frame(t))
+        && (has_words(t) || holds_blank(t))
         && runs_held(t)
         && within_reader(t, story_scale(t))
 }
@@ -1393,6 +1409,7 @@ fn held_char(s: &CharStyle, [fill, stroke]: [Paint; 2], style_name: Option<Strin
         h_scale: s.h_scale,
         v_scale: s.v_scale,
         fill,
+        overprint_fill: s.overprint_fill,
         stroke,
         stroke_width: s.stroke_width,
         stroke_cap: s.stroke_cap,
@@ -1418,6 +1435,40 @@ fn held_char(s: &CharStyle, [fill, stroke]: [Paint; 2], style_name: Option<Strin
         features: crate::import::held_features(&s.features),
         ..CharStyle::default()
     }
+}
+
+/// `doc` with the type that is written as a story of its own, and that holds what a frame of a thread has from the
+/// frames before it ([`vectorcraft_text::thread::holds_frame_state`]), as type that shows the same without them
+/// ([`vectorcraft_text::thread::alone`]). This includes type in symbols and pattern tiles regardless of its
+/// id, and type elsewhere that no thread lists, such as an opacity mask made from a frame. It returns
+/// `None` when there is no such type.
+pub(in crate::ai_editing) fn with_frames_apart(doc: &Document) -> Option<Document> {
+    use vectorcraft_doc::{edit_branches_where, swatches::walk_with_masks};
+    use vectorcraft_text::thread::{alone, holds_frame_state};
+
+    let threaded: HashSet<NodeId> = doc.text_threads.iter().flatten().copied().collect();
+    let frame = |n: &Node| matches!(&n.kind, NodeKind::Text(t) if holds_frame_state(t));
+    let unlisted = |n: &Node| frame(n) && !threaded.contains(&n.id);
+    let mut any = doc.any_node(unlisted);
+    for art in doc.symbols.iter().map(|s| &s.art).chain(doc.patterns.iter().flat_map(|p| &p.art)) {
+        walk_with_masks(art, &mut |n| any |= frame(n));
+    }
+    if !any {
+        return None;
+    }
+    let mut apart = |n: &mut Node| {
+        if let NodeKind::Text(t) = &mut n.kind
+            && let Some(own) = alone(vectorcraft_text::FontDb::global(), t)
+        {
+            **t = own;
+        }
+    };
+    let mut out = doc.clone();
+    for art in out.symbols.iter_mut().map(|s| &mut s.art).chain(out.patterns.iter_mut().flat_map(|p| &mut p.art)) {
+        edit_branches_where(art, &frame, &mut apart);
+    }
+    out.edit_nodes_where(unlisted, apart);
+    Some(out)
 }
 
 /// `doc` with the stroke that the characters of a type object in one run have inside or outside their outlines
@@ -1621,7 +1672,6 @@ fn loses(
             kerning: s.kerning.filter(|k| *k == 0.0 || held_kerning(&s).is_some()),
             optical_kerning: s.optical_kerning,
             proportional_metrics: holds_proportional_metrics(&s, &r.text),
-            overprint_fill: s.overprint_fill,
             // Not part of the look, so losing it isn't reported.
             new_type: s.new_type,
             ..held_char(&s, [unlinked(&s.fill), unlinked(&s.stroke)], style_name, scripts)
@@ -2432,6 +2482,8 @@ impl TextDoc {
             d.push((54, paint(&ai_ops::in_mode(*c, self.color_mode), self.link(&st.stroke))));
         }
         d.extend([(56, V::Bool(fill.is_some())), (57, V::Bool(stroke.is_some()))]);
+        // Overprint Fill, as the reader reads key 59. No key is off, except where the run's style sets
+        // one ([`char_sheets::unset`]).
         if st.overprint_fill {
             d.push((59, V::Bool(true)));
         }
@@ -2908,7 +2960,7 @@ impl TextDoc {
     /// art style holds them (`styled`, the style of each such frame); `writable` says which frames are written where
     /// type can be text (every frame of the thread must be), and `wraps_held` which frames with wrap
     /// shapes the reader wraps the same ([`wraps_held`]; every frame with wrap shapes must be one).
-    /// Every frame of a thread of only white space must draw nothing ([`blank_frame`]).
+    /// Every frame of a thread of only white space must be one that is written as type ([`holds_blank`]).
     /// With a frame that has fills, strokes or effects of its own that show, whose drawn look the
     /// reader replaces with the type, a paragraph split between two frames must have the same
     /// attributes in both, and the text document must have room for the story's attributes, which
@@ -2960,7 +3012,7 @@ impl TextDoc {
         let own = !members.iter().all(|n| plain(n));
         // The attributes lost by joining the frames' text.
         let joining = split_differs || kerning_past_reader(&whole.runs);
-        let blank = || texts.iter().all(|t| blank_frame(t));
+        let blank = || texts.iter().all(|t| holds_blank(t));
         if (own && joining) || !(has_words(&whole) || blank()) {
             return false;
         }
@@ -4107,12 +4159,13 @@ mod tests {
         assert_eq!(w.add(&first, Affine::IDENTITY), Some(0));
         let (mark, own, counted) = (w.written(), story_text(&w, 0), (w.doc_bytes, w.doc_values, w.tab_stops));
         assert_eq!((w.add(&plain, Affine::IDENTITY), w.options_dropped(), w.tab_stops), (Some(1), true, 0));
-        // White space with a line under it isn't written as a story.
-        let (mut doc, lined) = frames([" ", "\n"]);
-        let NodeKind::Text(t) = &mut doc.node_mut(lined[0]).unwrap().kind else { panic!("the first frame") };
-        t.runs[0].style.underline = true;
-        assert!(!add_thread(&mut w, &doc, &lined));
-        assert_eq!(w.threaded(lined[0]), None);
+        // White space with a tab leader isn't written as a story.
+        let (mut doc, led) = frames(["\t", "\n"]);
+        let NodeKind::Text(t) = &mut doc.node_mut(led[0]).unwrap().kind else { panic!("the first frame") };
+        let leader = TabStop { position: 30.0, align: TabAlign::Right, leader: ".".into(), align_on: '.' };
+        t.set_all_paras(ParaStyle { tabs: vec![leader], ..ParaStyle::default() });
+        assert!(!add_thread(&mut w, &doc, &led));
+        assert_eq!(w.threaded(led[0]), None);
         w.take_back(mark);
         assert_eq!((w.options_dropped(), w.stories.len(), story_text(&w, 0)), (false, 1, own));
         assert_eq!((w.doc_bytes, w.doc_values, w.tab_stops), counted);

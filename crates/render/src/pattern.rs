@@ -97,7 +97,7 @@ struct Deps {
 
 impl Deps {
     fn art(doc: &Document) -> impl Iterator<Item = &Arc<Node>> {
-        doc.patterns.iter().flat_map(|p| &p.art).chain(doc.symbols.iter().map(|s| &s.art))
+        doc.patterns.iter().flat_map(|p| p.color_roots()).chain(doc.symbols.iter().map(|s| &s.art))
     }
 
     fn pixels(doc: &Document) -> impl Iterator<Item = &Arc<Vec<u8>>> {
@@ -478,11 +478,12 @@ fn draft_can_change_in(doc: &Document, art: &[Arc<Node>], depth: u32, seen: &mut
     })
 }
 
-/// Hash what pattern `def`'s tiling is drawn from, as the tile cache checks it: its name, the
-/// addresses of its art, its tile, tile type and overlap.
+/// Hash what pattern `def`'s tiling is drawn from, as the tile cache checks it: its name, the number
+/// of tile objects, the addresses of its art and stand-in art, its tile, tile type and overlap.
 pub(crate) fn hash_tiling(def: &PatternDef, h: &mut impl Hasher) {
     def.name.hash(h);
-    def.art.iter().for_each(|a| (Arc::as_ptr(a) as usize).hash(h));
+    def.art.len().hash(h);
+    def.color_roots().for_each(|a| (Arc::as_ptr(a) as usize).hash(h));
     [def.tile.x0, def.tile.y0, def.tile.x1, def.tile.y1].map(f64::to_bits).hash(h);
     std::mem::discriminant(&def.tile_type).hash(h);
     if let TileType::BrickByRow { offset } | TileType::BrickByColumn { offset } = def.tile_type {

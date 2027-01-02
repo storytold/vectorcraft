@@ -38,6 +38,17 @@ impl Drop for WrittenHidden {
     }
 }
 
+/// What the file being written holds, as [`WrittenHidden`] sets it, for the work an export hands to
+/// another thread.
+pub(super) fn held_artwork() -> HiddenArtwork {
+    WRITTEN.get()
+}
+
+/// Sets what the file being written holds ([`held_artwork`]).
+pub(super) fn set_held_artwork(held: HiddenArtwork) {
+    WRITTEN.set(held);
+}
+
 /// Does the file hold `n`, shown or hidden?
 pub(super) fn written(n: &Node) -> bool {
     n.visible || WRITTEN.get().holds(n)

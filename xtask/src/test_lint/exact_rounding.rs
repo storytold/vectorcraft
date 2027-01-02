@@ -12,7 +12,7 @@
 //! `reduce` or `fold` that makes the union of boxes. A box that gets room (`inflate`) or another value,
 //! one that is made of numbers and a containment that the condition denies are not reported.
 
-use super::flow::{Callable, Span, arguments, binding, callables, called, is_method, locals, path_start, receiver, unborrowed};
+use super::flow::{Callable, Span, arguments, binding, callables, called, closure_body, is_method, locals, path_start, receiver, unborrowed};
 use super::{
     File, Hit, Rule, calls_at, closure_body_start, contains, enclosing_open, is_assert_macro, is_assignment, is_ident, let_pattern_end, macro_calls,
     matching, norm, skip_ws, split_args, statement_end, words,
@@ -242,9 +242,8 @@ impl Art<'_> {
             return (boxes && !any(&|name| matches!(name, "inflate" | "inset")) && index.is_none()).then(Vec::new);
         }
         if RUNS.contains(&name.as_str()) {
-            let (from, to) = *arguments(m, at).first()?;
-            let body = m[from..to].starts_with(b"||").then(|| skip_ws(m, from + "||".len()))?;
-            return self.measured(last_of(m, (body, to)), steps + 1, index);
+            let step = *arguments(m, at).first()?;
+            return self.measured(last_of(m, (closure_body(m, step)?, step.1)), steps + 1, index);
         }
         let own = called(self.file, &self.all, &name, at);
         let [only] = own.as_slice() else { return None };
@@ -399,6 +398,8 @@ mod tests {
                 .to_owned(),
             "let (whole, cull) = with_fonts_unchanged(|| {\n    let r = Renderer::new();\n    (art_bounds(&d), r.effect_bounds(&symbols, &n))\n});\n\
              let (whole, cull) = (whole.unwrap(), cull.unwrap());\nassert!(cull.contains_rect(whole) && cull.height() > whole.height());"
+                .to_owned(),
+            "let cull = with_fonts_unchanged(move || cull_bounds(&symbols, &n));\nassert!(cull.unwrap().contains_rect(n.visual_bounds().unwrap()));"
                 .to_owned(),
             "let page = clip.geometric_bounds().ok_or(\"no page\")?;\nassert!(page.contains_rect(n.geometric_bounds().ok_or(\"no art\")?));"
                 .to_owned(),

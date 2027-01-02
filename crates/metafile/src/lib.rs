@@ -19,6 +19,10 @@
 //!   point: fills are polygons cut to the picture's frame, strokes their filled outlines, and images
 //!   24-bit pixel maps over white (see `pict`).
 //!
+//! In all three, opaque white art in Difference or Exclusion becomes an inversion of the art below it under
+//! the conditions in `docs/mcp.md`. All other art in a blending mode is written as it shows over nothing,
+//! with a warning.
+//!
 //! [`import`] reads either format (an EMF with its EMF+ records too, through `craft_metafile`)
 //! into a document of one artboard (the picture's frame) and one layer: paths with fills and
 //! strokes, clipping, images and text. Records it doesn't read are skipped, with one warning.
@@ -186,7 +190,9 @@ fn write_region(doc: &Document, region: Rect, kind: Kind) -> Result<Output, Stri
 
 /// The scene of `doc` over `region` as the writer of `kind` takes it.
 fn scene_for(doc: &Document, region: Rect, kind: Kind) -> scene::Scene<'_> {
-    scene::Scene::new(doc, region, kind == Kind::Emf).with_outlined_pen(kind == Kind::Pict)
+    scene::Scene::new(doc, region, kind == Kind::Emf)
+        .with_outlined_pen(kind == Kind::Pict)
+        .with_inversions(encode::units_per_point(region, kind), encode::most_units(kind))
 }
 
 /// A fill or a stroke of the visible art, in document space ([`painted_layers`]).
@@ -265,7 +271,9 @@ fn painted_layers_inner(doc: &Document, region: Rect) -> Result<PaintedLayers, S
         let mut painted = Vec::with_capacity(ops.len());
         for op in ops {
             match op {
-                scene::Op::Fill { path, rule, rgb, paint } => painted.push(Painted::Fill { path, rule, rgb, paint }),
+                scene::Op::Fill { path, rule, rgb, paint, .. } => painted.push(Painted::Fill { path, rule, rgb, paint }),
+                // This scene has no inversions: it leaves the art that would be one white.
+                scene::Op::Invert { path, rule } => painted.push(Painted::Fill { path, rule, rgb: [255; 3], paint: None }),
                 scene::Op::Stroke { path, pen } => painted.push(Painted::Stroke {
                     path,
                     rgb: pen.rgb,

@@ -5,9 +5,9 @@ use super::dynamic::{fit_overrides, type_id, type_param};
 use super::symbolism::{Grid, Mean, Method, Sides, look, mean, method_param, natural_side, record_set_density, spacing, spray_modes, wrap_angle};
 use super::{
     Affine, AppearanceItem, Arc, CURRENT_SYMBOL, Color, Document, EngineError, FLOWS_BETWEEN_LAYERS, FillLayer, HALF, Node, NodeId, NodeKind, Paint,
-    Point, Result, SIZES_KEY, Session, Symbol, SymbolExportType, SymbolNineSlice, SymbolRegistration, Value, Vec2, appearance_owner, bad, brush,
-    color_param, ids_json, joined_art, json, name_param, named_ids, number_or, ok, remove_each, roots, selected_roots, separate, set_unknown,
-    str_param, switch_or, symbol_art_roots,
+    Point, Result, Session, Symbol, SymbolExportType, SymbolNineSlice, SymbolRegistration, Value, Vec2, appearance_owner, bad, brush, color_param,
+    ids_json, joined_art, json, name_param, named_ids, number_or, ok, remove_each, roots, selected_roots, separate, set_unknown, str_param,
+    switch_or, symbol_art_roots,
 };
 use crate::cmd::expand::{LEFT_AS_THEY_ARE, before_breaking, report_left_because};
 use crate::cmd::object::check_shared_masks;
@@ -61,12 +61,12 @@ pub(super) fn rename_everywhere(d: &mut Document, from: &str, to: &str, bases: O
 
 /// Renames symbol `from` to `to` in the art of the stored brushes (the default ones show no
 /// symbols). An entry that does not name it, or that does not parse, stays as it was read; a
-/// changed one is merged into its entry, which keeps the fields the brush definition does not read.
+/// changed one keeps the fields that its brush doesn't have ([`brush::update_entry`]).
 fn rename_in_brushes(d: &mut Document, from: &str, to: &str, bases: Option<&VariantBases>) {
     let Some(stored) = d.unknown.get_mut(brush::DOC_KEY).and_then(Value::as_array_mut) else { return };
-    for raw in stored {
-        let Ok(mut b) = brush::Brush::from_json(raw.clone()) else { continue };
-        let base = json!(b);
+    for entry in stored {
+        let Ok(was) = brush::Brush::from_json(entry.clone()) else { continue };
+        let mut b = was.clone();
         let mut changed = false;
         for art in b.art_mut() {
             if let Some(renamed) = vectorcraft_render::effects::with_symbol_renamed(art, from, to, bases) {
@@ -75,7 +75,7 @@ fn rename_in_brushes(d: &mut Document, from: &str, to: &str, bases: Option<&Vari
             }
         }
         if changed {
-            *raw = crate::cmd::swatch::merge_stored(raw.take(), &base, json!(b));
+            brush::update_entry(entry, &was, &b);
         }
     }
 }
@@ -166,19 +166,6 @@ fn pixel_grid_param(p: &Value, cmd: &str) -> Result<Option<bool>> {
 
 fn nine_slice_json(d: &Document, name: &str) -> Value {
     d.symbol_nine_slice(name).map_or(Value::Null, SymbolNineSlice::to_value)
-}
-
-fn rename_natural_size(d: &mut Document, from: &str, to: &str) {
-    if from == to {
-        return;
-    }
-    let size = d.unknown.get(SIZES_KEY).and_then(|m| m.get(from)).cloned();
-    set_natural_size(d, from, None);
-    if let Some(v) = size
-        && let (Some(w), Some(h)) = (v.get(0).and_then(Value::as_f64), v.get(1).and_then(Value::as_f64))
-    {
-        set_natural_size(d, to, Some((w, h)));
-    }
 }
 
 /// Normalise art for a symbol definition: returns (art, natural size, centre in the document).
@@ -575,11 +562,7 @@ pub(super) fn symbol_options(s: &mut Session, p: &Value) -> Result<Value> {
                 sym.name = n.clone();
             }
             rename_everywhere(d, &name, n, Some(&bases));
-            rename_natural_size(d, &name, n);
-            d.rename_symbol_registration(&name, n);
-            d.rename_symbol_export_type(&name, n);
-            d.rename_symbol_nine_slice(&name, n);
-            d.rename_symbol_pixel_aligned(&name, n);
+            d.rename_symbol_settings(&name, n);
             d.rename_in_symbol_variants(&name, n);
             super::variants::rename_variants(d, n);
             if d.unknown.get(CURRENT_SYMBOL).and_then(Value::as_str) == Some(name.as_str()) {
@@ -594,13 +577,14 @@ pub(super) fn symbol_options(s: &mut Session, p: &Value) -> Result<Value> {
                 }
             }
         }
-        if let Some(r) = reg {
+        // Unchanged settings keep their stored values, including values this version can't read.
+        if let Some(r) = reg.filter(|r| d.symbol_registration(&final_name) != *r) {
             d.set_symbol_registration(&final_name, r);
         }
-        if let Some(kind) = export {
+        if let Some(kind) = export.filter(|kind| d.symbol_export_type(&final_name) != *kind) {
             d.set_symbol_export_type(&final_name, kind);
         }
-        if let Some(g) = nine {
+        if let Some(g) = nine.filter(|g| d.symbol_nine_slice(&final_name) != *g) {
             d.set_symbol_nine_slice(&final_name, g);
         }
         let mut wrap = WrapRefreshBudget::new();
@@ -614,7 +598,7 @@ pub(super) fn symbol_options(s: &mut Session, p: &Value) -> Result<Value> {
         }
         // Turning it on snaps the art and the instances at actual size when the edit ends
         // (`object::refresh_pixel_aligned`).
-        if let Some(on) = pixel {
+        if let Some(on) = pixel.filter(|on| d.symbol_pixel_aligned(&final_name) != *on) {
             d.set_symbol_pixel_aligned(&final_name, on);
         }
         Ok((wrap.warning(), before != &*d))
@@ -999,13 +983,13 @@ fn edit_instances(d: &mut Document, names: &[String], mut wrap: Option<&mut Wrap
     let Some(stored) = d.unknown.get_mut(brush::DOC_KEY).and_then(Value::as_array_mut) else { return Ok(()) };
     let mut wrapped = WrappedMasks::default();
     // An entry that does not parse, or that shows none, stays as it was read, and a changed one keeps the
-    // fields the brush definition does not read, as in [`rename_in_brushes`].
-    for raw in stored {
-        let Ok(mut b) = brush::Brush::from_json(raw.clone()) else { continue };
-        if !b.art().into_iter().any(|n| places_any(n, names)) {
+    // fields that its brush doesn't have, as in [`rename_in_brushes`].
+    for entry in stored {
+        let Ok(was) = brush::Brush::from_json(entry.clone()) else { continue };
+        if !was.art().into_iter().any(|n| places_any(n, names)) {
             continue;
         }
-        let base = json!(b);
+        let mut b = was.clone();
         for art in b.art_mut() {
             if !places_any(art, names) {
                 continue;
@@ -1016,10 +1000,7 @@ fn edit_instances(d: &mut Document, names: &[String], mut wrap: Option<&mut Wrap
                 *art = Arc::unwrap_or_clone(wrapped.resolved(&old, &Arc::new(art.clone()), wrap)?);
             }
         }
-        let edited = json!(b);
-        if edited != base {
-            *raw = crate::cmd::swatch::merge_stored(raw.take(), &base, edited);
-        }
+        brush::update_entry(entry, &was, &b);
     }
     Ok(())
 }
@@ -1188,16 +1169,16 @@ fn take_from_stored_art(d: &mut Document, names: &[String], expand: bool, left: 
             p.art = art;
         }
     }
-    // A changed brush is merged into its entry, which keeps the fields the brush definition does
-    // not read, as [`rename_in_brushes`] does.
+    // The entry of a changed brush keeps the fields that the brush doesn't have, as in
+    // [`rename_in_brushes`].
     let mut stored = d.unknown.get(brush::DOC_KEY).and_then(Value::as_array).cloned().unwrap_or_default();
     let mut changed = false;
-    for (i, raw) in stored.iter_mut().enumerate() {
-        let Ok(mut b) = brush::Brush::from_json(raw.clone()) else { continue };
-        if !b.art().into_iter().any(|n| places_any(n, names)) {
+    for (i, entry) in stored.iter_mut().enumerate() {
+        let Ok(was) = brush::Brush::from_json(entry.clone()) else { continue };
+        if !was.art().into_iter().any(|n| places_any(n, names)) {
             continue;
         }
-        let base = json!(b);
+        let mut b = was.clone();
         for (j, art) in b.art_mut().into_iter().enumerate() {
             let before = take.placed.len();
             take.stored_art = StoredArt::Brush(i, j);
@@ -1205,7 +1186,7 @@ fn take_from_stored_art(d: &mut Document, names: &[String], expand: bool, left: 
             // The check of the document's art below doesn't read the art of brushes.
             crate::cmd::intertwine::check_placed_in(art, &take.placed[before..], cmd)?;
         }
-        *raw = crate::cmd::swatch::merge_stored(raw.take(), &base, json!(b));
+        brush::update_entry(entry, &was, &b);
         changed = true;
     }
     if changed {

@@ -263,9 +263,10 @@ fn note_flattened_contours(doc: &Document, o: &FlattenOptions, pages: Option<&[R
 /// plates are made, whatever `preset` says. `None` when that leaves `doc` as it is. `output.losses`
 /// takes what the printed copy lost.
 pub(crate) fn separation_source(doc: &Document, set: &PrintSettings, preset: &FlattenOptions, output: &mut PreparedNotes) -> Option<Document> {
-    // What brushes draw counts too, also the symbols and patterns that only their art uses.
+    // What brushes draw counts too, also the symbols and patterns that only their art uses, and the art that
+    // stands in for a tile of images.
     let brushes_overprint = || {
-        let resources = doc.symbols.iter().map(|s| &s.art).chain(doc.patterns.iter().flat_map(|p| &p.art));
+        let resources = doc.symbols.iter().map(|s| &s.art).chain(doc.patterns.iter().flat_map(|p| p.color_roots()));
         vectorcraft_brush::library(doc).iter().any(brush_art_overprints)
             || vectorcraft_brush::mounted_libraries(doc).any(|(_, library)| library.values().any(brush_art_overprints))
             || resources.map(Arc::as_ref).any(any_overprints)
@@ -281,7 +282,7 @@ pub(crate) fn separation_source(doc: &Document, set: &PrintSettings, preset: &Fl
     effects::settle_document_pieces(&mut out);
     if !preset.preserve_overprints {
         let symbols = out.symbols.iter_mut().map(|s| &mut s.art);
-        let tiles = out.patterns.iter_mut().flat_map(|p| p.art.iter_mut());
+        let tiles = out.patterns.iter_mut().flat_map(|p| p.color_roots_mut());
         out.layers.iter_mut().chain(symbols).chain(tiles).for_each(clear_overprints);
         clear_brush_overprints(&mut out);
     }
@@ -1007,7 +1008,8 @@ impl<'a> CharacterOutlines<'a> {
                 type_use,
             };
             self.outline(node, depth, 0, &effects::InstanceRowEffects::default())?;
-            darken_overprints(node, &self.white, &placed.images);
+            // Only the outlines of characters overprint here, which take no brush.
+            darken_overprints(node, &self.white, &placed.images, &|_, _| false);
             clear_overprints(node);
             if matches!(node.kind, NodeKind::Text(_)) {
                 // It stays the object it is, with its id and effects ([`Self::stays_type`]).

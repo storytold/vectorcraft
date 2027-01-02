@@ -8,8 +8,10 @@ import json
 import os
 from pathlib import Path
 import re
+import sys
 import tempfile
 import textwrap
+from types import SimpleNamespace
 import unittest
 from unittest import mock
 import urllib.error
@@ -1030,10 +1032,11 @@ def run_dispatch(github):
         path.write_text(json.dumps(event))
         env = {"GITHUB_REPOSITORY": "storytold/vectorcraft", "GITHUB_EVENT_NAME": "workflow_run",
                "GITHUB_EVENT_PATH": str(path), "GH_TOKEN": "token"}
+        clock = SimpleNamespace(monotonic=lambda: github.now, sleep=github.sleep)
+        # The script imports `time` while it runs, so it gets this one.
         with mock.patch.dict(os.environ, env), \
                 mock.patch("urllib.request.build_opener", return_value=github), \
-                mock.patch("time.monotonic", side_effect=lambda: github.now), \
-                mock.patch("time.sleep", side_effect=github.sleep), \
+                mock.patch.dict(sys.modules, time=clock), \
                 mock.patch("builtins.print"):
             exec(compile(dispatch_script(), "nightly-dispatch.yml", "exec"), {})
 

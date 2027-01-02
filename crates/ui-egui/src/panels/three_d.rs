@@ -38,8 +38,9 @@ use super::{Live, live_run};
 use crate::VectorcraftApp;
 use crate::dialogs::form;
 use crate::dialogs::revolve::{self, Place};
+use crate::dialogs::row_color::{asked, same_color, stored_text};
 use crate::dialogs::three_d as host;
-use crate::dialogs::three_d_classic::{SHADING_CUSTOM, parse_shading_color};
+use crate::dialogs::three_d_classic::{SHADING_CUSTOM, parse_shading_color, shading_shows_as, shown_shading_color};
 use crate::dialogs::three_d_materials as materials;
 use crate::tab_picks::picked_tab;
 
@@ -422,19 +423,22 @@ pub(crate) fn send(app: &mut VectorcraftApp, changed: Map<String, Value>, phase:
     }
 }
 
-/// A color row of the panel that a Color Picker answers, as it was when the picker opened.
+/// A color row of this panel or of the Appearance panel that a Color Picker answers, as it was when the picker opened.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum ColorRow {
     /// The setting `key` of the selected objects' 3D effects; for the light's color, of those with a single light.
-    Setting { targets: Vec<(u64, Target)>, key: String },
+    /// `opened` is the display color that a custom shading color had, which another RGB profile of the document changes.
+    Setting { targets: Vec<(u64, Target)>, key: String, opened: Option<Srgba> },
     /// Light `index` of the light lists of the selected objects' 3D effects that [`share_light_color`] with the first.
     Light { targets: Vec<(u64, Target)>, index: usize },
     /// The base color of a document material.
     Material(Box<MaterialPreset>),
+    /// A color of an effect, in its editor in the Appearance panel.
+    Effect(Box<super::appearance::EffectColor>),
 }
 
 impl ColorRow {
-    /// Reports an active edit, a change to the opening 3D effect target or material surface, or a light that cannot take a color.
+    /// Reports an active edit, a change to the opening effect or material surface, or a light that cannot take a color.
     pub(crate) fn problem(&self, app: &VectorcraftApp) -> Option<&'static str> {
         if app.session.in_interaction() {
             return Some(tl!("Finish the active edit first."));
@@ -446,6 +450,7 @@ impl ColorRow {
                 let kept = doc.material(&opened.name).is_some_and(|preset| preset.surface == opened.surface);
                 return (!kept).then_some(tl!("The material changed while the Color Picker was open. Open it again to continue."));
             }
+            Self::Effect(opened) => return opened.problem(app),
         };
         let kept = targets.iter().all(|(id, opened)| doc.node(NodeId(*id)).and_then(find).is_some_and(|now| now == *opened));
         if !kept {
@@ -515,10 +520,11 @@ fn light_color(t: &Target, index: usize) -> Srgba {
 }
 
 /// Opens the Color Picker on the first selected 3D effect's color for this row.
-/// OK gives every target the color shown in the picker, even when confirmed without a color edit.
+/// OK gives every target the color shown in the picker, also without a color edit when the targets have different colors.
 fn pick_color(app: &mut VectorcraftApp, mut request: ColorRequest) {
     // The settings as the pass's own edits left them.
     finish(app);
+    request.key = asked(&request.key).0.to_owned();
     let mut targets: Vec<(u64, Target)> = subjects(app).filter_map(|n| Some((n.id.0, find(n)?))).collect();
     let Some(first) = targets.first().map(|(_, t)| t.clone()) else { return };
     let row = if let Some(index) = revolve::LIGHT_PICKS.iter().position(|key| request.key == *key) {
@@ -527,26 +533,30 @@ fn pick_color(app: &mut VectorcraftApp, mut request: ColorRequest) {
         request.color = Some(light_color(&first, index));
         targets.retain(|(_, t)| share_light_color(&first, t, index));
         if light_list(&first.params).is_empty() {
-            ColorRow::Setting { targets, key: request.key.clone() }
+            ColorRow::Setting { targets, key: request.key.clone(), opened: None }
         } else {
             ColorRow::Light { targets, index }
         }
     } else {
         let settings = vectorcraft_effects::merged_params(&first.effect, &first.params);
         let stored = settings.get(&request.key).and_then(Value::as_str);
-        request.color = if request.key == SHADING_CUSTOM {
+        let color = stored.and_then(revolve::parse_rgb_hex);
+        let opened = if request.key == SHADING_CUSTOM {
             targets.retain(|(_, t)| vectorcraft_effects::default_params(&t.effect).is_some_and(|takes| takes.get(SHADING_CUSTOM).is_some()));
-            Some(parse_shading_color(stored))
+            request.color = Some(shown_shading_color(stored));
+            // OK replaces a malformed color, also by the black that it shows as.
+            request.color.filter(|_| color.is_some())
         } else {
-            stored.and_then(Srgba::from_hex)
+            request.color = color;
+            None
         };
-        ColorRow::Setting { targets, key: request.key.clone() }
+        ColorRow::Setting { targets, key: request.key.clone(), opened }
     };
     crate::dialogs::color_picker::open_for_panel(app, request, row);
 }
 
-/// Writes `color`, the Color Picker's answer, to the panel's color row `row` as one undo step; a color the row already
-/// has changes nothing. An error, and no change, when the row has a [`ColorRow::problem`].
+/// Writes `color`, the Color Picker's answer, to the color row `row` as one undo step; a color the row already has, or the
+/// one it had as the picker opened, changes nothing. An error, and no change, when the row has a [`ColorRow::problem`].
 pub(crate) fn answer_color(app: &mut VectorcraftApp, row: &ColorRow, color: Srgba) -> Result<(), String> {
     if let Some(problem) = row.problem(app) {
         return Err(problem.to_owned());
@@ -554,15 +564,24 @@ pub(crate) fn answer_color(app: &mut VectorcraftApp, row: &ColorRow, color: Srgb
     let hex = color.with_alpha(1.0).to_hex();
     let same = |stored: &str| stored.eq_ignore_ascii_case(&hex);
     match row {
-        ColorRow::Setting { targets, key } => {
-            // Objects with different colors all take the picked one, also when the first already has it.
-            let has =
-                |t: &Target| vectorcraft_effects::merged_params(&t.effect, &t.params).get(key).is_none_or(|stored| stored.as_str().is_some_and(same));
-            if targets.iter().all(|(_, t)| has(t)) {
+        ColorRow::Setting { targets, key, opened } => {
+            // The custom shading color holds numbers of the working RGB space, and a light's color display sRGB.
+            let (shading, rgb) = (key == SHADING_CUSTOM, color.to_rgb_array());
+            let is_picked = |stored: &str| if shading { shading_shows_as(stored, rgb) } else { same(stored) };
+            let stored: Vec<Value> =
+                targets.iter().filter_map(|(_, t)| vectorcraft_effects::merged_params(&t.effect, &t.params).get(key).cloned()).collect();
+            let unedited = opened.is_some_and(|opened| same_color(opened.to_rgb_array(), rgb));
+            // Hex text in another letter case is the same color.
+            let read = |value: &Value| value.as_str().and_then(revolve::parse_rgb_hex);
+            let alike = stored.windows(2).all(|pair| pair[0] == pair[1] || read(&pair[0]).is_some_and(|color| read(&pair[1]) == Some(color)));
+            if (unedited && alike) || stored.iter().all(|value| value.as_str().is_some_and(is_picked)) {
                 return Ok(());
             }
+            // Objects with different colors all take the picked one, in the text of an object that has it already.
+            let held = stored.iter().filter_map(Value::as_str).find(|text| shading && is_picked(text));
+            let picked = held.map_or_else(|| if shading { stored_text(rgb) } else { hex }, str::to_owned);
             let ids: Vec<u64> = targets.iter().map(|(id, _)| *id).collect();
-            send_to(app, Map::from_iter([(key.clone(), json!(hex))]), &ids)
+            send_to(app, Map::from_iter([(key.clone(), json!(picked))]), &ids)
         }
         ColorRow::Light { targets, index } => {
             // Each object keeps its own list, with the picked color in this light.
@@ -583,6 +602,7 @@ pub(crate) fn answer_color(app: &mut VectorcraftApp, row: &ColorRow, color: Srgb
             run_steps(app, &steps)
         }
         ColorRow::Material(opened) => material_library::set_base_color(app, opened, color),
+        ColorRow::Effect(opened) => opened.answer(app, color),
     }
 }
 

@@ -664,32 +664,102 @@ fn a_composite_pdf_warns_of_an_image_whose_spot_plates_are_too_large() {
     }
 }
 
-/// An image with a spot plate and an opacity mask of its own pixels is written in its composite
-/// colors, with a warning when the plate has ink; the same image without the mask keeps the plate.
-#[test]
-fn a_composite_pdf_warns_of_a_masked_image_with_a_spot_plate() {
+/// A separated image with a gray opacity mask on its pixel grid, with an unmasked copy when requested.
+fn masked_spot_image_doc(data: [u8; 2], unmasked: bool) -> Document {
     use vectorcraft_doc::separated::{InkPlate, Separated};
+    let cyan = InkPlate { name: "Cyan".into(), cmyk: [1.0, 0.0, 0.0, 0.0], data: vec![255, 0] };
+    let ink = InkPlate { name: "Ink".into(), cmyk: [0.0, 0.6, 1.0, 0.0], data: data.to_vec() };
+    let blob = ImageBlob::separated_tiff(&Separated::new(2, 1, vec![cyan, ink]).unwrap(), None, &[]).unwrap();
+    let mut d = image_doc(blob, 2, 1);
+    d.swatches.push(Swatch { name: "Ink".into(), paint: Paint::solid(Color::cmyk(0.0, 0.6, 1.0, 0.0)), global: true, spot: true });
+    d.images.insert("mask".into(), ImageBlob::png(png(image::GrayImage::from_raw(2, 1, vec![255, 128]).unwrap())));
+    let NodeKind::Layer { children, .. } = &d.layers[0].kind else { panic!("a layer") };
+    let id = children[0].id;
+    let image = children[0].kind.clone();
+    let mut art = image.clone();
+    let NodeKind::Image(im) = &mut art else { panic!("an image") };
+    im.key = "mask".into();
+    let mask = vectorcraft_doc::OpacityMask::new(Node::new(d.alloc_id(), art), true);
+    let n = Node::new(d.alloc_id(), image).with_mask(Some(Box::new(mask)));
+    if !unmasked {
+        d.remove(id).unwrap();
+    }
+    d.insert(d.default_layer(), usize::from(unmasked), n).unwrap();
+    d
+}
+
+/// An image with an opacity mask of its own pixels keeps its spot plate, with the mask as its soft
+/// mask, as the same image without the mask does. One whose plate has no ink is written in its process
+/// inks.
+#[test]
+fn a_composite_pdf_keeps_the_spot_plate_of_a_masked_image() {
     for (data, inked) in [([128, 255], true), ([0, 0], false)] {
-        let cyan = InkPlate { name: "Cyan".into(), cmyk: [1.0, 0.0, 0.0, 0.0], data: vec![255, 0] };
-        let ink = InkPlate { name: "Ink".into(), cmyk: [0.0, 0.6, 1.0, 0.0], data: data.to_vec() };
-        let blob = ImageBlob::separated_tiff(&Separated::new(2, 1, vec![cyan, ink]).unwrap(), None, &[]).unwrap();
+        let d = masked_spot_image_doc(data, true);
+        let out = export_with_report(&d, &opts(json!({}))).unwrap();
+        let space = if inked { "DeviceN" } else { "DeviceCMYK" };
+        let images = written(&out.bytes);
+        let mut masks: Vec<bool> = images.iter().filter(|w| w.space == space).map(|w| w.smask).collect();
+        masks.sort_unstable();
+        assert_eq!(masks, [false, true], "both images in {space}: {images:?}");
+        let plated = (["Cyan", "Ink"].map(String::from).to_vec(), vec![255, 128, 0, 255]);
+        assert_eq!(device_n_images(&out.bytes), vec![plated; if inked { 2 } else { 0 }]);
+        assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+    }
+}
+
+/// A masked image whose spot plates are too large keeps its soft mask and prints in process colors.
+#[test]
+fn a_composite_pdf_warns_of_a_masked_image_whose_spot_plates_are_too_large() {
+    use crate::images::TEST_MAX_COLOR_BYTES;
+
+    let d = masked_spot_image_doc([128, 255], false);
+    let options = opts(json!({}));
+    let old = TEST_MAX_COLOR_BYTES.replace(3);
+    let out = export_with_report(&d, &options);
+    TEST_MAX_COLOR_BYTES.set(old);
+    let out = out.unwrap();
+    let images: Vec<_> = written(&out.bytes).into_iter().filter(|w| w.space != "DeviceGray").map(|w| (w.space, w.smask)).collect();
+    assert_eq!(images, [("DeviceCMYK".to_string(), true)]);
+    assert_eq!(cmyk_smasks(&out.bytes), [Some(vec![255, 128])]);
+    assert_eq!(
+        out.warnings,
+        ["the spot plates of an image that can't be read, are too large or don't share a DeviceN color space are written in process colors"]
+    );
+}
+
+/// An opacity mask masks by the brightness of an image's composite colors, so an image in one has no spot
+/// plate there, with or without an opacity mask of its own pixels. The same image on the page keeps its
+/// plate, whichever is drawn first.
+#[test]
+fn an_image_with_a_spot_plate_is_in_its_composite_colors_in_an_opacity_mask() {
+    use vectorcraft_doc::OpacityMask;
+    use vectorcraft_doc::separated::{InkPlate, Separated};
+    for (own_mask, masked_first) in [(false, false), (false, true), (true, false), (true, true)] {
+        let ink = InkPlate { name: "Ink".into(), cmyk: [0.0, 0.6, 1.0, 0.0], data: vec![128, 255] };
+        let blob = ImageBlob::separated_tiff(&Separated::new(2, 1, vec![ink]).unwrap(), None, &[]).unwrap();
         let mut d = image_doc(blob, 2, 1);
         d.swatches.push(Swatch { name: "Ink".into(), paint: Paint::solid(Color::cmyk(0.0, 0.6, 1.0, 0.0)), global: true, spot: true });
         d.images.insert("mask".into(), ImageBlob::png(png(image::GrayImage::from_raw(2, 1, vec![255, 128]).unwrap())));
-        let NodeKind::Layer { children, .. } = &d.layers[0].kind else { panic!("a layer") };
-        let image = children[0].kind.clone();
-        let mut art = image.clone();
-        let NodeKind::Image(im) = &mut art else { panic!("an image") };
-        im.key = "mask".into();
-        let mask = vectorcraft_doc::OpacityMask::new(Node::new(d.alloc_id(), art), true);
-        let n = Node::new(d.alloc_id(), image).with_mask(Some(Box::new(mask)));
-        d.insert(d.default_layer(), 1, n).unwrap();
+        let mut image = Node::clone(&d.layers[0].children().unwrap()[0]);
+        if own_mask {
+            let mut alpha = image.clone();
+            let NodeKind::Image(im) = &mut alpha.kind else { panic!("an image") };
+            im.key = "mask".into();
+            image = image.with_mask(Some(Box::new(OpacityMask::new(alpha, true))));
+        }
+        let magenta = Appearance::basic(Paint::solid(Color::cmyk(0.0, 1.0, 0.0, 0.0)), Paint::None, 0.0);
+        let square = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 20.0)), magenta);
+        let masked = square.with_mask(Some(Box::new(OpacityMask::new(image.clone(), true))));
+        let NodeKind::Layer { children, .. } = &mut Arc::make_mut(&mut d.layers[0]).kind else { panic!("a layer") };
+        *children = if masked_first { [masked, image] } else { [image, masked] }.map(Arc::new).to_vec();
+
         let out = export_with_report(&d, &opts(json!({}))).unwrap();
-        let images = written(&out.bytes);
-        assert_eq!(images.iter().any(|w| w.space == "DeviceN" && !w.smask), inked, "the image without a mask: {images:?}");
-        assert!(images.iter().any(|w| w.space == "DeviceCMYK" && w.smask), "the masked image: {images:?}");
-        let warned = out.warnings.iter().any(|w| w.starts_with("the spot plates of an image written with its opacity mask"));
-        assert_eq!(warned, inked, "{:?}", out.warnings);
+        let colored = written(&out.bytes).into_iter().filter(|w| w.space != "DeviceGray");
+        let mut found: Vec<(String, bool)> = colored.map(|w| (w.space, w.smask)).collect();
+        found.sort_unstable();
+        let case = format!("a mask of its own: {own_mask}, the masked object first: {masked_first}");
+        assert_eq!(found, ["DeviceCMYK", "DeviceN"].map(|space| (space.to_string(), own_mask)), "{case}");
+        assert!(out.warnings.is_empty(), "{case}: {:?}", out.warnings);
     }
 }
 
@@ -773,16 +843,8 @@ fn a_composite_pdf_warns_of_unreadable_image_plates_with_a_spot_swatch() {
     use vectorcraft_doc::separated::{InkPlate, Separated};
     let plate = InkPlate { name: "Ink".into(), cmyk: [0.0, 0.6, 1.0, 0.0], data: vec![128, 0] };
     let separated = Separated::new(2, 1, vec![plate]).unwrap();
-    let mut blob = ImageBlob::separated_tiff(&separated, None, &[]).unwrap();
-    let bytes = Arc::make_mut(&mut blob.bytes);
-    // Follow the native-endian TIFF directories to the plate's single strip and damage its Deflate stream.
-    let u16_at = |b: &[u8], at: usize| u16::from_ne_bytes(b[at..at + 2].try_into().unwrap()) as usize;
-    let u32_at = |b: &[u8], at: usize| u32::from_ne_bytes(b[at..at + 4].try_into().unwrap()) as usize;
-    let composite = u32_at(bytes, 4);
-    let plate = u32_at(bytes, composite + 2 + 12 * u16_at(bytes, composite));
-    let strip = (0..u16_at(bytes, plate)).map(|i| plate + 2 + 12 * i).find(|&at| u16_at(bytes, at) == 273).unwrap();
-    let offset = u32_at(bytes, strip + 8);
-    bytes[offset..offset + 2].fill(0);
+    let whole = ImageBlob::separated_tiff(&separated, None, &[]).unwrap();
+    let blob = ImageBlob::new("image/tiff", vectorcraft_testkit::tiff::with_damaged_strips(&whole.bytes, &[1]));
     assert_eq!(blob.spot_plates(), [(String::from("Ink"), [0.0, 0.6, 1.0, 0.0])]);
     assert!(blob.separated().is_none());
     assert_eq!(blob.cmyk().unwrap().data, separated.composite().data);
@@ -2506,17 +2568,21 @@ fn masked_doc(mask: Vec<u8>, clip: bool, invert: bool) -> Document {
 fn export_smasks(d: &Document) -> (Vec<u8>, Vec<Option<Vec<u8>>>) {
     let press = builtin_presets(APP).into_iter().find(|p| p.name == "Press Quality").unwrap().settings;
     let out = export_with_report(d, &PdfOptions { settings: press, created: Some(1_700_000_000), ..Default::default() }).unwrap();
-    let file = Pdf::new(Arc::new(out.bytes.clone())).unwrap();
-    let smasks = file
-        .objects()
+    let smasks = cmyk_smasks(&out.bytes);
+    (out.bytes, smasks)
+}
+
+/// The decoded soft mask of each DeviceCMYK image in `pdf`.
+fn cmyk_smasks(pdf: &[u8]) -> Vec<Option<Vec<u8>>> {
+    let file = Pdf::new(Arc::new(pdf.to_vec())).unwrap();
+    file.objects()
         .into_iter()
         .filter_map(|o| match o {
             Object::Stream(s) if s.dict().get::<Name<'_>>(b"ColorSpace").is_some_and(|n| n.as_ref() == b"DeviceCMYK") => Some(s),
             _ => None,
         })
         .map(|s| s.dict().get::<Stream<'_>>(b"SMask").map(|m| m.decoded().unwrap().into_owned()))
-        .collect();
-    (out.bytes, smasks)
+        .collect()
 }
 
 fn png(img: impl Into<image::DynamicImage>) -> Vec<u8> {

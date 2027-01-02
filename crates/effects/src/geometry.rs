@@ -1651,6 +1651,34 @@ pub fn noting_incomplete_effects_as_drawn<T>(mut evaluate: impl FnMut() -> T) ->
     (with_effect_state(None, evaluate).0, incomplete)
 }
 
+/// The incomplete-effect state of this thread, as [`crate::carry`] carries it: the scope that requires
+/// whole effects, and the counts of [`incomplete_bakes`], [`incomplete_brush_art`] and the notes.
+#[derive(Clone, Copy)]
+pub(crate) struct IncompleteCounts {
+    effect: Option<bool>,
+    notes: u64,
+    bakes: u64,
+    brush_art: u64,
+}
+
+/// This thread's [`IncompleteCounts`].
+pub(crate) fn incomplete_counts() -> IncompleteCounts {
+    IncompleteCounts {
+        effect: EFFECT_INCOMPLETE.get(),
+        notes: INCOMPLETE_NOTES.get(),
+        bakes: INCOMPLETE_BAKES.get(),
+        brush_art: INCOMPLETE_BRUSH_ART.get(),
+    }
+}
+
+/// Puts `counts` on this thread.
+pub(crate) fn set_incomplete_counts(counts: IncompleteCounts) {
+    EFFECT_INCOMPLETE.set(counts.effect);
+    INCOMPLETE_NOTES.set(counts.notes);
+    INCOMPLETE_BAKES.set(counts.bakes);
+    INCOMPLETE_BRUSH_ART.set(counts.brush_art);
+}
+
 /// Warning when an effect in the art baked for a file could not be applied in full
 /// ([`incomplete_bakes`], [`incomplete_brush_art`]).
 pub const INCOMPLETE_EFFECTS: &str = "some live effects could not be applied in full, because their art is too complex or too large or their \

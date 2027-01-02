@@ -1,0 +1,331 @@
+# The runs of the JavaScript conformance tests that fail. `cargo xtask test262` compares its run with these
+# numbers and fails when they differ. `cargo xtask test262 --update` writes this file from its run.
+#
+# The line of a report has the number of runs of its tests, also of those that pass. Most tests run twice, as
+# sloppy and as strict code. The lines below it have the number of runs that fail in a folder of the suite.
+# A folder without a line has none.
+
+annexb-builtins-failures.txt: 252
+  test/annexB/built-ins/Date/prototype/getYear: 4
+  test/annexB/built-ins/Date/prototype/setYear: 4
+  test/annexB/built-ins/Function: 10
+  test/annexB/built-ins/RegExp/prototype/compile: 34
+  test/annexB/built-ins/String/prototype/anchor: 12
+  test/annexB/built-ins/String/prototype/big: 10
+  test/annexB/built-ins/String/prototype/blink: 10
+  test/annexB/built-ins/String/prototype/bold: 10
+  test/annexB/built-ins/String/prototype/fixed: 10
+  test/annexB/built-ins/String/prototype/fontcolor: 12
+  test/annexB/built-ins/String/prototype/fontsize: 12
+  test/annexB/built-ins/String/prototype/italics: 10
+  test/annexB/built-ins/String/prototype/link: 12
+  test/annexB/built-ins/String/prototype/small: 10
+  test/annexB/built-ins/String/prototype/strike: 10
+  test/annexB/built-ins/String/prototype/sub: 10
+  test/annexB/built-ins/String/prototype/substr: 6
+  test/annexB/built-ins/String/prototype/sup: 10
+
+annexb-language-failures.txt: 667
+  test/annexB/language/eval-code/direct: 209
+  test/annexB/language/eval-code/indirect: 112
+  test/annexB/language/function-code: 41
+  test/annexB/language/global-code: 40
+  test/annexB/language/literals/regexp: 2
+
+annexb-parse-failures.txt: 843
+  test/annexB/language/comments: 13
+  test/annexB/language/expressions/assignmenttargettype: 7
+  test/annexB/language/expressions/template-literal: 1
+  test/annexB/language/function-code: 66
+  test/annexB/language/global-code: 72
+  test/annexB/language/statements/try: 2
+
+async-function-failures.txt: 418
+  test/language/expressions/async-function: 6
+  test/language/expressions/await: 14
+  test/language/statements/async-function: 1
+
+built-ins-failures.txt: 7070
+  test/annexB/built-ins/escape: 4
+  test/annexB/built-ins/unescape: 4
+  test/built-ins/Array/prototype/every: 2
+  test/built-ins/Array/prototype/forEach: 6
+  test/built-ins/Error/prototype: 2
+  test/built-ins/Function/length: 8
+  test/built-ins/Function/prototype/call: 2
+  test/built-ins/Function/prototype/toString: 2
+  test/built-ins/Math/round: 2
+  test/built-ins/Object/getOwnPropertyDescriptor: 18
+  test/built-ins/Object/getOwnPropertyNames: 2
+  test/built-ins/Object/getPrototypeOf: 12
+  test/built-ins/Object/prototype/propertyIsEnumerable: 2
+  test/built-ins/Object/prototype/toLocaleString: 2
+  test/built-ins/Object/prototype/valueOf: 2
+
+builtins-failures.txt: 4299
+  test/built-ins/Date: 6
+  test/built-ins/Date/UTC: 4
+  test/built-ins/Date/now: 2
+  test/built-ins/Date/parse: 4
+  test/built-ins/Date/prototype: 2
+  test/built-ins/Date/prototype/getDate: 4
+  test/built-ins/Date/prototype/getDay: 4
+  test/built-ins/Date/prototype/getFullYear: 4
+  test/built-ins/Date/prototype/getHours: 4
+  test/built-ins/Date/prototype/getMilliseconds: 4
+  test/built-ins/Date/prototype/getMinutes: 4
+  test/built-ins/Date/prototype/getMonth: 4
+  test/built-ins/Date/prototype/getSeconds: 4
+  test/built-ins/Date/prototype/getTime: 4
+  test/built-ins/Date/prototype/getTimezoneOffset: 4
+  test/built-ins/Date/prototype/getUTCDate: 4
+  test/built-ins/Date/prototype/getUTCDay: 4
+  test/built-ins/Date/prototype/getUTCFullYear: 4
+  test/built-ins/Date/prototype/getUTCHours: 4
+  test/built-ins/Date/prototype/getUTCMilliseconds: 4
+  test/built-ins/Date/prototype/getUTCMinutes: 4
+  test/built-ins/Date/prototype/getUTCMonth: 4
+  test/built-ins/Date/prototype/getUTCSeconds: 4
+  test/built-ins/Date/prototype/setDate: 4
+  test/built-ins/Date/prototype/setFullYear: 6
+  test/built-ins/Date/prototype/setHours: 4
+  test/built-ins/Date/prototype/setMilliseconds: 4
+  test/built-ins/Date/prototype/setMinutes: 4
+  test/built-ins/Date/prototype/setMonth: 4
+  test/built-ins/Date/prototype/setSeconds: 4
+  test/built-ins/Date/prototype/setTime: 4
+  test/built-ins/Date/prototype/setUTCDate: 4
+  test/built-ins/Date/prototype/setUTCFullYear: 4
+  test/built-ins/Date/prototype/setUTCHours: 4
+  test/built-ins/Date/prototype/setUTCMilliseconds: 4
+  test/built-ins/Date/prototype/setUTCMinutes: 4
+  test/built-ins/Date/prototype/setUTCMonth: 4
+  test/built-ins/Date/prototype/setUTCSeconds: 4
+  test/built-ins/Date/prototype/toDateString: 6
+  test/built-ins/Date/prototype/toISOString: 2
+  test/built-ins/Date/prototype/toJSON: 4
+  test/built-ins/Date/prototype/toLocaleDateString: 4
+  test/built-ins/Date/prototype/toLocaleString: 4
+  test/built-ins/Date/prototype/toLocaleTimeString: 4
+  test/built-ins/Date/prototype/toString: 6
+  test/built-ins/Date/prototype/toTimeString: 4
+  test/built-ins/Date/prototype/toUTCString: 6
+  test/built-ins/Date/prototype/valueOf: 4
+  test/built-ins/Number: 14
+  test/built-ins/Number/MAX_VALUE: 2
+  test/built-ins/Number/MIN_VALUE: 2
+  test/built-ins/Number/isFinite: 12
+  test/built-ins/Number/isInteger: 14
+  test/built-ins/Number/isNaN: 10
+  test/built-ins/Number/isSafeInteger: 16
+  test/built-ins/Number/prototype/toExponential: 4
+  test/built-ins/Number/prototype/toFixed: 4
+  test/built-ins/Number/prototype/toLocaleString: 4
+  test/built-ins/Number/prototype/toPrecision: 4
+  test/built-ins/Number/prototype/toString: 4
+  test/built-ins/Number/prototype/valueOf: 4
+  test/built-ins/RegExp: 16
+  test/built-ins/RegExp/prototype: 4
+  test/built-ins/RegExp/prototype/exec: 8
+  test/built-ins/RegExp/prototype/flags: 8
+  test/built-ins/RegExp/prototype/global: 10
+  test/built-ins/RegExp/prototype/ignoreCase: 10
+  test/built-ins/RegExp/prototype/multiline: 10
+  test/built-ins/RegExp/prototype/source: 8
+  test/built-ins/RegExp/prototype/sticky: 8
+  test/built-ins/RegExp/prototype/test: 6
+  test/built-ins/RegExp/prototype/toString: 4
+  test/built-ins/RegExp/prototype/unicode: 8
+  test/built-ins/String/fromCharCode: 2
+  test/built-ins/String/prototype/charAt: 4
+  test/built-ins/String/prototype/charCodeAt: 4
+  test/built-ins/String/prototype/codePointAt: 22
+  test/built-ins/String/prototype/concat: 4
+  test/built-ins/String/prototype/indexOf: 4
+  test/built-ins/String/prototype/lastIndexOf: 4
+  test/built-ins/String/prototype/localeCompare: 6
+  test/built-ins/String/prototype/match: 6
+  test/built-ins/String/prototype/normalize: 18
+  test/built-ins/String/prototype/padEnd: 20
+  test/built-ins/String/prototype/padStart: 20
+  test/built-ins/String/prototype/repeat: 22
+  test/built-ins/String/prototype/replace: 4
+  test/built-ins/String/prototype/search: 4
+  test/built-ins/String/prototype/slice: 4
+  test/built-ins/String/prototype/split: 4
+  test/built-ins/String/prototype/startsWith: 26
+  test/built-ins/String/prototype/substring: 4
+  test/built-ins/String/prototype/toLocaleLowerCase: 4
+  test/built-ins/String/prototype/toLocaleUpperCase: 4
+  test/built-ins/String/prototype/toLowerCase: 4
+  test/built-ins/String/prototype/toString: 4
+  test/built-ins/String/prototype/toUpperCase: 4
+  test/built-ins/String/prototype/trim: 2
+  test/built-ins/String/prototype/valueOf: 4
+  test/built-ins/String/raw: 40
+
+es2015-builtins-failures.txt: 1514
+
+es2015-failures.txt: 3996
+  test/built-ins/Function: 1
+  test/built-ins/Function/prototype/bind: 4
+  test/built-ins/Function/prototype/caller-arguments: 2
+  test/built-ins/Function/prototype/toString: 2
+  test/language/computed-property-names/basics: 2
+  test/language/computed-property-names/class/method: 2
+  test/language/computed-property-names/class/static: 2
+  test/language/computed-property-names/object/method: 2
+  test/language/computed-property-names/to-name-side-effects: 4
+  test/language/expressions/arrow-function: 2
+  test/language/expressions/class: 12
+  test/language/expressions/class/accessor-name-inst: 4
+  test/language/expressions/class/accessor-name-static: 4
+  test/language/expressions/object: 8
+  test/language/expressions/optional-chaining: 2
+  test/language/expressions/super: 8
+  test/language/expressions/tagged-template: 2
+  test/language/statementList: 4
+  test/language/statements/class: 10
+  test/language/statements/class/accessor-name-inst: 4
+  test/language/statements/class/accessor-name-static: 4
+  test/language/statements/class/definition: 2
+
+failures.txt: 10301
+  test/language/arguments-object: 54
+  test/language/arguments-object/mapped: 2
+  test/language/arguments-object/unmapped: 6
+  test/language/block-scope/leave: 30
+  test/language/block-scope/return-from: 4
+  test/language/block-scope/shadowing: 20
+  test/language/block-scope/syntax/for-in: 6
+  test/language/block-scope/syntax/redeclaration: 15
+  test/language/computed-property-names/basics: 4
+  test/language/computed-property-names/class/accessor: 8
+  test/language/computed-property-names/class/method: 20
+  test/language/computed-property-names/class/static: 24
+  test/language/computed-property-names/object/accessor: 12
+  test/language/computed-property-names/object/method: 8
+  test/language/computed-property-names/object/property: 2
+  test/language/computed-property-names/to-name-side-effects: 8
+  test/language/eval-code/direct: 96
+  test/language/expressions/array: 16
+  test/language/expressions/arrow-function: 53
+  test/language/expressions/arrow-function/arrow: 8
+  test/language/expressions/arrow-function/syntax: 34
+  test/language/expressions/assignment: 10
+  test/language/expressions/assignment/destructuring: 12
+  test/language/expressions/assignmenttargettype: 8
+  test/language/expressions/async-arrow-function: 26
+  test/language/expressions/async-function: 24
+  test/language/expressions/async-generator: 2
+  test/language/expressions/await: 18
+  test/language/expressions/call: 18
+  test/language/expressions/class: 34
+  test/language/expressions/class/method: 6
+  test/language/expressions/class/method-static: 6
+  test/language/expressions/class/subclass-builtins: 30
+  test/language/expressions/compound-assignment: 22
+  test/language/expressions/delete: 6
+  test/language/expressions/function: 21
+  test/language/expressions/function/forbidden-ext/b2: 3
+  test/language/expressions/in: 2
+  test/language/expressions/new: 16
+  test/language/expressions/object: 176
+  test/language/expressions/object/method-definition: 31
+  test/language/expressions/object/method-definition/forbidden-ext/b1: 2
+  test/language/expressions/object/method-definition/forbidden-ext/b2: 3
+  test/language/expressions/postfix-decrement: 2
+  test/language/expressions/postfix-increment: 2
+  test/language/expressions/prefix-decrement: 2
+  test/language/expressions/prefix-increment: 2
+  test/language/expressions/super: 64
+  test/language/expressions/tagged-template: 44
+  test/language/expressions/template-literal: 78
+  test/language/expressions/typeof: 2
+  test/language/function-code: 2
+  test/language/future-reserved-words: 7
+  test/language/global-code: 11
+  test/language/literals/numeric: 4
+  test/language/literals/regexp: 22
+  test/language/rest-parameters: 20
+  test/language/statementList: 6
+  test/language/statements/async-function: 42
+  test/language/statements/class: 32
+  test/language/statements/class/arguments: 4
+  test/language/statements/class/definition: 50
+  test/language/statements/class/method: 6
+  test/language/statements/class/method-static: 6
+  test/language/statements/class/name-binding: 12
+  test/language/statements/class/strict-mode: 2
+  test/language/statements/class/subclass: 62
+  test/language/statements/class/subclass-builtins: 30
+  test/language/statements/class/subclass/builtin-objects/Array: 10
+  test/language/statements/class/subclass/builtin-objects/ArrayBuffer: 4
+  test/language/statements/class/subclass/builtin-objects/Boolean: 4
+  test/language/statements/class/subclass/builtin-objects/DataView: 4
+  test/language/statements/class/subclass/builtin-objects/Date: 4
+  test/language/statements/class/subclass/builtin-objects/Error: 6
+  test/language/statements/class/subclass/builtin-objects/Function: 8
+  test/language/statements/class/subclass/builtin-objects/GeneratorFunction: 10
+  test/language/statements/class/subclass/builtin-objects/Map: 4
+  test/language/statements/class/subclass/builtin-objects/NativeError: 36
+  test/language/statements/class/subclass/builtin-objects/Number: 4
+  test/language/statements/class/subclass/builtin-objects/Object: 8
+  test/language/statements/class/subclass/builtin-objects/Promise: 4
+  test/language/statements/class/subclass/builtin-objects/Proxy: 2
+  test/language/statements/class/subclass/builtin-objects/RegExp: 6
+  test/language/statements/class/subclass/builtin-objects/Set: 4
+  test/language/statements/class/subclass/builtin-objects/String: 6
+  test/language/statements/class/super: 16
+  test/language/statements/class/syntax: 20
+  test/language/statements/const: 24
+  test/language/statements/const/syntax: 14
+  test/language/statements/continue: 14
+  test/language/statements/do-while: 1
+  test/language/statements/for: 8
+  test/language/statements/for-in: 15
+  test/language/statements/for-of: 62
+  test/language/statements/function: 13
+  test/language/statements/function/forbidden-ext/b2: 3
+  test/language/statements/if: 1
+  test/language/statements/labeled: 1
+  test/language/statements/let: 30
+  test/language/statements/let/syntax: 24
+  test/language/statements/switch: 10
+  test/language/statements/switch/syntax/redeclaration: 5
+  test/language/statements/try: 5
+  test/language/statements/variable: 2
+  test/language/statements/while: 1
+  test/language/statements/with: 1
+
+for-of-failures.txt: 3644
+  test/language/expressions/assignment/destructuring: 8
+
+generators-failures.txt: 1289
+  test/built-ins/GeneratorFunction: 2
+  test/language/statements/generators: 2
+
+module-failures.txt: 263
+  test/language/module-code: 13
+  test/language/module-code/ambiguous-export-bindings: 2
+  test/language/module-code/namespace/internals: 2
+
+promise-failures.txt: 538
+  test/built-ins/Promise: 22
+  test/built-ins/Promise/all: 26
+  test/built-ins/Promise/allSettled: 8
+  test/built-ins/Promise/prototype/then: 6
+  test/built-ins/Promise/race: 12
+  test/built-ins/Promise/reject: 12
+  test/built-ins/Promise/resolve: 12
+
+proxy-reflect-failures.txt: 721
+  test/built-ins/Proxy: 6
+  test/built-ins/Proxy/ownKeys: 2
+  test/built-ins/Proxy/revocable: 6
+
+run-failures.txt: 4682
+  test/language/statements/for: 4
+  test/language/statements/function: 2
+
+symbol-failures.txt: 230

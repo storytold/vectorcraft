@@ -703,6 +703,15 @@ const ROWS: &[Row] = &[
         older: &[],
     },
     Row {
+        calls: &["craft_pathops::trap_band", "vectorcraft_effects::group::po::trap_band", "vectorcraft_engine::cmd::pathops::po::trap_band"],
+        within: &["crates/", "apps/"],
+        tests: false,
+        instead: "`craft_pathops::try_trap_band`, and decide what its error means here",
+        reason: "`trap_band` gives no strip for shapes it cannot combine, which looks like shapes that need no trap",
+        keeps: &[],
+        older: &[],
+    },
+    Row {
         calls: &[".extras().clip_intersect", ".clips_by_overlap()"],
         within: &["crates/", "apps/"],
         tests: false,
@@ -1867,6 +1876,27 @@ mod tests {
         let test =
             "use craft_pathops as po;\n#[cfg(test)]\nmod tests {\n    fn filled(p: &PathData) -> f64 {\n        super::po::area(p, RULE)\n    }\n}\n";
         assert_eq!(told(FILE, test), [(0, ""); 0], "a test that measures its own paths may use it");
+    }
+
+    /// `trap_band` gives no strip for shapes it cannot combine, so shipped code makes strips with `try_trap_band`.
+    #[test]
+    fn a_trap_strip_that_hides_a_failure_is_reported() {
+        const FILE: &str = "crates/effects/src/trap.rs";
+        let told = |path: &str, src: &str| -> Vec<(usize, &str)> {
+            let found = direct_calls(super::ROWS, path, src, &[]);
+            found.iter().map(|direct| (direct.line, direct.call)).collect()
+        };
+        let strip = |import: &str, call: &str| format!("{import}\nfn strip(a: &PathData, b: &PathData) -> PathData {{\n    {call}(a, b)\n}}\n");
+        for (path, import, call, hit) in [
+            (FILE, "use craft_pathops as po;", "po::trap_band", "craft_pathops::trap_band"),
+            (FILE, "use craft_pathops::trap_band;", "trap_band", "craft_pathops::trap_band"),
+            ("crates/effects/src/group/clipped.rs", "use super::*;", "po::trap_band", "vectorcraft_effects::group::po::trap_band"),
+            ("crates/engine/src/cmd/pathops/trap.rs", "use super::po;", "po::trap_band", "vectorcraft_engine::cmd::pathops::po::trap_band"),
+        ] {
+            let src = strip(import, call);
+            assert_eq!(told(path, &src), [(3, hit)], "{src}");
+        }
+        assert_eq!(told(FILE, &strip("use craft_pathops as po;", "po::try_trap_band")), [(0, ""); 0]);
     }
 
     #[test]

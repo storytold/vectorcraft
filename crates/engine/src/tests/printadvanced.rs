@@ -82,6 +82,41 @@ fn separations_combine_the_3d_faces_of_a_document_in_a_placed_file() {
     }
 }
 
+/// With a preset that doesn't preserve overprints, the art that stands in for a tile of images overprints nothing in the
+/// document that separations flatten, also where nothing else overprints.
+#[test]
+fn separations_clear_the_overprint_of_the_art_that_stands_in_for_a_tile() {
+    use vectorcraft_doc::overprint::any_overprints;
+    use vectorcraft_doc::{NodeId, PatternDef};
+
+    use crate::cmd::flatten::FlattenOptions;
+    use crate::cmd::printadvanced::{PreparedNotes, separation_source};
+
+    let (s, [plain, overprinting, _]) = session();
+    let art = |id| Arc::new(doc(&s).node(NodeId(id)).unwrap().clone());
+    let mut tile = PatternDef::new("Tile", vec![art(plain)]);
+    tile.stand_in_art = Some(art(overprinting));
+    assert!(!any_overprints(&tile.art[0]) && tile.stand_in_art.as_deref().is_some_and(any_overprints));
+
+    let mut blank = Session::new();
+    blank.execute("file.new", &json!({"width": 200, "height": 100, "colorMode": "cmyk"})).unwrap();
+    let mut d = doc(&blank).clone();
+    d.patterns.push(tile);
+    let paint = Paint::Pattern { pattern: "Tile".into(), xf: Affine::IDENTITY };
+    let square = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(20.0, 20.0, 80.0, 80.0)), Appearance::basic(paint, Paint::None, 0.0));
+    d.insert(d.default_layer(), usize::MAX, square).unwrap();
+
+    let set = settings(json!({"output": {"mode": "separations"}}));
+    let source = |preserve_overprints| {
+        let preset = FlattenOptions { preserve_overprints, ..FlattenOptions::default() };
+        separation_source(&d, &set, &preset, &mut PreparedNotes::default())
+    };
+    assert!(source(true).is_none(), "the preset keeps the overprint");
+    let cleared = source(false).expect("the art that stands in overprints");
+    let tile = cleared.pattern("Tile").unwrap();
+    assert!(tile.stand_in_art.as_deref().is_some_and(|art| !any_overprints(art)));
+}
+
 #[test]
 fn a_flattener_preset_flattens_an_opacity_mask_in_a_symbol_instance() {
     let mut s = Session::new();

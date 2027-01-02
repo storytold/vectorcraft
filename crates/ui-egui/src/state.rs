@@ -35,6 +35,7 @@ fn deserialize_home_view<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Recen
 pub struct TraceIgnoreSampler {
     pub doc: u64,
     pub target: vectorcraft_doc::NodeId,
+    /// [`vectorcraft_engine::DocState::revision_but_for_type`] of the document it was armed on.
     pub revision: u64,
     pub back: String,
 }

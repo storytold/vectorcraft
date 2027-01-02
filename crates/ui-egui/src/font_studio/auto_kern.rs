@@ -162,10 +162,12 @@ fn finish(app: &mut VectorcraftApp, uid: u64, ticket: &Arc<()>, result: Result<A
     }
 }
 
-/// Whether `state` still has the drawing that the job reads. A font scan counts a revision without changing the drawing,
-/// and saving the file changes only its dates.
+/// Whether `state` still has the drawing that the job reads. [`vectorcraft_engine::DocState::same_content`] treats
+/// laying type out in other fonts and updating dates on save as unchanged. The job kerns the paths on the glyph
+/// artboards, which neither changes. Type that a new layout moves onto one of them leaves its kerning as it is, and the
+/// export of the font reports it, like any type there.
 fn same_drawing(state: &vectorcraft_engine::DocState, running: &Running) -> bool {
-    state.revision == running.revision || Arc::ptr_eq(&state.doc, &running.doc)
+    state.revision == running.revision || state.same_content(&running.doc)
 }
 
 /// Saves the result of a finished job as one undo step, unless the drawing or the font changed since it started. The
@@ -465,10 +467,11 @@ mod tests {
     fn a_font_scan_during_a_run_keeps_its_result() {
         let jobs = Arc::new(ManualJobs::new());
         let mut panel = kerning_tab(&jobs);
+        crate::testing::add_stand_in_type(&mut panel.app(), 2000., 2000.);
         panel.click(LABEL);
         panel.frame();
-        // A scan counts a revision of each open drawing, and leaves one without type as it is.
-        panel.app().session.active_mut().unwrap().revision += 1;
+        // Laying out the type beside the glyph artboards changes its bounds.
+        crate::testing::lay_type_out_again(&mut panel.app());
         finish_jobs(&mut panel, &jobs);
         assert!(saved_pairs(&panel).contains("AV -"), "{}", studio(&panel).error);
     }

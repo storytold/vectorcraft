@@ -1516,7 +1516,7 @@ fn export_document(s: &mut Session, p: &Value) -> Result<Value> {
         return Ok(Value::Null);
     }
     super::fileio::portal_grants_only(path, targets.iter().map(String::as_str))?;
-    super::fileio::check_own_file_among(targets.iter().map(String::as_str))?;
+    super::fileio::check_replaceable(targets.iter().map(String::as_str))?;
     let replaced = super::fileio::replaced(s.replace_check.as_ref(), targets.iter().map(String::as_str));
     if !replaced.is_empty() {
         return Ok(super::fileio::replaces_reply(&replaced));
@@ -1527,7 +1527,7 @@ fn export_document(s: &mut Session, p: &Value) -> Result<Value> {
         source_for(f).map_or(Ok(()), |source| super::fileio::check_files_not_lossy_overwrite(&source, [target.as_str()], C))
     })?;
     // Another program can write a file while the replacement is asked about.
-    super::fileio::check_own_file_among(targets.iter().map(String::as_str))?;
+    super::fileio::check_replaceable(targets.iter().map(String::as_str))?;
     let folder = files.iter().find_map(|f| f.name.split_once('/')).map(|(folder, _)| format!("{dir}{folder}"));
     let _images = folder.map(ImagesFolder::make).transpose()?;
     let mut written = vec![];

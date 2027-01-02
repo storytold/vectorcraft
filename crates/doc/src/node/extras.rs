@@ -329,7 +329,8 @@ pub struct NodeExtras {
     pub hidden_text_paints: Vec<HiddenTextPaint>,
     /// An image drawn without smoothing: each pixel of the picture takes the color of the image
     /// pixel nearest to it (an envelope's distorted image with Envelope Options › Anti-Alias off,
-    /// a coarse image of an EPS). A colorized image drawn reduced is smoothed all the same.
+    /// a coarse image of an EPS or a PDF, [`crate::coarse_images`]). A colorized image drawn reduced is
+    /// smoothed all the same.
     pub pixelated: bool,
     /// Editable Shaper composition; the original art is retained in its source child.
     pub shaper: Option<Box<crate::shaper::ShaperSpec>>,

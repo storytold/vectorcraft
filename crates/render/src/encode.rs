@@ -424,6 +424,11 @@ pub fn opened_sizes() -> u64 {
     OPENED_SIZES.get()
 }
 
+/// Sets [`opened_sizes`] on this thread, for [`crate::carry`].
+pub(crate) fn set_opened_sizes(count: u64) {
+    OPENED_SIZES.set(count);
+}
+
 /// What `measure` returns, without adding to [`opened_sizes`]: for bounds that only limit the work.
 fn without_opened_sizes<T>(measure: impl FnOnce() -> T) -> T {
     let before = OPENED_SIZES.get();

@@ -2196,6 +2196,27 @@ fn headless_methods_refuse_params_of_the_wrong_type() {
     assert_ne!(h.call("document.json", json!({})).unwrap(), before, "null mods keep the packet's");
 }
 
+/// A picture is not written over a read-only file, as an export is not.
+#[test]
+fn headless_render_and_screenshot_leave_a_read_only_file_unchanged() {
+    let mut h = Headless::new();
+    h.call("engine.execute", json!({"command": "file.new", "params": {"width": 40, "height": 40}})).unwrap();
+    let dir = vectorcraft_testkit::TempDir::new("headless-render-readonly");
+    let path = dir.join("render.png");
+    std::fs::write(&path, b"old").unwrap();
+    let original = std::fs::metadata(&path).unwrap().permissions();
+    let mut readonly = original.clone();
+    readonly.set_readonly(true);
+    for method in ["ui.render", "ui.screenshot"] {
+        std::fs::set_permissions(&path, readonly.clone()).unwrap();
+        let result = h.call(method, json!({"path": path.to_str().unwrap()}));
+        std::fs::set_permissions(&path, original.clone()).unwrap();
+        let error = result.unwrap_err();
+        assert!(error.starts_with(vectorcraft_engine::READ_ONLY_LOCATION), "{method}: {error}");
+        assert_eq!(std::fs::read(&path).unwrap(), b"old", "{method}");
+    }
+}
+
 /// Place a red PNG and cut its pixel data short after the first `IDAT` chunk's type, as a document
 /// saved with a damaged image holds it: the renderer can't decode it, so it draws nothing.
 fn place_undecodable_png(session: &mut vectorcraft_engine::Session) {

@@ -416,6 +416,55 @@ fn through_editing_data(
     Ok((doc, warnings, true, false))
 }
 
+/// `layers`, the editor's copy of the art of a `.ai`, with what the import of its PDF part `pdf` tells of the
+/// pages: their units, where the first one's trim box came in (`trim`), whether it is at another place in one
+/// of the others (`apart`) and which of them drew each object.
+fn beside_pages(
+    layers: vectorcraft_eps::AiLayers,
+    pdf: Option<&vectorcraft_pdf::Opened>,
+    (trim, apart): (Option<craft_geom::Affine>, bool),
+    art_pages: vectorcraft_pdf::ArtPages,
+) -> vectorcraft_eps::AiLayers {
+    layers
+        .with_page_units(pdf.map_or_else(Vec::new, |o| o.user_units(None)))
+        .with_pdf_trim(trim, pdf.map(vectorcraft_pdf::Opened::unrotated_trim_sizes))
+        .with_trims_apart(apart)
+        .with_art_pages(art_pages)
+}
+
+/// Import the PDF part `opened` of a `.ai` again, with its type as `opts` have it, after the file opened from
+/// that part with the notes `warnings`. The new document takes the same things from the editor's copy of the
+/// art as the first one did. `widths`: as [`editing_copy_alone`] takes them. Returns the document and the
+/// notes of both imports.
+fn pdf_part_again(
+    bytes: &[u8],
+    opened: &vectorcraft_pdf::Opened,
+    opts: &LoadOptions,
+    original_len: Option<u64>,
+    mut warnings: Vec<String>,
+    widths: impl FnOnce() -> vectorcraft_pdf::PageWidths,
+) -> Result<(Document, Vec<String>)> {
+    let mut imported = super::pdfimport::import(bytes, opened, opts, true, original_len)?;
+    warnings.retain(|warning| !vectorcraft_text::UnavailableFonts::is_note(warning));
+    for warning in imported.warnings {
+        if !warnings.contains(&warning) {
+            warnings.push(warning);
+        }
+    }
+    // Picked pages take only the sizes of their type from the editor's copy.
+    if opts.pages.is_some() {
+        recover_type_sizes(opened, opts, &mut imported.document)?;
+    }
+    let layers = editing_copy(opened, opts).map(|copy| {
+        let layers = vectorcraft_eps::AiLayers::decoded(copy).with_page_widths(widths());
+        beside_pages(layers, Some(opened), (imported.graphic_style_trim_transform, imported.trims_apart), imported.art_pages)
+    });
+    let (mut doc, mut warnings) = vectorcraft_eps::ai_pdf_part_again(layers, imported.document, warnings, imported.user_unit, opts.legacy_names)
+        .map_err(|_| EngineError::Cancelled)?;
+    imported.links.add_to(&mut doc, &mut warnings);
+    Ok((doc, warnings))
+}
+
 /// A `.ai` saved without PDF compatibility (its PDF part is a placeholder page), `opened`, from the
 /// editor's own copy of its art alone: `None` when the file has none (or the pages picked don't
 /// name every page, or layers or the editing data are off), an error when it can't be read.
@@ -2361,7 +2410,8 @@ fn loaded(
                         // pages that draw nothing at all: there is no page art to check the layers
                         // against, and the empty page would lose all of it.
                         // A page is empty only when nothing on it was skipped (an image that can't be
-                        // decoded draws nothing either): its notes are at most the page's own.
+                        // decoded draws nothing either): its notes are at most the page's own. A link is no
+                        // art, and the warning for those left out is in `r.links`.
                         let copy_alone = || {
                             let private = private.as_ref().or_else(|| layers.as_ref().map(vectorcraft_eps::AiLayers::data))?;
                             let fonts = vectorcraft_eps::PageFonts::of(&r.document);
@@ -2374,7 +2424,7 @@ fn loaded(
                             .and_then(|read| read.ok())
                             .map(|(doc, warnings)| outlined_if_asked(doc, warnings, opts));
                         vectorcraft_doc::cancel::check()?;
-                        let (doc, warnings, read, mismatch) = match alone {
+                        let (mut doc, mut warnings, read, mismatch) = match alone {
                             Some((mut doc, mut warnings)) => {
                                 PdfCmyk::of(&r.document, &r.warnings).give(&mut doc, &mut warnings);
                                 (doc, warnings, true, false)
@@ -2390,20 +2440,20 @@ fn loaded(
                                 let layers = layers
                                     .or_else(|| private.map(|p| vectorcraft_eps::AiLayers::decoded(p).with_page_widths(widths())))
                                     .map(|layers| {
-                                        let pdf = opened.as_ref().ok();
-                                        let sizes = pdf.map(vectorcraft_pdf::Opened::unrotated_trim_sizes);
-                                        layers
-                                            .with_page_units(pdf.map_or_else(Vec::new, |o| o.user_units(None)))
+                                        beside_pages(layers, opened.as_ref().ok(), (r.graphic_style_trim_transform, r.trims_apart), r.art_pages)
                                             .with_bounding_source(r.bounding_source)
-                                            .with_pdf_trim(r.graphic_style_trim_transform, sizes)
                                             .with_srgb_but(r.srgb_but, r.apart)
-                                            .with_art_pages(r.art_pages)
                                     });
                                 through_editing_data(layers, opts, r.document, r.warnings, r.user_unit)?
                             }
                         };
                         visual_mismatch = mismatch;
                         editing_data = read;
+                        // The objects of the editor's copy have their own links as URLs, also those that
+                        // take type or art from the pages. Links left out of the pages are no loss to them.
+                        if !read {
+                            r.links.add_to(&mut doc, &mut warnings);
+                        }
                         Ok((doc, warnings))
                     }
                     // Saved without its PDF part: the editing copy is all the file has (`pages` that
@@ -2447,17 +2497,7 @@ fn loaded(
                 && let Ok(o) = opened
             {
                 let fallback = LoadOptions { text_as: fallback_text, ..recovery_opts.clone() };
-                let imported = super::pdfimport::import(bytes, o, &fallback, true, original_len)?;
-                read.0 = imported.document;
-                read.1.retain(|warning| !vectorcraft_text::UnavailableFonts::is_note(warning));
-                for warning in imported.warnings {
-                    if !read.1.contains(&warning) {
-                        read.1.push(warning);
-                    }
-                }
-                let sized_by = recover_type_sizes(o, &fallback, &mut read.0)?;
-                let copy = || sized_by.filter(|_| reads_editing_copy(&fallback)).or_else(|| editing_copy(o, &fallback)?.ok());
-                vectorcraft_eps::put_back_on_layers(copy, &mut read.0, &imported.art_pages, &mut read.1, imported.user_unit, fallback.legacy_names);
+                (read.0, read.1) = pdf_part_again(bytes, o, &fallback, original_len, std::mem::take(&mut read.1), widths)?;
                 vectorcraft_doc::cancel::check()?;
                 text_as = fallback_text;
             }
@@ -4390,7 +4430,10 @@ fn finish_type(
         fit_leading(&mut loaded.doc, line_heights);
     }
     redraw_dimensions(&mut loaded.doc);
-    let notes = Session::refresh_text_bounds_after_font_load(&mut loaded.doc, fonts_loaded);
+    let mut notes = Session::refresh_text_bounds_after_font_load(&mut loaded.doc, fonts_loaded);
+    // In the fonts the document opens with, and the frames as it ends up with them.
+    notes.extend(crate::cmd::typecmd::hidden_text_warning(&loaded.doc, loaded.doc.layers.iter().map(|l| &**l), true));
+    loaded.doc.text_shown.clear();
     add_type_notes(&mut loaded.warnings, notes);
     Ok(fonts)
 }

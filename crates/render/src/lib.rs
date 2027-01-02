@@ -9,6 +9,7 @@
 
 pub mod addons;
 mod brush_fx;
+pub mod carry;
 mod changed;
 mod contour;
 #[doc(hidden)]
@@ -778,6 +779,7 @@ pub use geometry::{may_overlap, pixel_area, region_pixels};
 pub use made_art::{PICTURE_ART, made_art_left_out};
 pub use node_checks::draws_placed_documents;
 pub use node_checks::draws_plugin_effects;
+pub use node_checks::draws_type;
 #[cfg(test)]
 use node_checks::painted_items;
 use node_checks::{holds_placed_document, holds_plugin_effect, holds_type};

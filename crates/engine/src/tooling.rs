@@ -52,8 +52,15 @@ fn changes_selection(action: &Action) -> Option<bool> {
 }
 
 pub(crate) struct FreeformPointPick {
+    /// The document it is for ([`picked_document`]).
     document: (u64, u64, u64),
     index: usize,
+}
+
+/// What tells whether `doc` is the document that a pick was armed on, unchanged since but for type laid
+/// out again.
+fn picked_document(doc: &crate::DocState) -> (u64, u64, u64) {
+    (doc.uid, doc.revision_but_for_type(), doc.reverts)
 }
 
 /// Where a color sampled from the screen goes ([`Session::tool_screen_sample`]).
@@ -3223,7 +3230,7 @@ impl Session {
             && let Some(index) = self.selected_freeform_point()
             && self.proxy_freeform(!self.fill_active).is_some_and(|(f, _)| index < f.points.len())
         {
-            self.freeform_point_pick = Some(FreeformPointPick { document: (doc.uid, doc.revision, doc.reverts), index });
+            self.freeform_point_pick = Some(FreeformPointPick { document: picked_document(doc), index });
         }
     }
 
@@ -3231,7 +3238,7 @@ impl Session {
     fn pick_freeform_point(&self) -> Option<usize> {
         let pick = self.freeform_point_pick.as_ref()?;
         let doc = self.active()?;
-        self.selected_freeform_point().filter(|&index| index == pick.index && pick.document == (doc.uid, doc.revision, doc.reverts))
+        self.selected_freeform_point().filter(|&index| index == pick.index && pick.document == picked_document(doc))
     }
 
     /// The tool that took the press under way: the active tool, or the tool that lent a selection

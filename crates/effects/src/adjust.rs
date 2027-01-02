@@ -1120,6 +1120,16 @@ pub fn with_recolored_images<R>(each: RecoloredImage, f: impl FnOnce() -> R) -> 
     f()
 }
 
+/// What [`with_recolored_images`] set on this thread, for [`crate::carry`].
+pub(crate) fn recolored_images() -> Option<RecoloredImage> {
+    RECOLORED.get()
+}
+
+/// Calls `each` for recolored images on this thread ([`recolored_images`]).
+pub(crate) fn set_recolored_images(each: Option<RecoloredImage>) {
+    RECOLORED.set(each);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

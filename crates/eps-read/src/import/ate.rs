@@ -35,8 +35,8 @@ use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::text::{MAX_AKI, round_drawn_length};
 use vectorcraft_doc::{
     Burasagari, CharPosition, CharStyle, Composer, DocSetup, HyphenationOptions, JustificationOptions, Justify, Kinsoku, KinsokuShoriType, LineCap,
-    LineJoin, Mojikumi, Node, NodeId, NodeKind, OpticalSpacing, ParaDirection, ParaStyle, PathAlign, PathEffect, SingleWordJustify, TabAlign,
-    TabStop, TextKind, TextObject, TextRun, TextStyleDef,
+    LineJoin, Mojikumi, Node, NodeId, NodeKind, OpticalSpacing, ParaDirection, ParaStyle, PathAlign, PathEffect, ShownText, SingleWordJustify,
+    TabAlign, TabStop, TextKind, TextObject, TextRun, TextStyleDef,
 };
 
 use super::ai::{MAX_AI_ART_COORD, PaintRoom, TypePaint};
@@ -123,6 +123,13 @@ impl Val {
         NUMBERS_READ.set(NUMBERS_READ.get() + 1);
         match self {
             Val::Num(n) if n.is_finite() => Some(*n),
+            _ => None,
+        }
+    }
+
+    fn flag(&self) -> Option<bool> {
+        match self {
+            Val::Bool(on) => Some(*on),
             _ => None,
         }
     }
@@ -646,10 +653,10 @@ pub(crate) const MOJIKUMI_SETS_LEFT_OUT: &str =
 
 /// The sets at key `key` of the resources of text document `doc` (the list at its key 0), in
 /// order, each by its name (key 0 of the set) as `by_name` knows it, `None` for a set it doesn't
-/// know. Those past [`MAX_SHEETS`] are left out.
+/// know.
 fn named_sets<T>(doc: &Val, key: &str, by_name: impl Fn(&str) -> Option<T>) -> Vec<Option<T>> {
     let list = doc.get("0").and_then(|d| d.get(key)).and_then(|s| s.get("0")).map(Val::list).unwrap_or_default();
-    list.iter().take(MAX_SHEETS).map(|s| s.get("0").and_then(|r| r.get("0")).and_then(Val::str).and_then(&by_name)).collect()
+    list.iter().map(|s| s.get("0").and_then(|r| r.get("0")).and_then(Val::str).and_then(&by_name)).collect()
 }
 
 /// The Kinsoku sets of text document `doc` (key 4 of its resources): Hard or Soft, by the
@@ -687,11 +694,20 @@ pub const MAX_STORY_TABS: usize = 1 << 20;
 /// The warning when [`MAX_TABS`] or [`MAX_STORY_TABS`] leaves tab stops out, or [`held_leader`] the
 /// end of a leader. The text matches the warning in `ai/legacy_text.rs`.
 pub(crate) const TABS_LEFT_OUT: &str = "tab stops past VectorCraft's limits were left out";
+/// The warning when [`MAX_PARA_STYLE_TABS`] leaves paragraph styles out.
+pub(crate) const PARA_STYLES_LEFT_OUT: &str =
+    "paragraph styles with tab stops past VectorCraft's limits were left out: text in them keeps its settings, without the style";
 
 /// The tab leader `text` as a stop read here has it: its first [`TabStop::MAX_LEADER`] characters,
 /// without control characters.
 pub fn held_leader(text: &str) -> String {
     text.chars().take(TabStop::MAX_LEADER).filter(|c| !c.is_control()).collect()
+}
+
+/// Is `c` white space that an underline or a strikethrough shows on: a space or a tab, not the end of a
+/// line or paragraph?
+pub fn takes_line(c: char) -> bool {
+    c.is_whitespace() && (c == '\t' || !c.is_control()) && !matches!(c, '\u{2028}' | '\u{2029}')
 }
 
 /// The text of one story, in the units of the text document.
@@ -1100,9 +1116,8 @@ impl Texts {
     /// Adds the warning to `notes`, once, when a run or a named character style of the file has gone
     /// without the paint of its art style for want of room (so far: making either takes it).
     pub(super) fn note_paints_left_out(&self, notes: &mut Vec<String>) {
-        let note = super::ai::TYPE_PAINTS_LEFT_OUT;
-        if self.paints.values().any(|p| p.left_out()) && !notes.iter().any(|n| n == note) {
-            notes.push(note.into());
+        if self.paints.values().any(|p| p.left_out()) {
+            note_once(notes, super::ai::TYPE_PAINTS_LEFT_OUT);
         }
     }
 
@@ -1205,7 +1220,9 @@ impl Texts {
     /// style's own ([`style_scale`]). The Normal style has every attribute, the document's defaults
     /// for those its sheet doesn't set. A duplicate name is not safely applicable. The character
     /// attributes that the sheets set (key 32) are read as those of a character sheet are
-    /// ([`set_char_attrs`]), at the values type in the paragraph style alone has.
+    /// ([`set_char_attrs`]), at the values type in the paragraph style alone has. The warnings on the
+    /// styles that [`MAX_PARA_STYLE_TABS`] leaves out, and on the tab stops and the Kinsoku and Mojikumi
+    /// sets that the others lose, are added to `notes`, also for a style that no text uses.
     pub(super) fn paragraph_style_defs(
         &self,
         scale: f64,
@@ -1219,6 +1236,11 @@ impl Texts {
         let turned_off = ParaWeight::of(&self.para_characters(None)) == Some(ParaWeight::TurnedOff);
         let inherits_weight = self.styles_inherit_weights(own_data, turned_off);
         let single_word = |para: &Para| para_style(para, 1.0).justification.single_word;
+        // The names that [`Self::bound_named_paragraph_tabs`] took out.
+        let given = style_names(&self.para_sheets, NORMAL_PARA_STYLE);
+        if given.iter().zip(&self.para_style_names).any(|(given, kept)| given.is_some() && kept.is_none()) {
+            note_once(notes, PARA_STYLES_LEFT_OUT);
+        }
         self.para_sheets
             .iter()
             .zip(&self.para_style_names)
@@ -1239,6 +1261,15 @@ impl Texts {
                         }
                         PARA_STYLE_ATTRS.iter().any(|(keys, fields)| fields.contains(&field.as_str()) && sets(keys))
                     });
+                }
+                for (left_out, field, note) in [
+                    (para.tabs_truncated, "tabs", TABS_LEFT_OUT),
+                    (para.kinsoku_custom, "kinsoku", KINSOKU_SETS_LEFT_OUT),
+                    (para.mojikumi_custom, "mojikumi", MOJIKUMI_SETS_LEFT_OUT),
+                ] {
+                    if left_out && attrs.contains_key(field) {
+                        note_once(notes, note);
+                    }
                 }
                 let mut def = TextStyleDef::new(name, attrs);
                 let characters: Vec<&Val> = set.iter().filter_map(|features| features.get("32")).collect();
@@ -1280,17 +1311,22 @@ impl Texts {
     /// VectorCraft's own rule: a value the document starts with is not a setting of the style.
     fn leave_out_default_characters(&mut self) {
         /// Character keys that work together to set leading, fill, stroke, and OpenType features.
-        const GROUPS: [&[&str]; 4] = [&["4", "5"], &["53", "56"], &["54", "57", "60", "61", "62", "63", "64"], open_type::KEYS];
+        const GROUPS: [&[&str]; 4] = [&["4", "5"], &["53", "56", "59"], &["54", "57", "60", "61", "62", "63", "64"], open_type::KEYS];
 
         let Some(defaults) = self.para_defaults.get("32") else { return };
         let normal = self.para_sheets.first_mut().and_then(|sheet| sheet.get_mut("5")).and_then(|features| features.get_mut("32"));
         if let Some(Val::Dict(given)) = normal {
-            let omit_groups = GROUPS.map(|group| group.iter().all(|&key| given.get(key).is_none_or(|value| defaults.get(key) == Some(value))));
+            let is_default = |key: &str, value: &Val| match key {
+                // Overprint is off where the defaults don't have it, and a value that isn't a Boolean sets nothing.
+                "59" | "60" => value.flag().is_none_or(|on| on == defaults.get(key).and_then(Val::flag).unwrap_or(false)),
+                _ => defaults.get(key) == Some(value),
+            };
+            let omit_groups = GROUPS.map(|group| group.iter().all(|&key| given.get(key).is_none_or(|value| is_default(key, value))));
             given.retain(|key, value| {
                 if let Some(index) = GROUPS.iter().position(|group| group.contains(&key.as_str())) {
                     !omit_groups[index]
                 } else {
-                    defaults.get(key) != Some(&*value)
+                    !is_default(key, &*value)
                 }
             });
         }
@@ -1658,12 +1694,7 @@ impl Texts {
                 _ => None,
             })
         };
-        let flag = |k: &str| {
-            levels().find_map(|s| match s.get(k) {
-                Some(Val::Bool(b)) => Some(*b),
-                _ => None,
-            })
-        };
+        let flag = |k: &str| levels().find_map(|s| s.get(k).and_then(Val::flag));
         // A set key's value: `/nil` gives `none`, an index one of `sets` (`None` inside for a set
         // VectorCraft doesn't have); `None` for a value that can't be read.
         fn set<T: Copy>(v: &Val, none: T, sets: &[Option<T>]) -> Option<Option<T>> {
@@ -1820,6 +1851,8 @@ impl Texts {
             chain.iter().copied().filter(|s| !from_normal(s)).find_map(given).unwrap_or(0.0)
         };
         let stroke_width = if stroke.is_some() { pick("63").map_or(1.0, weight) } else { unstroked_weight() };
+        // The first Boolean along the chain: a value of another kind takes that of the sheet under it.
+        let flag = |k: &str| chain.iter().copied().chain([&self.defaults]).find_map(|s| s.get(k).and_then(Val::flag));
         Style {
             style_name,
             font: font.map(|f| f.font().clone()),
@@ -1836,7 +1869,7 @@ impl Texts {
             fill: if on("56") { Some(pick("53").and_then(paint).unwrap_or(self.default_black)) } else { None },
             // Key 59 is FillOverPrint, as listed in the public ATE keys.
             // https://github.com/Zignixx/firepixel/blob/60e3d5517df3106674b3208eb71e65471b4daec4/crates/fp-fwpng/src/ate_keys.rs#L138
-            overprint_fill: matches!(pick("59"), Some(Val::Bool(true))),
+            overprint_fill: flag("59").unwrap_or(false),
             stroke,
             fill_paint: styled("53"),
             stroke_paint: styled("54"),
@@ -1856,7 +1889,7 @@ impl Texts {
                 _ => LineJoin::Miter,
             },
             stroke_miter_limit: num("64").filter(|v| v.is_finite() && *v >= 1.0).map_or(10.0, |v| v.min(500.0)),
-            overprint_stroke: matches!(pick("60"), Some(Val::Bool(true))),
+            overprint_stroke: flag("60").unwrap_or(false),
             caps: num("12").filter(|v| *v == 1.0 || *v == 2.0).map_or(0, |v| v as u8),
             small_caps_size: self.scripts.small_caps,
             position: match num("13") {
@@ -1871,13 +1904,7 @@ impl Texts {
             aki_right: aki(pick("50")),
             underline: matches!(num("16"), Some(1.0 | 2.0)),
             strikethrough: matches!(num("15"), Some(1.0 | 2.0)),
-            open_type: OpenType::read(
-                |key| match pick(key) {
-                    Some(Val::Bool(on)) => Some(*on),
-                    _ => None,
-                },
-                num,
-            ),
+            open_type: OpenType::read(|key| pick(key).and_then(Val::flag), num),
         }
     }
 }
@@ -2910,10 +2937,18 @@ impl Story {
         }
     }
 
-    /// Is frame `frame` of the story point type with nothing but spaces and line ends (its last
-    /// `\r` left out), which [`Self::node`] doesn't make: it draws nothing.
+    /// Point type of two spaces with a fill and an underline, for tests.
+    #[cfg(test)]
+    pub(super) fn of_underlined_spaces() -> Self {
+        let mut story = tests::story("  \r", &[], &Para::default());
+        story.runs[0].1.underline = true;
+        story
+    }
+
+    /// Is frame `frame` of the story point type that draws nothing ([`Self::draws_nothing`]), which
+    /// [`Self::node`] doesn't make?
     pub(super) fn blank_point(&self, frame: usize) -> bool {
-        frame == 0 && matches!(self.frames.first(), Some(FrameKind::Point(_))) && self.is_blank()
+        frame == 0 && matches!(self.frames.first(), Some(FrameKind::Point(_))) && self.draws_nothing()
     }
 
     /// The story's characters, in all its frames, with `\r` ending paragraphs and `\x03` ending lines.
@@ -3010,19 +3045,19 @@ impl Story {
     }
 
     /// The story as the text object of its frame `frame` (`to_doc` takes the art's units onto the
-    /// document, or into a symbol's space for type in a symbol), or `None` for a story of only spaces
-    /// and line ends, or a frame [`frame_turn`] refuses. The first frame of threaded type holds the
-    /// whole story, and the others no text.
+    /// document, or into a symbol's space for type in a symbol), or `None` for the first frame of a
+    /// story that draws nothing ([`Self::draws_nothing`]), or a frame [`frame_turn`] refuses. The first
+    /// frame of threaded type holds the whole story, and the others no text.
     pub(super) fn node(&self, id: NodeId, frame: usize, template: (f64, f64), to_doc: Affine) -> Option<Node> {
         self.made_node(id, frame, template, to_doc, false)
     }
 
-    /// For a blank story (nothing but spaces and line ends) in an area frame or on a path, an empty
+    /// For a story that draws nothing ([`Self::draws_nothing`]) in an area frame or on a path, an empty
     /// text object with that frame or path, as [`Self::node`] would make it, as VectorCraft's Type
     /// tool keeps such an empty frame (#85, #154). Its text is the story's, spaces kept. `None` for any
     /// other story or frame.
     pub(super) fn blank_frame_node(&self, id: NodeId, frame: usize, template: (f64, f64), to_doc: Affine) -> Option<Node> {
-        self.is_blank().then(|| self.made_node(id, frame, template, to_doc, true)).flatten()
+        self.draws_nothing().then(|| self.made_node(id, frame, template, to_doc, true)).flatten()
     }
 
     /// Has a run of the file gone without the paint of its art style for want of room (so far:
@@ -3036,31 +3071,78 @@ impl Story {
         !self.text.chars().any(Self::draws_character)
     }
 
-    /// Do any of the story's drawable characters have a fill?
-    pub(super) fn is_filled(&self) -> bool {
-        self.paints_characters(|s| s.fill.is_some())
+    /// Is the story blank ([`Self::is_blank`]), with no white space that draws something ([`Self::draws`])?
+    pub(super) fn draws_nothing(&self) -> bool {
+        self.is_blank() && !self.draws(|_| true)
     }
 
-    /// Do any of the story's drawable characters have a stroke?
-    pub(super) fn is_stroked(&self) -> bool {
-        self.paints_characters(|s| s.stroke.is_some() && s.stroke_width > 0.0)
+    /// Has the page outlines of the story ([`Self::outlined`]), where the file's type comes in as outlines?
+    pub(super) fn has_outlines(&self, own_data: bool) -> bool {
+        !self.is_blank() || self.outlined(own_data, |_| true)
+    }
+
+    /// Do any of the characters that the page has outlines of ([`Self::outlined`]) have a fill?
+    pub(super) fn is_filled(&self, own_data: bool) -> bool {
+        self.outlined(own_data, |s| s.fill.is_some())
+    }
+
+    /// Do any of the characters that the page has outlines of ([`Self::outlined`]) have a stroke?
+    pub(super) fn is_stroked(&self, own_data: bool) -> bool {
+        self.outlined(own_data, |s| s.stroke.is_some() && s.stroke_width > 0.0)
+    }
+
+    /// Has the page outlines of a character of the story whose run's style `paints` accepts? The page of a
+    /// file whose editing data VectorCraft wrote (`own_data`) has no underlines or strikethroughs in
+    /// vertical type or type on a path. It has no tab leaders in type on a path, nor in a story of white
+    /// space alone, as VectorCraft writes such a story with a leader as outlines.
+    fn outlined(&self, own_data: bool, paints: impl Fn(&Style) -> bool) -> bool {
+        if !own_data {
+            return self.draws(paints);
+        }
+        let off_path = self.frames.iter().any(|f| !matches!(f, FrameKind::OnPath { .. }));
+        self.draws_with(off_path && !self.vertical, off_path && !self.is_blank(), paints)
     }
 
     fn draws_character(c: char) -> bool {
         !c.is_whitespace() && c != '\x03'
     }
 
-    fn paints_characters(&self, paints: impl Fn(&Style) -> bool) -> bool {
-        let Some(((_, last), earlier)) = self.runs.split_last() else { return false };
-        let mut chars = self.text.strip_suffix('\r').unwrap_or(&self.text).chars();
-        for (count, style) in earlier {
-            let painted = paints(style);
-            if chars.by_ref().take(*count).any(|c| painted && Self::draws_character(c)) {
-                return true;
-            }
-        }
-        // The last style covers any remaining characters, as in `made_node`.
-        paints(last) && chars.any(Self::draws_character)
+    /// Is `c`, in a run of style `style`, white space with an underline or a strikethrough on it
+    /// ([`takes_line`])?
+    fn is_lined(c: char, style: &Style) -> bool {
+        (style.underline || style.strikethrough) && takes_line(c)
+    }
+
+    /// The story's characters, each with its run's style, without the `\r` that ends the last paragraph.
+    /// The last style covers any remaining characters, as in `made_node`.
+    fn styled(&self) -> impl Iterator<Item = (char, &Style)> {
+        let styles = self.runs.iter().flat_map(|(count, style)| std::iter::repeat_n(style, *count));
+        let remaining = self.runs.last().into_iter().flat_map(|(_, last)| std::iter::repeat(last));
+        self.text.strip_suffix('\r').unwrap_or(&self.text).chars().zip(styles.chain(remaining))
+    }
+
+    /// Has the story a character that draws something and whose run's style `paints` accepts? A letter
+    /// draws something, and so do a space or a tab with an underline or a strikethrough ([`takes_line`])
+    /// and a tab in a paragraph that has a tab stop with a leader.
+    fn draws(&self, paints: impl Fn(&Style) -> bool) -> bool {
+        self.draws_with(true, true, paints)
+    }
+
+    /// [`Self::draws`], with the underlines and strikethroughs of spaces and tabs counted only for `lines`,
+    /// and the leaders of tabs only for `leaders`.
+    fn draws_with(&self, lines: bool, leaders: bool, paints: impl Fn(&Style) -> bool) -> bool {
+        self.styled().any(|(c, style)| (Self::draws_character(c) || (lines && Self::is_lined(c, style))) && paints(style))
+            || (leaders && self.text.contains('\t') && self.led_tabs().any(&paints))
+    }
+
+    /// The style of each tab in a paragraph that has a tab stop with a leader.
+    fn led_tabs(&self) -> impl Iterator<Item = &Style> {
+        let led: Vec<bool> = self.paras.iter().map(|(_, para)| para.tabs.iter().any(|stop| !stop.leader.trim().is_empty())).collect();
+        // One for each character of a paragraph and one for its end, which is no tab.
+        let leaders = self
+            .paragraph_runs(self.text.split(['\r', '\n']))
+            .flat_map(move |(p, run)| std::iter::repeat_n(led.get(run) == Some(&true), p.chars().count() + 1));
+        self.styled().zip(leaders).filter(|((c, _), led)| *led && *c == '\t').map(|((_, style), _)| style)
     }
 
     /// The scale the text object made from frame `frame` takes from that frame's own matrix, before
@@ -3145,9 +3227,9 @@ impl Story {
                 })
                 .collect()
         };
-        // A blank story isn't made here: the page may still have type for its object. What is left
-        // of one, an area frame or a path, is made by [`Self::blank_frame_node`].
-        if text.trim().is_empty() && !threaded && !(blank_frame && !matches!(kind, TextKind::Point)) {
+        // A story that draws nothing isn't made here: the page may still have type for its object. What
+        // is left of one, an area frame or a path, is made by [`Self::blank_frame_node`].
+        if !threaded && !(blank_frame && !matches!(kind, TextKind::Point)) && self.draws_nothing() {
             return None;
         }
         // The text document measures in the art's units too: the document's scale carries its
@@ -3389,6 +3471,17 @@ impl Story {
         true
     }
 
+    /// How much of its text the file shows in `t`, area type of one frame made from this story: up to
+    /// the last character that the file's layout sets ([`laid_out_lines`]), or, when the layout doesn't
+    /// count its characters, its number of lines. The layout of a threaded story is read for its first
+    /// frame alone, whose text can move on to the next: that has none.
+    pub(super) fn shown_text(&self, t: &TextObject) -> Option<ShownText> {
+        if !matches!((self.frames.as_slice(), &t.kind), ([FrameKind::Area(..)], TextKind::Area { .. })) {
+            return None;
+        }
+        Some(self.laid_out.last().map_or(ShownText::Lines(self.lines.len()), |&(chars, _)| ShownText::Characters(chars)))
+    }
+
     /// Were tab stops past [`MAX_STORY_TABS`] left out of its paragraphs (so far: making its text
     /// object counts them again)?
     pub(super) fn tabs_left_out(&self) -> bool {
@@ -3469,35 +3562,38 @@ impl Story {
 
     /// The style of each paragraph of `text` (paragraphs split at `\n`).
     fn paragraph_styles(&self, text: &str, scale: f64) -> Vec<ParaStyle> {
-        let count = text.split('\n').count();
-        let mut out = Vec::with_capacity(count);
-        let mut runs = self.paras.iter();
-        let mut current = runs.next();
-        let mut left = current.map_or(usize::MAX, |r| r.0);
+        let mut out = Vec::with_capacity(text.split('\n').count());
         let mut budget = MAX_STORY_TABS;
-        for p in text.split('\n') {
-            let mut style = current.map_or_else(|| para_style(&Para::default(), scale), |r| para_style(&r.1, scale));
+        for (_, run) in self.paragraph_runs(text.split('\n')) {
+            let mut style = self.paras.get(run).map_or_else(|| para_style(&Para::default(), scale), |r| para_style(&r.1, scale));
             if spend_tabs(&mut style.tabs, &mut budget) {
                 self.tabs_left_out.set(true);
             }
             out.push(style);
-            // Each paragraph and its ending `\r` count.
-            let mut used = p.chars().count() + 1;
-            while used > 0 {
-                if left > used {
-                    left -= used;
-                    used = 0;
-                } else {
-                    used -= left;
-                    current = runs.next();
-                    left = current.map_or(usize::MAX, |r| r.0);
-                    if current.is_none() {
-                        break;
-                    }
-                }
-            }
         }
         out
+    }
+
+    /// Each of `paragraphs`, the story's without the characters that end them, with the index in `paras` of
+    /// the run whose style it takes: the run it starts in, or one without characters before that. A
+    /// paragraph after the last run has the number of runs.
+    fn paragraph_runs<'t>(&self, paragraphs: impl Iterator<Item = &'t str>) -> impl Iterator<Item = (&'t str, usize)> {
+        let characters = move |run: usize| self.paras.get(run).map_or(0, |r| r.0);
+        let (mut run, mut left) = (0, characters(0));
+        paragraphs.map(move |p| {
+            let at = run;
+            // Each paragraph and its ending `\r` count.
+            let mut used = p.chars().count() + 1;
+            while used > 0 && run < self.paras.len() {
+                let taken = left.min(used);
+                (left, used) = (left - taken, used - taken);
+                if left == 0 {
+                    run += 1;
+                    left = characters(run);
+                }
+            }
+            (p, at)
+        })
     }
 }
 
@@ -3725,6 +3821,7 @@ const CHAR_STYLE_ATTRS: &[(&[&str], &[&str])] = &[
     (&["50"], &["akiRight"]),
     (&["53", "56"], &["fill"]),
     (&["54", "57"], &["stroke"]),
+    (&["59"], &["overprint_fill"]),
     (&["60"], &["overprint_stroke"]),
     (&["61"], &["stroke_cap"]),
     (&["62"], &["stroke_join"]),
@@ -3776,6 +3873,7 @@ fn char_attrs(c: &CharStyle) -> Option<serde_json::Map<String, serde_json::Value
         ("akiLeft", json!(c.aki_left)),
         ("akiRight", json!(c.aki_right)),
         ("features", json!(c.features)),
+        ("overprint_fill", json!(c.overprint_fill)),
         ("overprint_stroke", json!(c.overprint_stroke)),
         ("stroke_cap", json!(c.stroke_cap)),
         ("stroke_join", json!(c.stroke_join)),
@@ -3869,17 +3967,20 @@ fn set_char_attrs(
             "35" => !normal || !c.standard_vertical_roman,
             // A number that gives no language is passed over ([`Texts::character_style`]).
             "38" => set.iter().any(|features| features.get(key).and_then(Val::num).and_then(dictionary_language).is_some()),
+            // So is an overprint that isn't a Boolean.
+            "59" | "60" => set.iter().any(|features| features.get(key).and_then(Val::flag).is_some()),
             // Type without a stroke has no weight from the Normal style ([`Texts::character_style`]).
             "63" => !normal || !c.stroke.is_none(),
             _ => true,
         };
         used && set.iter().any(|features| features.get(key).is_some())
     };
-    // The Normal style has those of a stroke's attributes that the document's defaults give type too.
+    // The Normal style also has Overprint Fill and those of a stroke's attributes that the document's
+    // defaults give type.
     let unset = if normal { char_attrs(&CharStyle::default()) } else { None };
     let from_defaults = |keys: &[&str], fields: &[&str]| {
-        let stroke = keys.iter().any(|key| matches!(*key, "60" | "61" | "62" | "64"));
-        stroke && unset.as_ref().is_some_and(|unset| fields.iter().any(|field| values.get(*field) != unset.get(*field)))
+        let taken = keys.iter().any(|key| matches!(*key, "59" | "60" | "61" | "62" | "64"));
+        taken && unset.as_ref().is_some_and(|unset| fields.iter().any(|field| values.get(*field) != unset.get(*field)))
     };
     let mut attrs = serde_json::Map::new();
     for (_, fields) in CHAR_STYLE_ATTRS.iter().filter(|(keys, fields)| keys.iter().any(|key| sets(key)) || from_defaults(keys, fields)) {
@@ -3898,11 +3999,17 @@ fn set_char_attrs(
     {
         attrs.insert("stroke_width".into(), width.clone());
     }
-    let note = super::ai::FONT_NAMES_CUT;
-    if style.font_name_cut && attrs.contains_key("font_family") && !notes.iter().any(|n| n == note) {
-        notes.push(note.into());
+    if style.font_name_cut && attrs.contains_key("font_family") {
+        note_once(notes, super::ai::FONT_NAMES_CUT);
     }
     Some(attrs)
+}
+
+/// Adds the warning `note` to `notes`, unless it is there already.
+fn note_once(notes: &mut Vec<String>, note: &str) {
+    if !notes.iter().any(|n| n == note) {
+        notes.push(note.into());
+    }
 }
 
 /// The place of the paragraph style sheet that `entry`, a sheet or a run, is based on (key 6).
@@ -3994,14 +4101,151 @@ mod tests {
         let marker = Style { fill: None, stroke: Some(Color::BLACK), stroke_width: 1.0, ..style.clone() };
         story.runs.push((1, marker));
 
-        assert!(story.is_filled());
-        assert!(!story.is_stroked());
+        assert!(story.is_filled(false));
+        assert!(!story.is_stroked(false));
 
         story.runs[0].1.stroke = Some(Color::BLACK);
         for width in [0.0, -1.0, 1.0] {
             story.runs[0].1.stroke_width = width;
-            assert_eq!(story.is_stroked(), width > 0.0, "stroke width {width}");
+            assert_eq!(story.is_stroked(false), width > 0.0, "stroke width {width}");
         }
+    }
+
+    /// Point type of white space is made where it draws something: an underline or a strikethrough on a
+    /// space or a tab, or a tab in a paragraph that has a tab stop with a leader. The ends of lines and
+    /// paragraphs have no line.
+    #[test]
+    fn white_space_with_a_line_or_a_tab_leader_draws_something() {
+        let led = |leader: &str| {
+            let stop = TabStop { position: 50.0, align: TabAlign::Left, leader: leader.into(), align_on: '.' };
+            Para { tabs: vec![stop], ..Para::default() }
+        };
+        for (text, underline, strikethrough, para, draws) in [
+            ("  \r", false, false, Para::default(), false),
+            ("  \r", true, false, Para::default(), true),
+            (" \r", false, true, Para::default(), true),
+            ("\t\r", true, false, Para::default(), true),
+            ("\u{a0}\u{3000}\r", false, true, Para::default(), true),
+            ("\r\r", true, true, Para::default(), false),
+            ("\x03\r", true, true, Para::default(), false),
+            ("\u{2028}\u{2029}\r", true, true, Para::default(), false),
+            ("\t\r", false, false, led("."), true),
+            ("\t\r", false, false, led(" "), false),
+            ("\t\r", false, false, led(""), false),
+            ("  \r", false, false, led("."), false),
+        ] {
+            let what = format!("{text:?}, underline {underline}, strikethrough {strikethrough}, {:?}", para.tabs);
+            let mut s = story(text, &[0.0], &para);
+            (s.runs[0].1.underline, s.runs[0].1.strikethrough) = (underline, strikethrough);
+            assert!(s.is_blank(), "{what}");
+            assert_eq!((s.draws_nothing(), s.blank_point(0)), (!draws, !draws), "{what}");
+            let made = s.node(NodeId(1), 0, (0.0, 0.0), Affine::IDENTITY).map(|node| {
+                let NodeKind::Text(t) = node.kind else { panic!("type: {what}") };
+                (t.plain_text(), t.runs[0].style.underline, t.runs[0].style.strikethrough)
+            });
+            assert_eq!(made, draws.then(|| (text.trim_end_matches('\r').to_string(), underline, strikethrough)), "{what}");
+        }
+
+        // The style of the second run has an underline: it is on the end of the story alone, then on a space.
+        let mut s = story("  \r", &[0.0], &Para::default());
+        let lined = Style { underline: true, ..s.runs[0].1.clone() };
+        s.runs[0].0 = 2;
+        s.runs.push((1, lined));
+        assert!(s.draws_nothing(), "the end of the story");
+        s.runs[0].0 = 1;
+        assert!(!s.draws_nothing(), "a space");
+        // The first space has a fill and no underline, and the second one has a stroke and an underline.
+        s.runs[1].1 = Style { fill: None, stroke: Some(Color::BLACK), stroke_width: 1.0, ..s.runs[1].1.clone() };
+        assert_eq!((s.is_filled(false), s.is_stroked(false)), (false, true), "the paints of an underline");
+        // The leader is in the first paragraph, and the tab in the second.
+        let mut s = story("  \r\t\r", &[0.0, 15.0], &Para::default());
+        s.paras[0].1 = led(".");
+        assert!(s.draws_nothing(), "the other paragraph's leader");
+        s.paras[1].1 = led(".");
+        assert!(!s.draws_nothing(), "its own leader");
+        let stroked = Style { fill: None, stroke: Some(Color::BLACK), stroke_width: 1.0, ..s.runs[0].1.clone() };
+        s.runs[0].0 = 3;
+        s.runs.push((2, stroked));
+        assert_eq!((s.is_filled(false), s.is_stroked(false)), (false, true), "the paints of a leader");
+        // A paragraph has the tab stops of the run it starts in, or of one without characters before that.
+        for (text, first) in [(" \t\r", 1), ("\t\r", 0)] {
+            let mut s = story(text, &[0.0], &led("."));
+            s.paras[0].0 = first;
+            s.paras.push((2, Para::default()));
+            assert!(!s.draws_nothing(), "{text:?} with a first run of length {first}");
+            let node = s.node(NodeId(1), 0, (0.0, 0.0), Affine::IDENTITY).expect("point type with a leader");
+            let NodeKind::Text(t) = node.kind else { panic!("type") };
+            assert_eq!(t.para.tabs[0].leader, ".");
+        }
+        // A line feed ends a paragraph too: the second one has the leader and the tab.
+        let mut s = story(" \n\t\r", &[0.0, 15.0], &Para::default());
+        s.paras[0].0 = 2;
+        s.paras.push((2, led(".")));
+        assert!(!s.draws_nothing(), "the leader after a line feed");
+    }
+
+    /// Where type comes in as outlines, VectorCraft's own white space has some on the page only for the
+    /// underlines and strikethroughs of horizontal type that isn't on a path, and, beside letters, for the
+    /// tab leaders of type that isn't on a path. Other white space has some wherever it draws something.
+    /// Only the paints of the letters and of that white space count.
+    #[test]
+    fn white_space_has_outlines_on_the_page_where_it_draws_something() {
+        let made = |text: &str, led: bool, vertical: bool, on_path: bool| {
+            let stop = TabStop { position: 50.0, align: TabAlign::Left, leader: ".".into(), align_on: '.' };
+            let mut s = story(text, &[0.0], &Para { tabs: led.then_some(stop).into_iter().collect(), ..Para::default() });
+            s.vertical = vertical;
+            if on_path {
+                let segments = vec![[0.0, 0.0, 0.0, 0.0, 30.0, 0.0, 30.0, 0.0]];
+                s.frames = vec![FrameKind::OnPath { segments, start: 0.0, end: 1.0, options: PathFrame::default(), matrix: NO_MATRIX }];
+            }
+            s
+        };
+        for (what, text, underline, led, vertical, on_path, outlines) in [
+            ("words in vertical type", "a\r", false, false, true, false, [true, true]),
+            ("spaces", "  \r", false, false, false, false, [false, false]),
+            ("underlined spaces", "  \r", true, false, false, false, [true, true]),
+            ("underlined spaces in vertical type", "  \r", true, false, true, false, [false, true]),
+            ("underlined spaces on a path", "  \r", true, false, false, true, [false, true]),
+            ("a tab with a leader", "\t\r", false, true, false, false, [false, true]),
+        ] {
+            let mut s = made(text, led, vertical, on_path);
+            s.runs[0].1.underline = underline;
+            assert_eq!([true, false].map(|own_data| s.has_outlines(own_data)), outlines, "{what}, in VectorCraft's own data and in other data");
+        }
+
+        // White space with a fill and a stroke after a letter that has neither.
+        for (what, text, vertical, on_path, painted) in [
+            ("an underlined space", "A \r", false, false, [true, true]),
+            ("an underlined space in vertical type", "A \r", true, false, [false, true]),
+            ("an underlined space on a path", "A \r", false, true, [false, true]),
+            ("a tab with a leader", "A\t\r", false, false, [true, true]),
+            ("a tab with a leader in vertical type", "A\t\r", true, false, [true, true]),
+            ("a tab with a leader on a path", "A\t\r", false, true, [false, true]),
+        ] {
+            let led = text.contains('\t');
+            let mut s = made(text, led, vertical, on_path);
+            let filled = s.runs[0].1.clone();
+            let letter = Style { fill: None, ..filled.clone() };
+            let space = Style { underline: !led, stroke: Some(Color::BLACK), stroke_width: 1.0, ..filled };
+            s.runs = vec![(1, letter), (2, space)];
+            let answers = [true, false].map(|own_data| (s.has_outlines(own_data), s.is_filled(own_data), s.is_stroked(own_data)));
+            assert_eq!(answers, painted.map(|p| (true, p, p)), "{what}, in VectorCraft's own data and in other data");
+            // The fill is on the letter instead.
+            s.runs[0].1.fill = s.runs[1].1.fill.take();
+            assert_eq!([true, false].map(|own_data| s.is_filled(own_data)), [true, true], "a letter with a fill beside {what}");
+        }
+
+        // An underlined space without a fill, and a tab with one in a paragraph that has a leader.
+        let stop = TabStop { position: 30.0, align: TabAlign::Left, leader: "_".into(), align_on: '.' };
+        let mut s = story(" \t\r", &[0.0], &Para { tabs: vec![stop], ..Para::default() });
+        let (count, space) = &mut s.runs[0];
+        let tab = space.clone();
+        assert!(tab.fill.is_some());
+        *count = 1;
+        (space.underline, space.fill) = (true, None);
+        s.runs.push((2, tab));
+        let answers = [true, false].map(|own_data| (s.has_outlines(own_data), s.is_filled(own_data)));
+        assert_eq!(answers, [(true, false), (true, true)], "in VectorCraft's own data and in other data");
     }
 
     #[test]
@@ -4299,6 +4543,11 @@ mod tests {
         // Newer files name the predefined sets Hard and Soft; Soft_v2 is a set VectorCraft doesn't have.
         let short = read(b"/0 << /4 << /0 [ << /0 << /0 (Hard) >> >> << /0 << /0 (Soft) >> >> << /0 << /0 (Soft_v2) >> >> ] >> >>").unwrap();
         assert_eq!(kinsoku_sets(&short), [Some(Kinsoku::Hard), Some(Kinsoku::Soft), None]);
+
+        // A document can have more sets than styles are read.
+        let custom = "<< /0 << /0 (My Set) >> >> ".repeat(MAX_SHEETS);
+        let many = read(format!("/0 << /4 << /0 [ {custom} << /0 << /0 (Hard) >> >> ] >> >>").as_bytes()).unwrap();
+        assert_eq!(kinsoku_sets(&many).last(), Some(&Some(Kinsoku::Hard)));
     }
 
     /// The document's Mojikumi sets (key 3 of its resources) are known by their names, in order:
@@ -4590,7 +4839,9 @@ mod tests {
         assert_eq!(style(b"/5 << >> /6 0").style_name, None);
         assert_eq!(style(b"/5 << /2 19 >>").style_name, None);
 
-        let defs = texts.paragraph_style_defs(1.0, &HashMap::new(), 1.0, false, &mut vec![]);
+        let mut notes = vec![];
+        let defs = texts.paragraph_style_defs(1.0, &HashMap::new(), 1.0, false, &mut notes);
+        assert!(notes.is_empty(), "{notes:?}");
         let heading = defs.iter().find(|def| def.name == "Heading").unwrap();
         assert_eq!(heading.attrs.get("left_indent"), Some(&serde_json::json!(8.0)));
         assert_eq!(heading.attrs.get("first_line_indent"), Some(&serde_json::json!(2.0)));
@@ -4601,8 +4852,9 @@ mod tests {
 
         let mut texts = texts;
         texts.bound_named_paragraph_tabs(1);
-        let names: Vec<_> = texts.paragraph_style_defs(1.0, &HashMap::new(), 1.0, false, &mut vec![]).into_iter().map(|def| def.name).collect();
+        let names: Vec<_> = texts.paragraph_style_defs(1.0, &HashMap::new(), 1.0, false, &mut notes).into_iter().map(|def| def.name).collect();
         assert_eq!(names, [NORMAL_PARA_STYLE, "Heading"]);
+        assert_eq!(notes, [PARA_STYLES_LEFT_OUT]);
         let parent = texts.para(Some(&read(b"/5 << >> /6 2").unwrap()));
         assert!(parent.style_name.is_none());
         assert_eq!(parent.tabs.len(), 1);
@@ -4630,6 +4882,69 @@ mod tests {
         };
         texts.leave_out_default_characters();
         texts
+    }
+
+    /// The tab stops, and the Kinsoku and Mojikumi sets, that paragraph styles lose have their warnings,
+    /// each once, including for the Normal style and styles that no text uses.
+    #[test]
+    fn paragraph_styles_without_text_name_what_they_lose() {
+        let led = |leader: &str| format!("/30 << /0 [ << /0 5 /2 ({leader}) >> ] >>");
+        let (long, sets) = (led("123456789"), "/27 0 /28 0");
+        for (normal, body, lead, want) in [
+            (String::new(), led("12345678"), String::new(), vec![]),
+            (String::new(), long.clone(), String::new(), vec![TABS_LEFT_OUT]),
+            (String::new(), long.clone(), long.clone(), vec![TABS_LEFT_OUT]),
+            (long.clone(), String::new(), String::new(), vec![TABS_LEFT_OUT]),
+            (String::new(), String::new(), "/27 0".to_string(), vec![KINSOKU_SETS_LEFT_OUT]),
+            (String::new(), String::new(), "/28 0".to_string(), vec![MOJIKUMI_SETS_LEFT_OUT]),
+            (String::new(), format!("{sets} {long}"), String::new(), vec![TABS_LEFT_OUT, KINSOKU_SETS_LEFT_OUT, MOJIKUMI_SETS_LEFT_OUT]),
+            (sets.to_string(), "/2 3".to_string(), String::new(), vec![KINSOKU_SETS_LEFT_OUT, MOJIKUMI_SETS_LEFT_OUT]),
+        ] {
+            let what = format!("Normal {normal}, Body {body}, Lead {lead}");
+            let normal = format!("/5 << {normal} >>");
+            let body = format!("/5 << {body} >> /6 0");
+            let lead = format!("/5 << {lead} >> /6 1");
+            let sheets = [("Normal", normal.as_str()), ("Body", body.as_str()), ("Lead", lead.as_str())];
+            let mut texts = with_para_sheets("", &sheets, "");
+            // The document's first sets are its own.
+            (texts.kinsoku_sets, texts.mojikumi_sets) = (vec![None], vec![None]);
+            let mut notes = vec![];
+            let names: Vec<_> = texts.paragraph_style_defs(1.0, &HashMap::new(), 1.0, false, &mut notes).into_iter().map(|def| def.name).collect();
+            assert_eq!(names, [NORMAL_PARA_STYLE, "Body", "Lead"], "{what}");
+            assert_eq!(notes, want, "{what}");
+        }
+    }
+
+    /// A paragraph sheet gives type Overprint Fill (key 59), on or off. The Normal style's goes with its
+    /// fill: both are left out where both are the document's, whose overprint is off where it isn't set.
+    /// An overprint that isn't a Boolean counts as not set, also that of a stroke (key 60).
+    #[test]
+    fn paragraph_sheets_give_overprint_fill() {
+        use serde_json::json;
+        let fill = |r: f64| format!("/53 << /0 << /0 1 /1 [ 1.0 {r:.1} 0.0 0.0 ] >> >> /56 true");
+        let (red, dark) = (fill(1.0), fill(0.5));
+        let line = "/54 << /0 << /0 1 /1 [ 1.0 1.0 0.0 0.0 ] >> >> /57 true";
+        let color = json!(Paint::solid(Color::rgb(1.0, 0.0, 0.0)));
+        for (normal, defaults, given) in [
+            (String::new(), "/38 0".to_string(), json!({})),
+            ("/59 true".to_string(), "/38 0".to_string(), json!({"overprint_fill": true})),
+            (format!("{red} /59 false"), format!("{red} /59 false"), json!({})),
+            (format!("{red} /59 true"), format!("{red} /59 false"), json!({"fill": color, "overprint_fill": true})),
+            (format!("{red} /59 false"), format!("{dark} /59 false"), json!({"fill": color, "overprint_fill": false})),
+            (format!("{red} /59 (off)"), format!("{red} /59 false"), json!({})),
+            (format!("{red} /59 (off)"), format!("{dark} /59 false"), json!({"fill": color})),
+            (format!("{red} /59 false"), red.clone(), json!({})),
+            (format!("{line} /60 (off)"), format!("{line} /60 false"), json!({})),
+            (format!("{line} /60 false"), line.to_string(), json!({})),
+        ] {
+            let under = format!("/5 << /32 << {normal} >> >>");
+            let sheets = [("Normal", under.as_str()), ("On", "/5 << /32 << /59 true >> >> /6 0"), ("Off", "/5 << /32 << /59 false >> >> /6 0")];
+            let texts = with_para_sheets("", &sheets, &format!("/32 << {defaults} >>"));
+            let defs = texts.paragraph_style_defs(1.0, &HashMap::new(), 1.0, false, &mut vec![]);
+            let attrs: Vec<_> = defs.iter().map(|def| (def.name.as_str(), json!(def.char_attrs))).collect();
+            let (on, off) = (json!({"overprint_fill": true}), json!({"overprint_fill": false}));
+            assert_eq!(attrs, [(NORMAL_PARA_STYLE, given), ("On", on), ("Off", off)], "{normal}, over {defaults}");
+        }
     }
 
     /// A paragraph sheet gives the character attributes of its key 32 and of the sheets it is based
@@ -4767,7 +5082,8 @@ mod tests {
     /// hold, at the values type in the style has, and none of the Normal style's. A leading under
     /// Auto leading, and the Standard baseline direction of the Normal sheet are not attributes of
     /// the style. A stroke's attributes are without a stroke too, but for a weight beside a stroke
-    /// turned off. A value that can't be read is the one type with it has.
+    /// turned off. A value that can't be read is the one type with it has, but a language or an overprint
+    /// that can't be read isn't set.
     #[test]
     fn character_sheets_give_the_attributes_that_they_set() {
         use serde_json::json;
@@ -4829,7 +5145,12 @@ mod tests {
             ("/38 (3)", json!({})),
             ("/49 250", json!({"akiLeft": 250.0})),
             ("/50 1e9", json!({"akiRight": MAX_AKI})),
+            ("/59 false", json!({"overprint_fill": false})),
+            ("/59 true", json!({"overprint_fill": true})),
             ("/60 false", json!({"overprint_stroke": false})),
+            // An overprint that isn't a Boolean isn't set.
+            ("/59 (off)", json!({})),
+            ("/60 0", json!({})),
             ("/61 1", json!({"stroke_cap": LineCap::Round})),
             ("/62 2", json!({"stroke_join": LineJoin::Bevel})),
             ("/63 3", json!({"stroke_width": 6.0})),
@@ -4840,7 +5161,7 @@ mod tests {
         ];
         let names: Vec<_> = (0..cases.len()).map(|i| format!("Case {i}")).collect();
         let sheets: Vec<_> = names.iter().zip(&cases).map(|(name, (keys, _))| (name.as_str(), format!("/5 0 /6 << {keys} >>"))).collect();
-        let normal = format!("/4 true /5 11 /10 30 /11 2 /35 1 /38 4 /49 5 /60 true {stroke}");
+        let normal = format!("/4 true /5 11 /10 30 /11 2 /35 1 /38 4 /49 5 /59 true /60 true {stroke}");
         let read_defs = defs(&normal, &sheets);
         assert_eq!(read_defs.len(), cases.len() + 1);
         for (def, (keys, attrs)) in read_defs[1..].iter().zip(&cases) {
@@ -4848,10 +5169,30 @@ mod tests {
         }
         let normal = json!({
             "leading": null, "rotation": 30.0, "kerning": null, "opticalKerning": true, "language": "de", "akiLeft": 5.0,
-            "stroke": red, "stroke_width": 2.0, "overprint_stroke": true,
+            "stroke": red, "stroke_width": 2.0, "overprint_fill": true, "overprint_stroke": true,
         });
         assert_eq!(read_defs[0].name, NORMAL_CHAR_STYLE);
         assert_eq!(json!(read_defs[0].attrs), normal);
+
+        // Over a style that turns both overprints on, such values leave them on.
+        let sheets = [("On", "/5 0 /6 << /59 true /60 true >>".to_string()), ("Over", "/5 1 /6 << /59 (off) /60 0 >>".to_string())];
+        let on = json!({"overprint_fill": true, "overprint_stroke": true});
+        let read_defs = defs("", &sheets);
+        let given: Vec<_> = read_defs.iter().map(|def| (def.name.as_str(), json!(def.attrs))).collect();
+        assert_eq!(given, [("On", on.clone()), ("Over", on)]);
+
+        // Normal has the Overprint Fill that the document's defaults give type, or the one that its sheet
+        // sets. Without either it has no attributes, and isn't listed.
+        for (defaults, normal, attrs) in [
+            ("/59 true", "", Some(json!({"overprint_fill": true}))),
+            ("/59 true", "/59 false", Some(json!({"overprint_fill": false}))),
+            ("/59 false", "", None),
+        ] {
+            let mut texts = with_para_sheets(normal, &[("Normal", "")], "");
+            texts.defaults = read(format!("/1 12 {defaults}").as_bytes()).unwrap();
+            let read_defs = texts.character_style_defs(2.0, &HashMap::new(), 1.0, false, &mut vec![]);
+            assert_eq!(read_defs.first().map(|def| json!(def.attrs)), attrs, "{defaults}, {normal}");
+        }
 
         // Without Normal's stroke, a style has the stroke's attributes it sets, with a stroke or
         // without one.
@@ -6831,7 +7172,7 @@ mod tests {
 
     /// A point-type story of `text` whose lines start at the heights `ys` (the layout's own: where
     /// the paragraph spacing has put them), every paragraph styled `para`.
-    fn story(text: &str, ys: &[f64], para: &Para) -> Story {
+    pub(super) fn story(text: &str, ys: &[f64], para: &Para) -> Story {
         let size = 13.0;
         let paras = text.split_inclusive('\r').map(|p| (p.chars().count(), para.clone())).collect();
         Story {

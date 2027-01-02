@@ -2191,7 +2191,8 @@ impl Node {
     /// Whether this object shows any transparency, itself or anything inside it: object, fill or
     /// stroke opacity below 100%, a blend mode, an opacity mask, effects, transparent gradient
     /// stops (characters' fills and strokes included) or a colorized image that is not opaque
-    /// ([`Self::colorize_opaque`]). Hidden objects show none.
+    /// ([`Self::colorize_opaque`]). Hidden objects show none, and neither do the paths of a compound
+    /// path, which give it their outlines alone ([`Self::stroke_path`]).
     pub fn shows_transparency(&self) -> bool {
         self.shows_transparency_with(&|_| true)
     }
@@ -2199,7 +2200,8 @@ impl Node {
     /// [`Self::shows_transparency`], counting a colorized image by itself only when `colorize`
     /// accepts it, for files that write some colorized images in their colorize paint (EPS).
     pub fn shows_transparency_with(&self, colorize: &dyn Fn(&Node) -> bool) -> bool {
-        self.visible && (self.own_transparency(colorize) || self.children().is_some_and(|ch| ch.iter().any(|c| c.shows_transparency_with(colorize))))
+        let drawn = self.children().filter(|_| !matches!(self.kind, NodeKind::Compound { .. }));
+        self.visible && (self.own_transparency(colorize) || drawn.is_some_and(|ch| ch.iter().any(|c| c.shows_transparency_with(colorize))))
     }
 
     /// [`Self::shows_transparency`] of the object alone, what it holds left out.

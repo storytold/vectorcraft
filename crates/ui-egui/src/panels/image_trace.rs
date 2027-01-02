@@ -432,7 +432,7 @@ fn sampler_binding(s: &crate::state::TraceIgnoreSampler) -> Value {
 fn sampler_valid(app: &VectorcraftApp, s: &crate::state::TraceIgnoreSampler) -> bool {
     let Some(doc) = app.session.active() else { return false };
     doc.uid == s.doc
-        && doc.revision == s.revision
+        && doc.revision_but_for_type() == s.revision
         && find_target(app).object == Some((s.doc, s.target))
         && doc.doc.node(s.target).and_then(source_image).is_some_and(|image| doc.doc.images.contains_key(&image.key))
 }
@@ -509,7 +509,7 @@ fn start_ignore_sampler(app: &mut VectorcraftApp) {
         return;
     }
     let Some((doc, target)) = target(app).object else { return };
-    let Some(revision) = app.session.active().map(|d| d.revision) else { return };
+    let Some(revision) = app.session.active().map(vectorcraft_engine::DocState::revision_but_for_type) else { return };
     let s = crate::state::TraceIgnoreSampler { doc, target, revision, back: app.session.tool_id().to_string() };
     if !sampler_valid(app, &s) {
         return;

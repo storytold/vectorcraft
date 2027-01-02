@@ -2,7 +2,7 @@
 //! fixed ones (`__params`, not shown) added. One row per parameter the command takes, its kind from the value the
 //! dialog opens with; the tables below say which are distances, choices and in what order.
 
-use std::{borrow::Cow, ops::Range, sync::Arc};
+use std::{ops::Range, sync::Arc};
 
 use craft::ui::dialog::DialogId;
 use craft::ui::patterns::form_dialogs::{DialogFields, FieldValue, HostedParamDialog, Param, ParamDialog, ParamKind};
@@ -12,9 +12,10 @@ use vectorcraft_doc::{NodeId, NodeKind, RepeatKind};
 use vectorcraft_engine::file_access::ScopeHandle;
 
 use super::centerline_preview::CenterlinePreview;
-use super::form;
+use super::form::{self, RecordedColors};
 use super::host::{HeldOptions, PreviewsOn as _, open_held_with, preview_canvas};
 use super::preview::LivePreview;
+use super::row_color::ColorForm;
 use crate::VectorcraftApp;
 use crate::i18n::Lang;
 
@@ -70,6 +71,8 @@ struct Open {
     label: String,
     /// The values the dialog opened with: they give each row its kind and its first value.
     opening: Map<String, Value>,
+    /// The colors in `opening`, which the preview and OK keep until their rows are edited.
+    recorded: RecordedColors,
     /// Type on a Path Options: the spacing read from the selection when it falls outside the command's range.
     selected_spacing: Option<f64>,
     /// The fixed parameters (`__params`) sent with the dialog's own.
@@ -215,7 +218,9 @@ fn open_with_spacing(
     let previews = if repeat_targets.is_some() { first_selected_previews(app) } else { previews(command) };
     let reverts_of = doc.or_else(|| app.session.active().filter(|_| previews).map(|st| (st.uid, st.reverts)));
     let setting = Setting::of(app);
-    let fields = form::fields_of(&command_params(command, &params, setting), &params);
+    let rows = command_params(command, &params, setting);
+    let fields = form::fields_in(color_form(command), &rows, &params);
+    let recorded = RecordedColors::of(color_form(command), &rows, &params);
     let token = Arc::new(());
     let canvas = preview_canvas(app);
     let dialog = {
@@ -241,6 +246,7 @@ fn open_with_spacing(
         command: command.to_string(),
         label: label.to_string(),
         opening: params,
+        recorded,
         selected_spacing,
         fixed,
         fixed_scope,
@@ -385,8 +391,7 @@ fn step(app: &mut VectorcraftApp, open: &mut Open) {
         open.centerline.stop(app);
         return;
     };
-    let params = command_params(&open.command, &open.opening, Setting::of(app));
-    let mut json = form::json_of(&params, &fields);
+    let mut json = row_values(app, open, &fields);
     let mut sets: Vec<(&str, FieldValue)> = Vec::new();
     // Area Type Options: a Row Gutter still as it opened follows the Gutter as it is changed.
     if let Some(linked) = open.linked
@@ -481,8 +486,7 @@ fn confirm(app: &mut VectorcraftApp, token: &Arc<()>, fields: &DialogFields) -> 
         app.command_dialog.open = Some(open);
         return Err(repeat_targets_refusal().into());
     }
-    let params = command_params(&open.command, &open.opening, Setting::of(app));
-    let value = call(&open, form::json_of(&params, fields));
+    let value = call(&open, row_values(app, &open, fields));
     let result = if open.previews {
         // Commit refuses OK during a gesture that suspended the preview, so nothing waits for a trace then.
         if open.command == crate::addons::pathtools::CENTERLINE && !app.session.dialog_preview_suspended() {
@@ -655,11 +659,13 @@ pub(super) fn step_rows(command: &str, params: &Map<String, Value>, setting: Set
         Some(Value::Bool(_) | Value::Number(_)) => !STEP_REFERENCES.contains(&row.key.as_str()) || is_step_value(command, &row.key),
         Some(Value::String(text)) => {
             (is_step_text(command, &row.key) && !is_step_value(command, &row.key))
-                || (hex_rgb(text).is_some() && is_color_param(command, &row.key))
+                || (is_hex_rgb(text) && is_color_param(command, &row.key))
                 || choices(command, &row.key).is_some()
                 || is_text_flow(command, &row.key)
                 || rasterize_color_models(command, &row.key, setting.cmyk).is_some()
         }
+        // A color recorded as its components.
+        Some(Value::Array(_) | Value::Object(_)) => matches!(row.kind, ParamKind::Color { .. }),
         _ => false,
     });
     let units_of = |key: &str| step_units(command, key, params, setting).filter(|_| params.get(key).is_some_and(Value::is_number));
@@ -693,7 +699,7 @@ fn is_color_param(command: &str, key: &str) -> bool {
     }
     key == "color"
         || key.ends_with("Color")
-        || matches!(key, "fill" | "stroke" | "hex" | "background" | "against" | "source" | "from" | "to" | "value")
+        || matches!(key, "fill" | "stroke" | "hex" | "background" | "matte" | "against" | "source" | "from" | "to" | "value")
 }
 
 /// Whether `key` of `command` holds text a person writes: one of [`STEP_TEXTS`], or the word that Check Spelling's
@@ -702,21 +708,13 @@ fn is_step_text(command: &str, key: &str) -> bool {
     STEP_TEXTS.contains(&key) || (command == "text.spelling.change" && key == "to")
 }
 
-/// The params of a recorded step as its dialog reads them: a color recorded as its components is its `#rrggbb`.
-pub(super) fn step_params(params: &Map<String, Value>) -> Cow<'_, Map<String, Value>> {
-    let recorded = params.get("color").filter(|color| !color.is_string()).and_then(vectorcraft_engine::cmd::color_value);
-    let Some(color) = recorded else { return Cow::Borrowed(params) };
-    let mut params = params.clone();
-    params.insert("color".into(), Value::String(color.to_hex()));
-    Cow::Owned(params)
-}
-
-/// The `#rrggbb` `picked` in the color model of the color `recorded` as its components; `None` for one that was
-/// recorded as text.
-pub(super) fn in_recorded_model(recorded: &Value, picked: &Value) -> Option<Value> {
+/// The components of the display color `picked` for the param `key`, which holds the color `recorded` as its components.
+/// A `color` keeps the recorded color model. An export's background or matte becomes RGB in the working space. `None` for
+/// a color that was recorded as text.
+pub(super) fn picked_components(key: &str, recorded: &Value, picked: [f32; 3]) -> Option<Value> {
     let recorded = Some(recorded).filter(|color| !color.is_string()).and_then(vectorcraft_engine::cmd::color_value)?;
-    let picked = vectorcraft_color::Color::from_display_rgb_in(hex_rgb(picked.as_str()?)?, recorded.model());
-    Some(crate::panels::color_json(&picked))
+    let color = if key == "color" { recorded.changed_to(picked) } else { vectorcraft_color::Color::from_display_rgb(picked) };
+    Some(crate::panels::color_json(&color))
 }
 
 /// The units of distance `key` of a recorded step of `command` with `params`, for the distances that [`lengths`] does
@@ -1008,20 +1006,22 @@ fn row(command: &str, key: &str, value: &Value, setting: Setting) -> Option<Para
             param
         }
         // Text that reads as a color is still text.
-        Value::String(s) => match hex_rgb(s).filter(|_| !is_step_text(command, key)) {
-            Some(rgb) => Param::new(key, label, ParamKind::color(Some(rgb))),
-            None if s.contains('\n') => Param::new(key, label, ParamKind::text(s.clone())).multiline(4),
-            None => Param::new(key, label, ParamKind::text(s.clone())),
-        },
+        Value::String(s) if is_hex_rgb(s) && !is_step_text(command, key) => {
+            Param::new(key, label, ParamKind::color(color_form(command).shown(value)))
+        }
+        Value::String(s) if s.contains('\n') => Param::new(key, label, ParamKind::text(s.clone())).multiline(4),
+        Value::String(s) => Param::new(key, label, ParamKind::text(s.clone())),
+        // A color as its components.
+        Value::Array(_) | Value::Object(_) if matches!(key, "color" | "background" | "matte") => {
+            Param::new(key, label, ParamKind::color(Some(color_form(command).shown(value)?)))
+        }
         _ => return None,
     })
 }
 
-/// `#rrggbb` as colour components.
-fn hex_rgb(s: &str) -> Option<[f32; 3]> {
-    let hex = s.strip_prefix('#').filter(|h| h.len() == 6)?;
-    let channel = |at: usize| u8::from_str_radix(hex.get(at..at + 2)?, 16).ok().map(|v| f32::from(v) / 255.0);
-    Some([channel(0)?, channel(2)?, channel(4)?])
+/// Whether `s` is `#rrggbb`.
+fn is_hex_rgb(s: &str) -> bool {
+    s.strip_prefix('#').is_some_and(|hex| hex.len() == 6 && hex.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
 /// The dialog's heading in the UI language.
@@ -1073,6 +1073,23 @@ fn first_selected_previews(app: &VectorcraftApp) -> bool {
     match spec.kind {
         RepeatKind::Grid { .. } | RepeatKind::Radial { .. } | RepeatKind::Mirror { .. } => true,
         RepeatKind::Repeater(_) => false,
+    }
+}
+
+/// The values of the dialog's rows in `fields`, as its command takes them.
+fn row_values(app: &VectorcraftApp, open: &Open, fields: &DialogFields) -> Map<String, Value> {
+    let rows = command_params(&open.command, &open.opening, Setting::of(app));
+    let mut values = form::json_in(color_form(&open.command), &rows, fields);
+    open.recorded.restore(&mut values, fields);
+    values
+}
+
+/// The form in which `command` takes the colors of its rows, which open on `#rrggbb` text. Remove Background and Color
+/// Mask compare them with the numbers of an image's pixels, which are sRGB in an image without a profile.
+pub(super) fn color_form(command: &str) -> ColorForm {
+    match command {
+        crate::addons::image::REMOVE_BACKGROUND | crate::addons::image::COLOR_MASK => ColorForm::DisplayText,
+        _ => ColorForm::WorkingText,
     }
 }
 

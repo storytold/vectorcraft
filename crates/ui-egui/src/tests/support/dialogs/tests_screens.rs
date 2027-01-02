@@ -137,7 +137,8 @@ impl Window {
     fn run(&mut self, app: &mut VectorcraftApp, events: Vec<egui::Event>) -> egui::FullOutput {
         let ctx = app.ui_ctx().clone().expect("a test app has a window");
         ctx.enable_accesskit();
-        self.time += 0.1;
+        // Other helpers run frames of the same window without a time, which moves egui's clock too.
+        self.time = ctx.input(|i| i.time).max(self.time) + 0.1;
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, self.size.unwrap_or(egui::vec2(1280.0, 900.0)));
         let input = egui::RawInput { events, time: Some(self.time), screen_rect: Some(screen), ..Default::default() };
         // The window's frame with the app's frame input, as the hosts run it: the controls' commands reach the app.

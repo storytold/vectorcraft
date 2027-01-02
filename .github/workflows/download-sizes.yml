@@ -1,0 +1,41 @@
+name: Nightly download sizes
+
+# Each night release.yml builds the installers of main without a release. This compares their sizes with those of
+# the last published release. See "The draft release" in docs/releasing.md.
+on:
+  workflow_run:
+    workflows: [Release]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  download-sizes:
+    name: Nightly download sizes
+    if: >-
+      github.event_name == 'workflow_dispatch' || (github.repository == 'storytold/vectorcraft'
+      && github.event.workflow_run.event == 'schedule' && github.event.workflow_run.conclusion == 'success')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      # Reads the sizes of the runs' artifacts.
+      actions: read
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Compare the sizes
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          LIMIT_PERCENT: "5"
+        run: python3 .github/scripts/nightly_sizes.py

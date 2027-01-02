@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use craft_geom::{Affine, Rect};
 use serde_json::Value;
-use vectorcraft_brush::{Brush, BrushKind, DOC_KEY};
+use vectorcraft_brush::{Brush, BrushKind, DOC_KEY, Scatter, update_entry, update_entry_with_copy};
 use vectorcraft_color::Paint;
 use vectorcraft_doc::live::is_live;
 use vectorcraft_doc::swatches::walk_with_masks;
@@ -536,7 +536,7 @@ impl TypeOutliner {
     }
 
     fn definitions(&mut self, doc: &mut Document) {
-        let mut brushes = stored_brushes(doc);
+        let brushes = stored_brushes(doc);
         let brush_type = brushes.iter().any(|(_, b)| b.art().into_iter().any(holds_type));
         // The layers' art is already done, so what is left is in the definitions.
         if !brush_type && !doc.art_roots().skip(doc.layers.len()).any(|art| holds_type(art)) {
@@ -577,7 +577,7 @@ impl TypeOutliner {
             doc.pattern_edit = Some(edit);
         }
         if brush_type {
-            for (slot, brush) in &mut brushes {
+            for (slot, brush) in &brushes {
                 self.brush(doc, *slot, brush);
             }
         }
@@ -596,14 +596,15 @@ impl TypeOutliner {
         }
     }
 
-    /// `brush`, the entry `slot` of the stored library, written back when its type became outlines.
+    /// `brush`, the entry `slot` of the stored library, written back when its type became outlines. The
+    /// entry keeps the fields that the brush doesn't have ([`update_entry`]).
     /// Art and Pattern brushes bend paths and leave type out, so theirs stays type, as does the
     /// type of art with random effects, which are seeded by the ids of the objects.
-    fn brush(&mut self, doc: &mut Document, slot: usize, brush: &mut Brush) {
+    fn brush(&mut self, doc: &mut Document, slot: usize, brush: &Brush) {
         if !brush.art().into_iter().any(holds_type) {
             return;
         }
-        let scatter = match &mut brush.kind {
+        let scatter = match &brush.kind {
             BrushKind::Scatter(scatter) if !has_seeded_frame(&scatter.art) => scatter,
             _ => {
                 self.held = true;
@@ -618,11 +619,13 @@ impl TypeOutliner {
         if Arc::ptr_eq(&out, &own) {
             return;
         }
-        scatter.art = Arc::unwrap_or_clone(out);
-        if let Ok(stored) = serde_json::to_value(&*brush)
-            && let Some(entry) = doc.unknown.get_mut(DOC_KEY).and_then(Value::as_array_mut).and_then(|list| list.get_mut(slot))
-        {
-            *entry = stored;
+        let with_art =
+            |art| Brush { name: brush.name.clone(), kind: BrushKind::Scatter(Scatter { art: Arc::unwrap_or_clone(art), ..scatter.clone() }) };
+        let [own, out] = [own, out].map(with_art);
+        if let Some(entry) = doc.unknown.get_mut(DOC_KEY).and_then(Value::as_array_mut).and_then(|list| list.get_mut(slot)) {
+            // First the copy alone: the objects with outlines are found in the entry by its ids.
+            update_entry_with_copy(entry, brush, &own);
+            update_entry(entry, &own, &out);
         }
     }
 }

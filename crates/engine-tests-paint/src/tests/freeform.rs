@@ -817,6 +817,34 @@ fn the_eyedropper_samples_into_a_point_added_to_each_gradient_of_a_group() {
     assert_eq!(ramps(&s), sampled, "the sampled color goes to the added point of each gradient");
 }
 
+/// A point picked to take a sampled color takes it also when type was laid out again in other fonts meanwhile.
+#[test]
+fn a_point_picked_for_the_eyedropper_stays_picked_while_type_is_laid_out_again() {
+    use vectorcraft_tools::{PointerEvent, PointerKind};
+    let (mut s, square) = freeform_rect();
+    run(&mut s, "text.create", json!({"x": 300, "y": 400, "text": "Type"}));
+    let source = shape(&mut s, "shape.rectangle", 500.0, 100.0, 50.0, 50.0);
+    run(&mut s, "paint.setFill", json!({"color": "#00ff00"}));
+    run(&mut s, "select.set", json!({"ids": [square.0]}));
+    run(&mut s, "paint.freeform.selectPoint", json!({"index": 1}));
+    let v = ViewInfo { smart_guides: false, ..ViewInfo::default() };
+    s.select_tool("eyedropper", v).unwrap();
+    s.set_tool_option("freeformPoint", &json!("gradient"));
+    let mut sampled = points(&s, square);
+    let st = s.doc().unwrap();
+    let revision = st.revision;
+    st.doc.type_measured.set(u64::MAX);
+    s.poll_fonts();
+    assert!(s.doc().unwrap().revision > revision, "the document has type to lay out again");
+
+    for kind in [PointerKind::Down, PointerKind::Up] {
+        s.pointer(&PointerEvent::new(kind, 525.0, 125.0), v).unwrap();
+    }
+    let Paint::Solid { color, .. } = node(&s, source).appearance.fill_paint() else { panic!("the source has a solid fill") };
+    sampled.points[1].color = color;
+    assert_eq!(points(&s, square).points, sampled.points);
+}
+
 /// Undoing a previewed removal selects its point again, unless a command has set the selection since.
 #[test]
 fn a_canceled_removal_keeps_a_later_deselection() {

@@ -8,10 +8,10 @@ use craft::ui::runtime::env::{LengthUnits, UnitKind};
 use craft::ui::value_drag::SliderScale;
 use serde_json::{Map, Value};
 use vectorcraft_color::Color;
-use vectorcraft_color::value::hex_with_alpha;
 use vectorcraft_doc::appearance::ON_ART;
 
 use super::color_context::OwnerProfiles;
+use super::row_color::ColorForm;
 use super::{duotone, effect_adjust, effect_rows, form, free_distort, halftone, raster_effects, warp_effect};
 use crate::VectorcraftApp;
 use crate::canvas::general_lengths;
@@ -296,13 +296,20 @@ fn generic_row(cx: &EffectCx, key: &str, default: &Value, relative: bool, values
         }
         Value::String(text) => match options() {
             Some(list) => Param::new(key, label, ParamKind::choice(list, Some(text.clone()))),
-            None if text.starts_with('#') => Param::new(key, label, ParamKind::color(color_numbers(default))),
+            None if text.starts_with('#') => Param::new(key, label, ParamKind::color(default_color(cx, key, default))),
             None if text.contains('\n') => Param::new(key, label, ParamKind::text(text.clone())).multiline(6),
             None => Param::new(key, label, ParamKind::text(text.clone())),
         },
-        Value::Object(_) => Param::new(key, label, ParamKind::color(color_numbers(default))),
+        // A color object. No control edits another one, such as the material of a 3D effect.
+        Value::Object(_) => Param::new(key, label, ParamKind::color(Some(default_color(cx, key, default)?))),
         _ => return None,
     })
+}
+
+/// The display color that the color row `key` starts at for the effect's default color `default`, through the profiles of
+/// the drawing that the rows belong to.
+fn default_color(cx: &EffectCx, key: &str, default: &Value) -> Option<[f32; 3]> {
+    cx.profiles.scoped(|| ColorForm::of_effect(&cx.id).of_param(key).shown(default))
 }
 
 /// Gaussian Blur's Radius row, in points: a slider over [`GAUSSIAN_BLUR_TRACK`] on a logarithmic scale, whose low end
@@ -320,21 +327,6 @@ fn texture_surface_row(key: &str, label: String, default: f64, track: &RangeIncl
         .arrow_step(1.0)
         .numeric_range(f64::MIN..=f64::MAX);
     if key == "scaling" { row.unit(UnitKind::Percent) } else { row }
-}
-
-/// The RGB numbers a color row holds for the parameter `value`. A row writes its numbers as `#rrggbb`, so hex text and
-/// RGB objects keep theirs under any working RGB space. Other models give the numbers of the RGB color that shows them.
-/// `None` for hex text with an alpha part, which a row cannot hold.
-pub fn color_numbers(value: &Value) -> Option<[f32; 3]> {
-    let color = match value {
-        Value::String(hex) if hex_with_alpha(hex) => return None,
-        Value::String(hex) => Color::from_hex(hex)?,
-        _ => vectorcraft_plugins::manifest::color_value(value)?,
-    };
-    match color {
-        Color::Rgb { r, g, b } => Some([r, g, b]),
-        other => Some(vectorcraft_color::cms::active().srgb_to_rgb(other.to_rgb())),
-    }
 }
 
 /// The title of effect `cx.id`'s dialog.

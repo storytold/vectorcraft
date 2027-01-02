@@ -19,6 +19,7 @@ use vectorcraft_color::recolor::Palette;
 use vectorcraft_color::swatch::REGISTRATION;
 use vectorcraft_color::{GradientStop, Paint, Swatch, SwatchGroup, SwatchLibrary, default_swatches};
 use vectorcraft_doc::inks;
+use vectorcraft_doc::links::path_separators;
 use vectorcraft_doc::pattern::pattern_paint;
 use vectorcraft_doc::source::Source;
 
@@ -417,10 +418,15 @@ impl<L: LibraryFile> Libraries<L> {
                 None if untitled && device_file_name(e.lib.name()) => None,
                 None => Some(e.lib.name().to_string()),
             };
+            // A case variant of the file that is listed (`com¹-.gpl` for `COM¹-.gpl`) is not the file
+            // itself on a case-sensitive file system, so an unreadable file at the exact name is still held.
             let file_key = file.to_lowercase();
-            let on_disk = library_files(&dir, L::EXTS).iter().any(|p| file_name(p).to_lowercase() == file_key);
+            let on_disk_names = library_files(&dir, L::EXTS);
+            let on_disk = on_disk_names.iter().any(|p| file_name(p).to_lowercase() == file_key);
             let listed = self.extra.iter().any(|e| e.info.category == "user" && e.info.id.to_lowercase() == id);
-            let unread = on_disk && !listed && (device(name) || device_file_name(stem(&file)));
+            let on_disk_exact = on_disk_names.iter().any(|p| file_name(p) == file);
+            let listed_exact = self.extra.iter().any(|e| e.info.category == "user" && e.path.as_deref().is_some_and(|p| file_name(p) == file));
+            let unread = (device(name) || device_file_name(stem(&file))) && ((on_disk && !listed) || (on_disk_exact && !listed_exact));
             let held = unread
                 || self.extra.iter().any(|e| {
                     e.info.id.to_lowercase() == id
@@ -660,12 +666,25 @@ fn file_name(path: &str) -> String {
 }
 
 /// The file name a concealed library or path is shown by: the last part of `path` as this platform
-/// splits a path, so that outside Windows a `\` stays part of the name. Another platform's absolute
-/// path ([`crate::file_access::written_elsewhere`]), and a path this platform gives no file name (one
-/// that ends in `..`), are split after the last `/` or `\` instead. `path` itself when it has no such part.
+/// splits a path, so that outside Windows a `\` or a `:` stays part of the name. Another platform's absolute
+/// path ([`crate::file_access::written_elsewhere`]), a path this platform gives no file name (one
+/// that ends in `..`) and, on Windows, a classic Mac OS path (`Disk:Folder:file.js`) are split at their own
+/// separators instead ([`path_separators`]). `path` itself when it has no such part, or names only a disk (`C:`).
 pub fn concealed_file_name(path: &str) -> String {
-    let native = (!crate::file_access::written_elsewhere(path)).then(|| std::path::Path::new(path).file_name()).flatten();
-    native.map_or_else(|| path.rsplit(['/', '\\']).find(|part| !part.is_empty()).unwrap_or(path).to_string(), |n| n.to_string_lossy().into_owned())
+    concealed_name(path, cfg!(windows))
+}
+
+/// [`concealed_file_name`] on Windows (`windows`) or on another system.
+fn concealed_name(path: &str, windows: bool) -> String {
+    let separators = path_separators(path);
+    let classic = separators == [':'];
+    let native = (!(windows && classic) && !crate::file_access::written_elsewhere(path)).then(|| std::path::Path::new(path).file_name()).flatten();
+    let last = || {
+        let mut parts = path.rsplit(separators).filter(|part| !part.is_empty());
+        let name = parts.next()?;
+        (!classic || parts.next().is_some()).then_some(name)
+    };
+    native.map_or_else(|| last().unwrap_or(path).to_string(), |n| n.to_string_lossy().into_owned())
 }
 
 /// May the request being served read `path` ([`crate::file_access::check_read`])? Always, without
@@ -2219,6 +2238,22 @@ mod tests {
         let warning = stop_limit_warning(&names[..20]).unwrap();
         assert!(warning.ends_with(&names[..20].join(", ")), "{warning}");
         assert_eq!(stop_limit_warning(&names).unwrap(), format!("{warning} and 2 more"));
+    }
+
+    /// A classic Mac OS path and a path on a drive's current folder are shown by their last part on Windows, and so is
+    /// one that starts with a drive on another system under a read root. A disk alone stays as it is, and elsewhere a
+    /// colon is part of a file's name.
+    #[test]
+    fn a_colon_separated_path_is_shown_by_its_file_name() {
+        for (path, shown) in [("Studio:Clients:menu.js", "menu.js"), ("Studio:Clients:", "Clients"), ("C:menu.js", "menu.js"), ("C:", "C:")] {
+            assert_eq!(concealed_name(path, true), shown, "{path}");
+        }
+        assert_eq!(concealed_name("Notes: spring.ase", false), "Notes: spring.ase");
+        let none = crate::file_access::AutomationRoots::none();
+        crate::file_access::confine(Some(&none), || {
+            assert_eq!(concealed_file_name("D:Work:menu.js"), "menu.js");
+            assert_eq!(concealed_file_name("/jobs/Notes: spring.ase"), "Notes: spring.ase");
+        });
     }
 
     fn brought(pairs: &[(&str, &str)]) -> Brought {

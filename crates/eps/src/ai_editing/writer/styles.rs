@@ -3369,6 +3369,7 @@ impl Writer<'_> {
     /// opacity masks' art). So is type of its own in a symbol's art, in an instance written as its art
     /// and in an envelope's contents, and a brushed path of a placed file's art ([`Self::placed_brushed`]).
     /// `graph`: `n` is a graph written with its records. False, for the caller to write it without one.
+    #[inline(never)]
     pub(super) fn placed_with_style(&mut self, n: &Node, graph: bool) -> bool {
         if self.clip.is_none() && self.placed_brushed(n) {
             return true;
@@ -6469,13 +6470,13 @@ fn filled_even_odd(n: &Node) -> bool {
 /// effects of their own, and no Warp, Distort & Transform or Blur effect? Those are written only in
 /// the Graphic Styles panel's styles, apart from those on images ([`warped_image`],
 /// [`live_effects_image`]), Warps and the effects of fills and strokes on a path or compound path
-/// ([`warped_path`]), Gaussian Blur on a path or compound path, Transform, Twist, Free Distort, Zig Zag
+/// ([`warped_path`]), Gaussian Blur on any object, Transform, Twist, Free Distort, Zig Zag
 /// or Pucker & Bloat on a path or compound path painted with solid colors and no brush, and Zig Zag or
 /// Pucker & Bloat with a brushed stroke.
 /// With a brush, Pucker & Bloat requires the whole object to move with its outline ([`crate::import::reshapes_whole`]).
-/// Gaussian Blur on a path or compound path uses the file's radius setting, which has no linear-light
-/// option. [`object_reads`] checks that the style preserves the effect's settings, and
-/// [`Writer::brushed_style_reads`] checks the brushed stroke with its effects.
+/// Gaussian Blur uses the file's radius setting, which has no linear-light option. [`object_reads`]
+/// checks that the style preserves the effect's settings, and [`Writer::brushed_style_reads`] checks
+/// the brushed stroke with its effects.
 fn own_style_holds(n: &Node) -> bool {
     let ap = &n.appearance;
     let brushed = brushed(n);
@@ -6485,7 +6486,7 @@ fn own_style_holds(n: &Node) -> bool {
         "distort.zigZag" if brushed => false,
         "distort.puckerBloat" if brushed && path => !crate::import::reshapes_whole(n, ap),
         "distort.transform" | "distort.twist" | "distort.freeDistort" | "distort.zigZag" | "distort.puckerBloat" if path && !brushed => !solid(),
-        "blur.gaussian" if path => random_transform::flag(&e.params, "linear", false),
+        "blur.gaussian" => random_transform::flag(&e.params, "linear", false),
         id => ["warp.", "distort.", "blur."].iter().any(|p| id.starts_with(p)),
     };
     ap.items.iter().filter(|i| !i.paint().is_none()).all(|i| i.effects().is_empty()) && !ap.effects.iter().any(panel_only)
@@ -7485,14 +7486,19 @@ mod tests {
         assert_ne!(precision(json!({"precision": 5.0})), default);
     }
 
-    /// A blur in linear light has no style of its own, whichever way the switch is stored.
+    /// A blur on a path or a group has a style of its own, and one in linear light has none, whichever way
+    /// the switch is stored.
     #[test]
     fn a_blur_in_linear_light_stored_as_a_number_has_no_style_of_its_own() {
         for (linear, holds) in [(0, true), (1, false)] {
-            let mut ap = Appearance::basic(Paint::solid(vectorcraft_color::Color::BLACK), Paint::None, 1.0);
-            ap.effects.push(Effect { id: "blur.gaussian".into(), params: serde_json::json!({"radius": 5.0, "linear": linear}), visible: true });
-            let path = Node::path(NodeId(8), craft_geom::shapes::rectangle(Rect::new(30.0, 30.0, 130.0, 110.0)), ap);
-            assert_eq!(own_style_holds(&path), holds, "{linear}");
+            let blur = Effect { id: "blur.gaussian".into(), params: serde_json::json!({"radius": 5.0, "linear": linear}), visible: true };
+            let black = Appearance::basic(Paint::solid(vectorcraft_color::Color::BLACK), Paint::None, 1.0);
+            let plain = Node::path(NodeId(8), craft_geom::shapes::rectangle(Rect::new(30.0, 30.0, 130.0, 110.0)), black);
+            let mut group = Node::group(NodeId(9), vec![Arc::new(plain.clone())]);
+            group.appearance.effects.push(blur.clone());
+            let mut path = plain;
+            path.appearance.effects.push(blur);
+            assert_eq!([&path, &group].map(own_style_holds), [holds; 2], "{linear}");
         }
     }
 

@@ -597,8 +597,8 @@ fn library_save(s: &mut Session, p: &Value) -> Result<Value> {
     // long names sharing the same prefix, and the package keeps the full preset name.
     let id = if id.len() > 255 {
         use sha2::Digest as _;
-        let digest = sha2::Sha256::digest(preset.name.as_bytes());
-        let suffix = format!("~{digest:x}{LIBRARY_SUFFIX}");
+        let digest = vectorcraft_engine_base::to_hex(&sha2::Sha256::digest(preset.name.as_bytes()));
+        let suffix = format!("~{digest}{LIBRARY_SUFFIX}");
         format!("{}{suffix}", &id[..id.floor_char_boundary(255 - suffix.len())])
     } else {
         id

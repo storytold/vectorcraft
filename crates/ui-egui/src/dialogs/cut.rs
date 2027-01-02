@@ -765,7 +765,7 @@ pub fn open(app: &mut VectorcraftApp) -> Result<Value, String> {
     let rows_catalog = Arc::clone(&catalog);
     let dialog = HostedParamDialog::new(&ctx, KIND, fields, move |fields| {
         let send = send_button(fields);
-        ParamDialog::new(KIND, tl!("Cut"), rows(&rows_catalog, fields))
+        ParamDialog::new(KIND, crate::i18n::tr_ctx(crate::i18n::current(), "cutting", "Cut"), rows(&rows_catalog, fields))
             .values(Bind::bound(fields))
             .ok_label(tl!("Export Cut File").into())
             .extra_buttons(vec![(DRY_RUN.into(), FooterButton::new(tl!("Dry Run"), DialogRole::Other).stays_open(true)), (SEND.into(), send)])

@@ -1589,7 +1589,11 @@ pub(crate) fn warnings(r: &Value) -> Vec<String> {
 /// they are now, and the current layer and active document stay current.
 pub(crate) fn reselect(app: &mut VectorcraftApp, back: &Reselect) {
     let Some(st) = app.session.documents().iter().find(|st| st.uid == back.doc) else { return };
-    let kept = |id: &vectorcraft_doc::NodeId| st.doc.node(*id).is_some_and(|n| back.art.node(*id) == Some(n));
+    // Type laid out again in other fonts is no edit of the objects it changes. The anchors and segments selected in one can
+    // name other points after it.
+    let unedited = st.same_content(&back.art);
+    let whole = |id: &vectorcraft_doc::NodeId| !back.user.anchors.contains_key(id) && !back.user.segments.contains_key(id);
+    let kept = |id: &vectorcraft_doc::NodeId| st.doc.node(*id).is_some_and(|n| back.art.node(*id) == Some(n) || (unedited && whole(id)));
     // A symbol part names a child of the symbol's art, which an edit to the symbol can change.
     let part_kept = back.user.symbol_part.is_none() || std::sync::Arc::ptr_eq(&st.doc, &back.art);
     if st.selections != back.selections

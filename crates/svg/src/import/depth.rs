@@ -164,7 +164,12 @@ impl Nested {
 
 /// Past the first `what` in `b` at or after `from`; the end of `b` when there is none.
 fn past(b: &[u8], from: usize, what: &[u8]) -> usize {
-    let end = b.get(from..).and_then(|rest| rest.windows(what.len()).position(|w| w == what)).map_or(b.len(), |at| from + at + what.len());
+    let found = b.get(from..).and_then(|rest| match what {
+        // The closing quote of an attribute value: most are a few bytes away.
+        [one] => memchr::memchr(*one, rest),
+        _ => memchr::memmem::find(rest, what),
+    });
+    let end = found.map_or(b.len(), |at| from + at + what.len());
     scan::count(end.saturating_sub(from));
     end
 }
@@ -173,7 +178,7 @@ fn past(b: &[u8], from: usize, what: &[u8]) -> usize {
 /// there is none.
 fn up_to_tag(b: &[u8], from: usize) -> (&[u8], Option<usize>) {
     let left = b.get(from..).unwrap_or_default();
-    let tag = left.iter().position(|c| *c == b'<');
+    let tag = memchr::memchr(b'<', left);
     (left.get(..tag.unwrap_or(left.len())).unwrap_or_default(), tag.map(|at| from + at))
 }
 
@@ -839,6 +844,23 @@ mod tests {
         assert_eq!((groups_read(&past), groups_read(&within)), (MAX_ELEMENT_DEPTH, 8));
         assert!(xml_too_deep(&past));
         assert!(!xml_too_deep(&within));
+    }
+
+    #[test]
+    fn a_search_ends_past_what_it_finds_or_at_the_end_of_the_text() {
+        let long = format!("{}-->''", "-".repeat(100));
+        for (text, from, what, end) in [
+            ("<!---->", 4, "-->", 7),
+            ("<!--->", 4, "-->", 6),
+            ("<!-- --->", 4, "-->", 9),
+            (long.as_str(), 0, "-->", 103),
+            (long.as_str(), 1, "'", 104),
+            ("'a' b", 1, "'", 3),
+            ("'a", 1, "'", 2),
+            ("'", 1, "'", 1),
+        ] {
+            assert_eq!(past(text.as_bytes(), from, what.as_bytes()), end, "{what} from {from} in {text}");
+        }
     }
 
     #[test]

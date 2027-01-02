@@ -1,10 +1,10 @@
 use super::encoding::{
     Ink, ParaSettings, SpotColor, alignment, average, bind_repeat, direct_fill, direct_stroke, draws_nothing, finite, font_of, holds_as_text,
-    in_japanese, invertible, language_id, latin_string, lost_attributes, near_color, para_settings, plain_line, rotated, segment_point, shown_text,
-    tabs_past_story_limit, unit, writable,
+    in_japanese, invertible, language_id, latin_string, lost_attributes, near_color, own_story, para_settings, plain_line, rotated, segment_point,
+    shown_text, tabs_past_story_limit, unit,
 };
 use super::{
-    Affine, AppearanceItem, Arc, BezPath, BlendMode, CharStyle, Cms, Color, ColorMode, DYNAMIC_TEXT, Document, ELLIPTICAL, FREEFORM, FillLayer,
+    Affine, AppearanceItem, Arc, BezPath, BlendMode, CharStyle, Cms, Color, ColorMode, Cow, DYNAMIC_TEXT, Document, ELLIPTICAL, FREEFORM, FillLayer,
     FillRule, Gradient, GradientKind, GradientPaint, HEX_LINE, HIDDEN, HIDDEN_LAYER, HIDDEN_SHOWN, HiddenObjects, IMAGE_ALPHA, ImageBlob, JAPANESE,
     LARGE_IMAGE, LAYER_NAME, LIVE, LegacyAiOptions, MAX_IMAGE_PIXELS, MAX_NEST, NAMES, Node, NodeKind, PATTERNS, Paint, ParaStyle, PathData,
     ROTATED_TYPE, Rect, STORY_TABS, STROKES, SUBLAYERS, Shape, StrokeLayer, SubPath, TITLE_AND_COLOR_NAMES, TRANSPARENCY, TYPE, TYPE_ATTRIBUTES,
@@ -795,7 +795,7 @@ impl<'a> Writer<'a> {
     fn graph_records(&mut self, n: &Node) -> Option<crate::ai_graph::Records> {
         // These files don't say that the document is in CMYK.
         let mut records = crate::ai_graph::records(n, self.to_art, false, &mut self.designs, None)?;
-        if !records.labels_as_text(n, &|_, t| !self.outline_text && writable(self.doc, t)) {
+        if !records.labels_as_text(n, &|_, t| !self.outline_text && own_story(self.doc, t).1) {
             self.designs.give_back(&records);
             return None;
         }
@@ -1231,7 +1231,7 @@ impl<'a> Writer<'a> {
             Some(if *left == 0 { pieces } else { effects.measure(doc, pieces) })
         };
         work.reserve_typed(doc, def, count, writer, &mut brush_art, &mut |n, t| {
-            if writable(doc, t) { n.type_path_shape().map(TypePieces::from) } else { type_as_outlines(n, t, writer.type_strokes) }
+            if own_story(doc, t).1 { n.type_path_shape().map(TypePieces::from) } else { type_as_outlines(n, t, writer.type_strokes) }
         })
     }
 
@@ -1623,7 +1623,8 @@ impl<'a> Writer<'a> {
 
     /// Type: a text object when the format can hold it as text, else its outlines (type with
     /// rotated characters among them, which keeps their rotation). The node supplies the type
-    /// path and excludes its paint when the text is attached to perspective.
+    /// path and excludes its paint when the text is attached to perspective. A frame of threaded type is
+    /// written in a text object as a story of its own ([`own_story`]). Its outlines are those of the frame.
     fn text(&mut self, n: &Node, t: &TextObject) {
         // Type too small for that in its own space is written in a tile whose placement enlarges it to
         // a scale that the four decimals of a text object's matrix hold.
@@ -1636,7 +1637,8 @@ impl<'a> Writer<'a> {
         if t.dynamic_text && !matches!(t.kind, TextKind::Point) {
             self.warn(DYNAMIC_TEXT);
         }
-        let as_text = !self.outline_text && writable(self.doc, t);
+        let (own, as_text) = if self.outline_text { (Cow::Borrowed(t), false) } else { own_story(self.doc, t) };
+        let own: &TextObject = &own;
         // The type path's own fills and strokes, behind the characters: painted on the text
         // object's frame or path when it holds them there, else as a path object of their own.
         let frame = n.type_path_shape();
@@ -1654,11 +1656,11 @@ impl<'a> Writer<'a> {
         }
         if !self.outline_text {
             if as_text {
-                let carried = carried_styles(t);
-                self.written_type.note_live(vectorcraft_text::FontDb::global(), t, &|st| carries(&carried, st));
-                return self.text_object(t, frame.is_some());
+                let carried = carried_styles(own);
+                self.written_type.note_live(vectorcraft_text::FontDb::global(), own, &|st| carries(&carried, st));
+                return self.text_object(own, frame.is_some());
             }
-            if !holds_as_text(t) {
+            if !holds_as_text(own) {
                 self.warn(TYPE);
             }
             if rotated(t) {

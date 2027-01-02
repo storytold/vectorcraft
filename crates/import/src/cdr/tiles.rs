@@ -265,8 +265,9 @@ fn ink_key(c: &cd::Color) -> InkKey {
     }
 }
 
+/// The tests, and the picture tiles [`tests::tiles`] that the tests of shapes use too.
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use craft_cdr::synth::{self, V, chunk, list};
     use craft_geom::FillRule;
     use vectorcraft_color::Color;
@@ -275,7 +276,7 @@ mod tests {
 
     /// The tiles of a square filled with an 8 × 2 two-color pattern of 36 × 18 point tiles, as the
     /// reader gives them.
-    fn tiles() -> cd::Tiles {
+    pub(in crate::cdr) fn tiles() -> cd::Tiles {
         let v = V(1300);
         let inks = [synth::color(2, [0, 100, 0, 0]), synth::color(5, [0, 0, 255, 0])];
         let fill = v.tiles(1, synth::Tile { picture: 9, size: [127_000, 63_500], ..Default::default() }, Some(inks));
