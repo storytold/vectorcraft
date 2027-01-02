@@ -149,6 +149,22 @@ impl Session {
         r.map(|v| with_settled_warnings(v, &settled))
     }
 
+    /// Run `f`, a command inside another one. When it fails and leaves every open document as it was, the
+    /// warnings it noted ([`Session::note_settled_warning`]) are forgotten.
+    fn nested_with_settled_warnings(&mut self, f: impl FnOnce(&mut Self) -> Result<Value>) -> Result<Value> {
+        let revisions = |s: &Self| s.docs.iter().map(|st| (st.uid, st.revision)).collect::<Vec<_>>();
+        let noted = self.settled_warnings.as_ref().map_or(0, Vec::len);
+        let before = revisions(self);
+        let r = f(self);
+        if r.is_err()
+            && revisions(self) == before
+            && let Some(kept) = &mut self.settled_warnings
+        {
+            kept.truncate(noted);
+        }
+        r
+    }
+
     /// A command's `enabled` with a temporary selection, leaving the editing state alone.
     fn enabled_with_selection(&mut self, enabled: cmd::Enabled, selection: Selection) -> std::result::Result<(), String> {
         let Some(d) = self.active_mut() else { return enabled(self) };
@@ -450,7 +466,7 @@ impl Session {
             if self.depth == 0 {
                 self.command_with_settled_warnings(|s| if outside { s.outside_interaction(id, params, execute) } else { execute(s) })
             } else {
-                execute(self)
+                self.nested_with_settled_warnings(execute)
             }
         }));
         self.suppress_step_subject = outer_suppression;

@@ -2357,8 +2357,14 @@ fn theme_picker_reports_clipping_paths_it_cannot_combine() {
         across.subpaths.into_iter().chain(rectangle(Rect::new(at, 0.0, at + 0.25, 550.0)).subpaths)
     };
     set_path(&mut s, clip, PathData::new((0..1100).flat_map(bar).collect()));
-    let r = run(&mut s, "recolor.pickTheme", pick);
+    let r = run(&mut s, "recolor.pickTheme", pick.clone());
     assert_eq!((keys(&r["colors"]), &r["clipWorkLimited"]), (vec![], &json!(true)));
+    // A marquee beside the art misses nothing, and hidden art has no color to miss.
+    let r = run(&mut s, "recolor.pickTheme", json!({"picks": [{"rect": [600, 600, 610, 610]}]}));
+    assert_eq!((keys(&r["colors"]), &r["clipWorkLimited"]), (vec![], &json!(false)), "beside the art");
+    run(&mut s, "object.hide", json!({"ids": [red.0]}));
+    let r = run(&mut s, "recolor.pickTheme", pick);
+    assert_eq!((keys(&r["colors"]), &r["clipWorkLimited"]), (vec![], &json!(false)), "hidden art");
 }
 
 /// Give path `id` the outline `path`.

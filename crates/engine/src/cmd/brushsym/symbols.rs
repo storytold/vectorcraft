@@ -1084,6 +1084,20 @@ fn placed_in_stored_art(d: &Document, names: &[String]) -> bool {
     found
 }
 
+/// Takes what the instances of `names` in the stored art of `d` ([`each_stored_art`]) expand to out of
+/// `left` ([`take_costs`]).
+fn take_stored_costs(d: &Document, names: &[String], left: &mut u64) -> Result<()> {
+    let mut found = vec![];
+    each_stored_art(d, names, &mut |n| {
+        vectorcraft_doc::swatches::walk_with_masks(n, &mut |m| {
+            if instance_of(m, names) {
+                found.push(m.clone());
+            }
+        });
+    });
+    take_costs(left, found.iter().map(|n| expanded_bound(d, n)))
+}
+
 /// Delete Symbol in the stored art of `d` ([`each_stored_art`]): its instances of `names` replaced
 /// by their art as [`break_links`] places it, or taken out when `expand` is false. One level of
 /// nesting: instances that the placed art holds stay. Fails before any edit when the instances
@@ -1094,15 +1108,7 @@ fn placed_in_stored_art(d: &Document, names: &[String]) -> bool {
 fn take_from_stored_art(d: &mut Document, names: &[String], expand: bool, left: &mut u64, wraps: &mut StoredWraps, cmd: &str) -> Result<bool> {
     wraps.earlier = std::mem::take(&mut wraps.unsettled);
     if expand {
-        let mut found = vec![];
-        each_stored_art(d, names, &mut |n| {
-            vectorcraft_doc::swatches::walk_with_masks(n, &mut |m| {
-                if instance_of(m, names) {
-                    found.push(m.clone());
-                }
-            });
-        });
-        take_costs(left, found.iter().map(|n| expanded_bound(d, n)))?;
+        take_stored_costs(d, names, left)?;
     }
     let mut take = Take {
         names,
@@ -1592,8 +1598,14 @@ fn take_instances(
         }
         keep_replacements(d, names);
         if expand {
-            // Every instance goes, also one whose art a group around it paints all the same.
-            let limit = left.min(max_generated() as u64) as usize;
+            // Every instance goes, also one whose art a group around it paints all the same. The paint may
+            // make the objects that the instances of this round leave.
+            let mut spare = left;
+            take_costs(&mut spare, inst.iter().filter_map(|id| d.node(*id)).map(|n| expanded_bound(d, n)))?;
+            if nested {
+                take_stored_costs(d, names, &mut spare)?;
+            }
+            let limit = spare.min(max_generated() as u64) as usize;
             let mut paint_left = limit;
             painted_over |= !before_targets_with_budget(d, &inst, &mut paint_left)?.is_empty();
             left -= (limit - paint_left) as u64;
@@ -2573,6 +2585,39 @@ mod tests {
         delete(both).unwrap();
         let err = delete(both - 1).unwrap_err();
         assert!(err.to_string().contains("Too many pieces"), "{err}");
+    }
+
+    /// Delete Symbol makes paths of the own stroke of a group around an instance only from the objects that
+    /// the instances on the layers and in stored art leave. Otherwise the group keeps its stroke.
+    #[test]
+    fn deleting_a_symbol_expands_its_instances_before_the_paint_around_them() {
+        for in_tile in [false, true] {
+            let mut d = Document::new(200.0, 100.0);
+            let dot = Arc::new(triangles(&mut d, 1));
+            d.symbols.push(Symbol { name: "Dot".into(), dynamic: false, art: dot });
+            let instance = |d: &mut Document| {
+                let symbol = NodeKind::SymbolInstance { symbol: "Dot".into(), xf: Affine::IDENTITY };
+                Arc::new(Node::new(d.alloc_id(), symbol))
+            };
+            let inst = instance(&mut d);
+            let mut costs = expanded_bound(&d, &inst);
+            let beside = Arc::new(triangles(&mut d, 2));
+            let mut around = Node::group(d.alloc_id(), vec![beside, inst]);
+            around.appearance = vectorcraft_doc::Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 2.0).into();
+            let layer = d.layers[0].id;
+            d.insert(Some(layer), 0, around).unwrap();
+            if in_tile {
+                let inst = instance(&mut d);
+                costs += expanded_bound(&d, &inst);
+                d.patterns.push(vectorcraft_doc::PatternDef::new("Tile", vec![inst]));
+            }
+            let names = ["Dot".to_string()];
+            let delete = |left| take_instances(&mut d.clone(), &names, true, left, &mut StoredWraps::new(), "symbol.delete", &mut vec![]);
+            assert!(!delete(MAX_EXPAND_NODES as u64).unwrap(), "the stroke becomes paths, in a tile too: {in_tile}");
+            assert!(delete(costs).unwrap(), "the group keeps its stroke, in a tile too: {in_tile}");
+            let err = delete(costs - 1).unwrap_err().to_string();
+            assert!(err.contains("Too many pieces"), "{err}");
+        }
     }
 
     const NEAR: vectorcraft_doc::TextWrap = vectorcraft_doc::TextWrap { offset: 6.0, invert: false };

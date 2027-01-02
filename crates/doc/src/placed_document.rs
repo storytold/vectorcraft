@@ -934,7 +934,35 @@ impl Document {
     pub fn image_preview_hit_read_limit(&self, key: &str) -> bool {
         self.image_preview_read_limit.contains(key)
     }
+
+    /// Remember which images the output warnings in `notes` are about, besides those remembered already.
+    pub fn keep_image_notes(&mut self, notes: &ImageNotes) {
+        for (warning, files) in notes {
+            self.image_notes.entry(warning.clone()).or_default().extend(files.iter().cloned());
+        }
+    }
+
+    /// The output warnings about images of this document and of the files placed in it
+    /// ([`Self::keep_image_notes`]).
+    pub fn image_notes(&self) -> &ImageNotes {
+        &self.image_notes
+    }
+
+    /// Remember the image objects `ids` of this document, read for output without a warning.
+    pub fn mark_unaffected_images(&mut self, ids: impl IntoIterator<Item = crate::NodeId>) {
+        self.unaffected_images.extend(ids);
+    }
+
+    /// Was image object `id` of this document read for output without a warning
+    /// ([`Self::mark_unaffected_images`])?
+    pub fn is_image_unaffected(&self, id: crate::NodeId) -> bool {
+        self.unaffected_images.contains(&id)
+    }
 }
+
+/// Warnings, each with the bytes of the image files it is about. The images of a document that show such a
+/// file share its bytes, also where the document is placed in another one.
+pub type ImageNotes = BTreeMap<String, Vec<Arc<Vec<u8>>>>;
 
 // ---------- previews and the files' bytes ----------
 

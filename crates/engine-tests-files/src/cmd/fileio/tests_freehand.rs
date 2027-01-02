@@ -746,8 +746,134 @@ fn an_export_warns_once_of_color_left_off_inside_a_placed_document() {
     let r = s.execute("file.place", &json!({"path": placed, "link": true})).unwrap();
     assert_eq!(r["linked"], true, "{r}");
     write_gray_with_alpha(&dir.join("logo.png"));
-    let r = s.execute("document.export", &json!({"format": "png", "path": dir.join("out.png")})).unwrap();
-    assert_eq!(notes_of(&r, "logo.png"), 1, "{r}");
+    let placed = s.doc().unwrap().selection.objects[0];
+    for visible in [true, false] {
+        s.edit("Hide", |d, _| {
+            d.node_mut(placed).unwrap().visible = visible;
+            Ok(())
+        })
+        .unwrap();
+        let r = s.execute("document.export", &json!({"format": "png", "path": dir.join("out.png")})).unwrap();
+        assert_eq!(notes_of(&r, "logo.png"), usize::from(visible), "visible {visible}: {r}");
+    }
+}
+
+/// An export tells of the color that a picture does not take only when its file shows the picture: not for hidden
+/// pictures, and not for those off the exported artboard.
+#[test]
+fn an_export_does_not_warn_of_the_color_of_pictures_it_leaves_out() {
+    let dir = vectorcraft_testkit::TempDir::new("freehand-export-left-out");
+    let red = vectorcraft_color::Paint::solid(vectorcraft_color::Color::rgb8(255, 0, 0));
+    let mut s = open_colored(&dir, &red, false);
+    let ids = linked_ids(&s);
+    s.execute("shape.rectangle", &json!({"x": 120, "y": 120, "width": 20, "height": 20})).unwrap();
+    write_gray_with_alpha(&dir.join("logo.png"));
+    let notes = |s: &mut Session, file: &str, options: serde_json::Value| {
+        let mut params = options;
+        params["path"] = json!(dir.join(file));
+        let r = s.execute("document.export", &params).unwrap();
+        notes_of(&r, "logo.png")
+    };
+    // One picture that shows is enough for the warning.
+    for shown in [2, 1, 0] {
+        s.edit("Hide", |d, _| {
+            for (at, id) in ids.iter().enumerate() {
+                d.node_mut(vectorcraft_doc::NodeId(*id)).unwrap().visible = at < shown;
+            }
+            Ok(())
+        })
+        .unwrap();
+        for (file, options) in [
+            ("out.png", json!({})),
+            ("out.pdf", json!({"preserveEditing": false})),
+            ("out.eps", json!({})),
+            ("out.svg", json!({"images": "embed"})),
+            ("linked.svg", json!({"images": "link"})),
+        ] {
+            assert_eq!(notes(&mut s, file, options), usize::from(shown > 0), "{shown} shown, {file}");
+        }
+    }
+    for id in &ids {
+        s.edit("Show", |d, _| {
+            d.node_mut(vectorcraft_doc::NodeId(*id)).unwrap().visible = true;
+            Ok(())
+        })
+        .unwrap();
+    }
+    assert_eq!(notes(&mut s, "on.png", json!({})), 1, "on the artboard");
+    s.edit("Move Artboard", |d, _| {
+        d.artboards[0].rect = d.artboards[0].rect + craft_geom::Vec2::new(1000.0, 0.0);
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(notes(&mut s, "off.png", json!({})), 0, "off the artboard");
+}
+
+/// Takes the color off the first picture in `n`, and shows either that one or the `second`. `at` counts them.
+fn show_one_picture(n: &mut vectorcraft_doc::Node, second: bool, at: &mut usize) {
+    if matches!(n.kind, vectorcraft_doc::NodeKind::Image(_)) {
+        if *at == 0 {
+            n.extras_mut().colorize = None;
+        }
+        n.visible = (*at == 1) == second;
+        *at += 1;
+    }
+    for member in n.children_mut().into_iter().flatten() {
+        show_one_picture(std::sync::Arc::make_mut(member), second, at);
+    }
+}
+
+/// Two pictures show one file, which only the second can't take its color from. The export tells of it when it
+/// shows the second one, also in the art of a symbol.
+#[test]
+fn an_export_warns_of_color_for_the_picture_that_loses_it() {
+    let red = vectorcraft_color::Paint::solid(vectorcraft_color::Color::rgb8(255, 0, 0));
+    for in_symbol in [false, true] {
+        let dir = vectorcraft_testkit::TempDir::new("freehand-export-one-colored");
+        let mut s = open_colored(&dir, &red, false);
+        if in_symbol {
+            s.execute("select.all", &json!({})).unwrap();
+            s.execute("symbol.new", &json!({"name": "Pictures"})).unwrap();
+        }
+        write_gray_with_alpha(&dir.join("logo.png"));
+        for second in [true, false] {
+            let mut pictures = 0;
+            s.edit("Show One", |d, _| {
+                let roots = if in_symbol { vec![&mut d.symbols[0].art] } else { d.layers.iter_mut().collect() };
+                for root in roots {
+                    show_one_picture(std::sync::Arc::make_mut(root), second, &mut pictures);
+                }
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(pictures, 2, "in a symbol: {in_symbol}");
+            let r = s.execute("document.export", &json!({"path": dir.join("out.png")})).unwrap();
+            assert_eq!(notes_of(&r, "logo.png"), usize::from(second), "in a symbol: {in_symbol}, second: {second}: {r}");
+        }
+    }
+}
+
+/// A WMF holds a picture outside its clipping path, which the other formats leave out.
+#[test]
+fn an_export_warns_of_color_outside_a_clipping_path_when_it_writes_the_picture() {
+    let dir = vectorcraft_testkit::TempDir::new("freehand-export-clipped");
+    let red = vectorcraft_color::Paint::solid(vectorcraft_color::Color::rgb8(255, 0, 0));
+    let mut s = open_colored(&dir, &red, false);
+    let ids = linked_ids(&s);
+    s.edit("Hide", |d, _| {
+        d.node_mut(vectorcraft_doc::NodeId(ids[1])).unwrap().visible = false;
+        Ok(())
+    })
+    .unwrap();
+    s.execute("shape.rectangle", &json!({"x": 180, "y": 5, "width": 15, "height": 10})).unwrap();
+    let path = s.doc().unwrap().selection.objects[0].0;
+    s.execute("select.set", &json!({"ids": [ids[0], path]})).unwrap();
+    s.execute("object.clippingMask.make", &json!({})).unwrap();
+    write_gray_with_alpha(&dir.join("logo.png"));
+    for (file, count) in [("out.png", 0), ("out.wmf", 1)] {
+        let r = s.execute("document.export", &json!({"path": dir.join(file)})).unwrap();
+        assert_eq!(notes_of(&r, "logo.png"), count, "{file}: {r}");
+    }
 }
 
 #[test]
