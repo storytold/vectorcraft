@@ -5043,7 +5043,9 @@ fn shown_art(n: &Node) -> Node {
     if let NodeKind::Group { children, clip } = &mut n.kind {
         let clipping = if *clip { vectorcraft_doc::clipping_path_in(children) } else { None };
         let shown = children.iter().enumerate().filter(|(i, c)| clipping == Some(*i) || (c.visible && c.opacity > 0.0));
-        *children = shown.map(|(_, c)| Arc::new(shown_art(c))).collect();
+        // The objects of a group that clips shape what shows also at 0% opacity.
+        let whole = |i: usize, c: &Node| clipping == Some(i) && matches!(c.kind, NodeKind::Group { .. });
+        *children = shown.map(|(i, c)| if whole(i, c) { c.clone() } else { Arc::new(shown_art(c)) }).collect();
     }
     n
 }
@@ -7339,6 +7341,24 @@ mod tests {
         let checks = &mut OutlineChecks::new();
         let placed = heads_placed(&object, &look, appearance, Affine::IDENTITY, checks).expect("the heads fit the look");
         assert!(placed.items.iter().any(|i| matches!(i, AppearanceItem::Stroke(s) if s.arrow_align == ArrowAlign::Tip)));
+    }
+
+    /// Art at 0% opacity is left out of the art that shows, but not out of a group that clips, whose objects shape it.
+    #[test]
+    fn art_that_shows_keeps_the_objects_of_a_group_that_clips() {
+        let square = |id, opacity| {
+            let fill = Appearance::basic(Paint::solid(vectorcraft_doc::color::Color::BLACK), Paint::None, 0.0);
+            Arc::new(Node { opacity, ..Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), fill) })
+        };
+        let mut pieces = Node::group(NodeId(1), vec![square(2, 0.0)]);
+        pieces.set_clipping_path(true);
+        let clipped = |rest: Vec<Arc<Node>>| {
+            let children = std::iter::once(Arc::new(pieces.clone())).chain(rest).collect();
+            Node::new(NodeId(3), NodeKind::Group { children, clip: true })
+        };
+        let plain = Node::group(NodeId(4), vec![square(5, 0.0), square(6, 1.0)]);
+        let shown = shown_art(&clipped(vec![Arc::new(plain)]));
+        assert_eq!(shown, clipped(vec![Arc::new(Node::group(NodeId(4), vec![square(6, 1.0)]))]));
     }
 
     /// Where the drawn look's bounds fit both placements of a head, one is taken only when the head moves too little

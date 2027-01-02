@@ -2,6 +2,8 @@
 //! drawn with the glyph of the composed letter (`é`) in a font that has one, so the font needs no
 //! glyph for the mark.
 
+use std::collections::HashSet;
+
 use icu_normalizer::properties::{CanonicalDecomposition, Decomposed};
 use unicode_normalization::UnicodeNormalization;
 use unicode_normalization::char::is_combining_mark;
@@ -59,12 +61,11 @@ pub(crate) fn composed(cluster: &str, rules: ShaperRules, has: impl Fn(char) -> 
     composed_in_steps(cluster, rules, has, &mut vec![])
 }
 
-/// The letter and the marks that compose `c`, in canonical order: `e` and U+0301 for `é`. Empty for a character that
-/// isn't composed.
-pub fn composing_characters(c: char) -> Vec<char> {
-    let mut parts = vec![];
-    unicode_normalization::char::decompose_canonical(c, |part| parts.push(part));
-    if parts.len() > 1 && parts.iter().copied().nfc().eq([c]) { parts } else { vec![] }
+/// The composed letters that a font which has them draws in place of characters of the grapheme cluster `cluster`: `é`
+/// for `e` and U+0301. Empty for a single character.
+pub fn composed_letters(cluster: &str) -> Vec<char> {
+    let typed: HashSet<char> = cluster.chars().collect();
+    if typed.len() < 2 { vec![] } else { cluster.nfc().filter(|c| !typed.contains(c)).collect() }
 }
 
 /// The most marks after one letter that the shaper puts in canonical order.
@@ -258,14 +259,20 @@ mod tests {
         composed(cluster, ShaperRules::default(), |c| font.contains(c)).map(|drawn| drawn.into_iter().collect())
     }
 
-    /// Only characters that text in composed form keeps have composing characters: not a letter without marks, a
-    /// character of the same look (Å as the unit Angstrom), or one that stays apart when text is composed.
+    /// A letter and marks have a composed letter, whatever the order of the marks. A single character has none, nor do
+    /// characters that stay apart when text is composed.
     #[test]
-    fn composing_characters_are_those_of_composed_letters() {
-        for (c, parts) in
-            [('é', "e\u{301}"), ('ệ', "e\u{323}\u{302}"), ('한', "\u{1112}\u{1161}\u{11AB}"), ('e', ""), ('\u{212B}', ""), ('\u{958}', "")]
-        {
-            assert_eq!(composing_characters(c).into_iter().collect::<String>(), parts, "{c}");
+    fn composed_letters_are_those_of_a_letter_with_marks() {
+        for (cluster, letters) in [
+            ("e\u{301}", "é"),
+            ("ê\u{301}", "ế"),
+            ("e\u{302}\u{323}", "ệ"),
+            ("\u{1112}\u{1161}\u{11AB}", "한"),
+            ("é", ""),
+            ("\u{212B}", ""),
+            ("\u{915}\u{93C}", ""),
+        ] {
+            assert_eq!(composed_letters(cluster).into_iter().collect::<String>(), letters, "{cluster}");
         }
     }
 

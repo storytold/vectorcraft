@@ -1379,9 +1379,13 @@ impl Interp<'_> {
         let (ascent, descent) = metrics.unwrap_or_default();
         let info = || FileFontInfo { family: family.clone(), style: style.clone(), postscript, ascent, descent, fs_type };
         let font = self.out.file_glyphs.font(&family, &style, info);
-        let left_out: HashSet<char> = glyphs.iter().filter(|g| !data.drawn(g.gid)).filter_map(|g| g.ch.filter(|c| !c.is_control())).collect();
+        let mut left_out: HashSet<char> = glyphs.iter().filter(|g| !data.drawn(g.gid)).filter_map(|g| g.ch.filter(|c| !c.is_control())).collect();
+        // The font would draw a composed letter that it has in place of the letter and marks of a cluster left out.
+        let composed = composed_left_out(glyphs, &left_out);
+        let mixed = composed.is_none();
+        left_out.extend(composed.into_iter().flatten());
         let both = file.iter().any(|g| left_out.contains(&g.ch));
-        if both || mixed_file_clusters(glyphs, &left_out) || !self.out.file_glyphs.fits(font, &file) {
+        if both || mixed || !self.out.file_glyphs.fits(font, &file) {
             self.unalloc(held);
             return Ok(KeptGlyphs::Outlines);
         }
@@ -1396,7 +1400,7 @@ impl Interp<'_> {
             self.unalloc(held);
             return Ok(KeptGlyphs::No);
         }
-        if !self.out.file_glyphs.leave_out(font, left_out, &file) {
+        if !self.out.file_glyphs.leave_out(font, left_out) {
             self.unalloc(held);
             return Ok(KeptGlyphs::Outlines);
         }
@@ -3779,17 +3783,28 @@ impl Plain {
 
 /// Layout puts a whole grapheme cluster in the fallback font if the file's font lacks part of it.
 /// When a character has both kinds of glyph, the caller already chooses outlines.
-fn mixed_file_clusters(glyphs: &[Plain], left_out: &HashSet<char>) -> bool {
+///
+/// Returns the composed letters of the clusters whose characters are all `left_out`
+/// ([`vectorcraft_text::composed_letters`]), and `None` when a cluster has only some characters left out.
+fn composed_left_out(glyphs: &[Plain], left_out: &HashSet<char>) -> Option<HashSet<char>> {
+    let mut composed = HashSet::new();
     if left_out.is_empty() {
-        return false;
+        return Some(composed);
     }
     let text: String = glyphs.iter().filter_map(|g| g.ch.filter(|c| !c.is_control())).collect();
     let mut start = 0;
-    vectorcraft_text::edit::cluster_starts(&text).skip(1).chain([text.len()]).any(|end| {
+    for end in vectorcraft_text::edit::cluster_starts(&text).skip(1).chain([text.len()]) {
         let cluster = &text[start..end];
         start = end;
-        cluster.chars().any(|c| left_out.contains(&c)) && cluster.chars().any(|c| !left_out.contains(&c))
-    })
+        if !cluster.chars().any(|c| left_out.contains(&c)) {
+            continue;
+        }
+        if cluster.chars().any(|c| !left_out.contains(&c)) {
+            return None;
+        }
+        composed.extend(vectorcraft_text::composed_letters(cluster));
+    }
+    Some(composed)
 }
 
 /// The glyph index `CharStrings` gives glyph name `name` in Type 42 font `f`.

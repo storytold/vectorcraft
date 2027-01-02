@@ -6,6 +6,7 @@
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ops::Range;
+use std::rc::Rc;
 
 use kurbo::BezPath;
 use vectorcraft_doc::swatches::walk_with_masks;
@@ -698,8 +699,11 @@ pub(super) fn leave_out_overprinted_fills(
         symbols.entry(&s.name).or_insert(&s.art);
     }
     // The objects that slots hold, each with the slot's type.
-    let framed: HashMap<NodeId, HashSet<NodeId>> =
-        slots.values().flat_map(|slot| slot.objects.iter().map(|id| (*id, slot.text.iter().copied().collect()))).collect();
+    let mut framed: HashMap<NodeId, Rc<HashSet<NodeId>>> = HashMap::new();
+    for slot in slots.values() {
+        let text = Rc::new(slot.text.iter().copied().collect());
+        framed.extend(slot.objects.iter().map(|id| (*id, Rc::clone(&text))));
+    }
     let mut dropped: HashMap<NodeId, HashSet<&[u32]>> = HashMap::new();
     for art in doc.layers.iter().map(|layer| &**layer).chain(beside.iter().map(|art| &**art)) {
         walk_with_masks(art, &mut |n| {

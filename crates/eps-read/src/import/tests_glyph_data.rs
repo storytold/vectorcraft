@@ -375,11 +375,21 @@ fn a_composed_letter_does_not_replace_a_letter_and_mark_in_the_fallback_font() {
     let glyphs = vectorcraft_text::layout(db, text).glyphs;
     let in_file_font: Vec<_> = glyphs.iter().map(|g| db.is_file_font(g.font_id)).collect();
     assert!(matches!(in_file_font.as_slice(), [true, rest @ ..] if !rest.is_empty() && !rest.contains(&true)), "{in_file_font:?}");
-    // One string with both is outlines whole.
-    let r = super::tests::read(&format!("{font} /Plain42 findfont 50 scalefont setfont 10 20 moveto <01020304> show"));
-    let nodes = super::tests::all(&r.document);
-    assert!(nodes.iter().any(|n| matches!(n.kind, vectorcraft_doc::NodeKind::Path { .. })), "{:?}", r.warnings);
-    assert!(!nodes.iter().any(|n| matches!(n.kind, vectorcraft_doc::NodeKind::Text(_))), "{:?}", r.warnings);
+    // One string with both is outlines whole, and so is the letter with its mark after the composed letter. A letter and
+    // a mark of different clusters have no composed letter.
+    let font = font_of(&strings(&with_varc(3)), &[1, 3, 3, 1, 3]);
+    let font = font.replace("/g1", "/B").replace("/g2", "/e").replace("/g3", "/uni0301").replace("/g4", "/eacute").replace("/g5", "/a");
+    for (shown, texts) in [
+        ("<01020304> show", vec![]),
+        ("<04> show 10 90 moveto <010203> show", vec!["é"]),
+        ("<0102> show 10 90 moveto <010503> show 10 160 moveto <04> show", vec!["Be", "Ba\u{301}", "é"]),
+    ] {
+        let r = super::tests::read(&format!("{font} /Plain42 findfont 50 scalefont setfont 10 20 moveto {shown}"));
+        let nodes = super::tests::all(&r.document);
+        let outlined = nodes.iter().any(|n| matches!(n.kind, vectorcraft_doc::NodeKind::Path { .. }));
+        let plain = nodes.iter().filter_map(|n| if let vectorcraft_doc::NodeKind::Text(t) = &n.kind { Some(t.plain_text()) } else { None });
+        assert_eq!((plain.collect::<Vec<_>>(), outlined), (texts.iter().map(|t| t.to_string()).collect(), texts.len() < 2), "{shown}");
+    }
 }
 
 #[test]
