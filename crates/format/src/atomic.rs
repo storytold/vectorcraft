@@ -539,7 +539,7 @@ fn write_checked_in(
                 synced: &synced,
                 still_allowed: &still_allowed,
             };
-            write_over_in(&over, refused.into(), &before_replace)
+            write_over_in(&over, refused, &before_replace)
         }
     }
 }
