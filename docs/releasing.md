@@ -486,11 +486,12 @@ stays, and can be published when the growth is expected.
 
 Between releases, `download-sizes.yml` watches the size of `main`. Each night `release.yml` builds the installers
 of `main`, without those for macOS, and makes no release. `.github/scripts/nightly_sizes.py` then compares them,
-platform by platform, with the ones built for the last published release that is not a pre-release. The run fails on
-the night on which the growth of a platform passes another 5 % (`LIMIT_PERCENT` in `download-sizes.yml`), and its
-summary has the sizes. When GitHub no longer lists the files of that release's build, which it keeps for 90 days, the
-run warns and counts the growth from the night before. `gh workflow run download-sizes.yml` repeats it for the newest
-night.
+platform by platform, with the ones built for the published release that has the highest version and is not a
+pre-release. The run fails on the night on which the growth of a platform passes another 5 % (`LIMIT_PERCENT` in
+`download-sizes.yml`), and its summary has the sizes. GitHub keeps the files of a release's build for 90 days. When it
+lists none for a platform, the run warns and counts the growth of that platform from the night before. When the night
+before has none either, the run warns that the growth was not checked.
+`gh workflow run download-sizes.yml` repeats it for the newest night.
 
 ## Secrets
 
