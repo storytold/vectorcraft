@@ -41,6 +41,7 @@
 mod collect;
 #[cfg(all(feature = "device", not(target_arch = "wasm32")))]
 pub mod device;
+mod ending;
 pub mod gcc;
 mod layout;
 mod machines;
@@ -888,6 +889,13 @@ fn hpgl(plan: &Plan) -> Result<(Program, Vec<String>), Error> {
     Ok((program, warnings))
 }
 
+/// The line that leaves the language in use and resets PJL, before and after a job with marks.
+const CAMM_UEL: &str = "\x1b%-12345X@PJL RESET";
+/// The line after which a job with marks is read as CAMM-GL III.
+const CAMM_ENTER: &str = "@PJL ENTER LANGUAGE = CAMMGL3";
+/// The last line of a job with marks.
+const CAMM_RESET: &str = "@PJL ENTER LANGUAGE = RESET";
+
 /// The plan's toolpaths as CAMM-GL III for a Roland GX cutter: `IN;` and `PA;`, then `PUx,y;` to
 /// each path's start and `PDx,y;` to each further point, then `PU;` and `!PG;`, each command on
 /// its own CR LF line, 40 units to the millimeter. Without marks, a program for the GX-300 to
@@ -904,7 +912,6 @@ fn hpgl(plan: &Plan) -> Result<(Program, Vec<String>), Error> {
 /// around the bottom-left circle.
 fn camm_gl3(plan: &Plan, camm: Camm) -> Program {
     use craft_plotter::{Command, Framing};
-    const UEL: &str = "\x1b%-12345X@PJL RESET";
     // Framing::Newline ends each command with LF; the CR makes each line end in CR LF.
     let line = |command: String| Command::Raw(format!("{command}\r"));
     let marks = plan.marks.filter(|m| m.system().is_roland());
@@ -920,9 +927,9 @@ fn camm_gl3(plan: &Plan, camm: Camm) -> Program {
     match marks {
         Some(m) => {
             let count = m.system().count();
-            commands.push(line(format!("\x1bE{UEL}")));
+            commands.push(line(format!("\x1bE{CAMM_UEL}")));
             commands.push(line(format!("@PJL DO CROPMARK 0,0,{},{},{count};", unit(m.width_mm()), unit(m.length_mm()))));
-            commands.push(line("@PJL ENTER LANGUAGE = CAMMGL3".into()));
+            commands.push(line(CAMM_ENTER.into()));
             commands.push(line("IN;".into()));
         }
         None => commands.push(line(format!("{padding}IN;"))),
@@ -936,8 +943,8 @@ fn camm_gl3(plan: &Plan, camm: Camm) -> Program {
     commands.push(line("PU;".into()));
     commands.push(line("!PG;".into()));
     if marks.is_some() {
-        commands.push(line(UEL.into()));
-        commands.push(line("@PJL ENTER LANGUAGE = RESET".into()));
+        commands.push(line(CAMM_UEL.into()));
+        commands.push(line(CAMM_RESET.into()));
     }
     Program { commands, framing: Framing::Newline, ..Program::default() }
 }

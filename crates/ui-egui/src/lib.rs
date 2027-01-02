@@ -453,6 +453,12 @@ pub struct VectorcraftApp {
     pub(crate) cut_dialog: Option<dialogs::cut::Open>,
     /// A canceled Cut worker may still be releasing its connection after its dialog closes.
     canceled_cut_worker: Option<std::thread::JoinHandle<()>>,
+    /// The send that [`Self::canceled_cut_worker`] runs, until its result has been shown.
+    left_cut_send: Option<dialogs::cut::Sending>,
+    /// The earlier panel write, until its result has been shown.
+    left_cut_panel: Option<dialogs::cut::EarlierPanel>,
+    /// When Cut was closed on [`Self::canceled_cut_worker`] ([`export_progress::now`]).
+    left_cut_since: f64,
     /// The drawing and loaded contents the open Package dialog saves and collects.
     pub(crate) package_document: Option<(u64, u64)>,
     /// Save for Web's renders and colour table.
