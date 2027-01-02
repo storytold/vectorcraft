@@ -38,6 +38,13 @@ pub fn coord_limit() -> f64 {
     COORD_LIMIT.with(std::cell::Cell::get)
 }
 
+/// Sets [`coord_limit`] on this thread, for work that [`crate::depth::with_deep_stack`] hands to
+/// another thread.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn set_coord_limit(limit: f64) {
+    COORD_LIMIT.set(limit);
+}
+
 /// Sets [`coord_limit`] on this thread while it lives, and puts the limit before it back when
 /// dropped, on an early return or a panic as well.
 #[must_use = "the limit applies only while the guard lives"]

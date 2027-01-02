@@ -2710,6 +2710,9 @@ pub(crate) struct CompositeProof {
     read: Weak<ReadDocument>,
     /// Discard White Overprint of the document that shows the file.
     discard_white: bool,
+    /// The layout inputs of type with which the marks of a brush decided for a stroke of the file, when any did
+    /// ([`crate::proof::Prepared::brush_marks`]).
+    brush_marks: Option<u64>,
     /// None when preparation uses the original art unchanged and the file has that setting too.
     doc: Option<Arc<Document>>,
 }
@@ -2718,9 +2721,12 @@ impl CompositeProof {
     /// A weak reference keeps the read's allocation, even after its contents have been dropped.
     const OVERHEAD: usize = size_of::<ReadDocument>() + size_of::<Self>() + size_of::<usize>();
 
-    /// Whether this is the proof of `read` in a document whose Discard White Overprint is `discard_white`.
+    /// Whether this is the proof of `read` in a document whose Discard White Overprint is `discard_white`, as the type
+    /// in the marks of its brushes is laid out now.
     fn is_of(&self, read: &Weak<ReadDocument>, discard_white: bool) -> bool {
-        Weak::ptr_eq(&self.read, read) && self.discard_white == discard_white
+        Weak::ptr_eq(&self.read, read)
+            && self.discard_white == discard_white
+            && self.brush_marks.is_none_or(|was| was == vectorcraft_text::layout_inputs())
     }
 
     /// About how many bytes the proof keeps once its read is dropped. `None` when the estimate cannot
@@ -3129,13 +3135,15 @@ impl Renderer {
         file.drop_editable_read();
         file.setup.discard_white_overprint = discard_white;
         file.layers = vec![read.art.clone()];
-        let prepared = match crate::proof::prepare(&file, opts, &mut None) {
+        let mut kept = None;
+        let prepared = match crate::proof::prepare(&file, opts, &mut kept) {
             std::borrow::Cow::Owned(prepared) => Some(prepared),
             std::borrow::Cow::Borrowed(_) => None,
         };
+        let brush_marks = kept.and_then(|kept| kept.brush_marks);
         // Characters and the files placed in this one read the setting as they are drawn.
         let doc = prepared.or_else(|| (read.doc.setup.discard_white_overprint != discard_white).then(|| file.clone())).map(Arc::new);
-        let proof = CompositeProof { read: weak, discard_white, doc: doc.clone() };
+        let proof = CompositeProof { read: weak, discard_white, brush_marks, doc: doc.clone() };
         let bytes = proof.bytes().filter(|&bytes| bytes <= crate::lru::PLACED_COMPOSITE_PROOF_BUDGET);
         let cached = bytes.is_some_and(|bytes| self.placed_composite_proof.insert(key, proof.clone(), bytes, self.stamp));
         if !cached {
@@ -3953,9 +3961,14 @@ mod tests {
         let mut look = vectorcraft_doc::Appearance::basic(Paint::solid(Color::rgb8(0, 0, 255)), Paint::None, 0.0);
         look.fill_mut().expect("a fill").overprint = true;
         let square = Node::path(vectorcraft_doc::NodeId(1), craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), look);
+        read_of(key, file, square)
+    }
+
+    /// The read of `file` showing `art`, held by nothing else.
+    fn read_of(key: &str, file: Document, art: Node) -> Arc<ReadDocument> {
         let placed = placed_file(key);
         let mut host = Document::new(100.0, 100.0);
-        host.keep_placed_read(&placed, Arc::new(key.as_bytes().to_vec()), (file, square, Rect::new(0.0, 0.0, 40.0, 20.0)));
+        host.keep_placed_read(&placed, Arc::new(key.as_bytes().to_vec()), (file, art, Rect::new(0.0, 0.0, 40.0, 20.0)));
         let _reads = host.use_prepared_placed_reads();
         placed.art_read(Some(&host)).0.expect("the read kept by the host")
     }
@@ -4087,6 +4100,45 @@ mod tests {
         renderer.frame_placed_composite_proofs.drawn(&read);
         assert_eq!(proof.strong_count(), 0);
         assert_eq!(renderer.frame_placed_composite_proofs.bytes, 0);
+    }
+
+    /// A font that is added later can draw a white letter of a brush as a color glyph. A white stroke of a placed file then
+    /// overprints by that mark, so the proof kept from an earlier frame is prepared again.
+    #[test]
+    fn an_added_font_prepares_the_overprint_proof_of_a_brushed_file_again() {
+        use craft_geom::Point;
+        use vectorcraft_brush::{Brush, BrushKind, Scatter};
+        use vectorcraft_color::{Color, Paint};
+        use vectorcraft_doc::text::{CharStyle, TextObject};
+        use vectorcraft_doc::{Appearance, NodeId};
+        use vectorcraft_text::test_fonts::{COLOUR_CHAR, COLOUR_PPEM, colour_bitmap_font_as, solid_png};
+
+        let _adding = crate::tests_fontchange::adding_fonts();
+        let family = "Placed Brush Overprint Font Change";
+        let white = Paint::solid(Color::gray(0.0));
+        let style = CharStyle { font_family: family.into(), fill: white.clone(), ..Default::default() };
+        let letter = TextObject::point(Point::ZERO, &COLOUR_CHAR.to_string(), style);
+        let art = Node::new(NodeId(1), NodeKind::Text(Box::new(letter)));
+        let mut file = Document::new(40.0, 20.0);
+        let kind = BrushKind::Scatter(Scatter { art, ..Default::default() });
+        vectorcraft_brush::store(&mut file, &[Brush { name: "Letter".into(), kind }]);
+        let mut look = Appearance::basic(Paint::None, white, 1.0);
+        let stroke = look.stroke_mut().expect("a stroke");
+        (stroke.brush, stroke.overprint) = (Some("Letter".into()), true);
+        let line = Node::path(NodeId(2), craft_geom::shapes::line(Point::new(0.0, 10.0), Point::new(40.0, 10.0)), look);
+        let read = read_of("overprint-letter", file, line);
+
+        let opts = RenderOptions { overprint_preview: true, ..Default::default() };
+        let mut renderer = Renderer::new();
+        let mut darkens = || {
+            renderer.begin_frame();
+            let proof = renderer.composite_placed_proof(&read, true, &opts);
+            proof.is_some_and(|proof| proof.layers[0].appearance.stroke().is_some_and(|stroke| stroke.darkened))
+        };
+        assert!(!darkens(), "the white letter knocks out with the stroke");
+        let png = solid_png(COLOUR_PPEM.into(), [0, 255, 255, 255]);
+        assert!(vectorcraft_text::FontDb::global().add_font(colour_bitmap_font_as(family, true, &png).unwrap()) > 0);
+        assert!(darkens(), "the color glyph overprints");
     }
 
     /// A file drawn in the art of an opacity mask is not prepared, but reading it can let earlier reads go.

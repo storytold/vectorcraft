@@ -865,6 +865,43 @@ fn a_continued_frame_in_an_envelope_is_centered_with_the_indent_its_copy_has() {
     assert!((center - craft_geom::Point::new(300.0, 200.0)).hypot() < 1e-6, "{center:?}");
 }
 
+/// A thread copied whole, but without the object it wraps around, flows again as it is pasted: the first frame takes
+/// back the words that the wrap object sent on to the second, and an envelope around the second frame is measured by
+/// the letters left in it. Paste centers the frames as they are then, in one undo step.
+#[test]
+fn a_thread_copied_without_its_wrap_object_is_centered_as_it_flows_alone() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 600, "height": 300})).unwrap();
+    let area = json!({"width": 200, "height": 22});
+    let a = new_id(s.execute("text.create", &json!({"x": 10, "y": 10, "text": "Alphabet ".repeat(5), "size": 12, "area": area})).unwrap());
+    let b = new_id(s.execute("shape.rectangle", &json!({"x": 300, "y": 10, "width": 150, "height": 40})).unwrap());
+    s.execute("select.set", &json!({"ids": [a, b]})).unwrap();
+    s.execute("text.thread.create", &json!({})).unwrap();
+    let words = |s: &Session| [a, b].map(|id| text(s, id).split_whitespace().count());
+    let [alone, _] = words(&s);
+    let wrap = new_id(s.execute("shape.rectangle", &json!({"x": 100, "y": 0, "width": 150, "height": 50})).unwrap());
+    s.execute("object.textWrap.make", &json!({"ids": [wrap], "offset": 0})).unwrap();
+    assert!(words(&s)[0] < alone, "setup: the wrap object sends words on to the second frame");
+    s.execute("select.set", &json!({"ids": [b]})).unwrap();
+    let made = new_id(s.execute("object.envelope.makeWithWarp", &json!({"style": "arc", "bend": 0})).unwrap());
+    s.execute("select.set", &json!({"ids": [a, made]})).unwrap();
+    s.execute("edit.copy", &json!({})).unwrap();
+    let paste = |s: &mut Session, params: Value| -> craft_geom::Rect {
+        let ids = s.execute("edit.paste", &params).unwrap()["ids"].clone();
+        let ids: Vec<NodeId> = ids.as_array().unwrap().iter().map(|id| NodeId(id.as_u64().unwrap())).collect();
+        assert_eq!(ids.len(), 2);
+        s.doc().unwrap().doc.bounds_of(&ids, true).unwrap()
+    };
+    let source = s.doc().unwrap().doc.bounds_of(&[NodeId(a), NodeId(made)], true).unwrap();
+    let copied = paste(&mut s, json!({"dx": 0, "dy": 0}));
+    assert_eq!(threads(&s).len(), 2, "setup: the copies are a thread");
+    assert!((copied.center() - source.center()).hypot() > 1.0, "CONTROL: the copies have another box: {copied:?} from {source:?}");
+    let steps = s.doc().unwrap().history.undo.len();
+    let centered = paste(&mut s, json!({"center": [300, 200]}));
+    assert!((centered.center() - craft_geom::Point::new(300.0, 200.0)).hypot() < 1e-6, "{centered:?}");
+    assert_eq!(s.doc().unwrap().history.undo.len(), steps + 1);
+}
+
 /// When Create Outlines takes frames out of a thread, a frame that now starts its thread or is
 /// in no thread starts its paragraph with the first-line indent; a frame after one that ends
 /// inside the paragraph still continues it. The frames that stay hold each character they held
@@ -2700,6 +2737,108 @@ fn a_frame_that_leaves_its_thread_takes_its_greek_spelling_along() {
     leave_threads(&mut d, &was);
     assert!(d.text_threads.is_empty());
     assert_eq!(greek_breaks(&d, a), ((false, false), Some(4)));
+}
+
+/// When the second of four frames is missing or becomes point type or a group, the last two stay
+/// threaded and the remaining frames keep their text and glyph positions. A copy with all frames
+/// keeps the whole thread. A copy with no frames has no threads.
+#[test]
+fn a_copy_without_a_frame_of_a_thread_threads_the_neighbors_that_are_left() {
+    let (mut s, [a, b, c]) = three_frames(&TEXT.repeat(4), 60.0);
+    s.execute("text.setFormat", &json!({"ids": [a, b, c], "firstLineIndent": 20})).unwrap();
+    s.execute("text.thread.add", &json!({"from": c, "rect": [200, 100, 150, 120]})).unwrap();
+    let doc = s.doc().unwrap().doc.clone();
+    let d = doc.text_threads[0][3].0;
+    let look = |doc: &Document, id: u64| {
+        let t = text_of(doc, NodeId(id)).unwrap();
+        let lay = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
+        let glyphs: Vec<_> = lay.glyphs.iter().map(|g| (g.gid, [g.origin.x, g.origin.y].map(|v| (v * 1e3).round()))).collect();
+        (t.plain_text(), glyphs)
+    };
+    assert!(!text(&s, d).is_empty() && [b, c, d].iter().all(|id| text_of(&doc, NodeId(*id)).unwrap().first_para_continues));
+
+    let mut point = text_of(&doc, NodeId(b)).unwrap().clone();
+    point.kind = TextKind::Point;
+    let replacements =
+        [("missing", None), ("point type", Some(NodeKind::Text(Box::new(point)))), ("group", Some(Node::group(NodeId(b), vec![]).kind))];
+    for (case, replacement) in replacements {
+        let mut copy = (*doc).clone();
+        if let Some(kind) = replacement {
+            copy.node_mut(NodeId(b)).unwrap().kind = kind;
+        } else {
+            copy.remove(NodeId(b)).unwrap();
+        }
+        keep_held_frames(&mut copy);
+        assert_eq!(copy.text_threads, [[NodeId(c), NodeId(d)]], "{case}");
+        restart_all_unthreaded_counts(&mut copy);
+        mark_continued(&mut copy);
+        for id in [a, c, d] {
+            assert_eq!(look(&copy, id), look(&doc, id), "{case}, frame {id}");
+        }
+    }
+
+    let mut empty = (*doc).clone();
+    for id in [a, b, c, d] {
+        empty.remove(NodeId(id)).unwrap();
+    }
+    keep_held_frames(&mut empty);
+    assert!(empty.text_threads.is_empty());
+
+    let mut whole = (*doc).clone();
+    keep_held_frames(&mut whole);
+    assert_eq!(whole.text_threads, doc.text_threads);
+    assert!(std::sync::Arc::ptr_eq(&whole.layers[0], &doc.layers[0]));
+}
+
+/// When two neighbors need different indents for a shared paragraph, every frame of the run they are in stands alone,
+/// also the last one, which agrees with the frame before it. Each keeps its glyph positions.
+#[test]
+fn a_copy_keeps_opposite_direction_list_continuations_in_separate_frames() {
+    use vectorcraft_doc::text::{Bullet, ParaList};
+
+    let listed = ParaStyle {
+        left_indent: 18.0,
+        first_line_indent: -18.0,
+        right_indent: 6.0,
+        list: Some(ParaList::bulleted(Bullet::Dot)),
+        ..Default::default()
+    };
+    let mut doc = Document::new(960.0, 60.0);
+    let layer = doc.default_layer().unwrap();
+    let ids = [(0.0, "Start "), (240.0, "שלום עולם "), (480.0, "Hello world "), (720.0, "and more")].map(|(x, text)| {
+        let mut t = TextObject::point(kurbo::Point::ZERO, text, vectorcraft_doc::CharStyle::default());
+        t.kind = TextKind::Area { frame: craft_geom::shapes::rectangle(craft_geom::Rect::new(x, 0.0, x + 240.0, 60.0)) };
+        t.set_all_paras(listed.clone());
+        t.first_para_continues = x > 0.0;
+        let id = doc.alloc_id();
+        doc.insert(Some(layer), usize::MAX, Node::new(id, NodeKind::Text(Box::new(t)))).unwrap();
+        id
+    });
+    doc.text_threads = vec![ids.to_vec()];
+    let [first, second, third, fourth] = ids;
+    let glyphs = |doc: &Document, id| {
+        let t = text_of(doc, id).unwrap();
+        let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
+        layout.glyphs.iter().map(|g| (g.gid, [g.origin.x, g.origin.y].map(|v| (v * 1e3).round()))).collect::<Vec<_>>()
+    };
+
+    let mut copy = doc.clone();
+    copy.remove(first).unwrap();
+    keep_held_frames(&mut copy);
+    reflow(&Document::new(1.0, 1.0), &mut copy);
+    restart_all_unthreaded_counts(&mut copy);
+    mark_continued(&mut copy);
+    assert!(copy.text_threads.is_empty(), "{:?}", copy.text_threads);
+    for id in [second, third, fourth] {
+        let expected = glyphs(&doc, id);
+        assert!(!expected.is_empty());
+        assert_eq!(glyphs(&copy, id), expected, "frame {}", id.0);
+    }
+    // The last two frames agree: without the one that differs, they stay threaded.
+    let mut copy = doc.clone();
+    copy.remove(second).unwrap();
+    keep_held_frames(&mut copy);
+    assert_eq!(copy.text_threads, [[third, fourth]]);
 }
 
 /// Kurikaeshi Moji Shori: the leads of a thread whose frames hold only repeat marks come from one
