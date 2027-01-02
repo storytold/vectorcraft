@@ -25861,7 +25861,10 @@ over them (`null` keeps a value). `list_commands` with filter `print.setup` docu
   `background: true` and `printed: false` before its options are checked; the status line then shows the result or the
   error. A keyword with a space, `/`, `:`, `=` or `"` is refused. The app's `file.print` also takes
   `printerOptions` beside `settings`, over the settings' own, for one job. The Print dialog lists the chosen printer's
-  options in its Printer Options section and lists them again when the printer changes.
+  options in its Printer Options section and lists them again when the printer changes. It lists an option that the
+  driver repeats once, with the choices of its first entry. Options that share a name also show their keyword there. So
+  do choices of one option that share a name, or whose long names are the same up to where the open list cuts them. When
+  the keyword leaves too little room for such a name, the choice shows its place in the list instead, such as `(2)`.
 - `output: {mode: composite|separations|inRipSeparations, emulsion: up|down, image: positive|negative, spotsToProcess,
   overprintBlack, inks: [{name, print, frequency, angle, convertToProcess}]}`: separations print one page per ink in
   the gray of its coverage (images too; overprinting fills, strokes and characters don't knock out), Registration on
@@ -28155,7 +28158,7 @@ not such a keyword. The Print dialog sends the keyword of the Size chosen when t
 Windows, the dialog lists the sizes the printer's driver gives, with a custom size at the size of the paper the printer's preferences
 choose. It keeps its own sizes when the driver does not answer within 10 seconds of being asked. While an earlier lookup of another
 printer is still running, the driver is asked up to 15 seconds later, and the 10 seconds start when that lookup ends, or 15 seconds
-after the driver was asked if that is sooner. On macOS, Size also lists the paper sizes saved under Manage Custom Sizes, by name, and the dialog sends the one chosen as CUPS's custom size (`Custom.144x216`, in points). With a PPD chosen that has page sizes, the dialog offers the PPD's sizes instead.
+after the driver was asked if that is sooner. On macOS, Size also lists the paper sizes saved under Manage Custom Sizes, by name, and the dialog sends the one chosen as CUPS's custom size (`Custom.144x216`, in points). With a PPD chosen that has page sizes, the dialog offers the PPD's sizes instead. Sizes that share a name also show their keyword in the dialog, such as `Card (CardR)`. So do sizes whose long names are the same up to where the open list cuts them. When the keyword leaves too little room for such a name, the size shows its place in the list instead, such as `(2)`. Sizes of a Windows driver show their width and height in inches in place of a keyword, such as `Card (2.13 x 3.38 in)`.
 A printer whose PPD is not on this machine (a driverless or
 remote queue), or any printer when `CUPS_SERVER` or `ServerName` names a scheduler other than CUPS's own domain socket, a socket a `Listen` line of `/etc/cups/cupsd.conf` names (or a link to either),
 `localhost`, `127.0.0.1` or `[::1]` (each with no port or port 631), or when no scheduler is named, CUPS has no domain
