@@ -324,7 +324,7 @@ impl FolderStore {
 
     /// Is `name` an area's name as [`claim`] makes them (`<digits>-<digits>`)? Other folders in the
     /// recovery folder are no areas.
-    fn area_name(name: &str) -> bool {
+    pub fn area_name(name: &str) -> bool {
         let digits = |p: &str| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit());
         name.split_once('-').is_some_and(|(a, b)| digits(a) && digits(b))
     }

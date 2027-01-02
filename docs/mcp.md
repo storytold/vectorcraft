@@ -26041,7 +26041,7 @@ not let the app remove a copy, the copies that are left there are offered at the
 or a shutdown), the app writes copies of the changes made since the last ones, with a valid SVG Source draft applied, and
 closes without asking, and the next start offers them; without unsaved changes it leaves none. On Linux and the BSDs it
 does the same for the signals `SIGTERM`, `SIGHUP` and `SIGINT`, unless it was started with the signal ignored (`nohup`),
-and on Linux also when its display server goes away. A second `SIGTERM`, or a `SIGINT` after any of them, ends the app at once. When an
+and when its display server goes away. A second `SIGTERM`, or a `SIGINT` after any of them, ends the app at once. When an
 installer asks the app to close on Windows, the app writes them too, with a valid SVG Source draft applied to its document as a
 save does unless an edit is in progress, and asks as usual when its window is closed. When the recovery folder does not answer, for
 example because a copy is still being written there after about two seconds, the app can end without these copies, and the next

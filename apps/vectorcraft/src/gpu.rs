@@ -1054,10 +1054,10 @@ fn graphics_error(e: &eframe::Error) -> bool {
     }
 }
 
-/// Why eframe's run failed, and whether the graphics did ([`graphics_error`]). On Linux eframe only
-/// logs an error of the graphics, and `linux_stylus` returns its `WindowFailed` instead.
+/// Why eframe's run failed, and whether the graphics did ([`graphics_error`]). On Linux and the BSDs
+/// eframe only logs an error of the graphics, and `linux_stylus` returns its `WindowFailed` instead.
 fn failure(e: &eframe::Error) -> (String, bool) {
-    #[cfg(target_os = "linux")]
+    #[cfg(not(any(target_os = "macos", windows)))]
     if let eframe::Error::AppCreation(e) = e
         && e.is::<crate::linux_stylus::WindowFailed>()
     {

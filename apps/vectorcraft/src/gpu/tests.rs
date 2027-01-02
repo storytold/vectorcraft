@@ -771,9 +771,9 @@ fn the_fallback_renderer_is_tried_once_and_not_on_windows_or_an_explicit_choice(
     assert!(!graphics_error(&eframe::Error::AppCreation("a bug".into())));
 }
 
-/// Without a graphics driver, Linux starts again on the software renderer. When that fails too, the
-/// app ends with an error that says what the driver needs.
-#[cfg(target_os = "linux")]
+/// Without a graphics driver, the app starts again on the software renderer on Linux and the BSDs. When that
+/// fails too, it ends with an error that says what the driver needs.
+#[cfg(not(any(target_os = "macos", windows)))]
 #[test]
 fn a_window_that_failed_on_linux_is_a_graphics_failure() {
     let (why, graphics) = failure(&eframe::Error::AppCreation(Box::new(crate::linux_stylus::WindowFailed)));

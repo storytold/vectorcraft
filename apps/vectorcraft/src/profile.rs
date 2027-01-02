@@ -24,6 +24,8 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
+use vectorcraft_engine::cmd::recovery::FolderStore;
+
 /// Files in the install folder that switch on portable mode (either one; contents are ignored).
 pub const PORTABLE_MARKERS: [&str; 2] = ["portable.txt", "VectorCraft.portable"];
 /// The settings folder created in the install folder in portable mode.
@@ -279,11 +281,13 @@ fn of_running_app(name: &std::ffi::OsStr) -> bool {
 }
 
 /// Whether a running app holds the [`AREA_LOCK`] of `folder`: the Data Recovery copies in it are of
-/// documents that are open there. A folder without the [`AREA_MARK`], or whose lock file is missing or can't be tried, is
-/// not held.
+/// documents that are open there. Such a folder has the [`AREA_MARK`] or an area's name ([`FolderStore::area_name`]):
+/// versions before the mark made areas with the lock file alone. Any other folder is not held, and neither is one whose
+/// lock file is missing or can't be tried.
 fn held_by_running_app(folder: &Path) -> bool {
     let is_file = |name: &str| matches!(look_up(&folder.join(name)), Ok(Some(found)) if found.is_file());
-    if !is_file(AREA_MARK) || !is_file(AREA_LOCK) {
+    let named = || folder.file_name().and_then(|name| name.to_str()).is_some_and(FolderStore::area_name);
+    if !(is_file(AREA_MARK) || named()) || !is_file(AREA_LOCK) {
         return false;
     }
     let Ok(file) = std::fs::File::open(folder.join(AREA_LOCK)) else { return false };
@@ -1139,6 +1143,40 @@ mod tests {
         assert_eq!(std::fs::read(data.join("late.json")).unwrap(), b"previous");
         looks.unlock().unwrap();
         held.unlock().unwrap();
+    }
+
+    /// An area of a version that made no mark is held by its lock alone. Another folder with a locked file of that name is
+    /// not, so it is copied.
+    #[test]
+    fn a_running_app_holds_its_recovery_area_with_and_without_the_mark() {
+        let root = temp("held-areas");
+        // (the folder, with the mark, with the lock file, the file is locked, the folder is held)
+        for (name, mark, lock, locked, held) in [
+            ("20-1", true, true, true, true),
+            ("21-1", false, true, true, true),
+            ("marked", true, true, true, true),
+            ("Scripts", false, true, true, false),
+            ("2026-Art", false, true, true, false),
+            ("22-1", false, true, false, false),
+            ("23-1", true, true, false, false),
+            ("24-1", false, false, false, false),
+        ] {
+            let folder = root.join(name);
+            std::fs::create_dir(&folder).unwrap();
+            for (file, there) in [(AREA_MARK, mark), (AREA_LOCK, lock)] {
+                if there {
+                    std::fs::write(folder.join(file), b"").unwrap();
+                }
+            }
+            let holder = locked.then(|| std::fs::File::open(folder.join(AREA_LOCK)).unwrap());
+            if let Some(file) = &holder {
+                file.try_lock().unwrap();
+            }
+            assert_eq!(held_by_running_app(&folder), held, "{name}");
+            if let Some(file) = &holder {
+                file.unlock().unwrap();
+            }
+        }
     }
 
     /// Copies a file, except one whose name starts with `locked`: another program holds it open.

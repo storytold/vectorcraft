@@ -48,7 +48,7 @@ mod hang_watch;
 mod launch_profile;
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 mod linux_malloc;
-#[cfg(target_os = "linux")]
+#[cfg(not(any(target_os = "macos", windows)))]
 mod linux_stylus;
 mod logging;
 #[cfg(target_os = "macos")]
@@ -1203,11 +1203,11 @@ fn main() -> std::process::ExitCode {
     let min_frame = None;
     // A panic that ends the window (egui-wgpu's own, #502) is caught here: never a crash.
     let run = |options: eframe::NativeOptions, app_creator: eframe::AppCreator<'_>| {
-        #[cfg(target_os = "linux")]
+        #[cfg(not(any(target_os = "macos", windows)))]
         {
             linux_stylus::run_native(vectorcraft_ui_egui::os_window::name(), options, app_creator)
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(any(target_os = "macos", windows))]
         {
             eframe::run_native(vectorcraft_ui_egui::os_window::name(), options, app_creator)
         }

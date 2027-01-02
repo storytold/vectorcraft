@@ -129,10 +129,8 @@ fn ends_at_once(before: i32, signal: libc::c_int) -> bool {
     signal == libc::SIGINT || (signal == libc::SIGTERM && before & bit(libc::SIGTERM) != 0)
 }
 
-#[cfg(target_os = "linux")]
 pub(crate) use display::{ask_gone as ask_display_gone, gone as display_gone, watch as watch_display};
 
-#[cfg(target_os = "linux")]
 mod display {
     use std::ffi::{CStr, c_int, c_void};
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -151,6 +149,13 @@ mod display {
     /// `xcb_connection_has_error`.
     type HasError = unsafe extern "C" fn(*mut c_void) -> c_int;
 
+    /// The names to open a library by, in the order winit tries them: the one with the version that Linux has, then the
+    /// one without, for which the loader of a BSD finds the version that is installed.
+    type Library = [&'static CStr; 2];
+    const XLIB: Library = [c"libX11.so.6", c"libX11.so"];
+    const XLIB_XCB: Library = [c"libX11-xcb.so.1", c"libX11-xcb.so"];
+    const XCB: Library = [c"libxcb.so.1", c"libxcb.so"];
+
     /// Whether the connection to the X server broke.
     static GONE: AtomicBool = AtomicBool::new(false);
     /// Wakes the event loop, until it has done so.
@@ -166,8 +171,8 @@ mod display {
     pub(crate) fn ask_gone(event_loop: &impl HasDisplayHandle) -> bool {
         if !gone()
             && let Some(display) = xlib_display(event_loop)
-            && let Some(connection) = find(c"libX11-xcb.so.1", c"XGetXCBConnection")
-            && let Some(has_error) = find(c"libxcb.so.1", c"xcb_connection_has_error")
+            && let Some(connection) = find(XLIB_XCB, c"XGetXCBConnection")
+            && let Some(has_error) = find(XCB, c"xcb_connection_has_error")
         {
             // SAFETY: the two functions have these signatures (`X11/Xlib-xcb.h`, `xcb/xcb.h`), and `display` is the
             // open display of the event loop, whose connection stays open as long as the display.
@@ -218,12 +223,9 @@ mod display {
     }
 
     /// The function `name` of `library`, if there is one.
-    fn find(library: &CStr, name: &CStr) -> Option<*mut c_void> {
-        // SAFETY: the name is a C string. winit has loaded the library, which stays loaded.
-        let library = unsafe { libc::dlopen(library.as_ptr(), libc::RTLD_NOW) };
-        if library.is_null() {
-            return None;
-        }
+    fn find(library: Library, name: &CStr) -> Option<*mut c_void> {
+        // SAFETY: the names are C strings. winit has loaded the X libraries, which stay loaded.
+        let library = library.into_iter().map(|file| unsafe { libc::dlopen(file.as_ptr(), libc::RTLD_NOW) }).find(|open| !open.is_null())?;
         // SAFETY: an open library and a C string.
         let function = unsafe { libc::dlsym(library, name.as_ptr()) };
         (!function.is_null()).then_some(function)
@@ -232,8 +234,7 @@ mod display {
     /// Sets both handlers → whether this Xlib has them. Xlib calls the first for the broken connection and
     /// then the second, in whose place it ends the process.
     fn set_handlers(display: *mut c_void) -> bool {
-        let xlib = c"libX11.so.6";
-        let (Some(set_on_error), Some(set_on_exit)) = (find(xlib, c"XSetIOErrorHandler"), find(xlib, c"XSetIOErrorExitHandler")) else {
+        let (Some(set_on_error), Some(set_on_exit)) = (find(XLIB, c"XSetIOErrorHandler"), find(XLIB, c"XSetIOErrorExitHandler")) else {
             return false;
         };
         // SAFETY: the two functions have these signatures (`XSetErrorHandler(3)`), and `display` is the
@@ -251,6 +252,21 @@ mod display {
         use std::sync::Arc;
 
         use super::*;
+
+        /// A library is opened by the second name when the first is missing, as on a BSD with another version of it.
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        #[test]
+        fn a_library_is_found_by_either_name() {
+            let (here, missing) = (c"libc.so.6", c"libvectorcraft-missing.so.1");
+            for (library, name, found) in [
+                ([here, missing], c"getpid", true),
+                ([missing, here], c"getpid", true),
+                ([missing, missing], c"getpid", false),
+                ([missing, here], c"vectorcraft_missing", false),
+            ] {
+                assert_eq!(find(library, name).is_some(), found, "{library:?} {name:?}");
+            }
+        }
 
         /// Xlib calls both handlers for one broken connection. The loop that wakes finds that the server is gone.
         #[test]

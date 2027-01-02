@@ -179,7 +179,7 @@ impl eframe::App for App {
 impl App {
     /// The window is closing ([`eframe::App::on_exit`]).
     fn exit(&mut self) {
-        #[cfg(target_os = "linux")]
+        #[cfg(not(any(target_os = "macos", windows)))]
         super::linux_stylus::app_closed();
         // The window is closing: saving and teardown are not timed for the hang report, and a report
         // of a stall the interface came back from is removed.

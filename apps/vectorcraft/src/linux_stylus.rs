@@ -1,8 +1,12 @@
-//! Linux pen tablets: winit reports barrel buttons as [`winit::event::MouseButton::Other`]
+//! The event loop of the app on Linux and the BSDs.
+//!
+//! Pen tablets: winit reports barrel buttons as [`winit::event::MouseButton::Other`]
 //! (for example `BTN_STYLUS`), and egui-winit drops those before they reach the UI (#3632).
 //!
 //! The app therefore runs eframe through its own event loop, where eframe logs the error that ends
 //! the run and doesn't return it. [`End`] notices that the run ended that way.
+//!
+//! The loop also ends when the X server goes away (`unix_session_end`).
 
 use std::cell::{Cell, RefCell};
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
