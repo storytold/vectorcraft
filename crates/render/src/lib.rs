@@ -72,7 +72,7 @@ pub use fx::{
 };
 pub use images::{IMAGE_CACHE_MAX, follow_installed_memory, image_cache_bytes, installed_memory, newly_undecodable, set_image_cache_budget};
 pub use live::{JoinedPieces, expand_live, joined_warp_pieces};
-pub use pattern::{render_pattern_swatch, render_pattern_swatch_words, strict_pattern_nesting_failures};
+pub use pattern::{painted_art_boxes, render_pattern_swatch, render_pattern_swatch_words, strict_pattern_nesting_failures};
 pub use stacked::STACK_WORK_BUDGET;
 pub use vectorcraft_effects as effects;
 pub use vello_cpu;

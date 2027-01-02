@@ -11,6 +11,7 @@ use super::{
     blend_mode, brush_fx, effects, fill_rule, fx, group, holds_instance, holds_plugin_effect, images, kurbo, lru, mask_value, painted_items,
     plain_image, polygon_length, rects_overlap, shape_masked_image, single_plain_fill, text_geom_snapped, white_shape_mask,
 };
+use crate::blobs::image_clip_area;
 use crate::changed::{SymbolReach, grown_by_widened, is_long_reach, members, widened_box};
 use crate::frame::{ArtInTypeGrid, FoundGrids, InlineSizes, MemberGrids, PlacedType, art_in_type_grid, art_in_view, text_snap};
 use crate::kept_paths::{self, KeptPath};
@@ -1825,6 +1826,22 @@ impl Renderer {
         self.stats.drawn += 1;
     }
 
+    /// The area that image node `image` (`im`), the only art of clip group `n`, can be painted
+    /// straight into: `region` itself for a piece of a mesh-warped image, else [`image_clip_area`].
+    fn straight_area<'a>(
+        &self,
+        f: &Frame,
+        n: &Node,
+        (image, im): (&Node, &vectorcraft_doc::ImageObject),
+        region: &'a (BezPath, FillRule),
+    ) -> Option<Cow<'a, (BezPath, FillRule)>> {
+        match (self.in_warp_run, n.extras().warp_piece) {
+            (true, _) => plain_image(image, im, None).then_some(Cow::Borrowed(region)),
+            (false, true) => plain_image(image, im, Some(&region.0)).then_some(Cow::Borrowed(region)),
+            (false, false) => image_clip_area(image, im, region, f.view),
+        }
+    }
+
     /// What `n` draws inside its transparency group (`knockout`: its children knock each other out).
     fn draw_content(&mut self, ctx: &mut RenderContext, f: &Frame, n: &Node, knockout: bool) {
         match &n.kind {
@@ -1920,11 +1937,11 @@ impl Renderer {
                         && !crate::node_checks::left_out(f.opts, f.doc, image)
                         && !self.is_around_isolated(f, image)
                         && !image.is_distorted_image()
-                        && plain_image(image, im, (!self.in_warp_run).then_some(&region.0))
+                        && let Some(area) = self.straight_area(f, n, (image, im), &region)
                     {
                         let im = f.doc.shown_image(image, im);
                         self.stacked = self.stack_of(f, image);
-                        self.draw_image_in(ctx, f, &im, Some(&region), images::frame_image_tint(f, image), image.extras());
+                        self.draw_image_in(ctx, f, &im, Some(&*area), images::frame_image_tint(f, image), image.extras());
                         self.in_warp_piece = outer_piece;
                         self.stats.drawn += 1;
                         return;
