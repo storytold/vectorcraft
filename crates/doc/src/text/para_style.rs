@@ -822,18 +822,19 @@ pub enum Burasagari {
     Forced,
 }
 
-/// Area Type Options "First Baseline" offset.
+/// Area Type Options "First Baseline" offset. What an Ascent and an Em Box Height are in a font depends
+/// on their measure ([`super::AreaOptions::first_baseline_measure`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum FirstBaseline {
-    /// The tallest glyph ascent touches the frame top (Illustrator's default).
+    /// The tallest ascent of the first line touches the frame top (the default).
     #[default]
     Ascent,
     CapHeight,
     XHeight,
     /// The first line's leading.
     Leading,
-    /// The top of the first line's ideographic em box touches the frame top.
+    /// The top of the first line's em box touches the frame top.
     EmBoxHeight,
     /// Exactly `first_baseline_min` below the top.
     Fixed,

@@ -9,6 +9,7 @@ use vectorcraft_color::cms;
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{Appearance, AreaFit, Node, NodeKind, TextObject};
 
+use super::super::super::typecmd::{first_baseline_measure, note_first_baseline};
 use super::super::super::{CommandSpec, bad, cmd, has_doc};
 use crate::{Result, Session};
 
@@ -20,7 +21,7 @@ pub fn specs() -> Vec<CommandSpec> {
         "Create Swatch Legend",
         ["Object", "Plug-ins", "Color Effects"],
         None,
-        "{names?: [swatch name…] (default: every colour swatch of the document, in panel order), columns?: 1..50 (4), size?: chip side in pt 8..1000 (72), gap?: pt 0..1000 (12), values?: [hex|rgb|cmyk|lab|gray…] (each at most once; default: each swatch's own colour model; spot swatches also say spot; rgb and cmyk are the color's values through the document's color profiles, as in the Color panel, each rounded to a whole number), x?, y? (the legend's top-left; default: the first artboard's, inset by `gap`)} draw a legend of colour swatches: one square chip per swatch filled with it (linked to it), labelled inside with the swatch name and the values asked for, in black on light chips and white on dark ones, as one group in one undo step; the group is selected → {id, count} (#4919)",
+        "{names?: [swatch name…] (default: every colour swatch of the document, in panel order), columns?: 1..50 (4), size?: chip side in pt 8..1000 (72), gap?: pt 0..1000 (12), values?: [hex|rgb|cmyk|lab|gray…] (each at most once; default: each swatch's own colour model; spot swatches also say spot; rgb and cmyk are the color's values through the document's color profiles, as in the Color panel, each rounded to a whole number), x?, y? (the legend's top-left; default: the first artboard's, inset by `gap`), firstBaselineMeasure?: letters (as text.create, for the labels)} draw a legend of colour swatches: one square chip per swatch filled with it (linked to it), labelled inside with the swatch name and the values asked for, in black on light chips and white on dark ones, as one group in one undo step; the group is selected → {id, count} (#4919)",
         has_doc,
         legend
     )]
@@ -52,6 +53,7 @@ fn legend(s: &mut Session, p: &Value) -> Result<Value> {
     let columns = columns as usize;
     let size = number(p, "size", 72.0, 8.0..=1000.0, C)?;
     let gap = number(p, "gap", 12.0, 0.0..=1000.0, C)?;
+    let measure = first_baseline_measure(s, p, C)?;
     let values: Vec<String> = match p.get("values") {
         None | Some(Value::Null) => vec![],
         Some(Value::Array(a)) => a
@@ -118,6 +120,7 @@ fn legend(s: &mut Session, p: &Value) -> Result<Value> {
             })
             .collect()
     });
+    note_first_baseline(s, measure);
     let gid = s.edit("Create Swatch Legend", |d, sel| {
         let mut children = Vec::with_capacity(count * 2);
         for (i, ((w, fill), label)) in swatches.iter().zip(fills).zip(labels).enumerate() {
@@ -135,7 +138,7 @@ fn legend(s: &mut Session, p: &Value) -> Result<Value> {
             // name or value line stays on its chip.
             let mut t = TextObject::point(Point::new(x + pad, y + pad), &text, label_style);
             let inner = (size - 2.0 * pad).max(1.0);
-            t.set_new_frame(shapes::rectangle(Rect::new(0.0, 0.0, inner, inner)));
+            t.set_measured_frame(shapes::rectangle(Rect::new(0.0, 0.0, inner, inner)), measure);
             t.area.fit = AreaFit::ShrinkText { min_percent: AreaFit::MIN_PERCENT };
             t.para = super::super::super::create::new_type_para();
             t.system_layout = system_layout;

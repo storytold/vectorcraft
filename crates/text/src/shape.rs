@@ -90,6 +90,11 @@ pub(crate) struct SGlyph {
     /// Cap height and x height in points.
     pub cap: f64,
     pub xh: f64,
+    /// Height in points of the top of the letter d in the glyph's face
+    /// ([`FontFace::letter_heights`]), or of an inline graphic that is taller.
+    pub d_top: f64,
+    /// Height in ems of the top of the face's em box ([`FontFace::letter_heights`]).
+    pub box_top: f64,
     /// First source character of the cluster.
     pub ch: char,
     /// Vertical type: part of a tate-chu-yoko block (set across the column, upright).
@@ -2101,6 +2106,7 @@ fn inline_glyph(
     let vs = if st.v_scale.is_finite() { st.v_scale / 100.0 } else { 1.0 };
     let km = size / face.upem;
     let (ascent, descent, cap, xh) = (face.ascent * km * vs, face.descent * km * vs, face.cap_height * km * vs, face.x_height * km * vs);
+    let heights = face.letter_heights();
     let h = art.safe_scale() * size;
     let mid = cap * 0.5 + art.safe_shift();
     let bshift = if st.baseline_shift.is_finite() { st.baseline_shift } else { 0.0 };
@@ -2153,6 +2159,9 @@ fn inline_glyph(
         leading: st.effective_leading(),
         cap,
         xh,
+        // The graphic is as high as it is drawn, with its baseline shift.
+        d_top: (heights.d_top * size * vs).max(mid + h * 0.5 + bshift),
+        box_top: heights.box_top,
         ch: text.get(range.clone()).and_then(|s| s.chars().next()).unwrap_or(INLINE_CHAR),
         tcy: None,
         wari: None,
@@ -2329,6 +2338,8 @@ fn shape_segment(text: &str, context: &Range<usize>, seg: &Segment, feats: &OtFe
     let descent = face.descent * km * vs;
     let cap = face.cap_height * km * vs;
     let xh = face.x_height * km * vs;
+    let heights = face.letter_heights();
+    let d_top = heights.d_top * full * vs;
     let upper = st.all_caps || small;
     let first_char = |byte: usize| text[byte..].chars().next().unwrap_or(' ');
     // The source run of the character at `byte`: its index and style.
@@ -2782,6 +2793,8 @@ fn shape_segment(text: &str, context: &Range<usize>, seg: &Segment, feats: &OtFe
             leading: gst.effective_leading(),
             cap,
             xh,
+            d_top,
+            box_top: heights.box_top,
             ch,
             tcy: None,
             wari: None,

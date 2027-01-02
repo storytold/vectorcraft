@@ -101,7 +101,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Area / Path Type",
             [],
             None,
-            "{path: id, mode?: \"area\"|\"onPath\" = \"area\", parent?: id (a shown, unlocked layer or group: the type goes on top of its contents; default: in the path's place; refused: the groups text.create's parent refuses, a hidden or locked path and a clip group's clipping path), text?: \"\", vertical?: bool = false, at?: [x, y] (on-path start: nearest point; anything but two numbers: an error), flip?: bool = false (onPath: the type goes on the other side of the path, which runs the other way, and still starts at `at`; true with area: an error), size?: pt 0.1..1296 (outside it: an error), font?, style?, color?, attrs?: {name: value}, keepModel? (as text.create), fit?: none|autoHeight|shrinkText|block, fitMinPercent?, wordGap?, lineGap? (area: as text.areaOptions; default autoHeight when the autoSizeAreaType preference is on), placeholder?: bool (placeholder text instead, as text.create), justify?, leadingModel?, charAlign?, charAlignFromInterface? (as text.create)} turn a path into an area-type frame or a type-on-a-path baseline (the path's paint is dropped) → {id, bounds: {x, y, width, height} (as text.create), overflow?: [id] (the text doesn't fit; left out when it fits), warning?, warningDetails? (as text.create)}",
+            "{path: id, mode?: \"area\"|\"onPath\" = \"area\", parent?: id (a shown, unlocked layer or group: the type goes on top of its contents; default: in the path's place; refused: the groups text.create's parent refuses, a hidden or locked path and a clip group's clipping path), text?: \"\", vertical?: bool = false, at?: [x, y] (on-path start: nearest point; anything but two numbers: an error), flip?: bool = false (onPath: the type goes on the other side of the path, which runs the other way, and still starts at `at`; true with area: an error), size?: pt 0.1..1296 (outside it: an error), font?, style?, color?, attrs?: {name: value}, keepModel? (as text.create), fit?: none|autoHeight|shrinkText|block, fitMinPercent?, wordGap?, lineGap? (area: as text.areaOptions; default autoHeight when the autoSizeAreaType preference is on), firstBaselineMeasure?: letters (as text.create), placeholder?: bool (placeholder text instead, as text.create), justify?, leadingModel?, charAlign?, charAlignFromInterface? (as text.create)} turn a path into an area-type frame or a type-on-a-path baseline (the path's paint is dropped) → {id, bounds: {x, y, width, height} (as text.create), overflow?: [id] (the text doesn't fit; left out when it fits), warning?, warningDetails? (as text.create)}",
             has_doc,
             create_in_path
         ),
@@ -2618,6 +2618,7 @@ fn create_in_path(s: &mut Session, p: &Value) -> Result<Value> {
     }
     super::paint::check_keep_model(p, C)?;
     check_switches(p, &["vertical", "placeholder"], C)?;
+    let measure = super::typecmd::first_baseline_measure(s, p, C)?;
     super::color_param(p, "color", C)?;
     let style = super::create::new_type_style(s, p, C)?;
     let text = text_param(p, "text", C)?.unwrap_or("").to_string();
@@ -2675,6 +2676,8 @@ fn create_in_path(s: &mut Session, p: &Value) -> Result<Value> {
     }
     super::create::new_type_alignment(s, p, C, &mut t)?;
     if !on_path {
+        t.area.first_baseline_measure = measure;
+        super::typecmd::note_first_baseline(s, measure);
         super::create::new_area_fit(s, p, C, &mut t)?;
     }
     t.system_layout = s.doc()?.doc.setup.system_layout;

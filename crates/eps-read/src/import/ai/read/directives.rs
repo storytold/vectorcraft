@@ -13,8 +13,9 @@ use super::types::{
     MAX_SUBREADERS, MAX_SYMBOLS, PLACED_FILES, PatternHead, Place, Raster, SKIPPED, STYLES_PAST_LIMIT, SymbolHead, VERSIONED_UNENDED,
 };
 use super::{Affine, Arc, BrushArtColors, FillRule, Global, Lexer, Node, NodeKind, PatternDef, Reader, Rect, Tok, V, marker, obj, paint};
+use crate::ai_editing::BASELINES_BY_LETTERS;
 use crate::import::ai::envelope::show_members;
-use vectorcraft_doc::{Document, NodeId, Symbol, SymbolExportType, SymbolRegistration, cancel};
+use vectorcraft_doc::{Document, FirstBaselineMeasure, NodeId, Symbol, SymbolExportType, SymbolRegistration, cancel};
 use vectorcraft_effects::preview::{Measure, bounds_in_with};
 
 /// Maximum tolerance in points for pattern art extending past its tile, further limited to 1e-4
@@ -154,7 +155,7 @@ impl<'a> Reader<'a> {
                 self.header_done = true;
             }
         }
-        if self.note_comment(c) {
+        if self.note_comment(c) || self.baseline_comment(c) {
             return Ok(());
         }
         let m = marker(line);
@@ -437,6 +438,15 @@ impl<'a> Reader<'a> {
     /// VectorCraft wrote.
     pub(super) fn symbol_scale(&self) -> Option<f64> {
         self.large_canvas.filter(|s| *s != 1.0 && !self.symbols_own_size)
+    }
+
+    /// Takes the comment `c` when it is [`BASELINES_BY_LETTERS`], which the next text object is set by.
+    fn baseline_comment(&mut self, c: &[u8]) -> bool {
+        let marks = c.trim_ascii_end() == BASELINES_BY_LETTERS.as_bytes();
+        if marks {
+            self.type_state.baseline_measure = FirstBaselineMeasure::Letters;
+        }
+        marks
     }
 
     /// `%AI3_Note:` (or `%%Note:`) sets the note of the paths that follow, an empty one clearing it,

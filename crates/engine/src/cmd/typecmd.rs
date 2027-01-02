@@ -9,8 +9,8 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use vectorcraft_color::Paint;
 use vectorcraft_doc::{
-    Appearance, AppearanceItem, AreaFit, ChangedMasks, Document, Justify, Node, NodeId, NodeKind, PerspectiveAttachment, RubyAlign, RubyPosition,
-    RubySpan, TextObject,
+    Appearance, AppearanceItem, AreaFit, AreaOptions, ChangedMasks, Document, FirstBaseline, FirstBaselineMeasure, Justify, Node, NodeId, NodeKind,
+    PerspectiveAttachment, RubyAlign, RubyPosition, RubySpan, TextObject,
 };
 use vectorcraft_flatten::own_paint::{PaintScope, outlines_add_shapes};
 
@@ -107,7 +107,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Area Type Options…",
             ["Type"],
             None,
-            "{ids?|id?, width?, height?: pt 1..100000, rows?, columns? (whole numbers 1..100), gutter?: pt (gutter, rowGutter, inset and firstBaselineMin: 0..10000; a number outside its range is an error, except a size or length that one of the frames has already, which every frame of the call then gets; between rows and columns), rowGutter?: pt|null (between rows when it differs from gutter, which is then between columns; gutter given alone sets both; the reply gives the rows' gutter either way), inset?: pt, firstBaseline?: ascent|capHeight|xHeight|leading|emBoxHeight|fixed (emBoxHeight: the top of the first line's ideographic em box, the largest on the line, touches the top of the type area inside the inset), firstBaselineMin?: pt (the least distance from that top to the first baseline; with fixed, the distance), verticalAlign?: top|center|bottom|justify, flow?: columns|rows (Text Flow: down each column's rows, then across, the default; or across each row's columns, then down), fit?: none|autoHeight|shrinkText|block, fitMinPercent?: 10..100, wordGap?: % 0..1000, lineGap?: pt -1296..1296, keepOwnSize?: bool (true in the journal's step of a call that kept a size past its limit because the frame had it, so a replay keeps it too while one of the frames has it), …the keys of its own reply (it can be passed back; the values it only reports are ignored)} set the selected area type's options (each frame takes the options given over its own and keeps the rest; fit resolves against each frame's own; options that change nothing add no undo step); width and height size the type area from its top-left corner, along the type's own axes, and the text reflows at its size (with fit autoHeight, Auto Size, the frame's height follows the text after every edit and height is ignored; setting the height by hand turns it off); fit shrinkText scales overflowing text down (size, leading, baseline shift) by the largest factor down to fitMinPercent % (default 50) that makes it fit; fit block is Dynamic Text's Block, as type.dynamicText sets it (in place of Auto Size and Shrink Text to Fit; threaded frames are refused; another fit turns it off, keeping the sizes it wrote), and wordGap and lineGap set its gaps (kept while Block is off; out of range is an error; a leading change on the text also sets lineGap, as type.dynamicText says) (none given: query) → the first object's options, plus wordGap and lineGap, overflow (the text doesn't fit its frame) and fitScale (Shrink Text's factor, 1 unshrunk)",
+            "{ids?|id?, width?, height?: pt 1..100000, rows?, columns? (whole numbers 1..100), gutter?: pt (gutter, rowGutter, inset and firstBaselineMin: 0..10000; a number outside its range is an error, except a size or length that one of the frames has already, which every frame of the call then gets; between rows and columns), rowGutter?: pt|null (between rows when it differs from gutter, which is then between columns; gutter given alone sets both; the reply gives the rows' gutter either way), inset?: pt, firstBaseline?: ascent|capHeight|xHeight|leading|emBoxHeight|fixed|fontAscent|fontEmBoxHeight (what the first line sets at the top of the type area inside the inset, the largest on the line: ascent, the top of the letter d in each character's font and size, whether or not the line has a d; emBoxHeight, the top of the em box, which is an ideograph's cell or, in a font without one, half the sum of one em and the cap height above the baseline; fontAscent, the ascent the font gives; fontEmBoxHeight, as emBoxHeight, but 0.88 em in a font without that cell; type whose document names no measure reports these two for ascent and emBoxHeight, and vertical type is laid out with them), firstBaselineMeasure?: letters (the journal's step of a call that set ascent or emBoxHeight has it; a saved step without it sets fontAscent or fontEmBoxHeight), firstBaselineMin?: pt (the least distance from that top to the first baseline; with fixed, the distance), verticalAlign?: top|center|bottom|justify, flow?: columns|rows (Text Flow: down each column's rows, then across, the default; or across each row's columns, then down), fit?: none|autoHeight|shrinkText|block, fitMinPercent?: 10..100, wordGap?: % 0..1000, lineGap?: pt -1296..1296, keepOwnSize?: bool (true in the journal's step of a call that kept a size past its limit because the frame had it, so a replay keeps it too while one of the frames has it), …the keys of its own reply (it can be passed back; the values it only reports are ignored)} set the selected area type's options (each frame takes the options given over its own and keeps the rest; fit resolves against each frame's own; options that change nothing add no undo step); width and height size the type area from its top-left corner, along the type's own axes, and the text reflows at its size (with fit autoHeight, Auto Size, the frame's height follows the text after every edit and height is ignored; setting the height by hand turns it off); fit shrinkText scales overflowing text down (size, leading, baseline shift) by the largest factor down to fitMinPercent % (default 50) that makes it fit; fit block is Dynamic Text's Block, as type.dynamicText sets it (in place of Auto Size and Shrink Text to Fit; threaded frames are refused; another fit turns it off, keeping the sizes it wrote), and wordGap and lineGap set its gaps (kept while Block is off; out of range is an error; a leading change on the text also sets lineGap, as type.dynamicText says) (none given: query) → the first object's options, plus wordGap and lineGap, overflow (the text doesn't fit its frame) and fitScale (Shrink Text's factor, 1 unshrunk)",
             |s| has_selected_text_kind(s, |kinds| kinds.area, "select area type (text in a frame)"),
             area_options
         ),
@@ -2398,13 +2398,76 @@ pub(crate) fn block_gaps(p: &Value, c: &str) -> Result<(Option<f64>, Option<f64>
     Ok((gap("wordGap", O::WORD_GAP)?, gap("lineGap", O::LINE_GAP)?))
 }
 
+/// The param of a journal's step that gives the measure of the first baseline of the area type the
+/// step makes, and of the `ascent` or `emBoxHeight` it sets ([`first_baseline_measure`]).
+const FIRST_BASELINE_MEASURE: &str = "firstBaselineMeasure";
+
+/// The measure that the command `cmd` with the params `p` gives the first baseline of area type it
+/// makes, and an `ascent` or `emBoxHeight` it sets: by the font's letters. A saved step that names
+/// none has the font's.
+pub(crate) fn first_baseline_measure(s: &Session, p: &Value, cmd: &str) -> Result<FirstBaselineMeasure> {
+    match super::given(p, FIRST_BASELINE_MEASURE) {
+        Some(v) if v.as_str() == Some("letters") => Ok(FirstBaselineMeasure::Letters),
+        Some(v) => Err(bad(cmd, format!("`{FIRST_BASELINE_MEASURE}` must be letters, not {v}"))),
+        None if s.replaying() && s.keeps_notes() => Ok(FirstBaselineMeasure::Font),
+        None => Ok(FirstBaselineMeasure::Letters),
+    }
+}
+
+/// Notes `measure`, which the running command gave a first baseline, for a replay of its step.
+pub(crate) fn note_first_baseline(s: &mut Session, measure: FirstBaselineMeasure) {
+    if measure == FirstBaselineMeasure::Letters {
+        s.note_journal(FIRST_BASELINE_MEASURE, json!(measure));
+    }
+}
+
+/// The values of `firstBaseline` in `text.areaOptions`: the First Baseline each one sets, and its
+/// measure where that makes a difference ([`FirstBaselineMeasure`]).
+const FIRST_BASELINES: [(&str, FirstBaseline, Option<FirstBaselineMeasure>); 8] = [
+    ("ascent", FirstBaseline::Ascent, Some(FirstBaselineMeasure::Letters)),
+    ("capHeight", FirstBaseline::CapHeight, None),
+    ("xHeight", FirstBaseline::XHeight, None),
+    ("leading", FirstBaseline::Leading, None),
+    ("emBoxHeight", FirstBaseline::EmBoxHeight, Some(FirstBaselineMeasure::Letters)),
+    ("fixed", FirstBaseline::Fixed, None),
+    ("fontAscent", FirstBaseline::Ascent, Some(FirstBaselineMeasure::Font)),
+    ("fontEmBoxHeight", FirstBaseline::EmBoxHeight, Some(FirstBaselineMeasure::Font)),
+];
+
+/// The value of `firstBaseline` that area type with the options `a` reports.
+fn first_baseline_id(a: &AreaOptions) -> &'static str {
+    let has = |(_, baseline, measure): &&(&str, FirstBaseline, Option<FirstBaselineMeasure>)| {
+        *baseline == a.first_baseline && measure.is_none_or(|measure| measure == a.first_baseline_measure)
+    };
+    FIRST_BASELINES.iter().find(has).map_or("ascent", |(id, ..)| *id)
+}
+
+/// The First Baseline that `p` gives `text.areaOptions`, with the measure it sets; `None` without one.
+/// An `ascent` and an `emBoxHeight` have the measure of [`first_baseline_measure`], noted for a replay.
+fn first_baseline_param(s: &mut Session, p: &Value, cmd: &str) -> Result<Option<(FirstBaseline, Option<FirstBaselineMeasure>)>> {
+    let current = first_baseline_measure(s, p, cmd)?;
+    let Some(given) = p.get("firstBaseline") else { return Ok(None) };
+    let Some((_, baseline, measure)) = FIRST_BASELINES.iter().find(|(id, ..)| given.as_str() == Some(*id)) else {
+        let ids = FIRST_BASELINES.map(|(id, ..)| id).join("|");
+        return Err(bad(cmd, format!("`firstBaseline` must be {ids}, not {given}")));
+    };
+    let by_letters = *measure == Some(FirstBaselineMeasure::Letters);
+    if by_letters {
+        note_first_baseline(s, current);
+    }
+    Ok(Some((*baseline, if by_letters { Some(current) } else { *measure })))
+}
+
 /// Area type's options as `text.areaOptions` reports them: the Area Type Options with `fit` as
-/// its id and `fitMinPercent` beside it, the frame's `width` and `height`, and whether the text
-/// `overflow`s its frame at `fitScale` (Shrink Text to Fit's factor; 1 unshrunk).
+/// its id and `fitMinPercent` beside it, `firstBaseline` as its value in [`FIRST_BASELINES`], the
+/// frame's `width` and `height`, and whether the text `overflow`s its frame at `fitScale` (Shrink
+/// Text to Fit's factor; 1 unshrunk).
 pub(crate) fn area_options_json(t: &TextObject) -> Result<Value> {
     let mut v = serde_json::to_value(&t.area).map_err(|e| EngineError::Other(e.to_string()))?;
     let lay = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
     if let Some(o) = v.as_object_mut() {
+        o.insert("firstBaseline".into(), json!(first_baseline_id(&t.area)));
+        o.remove(FIRST_BASELINE_MEASURE);
         o.insert("fit".into(), json!(fit_id(t)));
         o.insert("flow".into(), json!(t.area.flow));
         // The gutter between rows, the gutter's when the rows have none of their own.
@@ -2428,7 +2491,7 @@ pub(crate) fn area_options_json(t: &TextObject) -> Result<Value> {
 }
 
 /// The [`vectorcraft_doc::AreaOptions`] keys `text.areaOptions` merges as they are.
-const AREA_KEYS: [&str; 9] = ["rows", "columns", "gutter", "rowGutter", "inset", "firstBaseline", "firstBaselineMin", "verticalAlign", "flow"];
+const AREA_KEYS: [&str; 8] = ["rows", "columns", "gutter", "rowGutter", "inset", "firstBaselineMin", "verticalAlign", "flow"];
 
 /// Checks `rows` and `columns` against 1 through [`MAX_ROWS_COLUMNS`](vectorcraft_doc::AreaOptions::MAX_ROWS_COLUMNS).
 /// A saved step uses the nearest limit. The area options reader rejects non-integer counts.
@@ -2483,7 +2546,8 @@ fn area_options(s: &mut Session, p: &Value) -> Result<Value> {
         s.note_journal(super::KEEP_OWN_SIZE, json!(true));
     }
     let given: Vec<(&String, &Value)> = p.as_object().into_iter().flatten().filter(|(k, _)| AREA_KEYS.contains(&k.as_str())).collect();
-    if w.is_none() && h.is_none() && !fit_given && given.is_empty() {
+    let first_baseline = first_baseline_param(s, p, C)?;
+    if w.is_none() && h.is_none() && !fit_given && given.is_empty() && first_baseline.is_none() {
         return options(s);
     }
     // A length given that one of the frames already has goes to every frame as it is, past the limit
@@ -2506,6 +2570,10 @@ fn area_options(s: &mut Session, p: &Value) -> Result<Value> {
             }
         }
         let mut opts: vectorcraft_doc::AreaOptions = serde_json::from_value(v).map_err(|e| bad(C, e.to_string()))?;
+        if let Some((baseline, measure)) = first_baseline {
+            opts.first_baseline = baseline;
+            opts.first_baseline_measure = measure.unwrap_or(own.first_baseline_measure);
+        }
         // Scaled type can have a length past the limit, and keeps it until it is given another.
         opts.gutter = area_length(opts.gutter, own.gutter, held_gutter, "gutter", C)?;
         // A gutter given alone is the rows' and the columns'.

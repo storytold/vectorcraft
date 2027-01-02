@@ -10,14 +10,17 @@
 //! characters (paragraphs end in `\r`, a forced line break is `\x03`), its paragraph and character
 //! runs (each a length in characters and its attributes) and the frames it flows through: point type
 //! (a point on the canvas and, when it is turned, a matrix), area type (the frame's cubic segments,
-//! rows, columns, gutters, first baseline) or type on a path (the path's cubic segments, where the
-//! type starts and ends on it, and its effect, alignment and spacing). Coordinates are the canvas's (y down, 16383 points a side, its
-//! center the center of `%AI3_TemplateBox`). The stories carry no composed lines: the app that
-//! opens the file lays them out. The document's named character and paragraph styles are sheets of
+//! rows, columns, gutters, first baseline, vertical alignment) or type on a path (the path's cubic
+//! segments, where the type starts and ends on it, and its effect, alignment and spacing). Coordinates
+//! are the canvas's (y down, 16383 points a side, its center the center of `%AI3_TemplateBox`). The
+//! stories carry no composed lines: the app that opens the file lays them out. How much lower area
+//! type's lines go than its options put them is in the header ([`LINE_SHIFT`]), and so is a First
+//! Baseline that the text document has no option for ([`FONT_BASELINE`]), whose frame has the distance
+//! of its first line as a Fixed one. The document's named character and paragraph styles are sheets of
 //! their own, which the runs in them name ([`char_sheets`], [`para_sheets`]).
 
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write;
 use std::sync::Arc;
 
@@ -26,13 +29,14 @@ use kurbo::{ParamCurveArclen, PathSeg};
 use vectorcraft_color::{Color, GradientPaint, Paint};
 use vectorcraft_doc::text::MAX_AKI;
 use vectorcraft_doc::{
-    AppearanceItem, AreaOptions, Burasagari, CharPosition, CharStyle, ColorMode, Composer, DocSetup, Document, FirstBaseline, HyphenationOptions,
-    JustificationOptions, Justify, Kinsoku, KinsokuShoriType, LineCap, LineJoin, Mojikumi, Node, NodeId, NodeKind, ParaDirection, ParaStyle,
-    PathAlign, PathEffect, ScriptMetrics, SingleWordJustify, StrokeAlign, StrokeLayer, TabAlign, TabStop, TextKind, TextObject, TextRun,
-    VerticalAlign,
+    AppearanceItem, AreaOptions, Burasagari, CharPosition, CharStyle, ColorMode, Composer, DocSetup, Document, FirstBaseline, FirstBaselineMeasure,
+    HyphenationOptions, JustificationOptions, Justify, Kinsoku, KinsokuShoriType, LineCap, LineJoin, LineShift, Mojikumi, Node, NodeId, NodeKind,
+    ParaDirection, ParaStyle, PathAlign, PathEffect, ScriptMetrics, SingleWordJustify, StrokeAlign, StrokeLayer, TabAlign, TabStop, TextKind,
+    TextObject, TextRun, VerticalAlign,
 };
 
 use super::paints::writable_gradient;
+use crate::ai_editing::{FONT_BASELINE, LINE_SHIFT};
 use crate::ai_ops::{self, block_spaced};
 use crate::gradient_key::gradient_key;
 use crate::import::OpenType;
@@ -49,7 +53,7 @@ use para_sheets::ParaSheets;
 use sheets::{Sheets, StyleScales, same};
 
 /// What the text document holds of type, and what it leaves out.
-pub(in crate::ai_editing) const TYPE_ATTRIBUTES: &str = "attributes of type other than its font, size, leading, tracking, baseline shift, character rotation, kerning, language, horizontal and vertical scale, solid, pattern or gradient fill and its overprint, solid, pattern or gradient stroke and its weight, cap, join, miter limit and overprint, capitals, small capitals at the document's size, superscript and subscript at the document's proportions, Tate-chu-yoko, Standard Vertical Roman Alignment, Insert Aki, underline, strikethrough, ligatures, contextual and stylistic alternates, swashes, titling alternates, ordinals, fractions and figure styles, paragraph alignment, indents, space before and after, hyphenation, justification spacing and auto leading, Single Word Justification, tab stops with their leaders (the first eight characters, without control characters) and decimal characters, right-to-left direction, Kinsoku set, Kinsoku Shori Type, Burasagari and Bunri-Kinshi, Kurikaeshi Moji Shori, Roman Hanging Punctuation, the Single-line or Every-line Composer, built-in Mojikumi set, character and paragraph styles, area type's inset spacing, type on a path's effect, alignment and its spacing where the path bends one way, and values of these past the limits of the editing data (for example too many tab stops in a paragraph or in the document, too many runs of kerning in a story, the kerning, language, hyphenation, justification, tab stops and Mojikumi set of type in a document too large to hold them, kerning before a line's first character, languages the editing data has no number for, other OpenType features, swatch links of its colors other than to spot colors, global process colors and Registration, lists, optical margin alignment, area type's vertical alignment and flow, a minimum first baseline with the Ascent first baseline, the fill and stroke of a type path, type on a path's spacing other than above 0 at Baseline or below 0 at Ascender alignment, with an effect other than Rainbow, in vertical type, where the path is straight or bends both ways, or on a large canvas where a whole number would move it by more than a quarter of a point, and an end bracket at the very end of an open path) are left out of the editing data for other apps";
+pub(in crate::ai_editing) const TYPE_ATTRIBUTES: &str = "attributes of type other than its font, size, leading, tracking, baseline shift, character rotation, kerning, language, horizontal and vertical scale, solid, pattern or gradient fill and its overprint, solid, pattern or gradient stroke and its weight, cap, join, miter limit and overprint, capitals, small capitals at the document's size, superscript and subscript at the document's proportions, Tate-chu-yoko, Standard Vertical Roman Alignment, Insert Aki, underline, strikethrough, ligatures, contextual and stylistic alternates, swashes, titling alternates, ordinals, fractions and figure styles, paragraph alignment, indents, space before and after, hyphenation, justification spacing and auto leading, Single Word Justification, tab stops with their leaders (the first eight characters, without control characters) and decimal characters, right-to-left direction, Kinsoku set, Kinsoku Shori Type, Burasagari and Bunri-Kinshi, Kurikaeshi Moji Shori, Roman Hanging Punctuation, the Single-line or Every-line Composer, built-in Mojikumi set, character and paragraph styles, area type's inset spacing and vertical alignment, type on a path's effect, alignment and its spacing where the path bends one way, and values of these past the limits of the editing data (for example too many tab stops in a paragraph or in the document, too many runs of kerning in a story, the kerning, language, hyphenation, justification, tab stops and Mojikumi set of type in a document too large to hold them, kerning before a line's first character, languages the editing data has no number for, other OpenType features, swatch links of its colors other than to spot colors, global process colors and Registration, lists, optical margin alignment, area type's flow, a minimum first baseline with the Ascent first baseline, the fill and stroke of a type path, type on a path's spacing other than above 0 at Baseline or below 0 at Ascender alignment, with an effect other than Rainbow, in vertical type, where the path is straight or bends both ways, or on a large canvas where a whole number would move it by more than a quarter of a point, and an end bracket at the very end of an open path) are left out of the editing data for other apps";
 
 /// The version of the text document's form (`/98 << /0 n >>`), as the newest files users sent have it.
 const STREAM_VERSION: u32 = 14;
@@ -1008,6 +1012,66 @@ fn held_inset(o: &AreaOptions, scale: f64, canvas_scale: f64) -> Option<f64> {
     (read.contains(&inset) && read.contains(&(inset * canvas_scale))).then_some(inset)
 }
 
+/// The First Baseline of area type with the options `o` and its minimum in the units of the text
+/// document, `scale` document points each, when the font's metrics measure it
+/// ([`FirstBaselineMeasure::Font`]): the text document has no option for it, so the header names it
+/// ([`FONT_BASELINE`]). `None` for one the text document holds.
+fn font_baseline(o: &AreaOptions, scale: f64) -> Option<(FirstBaseline, f64)> {
+    let measured = matches!(o.first_baseline, FirstBaseline::Ascent | FirstBaseline::EmBoxHeight);
+    (measured && o.first_baseline_measure == FirstBaselineMeasure::Font).then_some((o.first_baseline, o.first_baseline_min / scale))
+}
+
+/// How far below the tops of its rows and columns area type laid out in `lines` has the baselines of
+/// their first lines. `None` without lines, or when they aren't all at one distance.
+fn first_lines_at(lines: &[vectorcraft_text::LineInfo]) -> Option<f64> {
+    let mut firsts = lines.chunk_by(|a, b| a.region == b.region).filter_map(|cell| cell.first()).map(|line| line.first_baseline);
+    let at = firsts.next()?;
+    firsts.all(|other| (other - at).abs() < 0.01).then_some(at)
+}
+
+/// The First Baseline by the letters, and its minimum, that leaves the lines of area type `t`, whose own
+/// is by the font's metrics, where they are: its own Em Box Height when that does, and otherwise a Fixed
+/// one where its first lines are. The two can differ for lines with one first baseline, as the letters'
+/// measure centers lines in a frame that isn't a rectangle by another height than the font's, which Fixed
+/// has too. `None` without lines, or when the first lines of its rows and columns aren't all at one
+/// distance.
+fn placed_by_letters(t: &TextObject) -> Option<(FirstBaseline, f64)> {
+    let lines_of = |t: &TextObject| vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t).lines;
+    let lines = lines_of(t);
+    let at = first_lines_at(&lines)?;
+    if t.area.first_baseline == FirstBaseline::EmBoxHeight {
+        let mut by_letters = t.clone();
+        by_letters.area.first_baseline_measure = FirstBaselineMeasure::Letters;
+        let other = lines_of(&by_letters);
+        if other.len() == lines.len() && other.iter().zip(&lines).all(|(a, b)| a.region == b.region && (a.baseline - b.baseline).abs() < 0.01) {
+            return Some((FirstBaseline::EmBoxHeight, t.area.first_baseline_min));
+        }
+    }
+    Some((FirstBaseline::Fixed, at))
+}
+
+/// Key 10 of the frame of area type `t`, at `scale` document points to a unit of the text document: the
+/// kind of its First Baseline and its minimum. `None` for an Ascent, which files leave out. One that
+/// the text document has no option for ([`font_baseline`]) is written as [`placed_by_letters`] says.
+/// Vertical type's is its own kind, as its columns go by the font's metrics with either measure. So is
+/// that of type aligned other than to the top with a line shift in use, which leads from the alignment
+/// here to where the file the type came from, with the same kind, had the lines.
+fn first_baseline_entry(t: &TextObject, scale: f64) -> Option<V> {
+    let o = &t.area;
+    let shifted = o.vertical_align != VerticalAlign::Top && t.lines_lower() != (0.0, 0.0);
+    let other = if t.vertical || shifted { None } else { font_baseline(o, scale).and_then(|_| placed_by_letters(t)) };
+    let (first_baseline, min) = other.unwrap_or((o.first_baseline, o.first_baseline_min));
+    let kind = match first_baseline {
+        FirstBaseline::Ascent => return None,
+        FirstBaseline::Fixed => 0,
+        FirstBaseline::CapHeight => 2,
+        FirstBaseline::Leading => 3,
+        FirstBaseline::XHeight => 4,
+        FirstBaseline::EmBoxHeight => 5,
+    };
+    Some(dict(vec![(0, V::Int(kind)), (1, real(min / scale))]))
+}
+
 /// The number that spaces type on a path `t` as it is spaced (its `path_spacing`), at `scale`
 /// (document points to a unit of the text document), as the reader's `Story::space_on_path` reads
 /// it: a whole number, as files keep it, so the spacing may move by up to a quarter of a point of the
@@ -1707,11 +1771,13 @@ fn loses(
         || t.type_path_appearance().is_some()
         || (matches!(t.kind, TextKind::Area { .. })
             && (held_inset(&t.area, scale, canvas_scale).is_none()
-                || t.area.vertical_align != VerticalAlign::default()
                 || t.area.flow != area.flow
                 || t.area.fit != area.fit
                 // The text document holds the Ascent first baseline by leaving it out, without a minimum.
-                || (t.area.first_baseline == FirstBaseline::Ascent && t.area.first_baseline_min != 0.0)))
+                // One that is written as a fixed first baseline has the minimum in it.
+                || (t.area.first_baseline == FirstBaseline::Ascent
+                    && t.area.first_baseline_min != 0.0
+                    && first_baseline_entry(t, scale).is_none())))
         || (matches!(t.kind, TextKind::OnPath { .. })
             && (spacing_number(t, story_scale(t), canvas_scale).is_none()
                 || end_read_as_none(t)
@@ -2052,6 +2118,11 @@ pub(in crate::ai_editing) struct TextDoc {
     /// The fonts the runs name, each once: two settings of one variable font are two fonts.
     fonts: Vec<FontRecord>,
     frames: Vec<V>,
+    /// The line shifts of the frames of area type that have one, by their index.
+    line_shifts: BTreeMap<usize, LineShift>,
+    /// The First Baselines of the frames of area type that the document has no option for, with their
+    /// minimums ([`font_baseline`]), by their index.
+    font_baselines: BTreeMap<usize, (FirstBaseline, f64)>,
     stories: Vec<V>,
     /// The story and frame each text object of a thread is written as.
     threaded: HashMap<NodeId, (usize, usize)>,
@@ -2764,17 +2835,17 @@ impl TextDoc {
                 data.extend([(7, real(o.row_gutter.unwrap_or(o.gutter) / scale)), (8, real(o.gutter / scale))]);
                 // Files leave out an inset of 0.
                 data.extend(held_inset(o, scale, self.canvas_scale).filter(|v| *v > 0.0).map(|v| (9, real(v))));
-                let kind = match o.first_baseline {
-                    FirstBaseline::Ascent => None,
-                    FirstBaseline::Fixed => Some(0),
-                    FirstBaseline::CapHeight => Some(2),
-                    FirstBaseline::Leading => Some(3),
-                    FirstBaseline::XHeight => Some(4),
-                    FirstBaseline::EmBoxHeight => Some(5),
+                data.extend(first_baseline_entry(t, scale).map(|v| (10, v)));
+                let align = match o.vertical_align {
+                    VerticalAlign::Top => None,
+                    VerticalAlign::Center => Some(1),
+                    VerticalAlign::Bottom => Some(2),
+                    VerticalAlign::Justify => Some(3),
                 };
-                if let Some(k) = kind {
-                    data.push((10, dict(vec![(0, V::Int(k)), (1, real(o.first_baseline_min / scale))])));
-                }
+                data.extend(align.map(|k| (13, V::Int(k))));
+                let index = self.frames.len();
+                self.line_shifts.extend(o.line_shift.map(|shift| (index, shift)));
+                self.font_baselines.extend(font_baseline(o, scale).map(|baseline| (index, baseline)));
             }
             TextKind::OnPath { .. } => {
                 let path = shape(t).unwrap_or_else(|| PathData::new(vec![]));
@@ -2789,6 +2860,39 @@ impl TextDoc {
         f.push((2, dict(data)));
         self.frames.push(dict(f));
         self.frames.len() - 1
+    }
+
+    /// Take out the frames written after the first `count`.
+    fn keep_frames(&mut self, count: usize) {
+        self.frames.truncate(count);
+        drop(self.line_shifts.split_off(&count));
+        drop(self.font_baselines.split_off(&count));
+    }
+
+    /// The header's [`LINE_SHIFT`] and [`FONT_BASELINE`] comments for the frames written, each on a line
+    /// of its own that is at most [`ps::MAX_LINE`] characters long.
+    pub(in crate::ai_editing) fn frame_comments(&self) -> String {
+        let shifts = self.line_shifts.iter().map(|(frame, shift)| (LINE_SHIFT, serde_json::to_string(shift), *frame));
+        let baselines = self.font_baselines.iter().map(|(frame, baseline)| (FONT_BASELINE, serde_json::to_string(baseline), *frame));
+        let mut frames_with: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+        for (mark, json, frame) in shifts.chain(baselines) {
+            let Ok(json) = json else { continue };
+            frames_with.entry(format!("%{mark} {json}")).or_default().push(frame);
+        }
+        let mut out = String::new();
+        for (start, frames) in &frames_with {
+            let mut line = start.clone();
+            for frame in frames {
+                let next = format!(" {frame}");
+                if line.len() + next.len() > ps::MAX_LINE {
+                    let _ = writeln!(out, "{line}");
+                    line.clone_from(start);
+                }
+                line.push_str(&next);
+            }
+            let _ = writeln!(out, "{line}");
+        }
+        out
     }
 
     /// Whether there is room for a story of type `t` named by one text object ([`Self::room`]), without
@@ -2940,7 +3044,7 @@ impl TextDoc {
             (self.tab_stops, self.options_dropped) = (self.kept_tabs, true);
             return true;
         }
-        self.frames.truncate(frames);
+        self.keep_frames(frames);
         self.stories.truncate(stories);
         // The fonts only the stories taken out named.
         self.fonts.truncate(fonts_before);
@@ -3078,7 +3182,7 @@ impl TextDoc {
         }
         let (frames, stories, bytes, text, fonts, tab_stops) = m.at;
         self.tab_stops = tab_stops;
-        self.frames.truncate(frames);
+        self.keep_frames(frames);
         self.stories.truncate(stories);
         self.fonts.truncate(fonts);
         (self.doc_bytes, self.text_bytes, self.doc_values, self.lost) = (bytes, text, m.values, m.lost);
@@ -3292,6 +3396,40 @@ pub(in crate::ai_editing) fn stub(s: &mut String, story: usize, frame: usize, t:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The header's comments name every frame written with its line shift and with its First Baseline by the
+    /// font's metrics, on lines no longer than they may be, and no frame that was taken out again.
+    #[test]
+    fn the_header_s_comments_name_the_frames_written() {
+        let shift = |frame: usize| LineShift { first: if frame.is_multiple_of(2) { 0.25 } else { -0.5 }, ..LineShift::default() };
+        let shifts = |frames: std::ops::Range<usize>| frames.map(|frame| (frame, shift(frame))).collect::<BTreeMap<_, _>>();
+        let baseline = |frame: usize| if frame.is_multiple_of(3) { (FirstBaseline::Ascent, 0.0) } else { (FirstBaseline::EmBoxHeight, 2.5) };
+        let baselines = |frames: std::ops::Range<usize>| frames.map(|frame| (frame, baseline(frame))).collect::<BTreeMap<_, _>>();
+        let mut doc = TextDoc { line_shifts: shifts(0..200), font_baselines: baselines(50..200), ..TextDoc::default() };
+        doc.keep_frames(150);
+        let comments = doc.frame_comments();
+        assert!(comments.lines().count() > 4, "{comments}");
+        let (mut shifted, mut by_font) = (BTreeMap::new(), BTreeMap::new());
+        for line in comments.lines() {
+            assert!(line.len() <= ps::MAX_LINE, "{line}");
+            let (mark, said) = line.split_once(' ').unwrap();
+            let (json, frames) = said.split_once(' ').unwrap();
+            let frames = frames.split(' ').map(|frame| frame.parse::<usize>().unwrap());
+            match mark {
+                "%%VectorCraftLineShift:" => {
+                    let shift: LineShift = serde_json::from_str(json).unwrap();
+                    shifted.extend(frames.map(|frame| (frame, shift)));
+                }
+                "%%VectorCraftFontBaseline:" => {
+                    let baseline: (FirstBaseline, f64) = serde_json::from_str(json).unwrap();
+                    by_font.extend(frames.map(|frame| (frame, baseline)));
+                }
+                _ => panic!("{line}"),
+            }
+        }
+        assert_eq!((shifted, by_font), (shifts(0..150), baselines(50..150)));
+        assert_eq!(TextDoc::default().frame_comments(), "");
+    }
 
     /// A swatch link that no style holds is looked at once; a pattern without a style is looked at
     /// again for the next type, and its style is kept once it has one.

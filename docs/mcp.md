@@ -28701,7 +28701,8 @@ the same amount). A cell with a single line justifies to the top, and a full or 
 less-than-a-line of space it has left. In rectangular frames without text wrap the lines just move; in other
 frames (and around wrap objects) the text flows again starting lower until it settles, never losing text that fit
 top-aligned. Vertical type aligns along its block axis (`bottom` is the frame's left edge). Exports lay type out
-again, so SVG, PDF and EPS show the aligned text.
+again, so SVG, PDF and EPS show the aligned text. An `.ai` file saved with editing data keeps the alignment, and
+opening an `.ai` file reads it.
 
 ```json
 {"name":"run_command","arguments":{"command":"text.areaOptions","params":{"verticalAlign":"center"}}}
@@ -28720,20 +28721,68 @@ Native files save it only when it is `rows`, so files from before it open by col
 
 ### First baseline
 
-`text.areaOptions {firstBaseline: ascent|capHeight|xHeight|leading|emBoxHeight|fixed, firstBaselineMin?: pt}` (Area
-Type Options › First Baseline and Min) sets how far below the top of the type area, inside the inset, the first line
-of each row/column cell sits. `emBoxHeight` (Em Box Height) puts the top of the line's ideographic em box at that
-top; on a line of several sizes the largest em box is used, and vertical type measures it from the frame's right
-edge. The em box is the one leading measured from em box top to top uses: an ideograph's cell in the font's
-vertical metrics, or 0.88 em above the baseline when the font has none (VectorCraft's own rule). With every kind but
-`fixed`, `firstBaselineMin` is the least distance from the top to the first baseline; with `fixed` it is the
-distance. Each threaded frame keeps its own setting. Native files and `.ai` files save `emBoxHeight` and open it again; other values are refused. The help
-page describes the option:
+`text.areaOptions {firstBaseline: ascent|capHeight|xHeight|leading|emBoxHeight|fixed|fontAscent|fontEmBoxHeight,
+firstBaselineMin?: pt}` (Area Type Options › First Baseline and Min) sets how far below the top of the type area, inside
+the inset, the first line of each row/column cell sits. Other values are refused. The help page describes the options:
 https://helpx.adobe.com/illustrator/desktop/design-with-text/add-manage-text/add-margins-to-text-and-adjust-the-first-baseline.html
+
+- `ascent` (Ascent), which new area type has, puts the top of the lowercase letters at that top. The height is that of
+  the letter d, whether or not the line has one. A font without a d uses its ascent.
+- `capHeight` (Cap Height) puts the top of the uppercase letters there, and `xHeight` (x Height) the top of a lowercase x.
+- `leading` (Leading) uses the text's leading as the distance.
+- `emBoxHeight` (Em Box Height) puts the top of the em box there. The box is one em tall, at the center of an
+  ideograph's cell in the font's vertical metrics. In a font without them it is the em box that the font's baseline table
+  gives, or that the metrics and ideographs of a Chinese, Japanese or Korean font give. In any other font its top is
+  half the sum of one em and the cap height above the baseline, or 0.88 em when the font gives none of these.
+- `fixed` (Fixed) uses `firstBaselineMin` as the distance. With every other value, `firstBaselineMin` is the least
+  distance.
+- `fontAscent` (Font Ascent) uses the font's ascent, which also leaves room for accents. `fontEmBoxHeight` (Font Em Box
+  Height) uses the em box that leading measured from em box top to top uses: an ideograph's cell, or 0.88 em above the
+  baseline in a font without vertical metrics (VectorCraft's own rule).
+
+Each character counts with its own font and size, and the line goes by the largest distance. Vertical type measures from
+the frame's right edge, and sets `ascent` and `emBoxHeight` as it sets `fontAscent` and `fontEmBoxHeight`. Each threaded
+frame keeps its own setting. With `leadingModel: "emBoxTop"`, the first line is at the height of its em box as
+`fontEmBoxHeight` measures it, whatever `firstBaseline` is, and `firstBaselineMin` is the least distance, also with
+`fixed`.
 
 ```json
 {"name":"run_command","arguments":{"command":"text.areaOptions","params":{"firstBaseline":"emBoxHeight","firstBaselineMin":6}}}
 ```
+
+Area type in a native file that doesn't say how its Ascent or Em Box Height is measured opens with `fontAscent` or
+`fontEmBoxHeight`, so its lines stay where they are. The journal's step of a command that adds area type to a document,
+a placed text file and a swatch legend included, or that sets `ascent` or `emBoxHeight`, has
+`firstBaselineMeasure: "letters"`. A saved step without it makes area type with `fontAscent` and sets `fontAscent` and
+`fontEmBoxHeight`. A frame that `text.thread.add` makes beside area type has the First Baseline of that type, and the
+step records no measure. `type.retype` sets its lines on the outlines, with `ascent`, and records no measure. `.ai`
+files keep every value. For other apps, the first baseline of horizontal type with `fontAscent` or `fontEmBoxHeight` is
+written as a fixed one where its first lines are, when all of them are at one distance. A `fontEmBoxHeight` whose lines
+`emBoxHeight` leaves in place is written as Em Box Height. Type aligned other than to the top whose `lineShift` counts
+is written with its own First Baseline.
+
+Area type opened from an `.ai` file keeps the file's First Baseline and vertical alignment. Where the file has the
+lines a little higher or lower than these two put them, the type's area options have a `lineShift` with the difference:
+`first` is how much lower the first line is, as a share of its ascent, and with `top`, `center` and `bottom` the other
+lines go as far. With `justify`, `last` is how much lower the last line is, as a share of the first line's ascent too
+(measured in a frame of one row and one column only), and the lines between them go by their part of both. Justified
+lines stay at least their leading apart. The distances grow and shrink with the type. Lines within half a point of the
+file's place stay where they are. With `top` and `justify`, so does a first line that `fixed` or `firstBaselineMin`
+puts in its place, and it gets no `first`. `text.areaOptions` reports `lineShift` and does not set it.
+
+It counts only with the `firstBaseline` and `verticalAlign` that it names (`top` and `justify` share the first line's),
+so with another First Baseline or alignment the lines are where they are in new type. An `ascent` or `emBoxHeight` that
+it names with `firstBaselineMeasure: "letters"` is that value, and one without it is `fontAscent` or `fontEmBoxHeight`.
+In vertical type, which sets the two alike, it counts with either.
+In a frame that isn't a rectangle and around wrap objects, type that isn't aligned to the top flows again with its lines
+there, and stays where its alignment puts it when it doesn't fit. Auto Size takes the `lineShift` off type that isn't
+aligned to the top, since a frame as tall as its lines has no room to align them in. Type in a frame that Auto Size can't
+fit keeps it.
+
+Some type has no `lineShift`, and its lines are not where the file has them. With `center` and `bottom` that is type
+with another number of lines than in the file, with a line in another row or column, or with a first line farther from
+its place than its ascent. With `top` and `justify`, a first line that far away opens with a `fixed` First Baseline at
+its place in the file when that place is below the frame's top and the file's frame has no First Baseline of its own.
 
 ## Fitting area type: Auto Size, Shrink Text to Fit, overflow
 
@@ -28869,9 +28918,10 @@ applies Dynamic Text, Block among its shapes, to existing text. VectorCraft's ow
   an earlier frame (columns, inset, vertical alignment, first baseline) do not carry over. Along its lines, the frame
   is as wide as the widest line as typed with its paragraph's indents, so that line keeps its size and stays where it
   was across the page by its own alignment; the other lines are set to that width. When negative indents take more
-  than the widest line's width, the frame is as wide as that line, and Block makes it larger. The frame starts at the
-  top of the text and then grows down (to the left for vertical type) to hold every fitted line, around any Text Wrap
-  objects above it, so nothing overflows.
+  than the widest line's width, the frame is as wide as that line, and Block makes it larger. The frame starts as far
+  above the first line as area type sets that line below it, so letters that reach higher stand out of the frame, and
+  then grows down (to the left for vertical type) to hold every fitted line, around any Text Wrap objects above it, so
+  nothing overflows.
 - The gaps given apply to its frame. Point type with no line to fit (empty, or only spaces and breaks) is left as it
   is, and so is point type when `on` is false. Without `on`, point type counts as off.
 
@@ -29325,10 +29375,11 @@ on again.
 
 The frame `type.convertToAreaType` makes has the default Area Type Options but for its `fit` (Auto Size, Shrink Text to
 Fit) and Dynamic Text's gaps (`wordGap` and `lineGap`), which the type keeps from an earlier frame: the others (columns,
-inset, vertical alignment, first baseline) do not carry over. The frame's top is as far above the first line as area type sets that line below it (its ascent, or its em
-box top with em box leading, and the room its ruby takes), so letters that reach higher stand out of the frame. Along
-the lines, the frame holds each paragraph's indents, and it is wider than the largest ascent of its lines, since area
-type sets no line in less room. When paragraphs are aligned to different sides, both commands change their indents (and
+inset, vertical alignment, first baseline) do not carry over. The frame's top is as far above the first line as area
+type sets that line below it (the top of its letter d, the font's ascent in vertical type, or its em box top with em box
+leading, and the room its ruby takes), so letters that reach higher stand out of the frame. Along the lines, the frame
+holds each paragraph's indents, and it is wider than the largest ascent of its lines, since area type sets no line in
+less room. When paragraphs are aligned to different sides, both commands change their indents (and
 the set tab stops of those aligned left) so that every line stays where it is, unless an indent would pass 1296 pt. A
 paragraph whose default tab stops are at another distance than the first left-aligned paragraph's gets set stops there.
 Area type counts the spaces typed at a line's end only as far as its frame has room, and point type counts them all.

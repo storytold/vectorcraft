@@ -1306,7 +1306,8 @@ const PATH_ALIGN: form::Choices = &[("Ascender", "ascender"), ("Descender", "des
 /// Area Type Options › Fit (Block is Dynamic Text's, as `type.dynamicText` sets it).
 const AREA_FIT: form::Choices = &[("None", "none"), ("Auto Size", "autoHeight"), ("Shrink Text to Fit", "shrinkText"), ("Block", "block")];
 
-/// Area Type Options › First Baseline.
+/// Area Type Options › First Baseline. The last two are measured by the font's metrics, as type has them
+/// that keeps the lines of an older file.
 const FIRST_BASELINE: form::Choices = &[
     ("Ascent", "ascent"),
     ("Cap Height", "capHeight"),
@@ -1314,6 +1315,8 @@ const FIRST_BASELINE: form::Choices = &[
     ("Leading", "leading"),
     ("Em Box Height", "emBoxHeight"),
     ("Fixed", "fixed"),
+    ("Font Ascent", "fontAscent"),
+    ("Font Em Box Height", "fontEmBoxHeight"),
 ];
 
 /// Area Type Options › Align (vertical alignment of the lines in each row/column).

@@ -34,12 +34,13 @@ use kurbo::{BezPath, CubicBez, Line, ParamCurve, ParamCurveArclen, ParamCurveDer
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::text::{MAX_AKI, round_drawn_length};
 use vectorcraft_doc::{
-    Burasagari, CharPosition, CharStyle, Composer, DocSetup, HyphenationOptions, JustificationOptions, Justify, Kinsoku, KinsokuShoriType, LineCap,
-    LineJoin, Mojikumi, Node, NodeId, NodeKind, OpticalSpacing, ParaDirection, ParaStyle, PathAlign, PathEffect, ShownText, SingleWordJustify,
-    TabAlign, TabStop, TextKind, TextObject, TextRun, TextStyleDef,
+    Burasagari, CharPosition, CharStyle, Composer, DocSetup, FirstBaselineMeasure, HyphenationOptions, JustificationOptions, Justify, Kinsoku,
+    KinsokuShoriType, LineCap, LineJoin, Mojikumi, Node, NodeId, NodeKind, OpticalSpacing, ParaDirection, ParaStyle, PathAlign, PathEffect,
+    ShownText, SingleWordJustify, TabAlign, TabStop, TextKind, TextObject, TextRun, TextStyleDef,
 };
 
 use super::ai::{MAX_AI_ART_COORD, PaintRoom, TypePaint};
+use crate::ai_editing::{FONT_BASELINE, LINE_SHIFT};
 
 pub mod mojikumi;
 mod names;
@@ -509,6 +510,18 @@ struct AreaFrame {
     /// Key 10, the first baseline (`0` its kind, `1` its minimum). Without it the first baseline
     /// is Ascent.
     first_baseline: Option<(vectorcraft_doc::FirstBaseline, f64)>,
+    /// Key 13, the vertical alignment, in the order of [`vectorcraft_doc::VerticalAlign::ALL`]: 0
+    /// top, as without the key, 1 center, 2 bottom, 3 justify. Files with 1 have their lines in the
+    /// middle of the frame. 2 and 3 follow the order of the options, and no file with them has been
+    /// compared.
+    vertical_align: Option<vectorcraft_doc::VerticalAlign>,
+    /// The line shift that a [`LINE_SHIFT`] comment gives the frame, which only VectorCraft's data has:
+    /// [`Texts::read`] puts it under that name, as JSON.
+    line_shift: Option<vectorcraft_doc::LineShift>,
+    /// An Ascent or an Em Box Height is measured by the font's metrics, as only VectorCraft's data says of
+    /// a frame: [`Texts::read`] puts it under the name [`FONT_BASELINE`]. The frames of other data have
+    /// them measured by the letters ([`vectorcraft_doc::FirstBaselineMeasure::Letters`]).
+    by_font: bool,
 }
 
 /// Longest gutter, inset or first-baseline minimum, as `text.areaOptions` caps them: read in the
@@ -527,7 +540,14 @@ impl AreaFrame {
         let whole = |v: &Val, max: f64| v.num().filter(|n| n.fract() == 0.0 && *n >= 0.0).map(|n| n.min(max) as usize);
         let max = vectorcraft_doc::AreaOptions::MAX_ROWS_COLUMNS;
         let count = |k: &str| carries.get(k).and_then(|v| whole(v, max as f64)).filter(|n| *n >= 1);
-        let length = |v: Option<&Val>| v.and_then(Val::num).filter(|n| *n >= 0.0).map(|n| n.min(MAX_AREA_LENGTH));
+        let within = |n: f64| (n >= 0.0).then(|| n.min(MAX_AREA_LENGTH));
+        let length = |v: Option<&Val>| v.and_then(Val::num).and_then(within);
+        // A frame that VectorCraft's data names with its First Baseline holds a stand-in for it in key 10.
+        let by_font = carries.get(FONT_BASELINE);
+        let named = by_font.and_then(|json| {
+            let (kind, min): (vectorcraft_doc::FirstBaseline, f64) = serde_json::from_str(json.str()?).ok()?;
+            Some((kind, within(min)?))
+        });
         let first_baseline = carries.get("10").and_then(|b| {
             use vectorcraft_doc::FirstBaseline as F;
             let kind = match whole(b.get("0")?, 99.0)? {
@@ -548,7 +568,10 @@ impl AreaFrame {
             row_gutter: length(carries.get("7")),
             column_gutter: length(carries.get("8")),
             inset: length(carries.get("9")),
-            first_baseline,
+            first_baseline: named.or(first_baseline),
+            vertical_align: carries.get("13").and_then(|v| vectorcraft_doc::VerticalAlign::ALL.get(whole(v, 99.0)?).copied()),
+            line_shift: carries.get(LINE_SHIFT).and_then(|json| serde_json::from_str(json.str()?).ok()),
+            by_font: by_font.is_some(),
         }
     }
 
@@ -571,6 +594,9 @@ impl AreaFrame {
             area.first_baseline = kind;
             area.first_baseline_min = scaled(min);
         }
+        area.first_baseline_measure = if self.by_font { FirstBaselineMeasure::Font } else { FirstBaselineMeasure::Letters };
+        area.vertical_align = self.vertical_align.unwrap_or(area.vertical_align);
+        area.line_shift = self.line_shift;
     }
 }
 
@@ -1479,7 +1505,25 @@ impl Texts {
         if crate::ai_editing::last_lines_by_page(data) {
             texts.turn_last_lines();
         }
+        if crate::ai_editing::baselines_by_font(data) {
+            (0..texts.frames.len()).for_each(|frame| texts.mark_frame(frame, FONT_BASELINE, Val::Bool(true)));
+        }
+        let shifts = crate::ai_editing::line_shifts(data).map(|(frame, shift)| (frame, LINE_SHIFT, serde_json::to_string(&shift)));
+        let baselines = crate::ai_editing::font_baselines(data).map(|(frame, baseline)| (frame, FONT_BASELINE, serde_json::to_string(&baseline)));
+        for (frame, mark, json) in shifts.chain(baselines) {
+            if let Ok(json) = json {
+                texts.mark_frame(frame, mark, Val::Str(json));
+            }
+        }
         Some(texts)
+    }
+
+    /// Puts `said`, which VectorCraft's data says of frame `i`, under the name `mark` into what the frame
+    /// carries, where [`AreaFrame::read`] finds it. Nothing for a frame that the document doesn't have.
+    fn mark_frame(&mut self, i: usize, mark: &str, said: Val) {
+        if let Some(Val::Dict(carries)) = self.frames.get_mut(i).and_then(|f| f.get_mut("0")?.get_mut("2")) {
+            carries.insert(mark.to_string(), said);
+        }
     }
 
     /// Gives the paragraphs and paragraph sheets of data with the sides of a justified paragraph's
@@ -2249,6 +2293,66 @@ fn to_art((x, y): (f64, f64), template: (f64, f64)) -> (f64, f64) {
     (x - CANVAS_CENTRE + template.0, CANVAS_CENTRE + template.1 - y)
 }
 
+/// Closer than this (points of the document) to where the file has it, and a line stays where it is.
+const SAME_LINE: f64 = 0.5;
+
+/// Where the baseline of `line` goes in the layout's line space for the file's line at `at`, a point
+/// of the type's own space. Vertical type's line space is a quarter turn from the document (a line's
+/// height is how far left of the frame's right edge its column is), and the file's line is the
+/// column's centre line, the middle of the line (as `TextLayout::baselines` has it): the baseline is
+/// that far from it.
+fn baseline_at(vertical: bool, at: Point, line: &vectorcraft_text::LineInfo) -> f64 {
+    if vertical { -at.x - (line.descent - line.ascent) / 2.0 } else { at.y }
+}
+
+/// Does a line that the file starts at `at` start in the row or column `cell`, which `line` is laid out
+/// in? A negative indent starts a line before its cell. Where another of the cells `beside` each other
+/// along the lines has that place too, as between columns without a gutter, the line is in the one in
+/// which `line` would start nearer to it.
+fn starts_in_cell(vertical: bool, at: Point, line: &vectorcraft_text::LineInfo, cell: Rect, beside: &[Rect]) -> bool {
+    let along = |r: Rect| if vertical { (r.y0, r.y1) } else { (r.x0, r.x1) };
+    let edge = |r: Rect| if line.para_rtl { along(r).1 } else { along(r).0 };
+    let start = if line.para_rtl { line.x1 } else { line.x0 };
+    let (place, height, (top, bottom)) = if vertical { (at.y, at.x, (cell.x0, cell.x1)) } else { (at.x, at.y, (cell.y0, cell.y1)) };
+    // How far from the place the line would start in the cell `r`, when that has the place.
+    let away = |r: Rect| {
+        let ((from, to), start) = (along(r), edge(r) + start - edge(cell));
+        (from.min(start) - SAME_LINE..=to.max(start) + SAME_LINE).contains(&place).then_some((place - start).abs())
+    };
+    (top - SAME_LINE..=bottom + SAME_LINE).contains(&height)
+        && away(cell).is_some_and(|own| beside.iter().filter_map(|r| away(*r)).all(|other| own <= other + SAME_LINE))
+}
+
+/// How many points of the document one unit of type's own space has across its lines, for type drawn
+/// under `xf`. Horizontal type's lines follow each other down its space, and those of vertical type
+/// along it.
+pub(super) fn scale_across_lines(xf: Affine, vertical: bool) -> f64 {
+    let [a, b, c, d, ..] = xf.as_coeffs();
+    if vertical { a.hypot(b) } else { c.hypot(d) }
+}
+
+/// How far below the top of its cell the first line of the area type `probe`, laid out as `first`, has
+/// its baseline when that is at `want` in the layout's line space, where lines closer than `same` are
+/// in one place.
+fn hung_baseline(mut probe: TextObject, first: &vectorcraft_text::LineInfo, want: f64, same: f64) -> f64 {
+    // A shaped frame can drop the line below its first baseline to where it has room, so the two
+    // differ by more than the file's line moves: the file's distance from the inset-adjusted top is
+    // taken when the line goes there with it.
+    if !probe.vertical
+        && let TextKind::Area { frame } = &probe.kind
+        && let Some(top) = frame.bounds().map(|b| b.y0 + probe.area.inset.max(0.0))
+        && (first.baseline - top - first.first_baseline).abs() > 1e-6
+        && want - top > 0.0
+    {
+        (probe.area.first_baseline, probe.area.first_baseline_min) = (vectorcraft_doc::FirstBaseline::Fixed, want - top);
+        let tried = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &probe);
+        if tried.lines.first().is_some_and(|l| l.region == 0 && (l.baseline - want).abs() <= same) {
+            return want - top;
+        }
+    }
+    first.first_baseline + (want - first.baseline)
+}
+
 /// Segments of the canvas as a path of the document.
 fn path_of(segments: &[[f64; 8]], template: (f64, f64), to_doc: Affine) -> PathData {
     let at = |x: f64, y: f64| {
@@ -2974,17 +3078,23 @@ impl Story {
     /// Each line's characters and where it starts (in the units of the art, y up): where the page
     /// draws the line when the type is shown.
     pub(super) fn line_starts(&self, template: (f64, f64)) -> Vec<(String, (f64, f64))> {
-        let [a, b, c, d, e, f] = self.matrix();
         let text: Vec<&str> = self.text.split(['\r', '\x03']).collect();
-        self.lines
-            .iter()
-            .enumerate()
-            .map(|(i, (lx, ly))| {
-                // A vertical layout's lines run down the canvas, and each next one is further left.
-                let (x, y) = if self.vertical { (self.anchor.0 - ly, self.anchor.1 + lx) } else { (self.anchor.0 + lx, self.anchor.1 + ly) };
-                (text.get(i).copied().unwrap_or_default().to_string(), to_art((a * x + c * y + e, b * x + d * y + f), template))
-            })
-            .collect()
+        self.line_places(template).enumerate().map(|(i, at)| (text.get(i).copied().unwrap_or_default().to_string(), at)).collect()
+    }
+
+    /// Does the file have where the first frame's lines start?
+    pub(super) fn has_line_starts(&self) -> bool {
+        !self.lines.is_empty()
+    }
+
+    /// Where each line starts, as [`Self::line_starts`] has it.
+    fn line_places(&self, template: (f64, f64)) -> impl Iterator<Item = (f64, f64)> + '_ {
+        let [a, b, c, d, e, f] = self.matrix();
+        self.lines.iter().map(move |(lx, ly)| {
+            // A vertical layout's lines run down the canvas, and each next one is further left.
+            let (x, y) = if self.vertical { (self.anchor.0 - ly, self.anchor.1 + lx) } else { (self.anchor.0 + lx, self.anchor.1 + ly) };
+            to_art((a * x + c * y + e, b * x + d * y + f), template)
+        })
     }
 
     /// Roughly where the story's type lies on the document: its frame's box, or round its lines
@@ -3434,20 +3544,21 @@ impl Story {
 
     /// Area type that the file lays lines out in, in a frame too short for its first line as it is
     /// laid out here: a font that isn't available shows in the fallback font, whose lines may be
-    /// taller, and type that doesn't fit its frame isn't drawn. The frame is made taller, from its
-    /// top, by what the first line needs (`vectorcraft_text::fit_first_line`). Whether it was.
+    /// taller, and type that doesn't fit its frame isn't drawn. The frame grows by what the first
+    /// line needs (`vectorcraft_text::fit_first_line`). It keeps its top for Top and Justify, its
+    /// bottom for Bottom, and its center for Center. Whether it grew.
     pub(super) fn fit_first_line(&self, t: &mut TextObject) -> bool {
         !self.lines.is_empty() && vectorcraft_text::fit_first_line(vectorcraft_text::FontDb::global(), t)
     }
 
     /// Area type of one frame that the file lays more lines out in than fit here: in the fallback
-    /// font, or a last line whose descent the file lets pass the frame's bottom. The frame is made
-    /// taller from its bottom (`vectorcraft_text::fit_lines`) so the file's lines show: by their
-    /// deepest descent, or, when that isn't enough (each line a little taller here, as in a paragraph
-    /// of CJK type in a fallback font, #2769), by the least that lays them out. The first frame of a
-    /// threaded story grows only by its lines' deepest descent, when the file's layout has the
-    /// characters of its lines, and not when that takes text the file has in the frames after it.
-    /// Whether it was.
+    /// font, or a last line whose descent the file lets pass the frame's bottom. The frame grows
+    /// by their deepest descent or by the least height that lays out the file's lines when the
+    /// descent isn't enough (`vectorcraft_text::fit_lines`), as with a fallback font that gives
+    /// each line a little more height (#2769). It keeps its top for Top and Justify, its bottom
+    /// for Bottom, and its center for Center. The first frame of a threaded story grows only by
+    /// its lines' deepest descent, when the file's layout has the characters of its lines and
+    /// the extra room takes no text from later frames. Whether it grew.
     pub(super) fn fit_last_lines(&self, t: &mut TextObject) -> bool {
         let db = vectorcraft_text::FontDb::global();
         let (first, last) = match self.frames.as_slice() {
@@ -3504,60 +3615,86 @@ impl Story {
     }
 
     /// Area type (`node`, the story's first frame as [`Self::node`] makes it with `template` and
-    /// `to_doc`) whose first line the file lays out higher or lower than it is laid out here, as its
-    /// page draws it: its first baseline is fixed where the file has it. The font's ascent below the
-    /// frame's top, the first baseline here, isn't where the app that wrote the file puts it for
-    /// every font. A first baseline its frame `frame` keeps (other than Ascent) stays as it is.
-    /// Whether it was.
+    /// `to_doc`) whose lines the file lays out higher or lower than they are laid out here, as its
+    /// page draws them: the first line goes where the file has it, and with Justify the last one
+    /// too. The app that wrote the file measures its First Baseline and its vertical alignment by
+    /// other heights of the font. Both options stay the file's, and the distance is kept as a share
+    /// of the line's ascent ([`vectorcraft_doc::LineShift`]).
+    ///
+    /// A first line farther than its ascent from where the top of a frame `frame` without a First
+    /// Baseline of its own puts it has its baseline fixed where the file has it. Lines stay where
+    /// Center or Bottom puts them when the file has another number of them, or has one in another row
+    /// or column. Type that has a line shift already keeps it. Whether any line was moved.
     pub(super) fn place_first_line(&self, node: &mut Node, frame: usize, template: (f64, f64), to_doc: Affine) -> bool {
-        // Closer than this (points of the document) and the line is where the file has it.
-        const SAME: f64 = 0.5;
-        if matches!(self.frames.get(frame), Some(FrameKind::Area(_, AreaFrame { first_baseline: Some(_), .. }, _))) {
-            return false;
-        }
+        use vectorcraft_doc::{FirstBaseline, LineShift, VerticalAlign};
         let NodeKind::Text(t) = &mut node.kind else { return false };
-        if !matches!(t.kind, TextKind::Area { .. }) || t.area.vertical_align != vectorcraft_doc::VerticalAlign::Top {
+        // The lines are the first frame's.
+        if frame > 0 || !matches!(t.kind, TextKind::Area { .. }) || t.area.line_shift.is_some() {
             return false;
         }
-        let Some((_, (x, y))) = self.line_starts(template).into_iter().next() else { return false };
         // In the text's own space, where its lines are laid out (turned area type's is turned).
-        let at = t.xf.inverse() * (to_doc * Point::new(x, y));
-        let db = vectorcraft_text::FontDb::global();
-        // A frame too short for the line lays nothing out: as the line needs it (see `fit_first_line`).
+        let to_text = t.xf.inverse() * to_doc;
+        let places: Vec<Point> = self.line_places(template).map(|(x, y)| to_text * Point::new(x, y)).collect();
+        let Some(&first_place) = places.first() else { return false };
+        let (vertical, kind, align) = (t.vertical, t.area.first_baseline, t.area.vertical_align);
+        // A frame too short for its lines leaves them out: as they need it (see `fit_first_line` and
+        // `fit_last_lines`).
         let mut probe = TextObject::clone(t);
-        vectorcraft_text::fit_first_line(db, &mut probe);
-        let laid = vectorcraft_text::layout(db, &probe);
+        vectorcraft_text::fit_first_line(vectorcraft_text::FontDb::global(), &mut probe);
+        if align != VerticalAlign::Top {
+            self.fit_last_lines(&mut probe);
+        }
+        let laid = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &probe);
         let Some(first) = laid.lines.first().filter(|l| l.region == 0) else { return false };
-        // Where the first baseline goes in the layout's line space. Vertical type's line space is a
-        // quarter turn from the document (a line's height is how far left of the frame's right edge
-        // its column is), and the file's line is the column's centre line, the middle of the line
-        // (as `TextLayout::baselines` has it): the baseline is that far from it.
-        let want = if t.vertical { -at.x - (first.descent - first.ascent) / 2.0 } else { at.y };
-        let mut min = first.first_baseline + (want - first.baseline);
-        if (want - first.baseline).abs() <= SAME || !min.is_finite() {
-            return false;
-        }
-        // A shaped frame can drop the line below its first baseline to where it has room, so the two
-        // differ by more than the file's line moves: the file's distance from the inset-adjusted
-        // top is taken when the line goes there with it.
-        if !t.vertical
-            && let TextKind::Area { frame } = &probe.kind
-            && let Some(top) = frame.bounds().map(|b| b.y0 + t.area.inset.max(0.0))
-            && (first.baseline - top - first.first_baseline).abs() > 1e-6
-            && want - top > 0.0
-        {
-            (probe.area.first_baseline, probe.area.first_baseline_min) = (vectorcraft_doc::FirstBaseline::Fixed, want - top);
-            let tried = vectorcraft_text::layout(db, &probe);
-            if tried.lines.first().is_some_and(|l| l.region == 0 && (l.baseline - want).abs() <= SAME) {
-                min = want - top;
+        // How much lower the file has a line than it is laid out here, when it isn't in the same place on
+        // the canvas: stretched type is drawn at another scale across its lines than along them.
+        let same = SAME_LINE / scale_across_lines(t.xf, vertical);
+        let off = |at: Point, line: &vectorcraft_text::LineInfo| Some(baseline_at(vertical, at, line) - line.baseline).filter(|by| by.abs() > same);
+        let share = |by: f64| Some(by / first.ascent).filter(|part| part.abs() <= LineShift::MAX);
+        // Does the file have as many lines, each in the row and column it is in here?
+        let one_cell = (t.area.rows, t.area.columns) == (1, 1);
+        let in_their_cells = || {
+            // The cells that the first one has beside it along the lines.
+            let across = |r: &Rect| if vertical { r.x0 } else { r.y0 };
+            let Some(first) = laid.frames.first().map(across) else { return false };
+            let beside: Vec<Rect> = laid.frames.iter().filter(|r| (across(r) - first).abs() < SAME_LINE).copied().collect();
+            places.iter().zip(&laid.lines).all(|(at, line)| {
+                let cell = laid.frames.get(line.region);
+                cell.is_some_and(|cell| starts_in_cell(vertical, *at, line, *cell, &beside))
+            })
+        };
+        let same_lines = places.len() == laid.lines.len() && (one_cell || in_their_cells());
+        let (mut of_first, mut of_last) = (0.0, 0.0);
+        match (off(first_place, first), align) {
+            (Some(by), VerticalAlign::Center | VerticalAlign::Bottom) if same_lines => of_first = share(by).unwrap_or(0.0),
+            // (A first baseline at its minimum, as Fixed is, stays there.)
+            (Some(by), VerticalAlign::Top | VerticalAlign::Justify) if first.first_baseline > t.area.first_baseline_min => {
+                let hung = hung_baseline(probe, first, first.baseline + by, same);
+                let own = matches!(self.frames.first(), Some(FrameKind::Area(_, AreaFrame { first_baseline: Some(_), .. }, _)));
+                match share(hung - first.first_baseline).filter(|_| hung > 0.0) {
+                    Some(part) => of_first = part,
+                    None if !own && hung > 0.0 && hung.is_finite() => {
+                        (t.area.first_baseline, t.area.first_baseline_min) = (FirstBaseline::Fixed, hung);
+                    }
+                    None => {}
+                }
             }
+            _ => {}
         }
-        if min <= 0.0 {
-            return false;
+        // The file doesn't tell which line is the last of each row or column.
+        if align == VerticalAlign::Justify
+            && same_lines
+            && places.len() > 1
+            && one_cell
+            && let (Some(&place), Some(last)) = (places.last(), laid.lines.last())
+        {
+            of_last = off(place, last).and_then(share).unwrap_or(0.0);
         }
-        t.area.first_baseline = vectorcraft_doc::FirstBaseline::Fixed;
-        t.area.first_baseline_min = min;
-        true
+        let (first_baseline, first_baseline_measure) = (t.area.first_baseline, t.area.measure());
+        let shift = LineShift { first_baseline, first_baseline_measure, vertical_align: align, first: of_first, last: of_last };
+        let moved = (of_first, of_last) != (0.0, 0.0);
+        t.area.line_shift = moved.then_some(shift);
+        moved || first_baseline != kind
     }
 
     /// The style of each paragraph of `text` (paragraphs split at `\n`).
@@ -4415,6 +4552,142 @@ mod tests {
             let defs = texts.paragraph_style_defs(1.0, &HashMap::new(), 1.0, creator == own, &mut vec![]);
             let defined: Vec<_> = defs.iter().map(|def| def.attrs.get("justify").cloned()).collect();
             assert_eq!(defined, [Some(serde_json::json!(normal)), Some(serde_json::json!(JustifyRight)), None], "{creator} {mark}");
+        }
+    }
+
+    /// A line shift comment in the header gives its shift to each frame it names, up to what isn't an
+    /// index. One whose shift can't be read gives none, and after the header there are no comments.
+    #[test]
+    fn line_shifts_in_the_header_go_to_the_frames_they_name() {
+        use vectorcraft_doc::{FirstBaseline, FirstBaselineMeasure, LineShift, VerticalAlign};
+        let shifts = |said: &str, body: &str| -> Vec<(usize, LineShift)> {
+            let mark = crate::ai_editing::LINE_SHIFT;
+            let data = format!("%!PS-Adobe-3.0\r%%Creator: Some App\r%{mark}{said}\r%%EndComments\r{body}");
+            crate::ai_editing::line_shifts(data.as_bytes()).collect()
+        };
+        let first = |first: f64| LineShift { first, ..LineShift::default() };
+        let whole = LineShift {
+            first_baseline: FirstBaseline::XHeight,
+            first_baseline_measure: FirstBaselineMeasure::Font,
+            vertical_align: VerticalAlign::Justify,
+            first: -0.5,
+            last: 0.125,
+        };
+        let by_letters = LineShift { first_baseline_measure: FirstBaselineMeasure::Letters, ..first(0.25) };
+        for (said, want) in [
+            (r#" {"first":0.25} 0 2"#, vec![(0, first(0.25)), (2, first(0.25))]),
+            (r#" {"firstBaseline":"xHeight","verticalAlign":"justify","first":-0.5,"last":0.125} 7"#, vec![(7, whole)]),
+            (r#" {"firstBaselineMeasure":"letters","first":0.25} 4"#, vec![(4, by_letters)]),
+            (r#" {"first":0.25} 1 x 2"#, vec![(1, first(0.25))]),
+            (r#" {"first":1.5} 3"#, vec![(3, first(0.0))]),
+            (r#" {"first":0.25}"#, vec![]),
+            (r#" {"first":"0.25"} 0"#, vec![]),
+            (r#" {"verticalAlign":"middle"} 0"#, vec![]),
+            (r#" {"first":0.25 0"#, vec![]),
+            (" 0.25 0 0", vec![]),
+            ("", vec![]),
+        ] {
+            assert_eq!(shifts(said, ""), want, "{said}");
+        }
+        let comment = format!("%{} {{\"first\":0.25}} 0\r", crate::ai_editing::LINE_SHIFT);
+        assert_eq!(shifts("", &comment), vec![], "after the header");
+    }
+
+    /// A line shift comment that isn't text gives no frame a shift, and the next one still does.
+    #[test]
+    fn a_non_utf8_line_shift_comment_does_not_hide_the_next_one() {
+        let mark = crate::ai_editing::LINE_SHIFT;
+        let mut data = format!("%!PS-Adobe-3.0\r%{mark} {{\"first\":0.25}} 1 ").into_bytes();
+        data.push(0xff);
+        data.extend_from_slice(format!("\r%{mark} {{\"first\":-0.5}} 2\r%%EndComments\r").as_bytes());
+        let shifts: Vec<_> = crate::ai_editing::line_shifts(&data).collect();
+        assert_eq!(shifts, [(2, vectorcraft_doc::LineShift { first: -0.5, ..Default::default() })]);
+    }
+
+    /// Only an area frame takes the line shift of a comment that names other frames too: point type, one
+    /// without options, and one that the document doesn't have.
+    #[test]
+    fn only_an_area_frame_takes_a_line_shift() {
+        let point = "<< /0 << /0 [ 1 2 ] /2 << /0 0 >> >> >>";
+        let area = "<< /0 << /1 << /0 [ 0 0 0 0 9 0 9 0 9 0 9 0 9 9 9 9 9 9 9 9 0 0 0 0 ] >> /2 << /0 1 >> >> >>";
+        let bare = "<< /0 << /0 [ 1 2 ] >> >>";
+        let document = format!("/0 << /1 << /0 [ ] >> /8 << /0 [ {point} {area} {bare} ] >> >>\n/1 << /1 [ ] /2 << >> >>\n");
+        let data = format!(
+            "%!PS-Adobe-3.0\n%%Creator: Some App\n%{} {{\"first\":0.25}} 0 1 2 7\n%%EndComments\n%AI11_BeginTextDocument\n/AI11TextDocument : /ASCII85Decode ,\n{}\n%AI11_EndTextDocument\n",
+            crate::ai_editing::LINE_SHIFT,
+            crate::ps::ascii85(document.as_bytes())
+        );
+        let texts = Texts::read(data.as_bytes()).unwrap();
+        let [point, area, bare, missing] = [0, 1, 2, 7].map(|i| texts.frame(i));
+        assert_eq!((point, bare, missing), (Some(FrameKind::Point(NO_MATRIX)), None, None));
+        let Some(FrameKind::Area(_, options, _)) = &area else { panic!("area type: {area:?}") };
+        assert_eq!(options.line_shift, Some(vectorcraft_doc::LineShift { first: 0.25, ..Default::default() }));
+    }
+
+    /// A font baseline comment in the header gives its First Baseline and its minimum to each frame it
+    /// names, up to what isn't an index. One whose values can't be read, whose First Baseline the font
+    /// doesn't measure or whose minimum is below 0 gives none, and the next one still does.
+    #[test]
+    fn font_baselines_in_the_header_go_to_the_frames_they_name() {
+        use vectorcraft_doc::FirstBaseline::{self, Ascent, EmBoxHeight};
+        let named = |said: &str| -> Vec<(usize, (FirstBaseline, f64))> {
+            let mark = crate::ai_editing::FONT_BASELINE;
+            let data = format!("%!PS-Adobe-3.0\r%%Creator: Some App\r%{mark}{said}\r%{mark} [\"emBoxHeight\",1.5] 5\r%%EndComments\r");
+            crate::ai_editing::font_baselines(data.as_bytes()).collect()
+        };
+        for (said, want) in [
+            (r#" ["ascent",0.0] 0 3"#, vec![(0, (Ascent, 0.0)), (3, (Ascent, 0.0))]),
+            (r#" ["emBoxHeight",9.5] 1 x 2"#, vec![(1, (EmBoxHeight, 9.5))]),
+            (r#" ["ascent",0.0]"#, vec![]),
+            (r#" ["ascent"] 0"#, vec![]),
+            (r#" ["top",0.0] 0"#, vec![]),
+            (r#" ["ascent","0"] 0"#, vec![]),
+            (r#" ["ascent",0.0 0"#, vec![]),
+            (r#" ["ascent",-0.5] 0"#, vec![]),
+            (r#" ["leading",1.5] 0"#, vec![]),
+            (" 0", vec![]),
+            ("", vec![]),
+        ] {
+            let want: Vec<_> = want.into_iter().chain([(5, (EmBoxHeight, 1.5))]).collect();
+            assert_eq!(named(said), want, "{said}");
+        }
+    }
+
+    /// An Ascent and an Em Box Height are measured by the letters in other apps' data and in
+    /// VectorCraft's with its header's mark, and by the font in VectorCraft's data without it. A frame
+    /// that a comment names has that First Baseline, its minimum and the font's measure in place of the
+    /// fixed distance in its options, and keeps the fixed distance when the comment's minimum is below 0.
+    #[test]
+    fn area_frames_measure_their_first_baseline_as_their_data_says() {
+        use vectorcraft_doc::FirstBaseline::{Ascent, EmBoxHeight, Fixed};
+        use vectorcraft_doc::FirstBaselineMeasure::{Font, Letters};
+        let area = |options: &str| format!("<< /0 << /1 << /0 [ 0 0 0 0 9 0 9 0 9 0 9 0 9 9 9 9 9 9 9 9 0 0 0 0 ] >> /2 << /0 1 {options} >> >> >>");
+        let frames = [area(""), area("/10 << /0 5 /1 0 >>"), area("/10 << /0 0 /1 8.5 >>")].join(" ");
+        let document = format!("/0 << /1 << /0 [ ] >> /8 << /0 [ {frames} ] >> >>\n/1 << /1 [ ] /2 << >> >>\n");
+        let own = crate::ai_editing::CREATOR_TEXT;
+        let mark = format!("%{}\n", crate::ai_editing::BASELINES_BY_LETTERS);
+        let named = |min: &str| format!("{mark}%{} [\"ascent\",{min}] 2 9\n", crate::ai_editing::FONT_BASELINE);
+        for (creator, marks, third) in [
+            ("Some App 1.0", String::new(), (Fixed, 8.5, Letters)),
+            (own, mark.clone(), (Fixed, 8.5, Letters)),
+            (own, named("2.0"), (Ascent, 2.0, Font)),
+            (own, named("-2.0"), (Fixed, 8.5, Letters)),
+            (own, String::new(), (Fixed, 8.5, Font)),
+        ] {
+            let data = format!(
+                "%!PS-Adobe-3.0\n%%Creator: {creator}\n{marks}%%EndComments\n%AI11_BeginTextDocument\n/AI11TextDocument : /ASCII85Decode ,\n{}\n%AI11_EndTextDocument\n",
+                crate::ps::ascii85(document.as_bytes())
+            );
+            let texts = Texts::read(data.as_bytes()).unwrap();
+            let others = if creator == own && marks.is_empty() { Font } else { Letters };
+            let want = [(Ascent, 0.0, others), (EmBoxHeight, 0.0, others), third];
+            let read = [0, 1, 2].map(|i| {
+                let Some(FrameKind::Area(_, options, _)) = texts.frame(i) else { panic!("area type {i}") };
+                let mut area = vectorcraft_doc::AreaOptions::default();
+                options.apply(&mut area, 1.0);
+                (area.first_baseline, area.first_baseline_min, area.first_baseline_measure)
+            });
+            assert_eq!(read, want, "{creator} {marks}");
         }
     }
 
@@ -8166,32 +8439,38 @@ mod tests {
         // Higher in the file: there.
         s.lines = vec![(10.0, own - 3.0)];
         let (placed, at, fb) = first(&s);
-        assert!(placed && fb == vectorcraft_doc::FirstBaseline::Fixed, "{fb:?}");
+        assert!(placed && fb == vectorcraft_doc::FirstBaseline::Ascent, "{fb:?}");
         assert!(at.is_some_and(|y| (y - (own - 3.0)).abs() < 1e-6), "{at:?} for {}", own - 3.0);
+        // The top of Source Sans 3's letter d, 0.712 em above the baseline, is at the frame's top.
+        let top_of_d = 20.0 + 0.712 * 13.0;
+        assert!((own - top_of_d).abs() < 1e-6, "{own} for {top_of_d}");
     }
 
     /// The file sets a word at the top of a round frame, higher than a whole line has room there, and
     /// the four after it on the next line: the first baseline goes where the file has it, and the
-    /// lines the file laid out are kept.
+    /// lines the file laid out are kept. An Ascent measured by the letters is there already, and one
+    /// measured by the font gets a line shift.
     #[test]
     fn a_round_frame_s_first_line_goes_to_its_top_as_the_file_lays_it_out() {
         let (template, to_doc) = ((CANVAS_CENTRE, -CANVAS_CENTRE), Affine::new([1.0, 0.0, 0.0, -1.0, 0.0, 0.0]));
-        let mut s = story("nnn nnn nnn nnn nnn\r", &[-90.7, -75.1], &Para::default());
-        s.frames = vec![FrameKind::Area(circle(), AreaFrame::default(), NO_MATRIX)];
-        s.laid_out = vec![(4, false), (20, false)];
-        let mut node = s.node(NodeId(0), 0, template, to_doc).unwrap();
-        assert!(s.place_first_line(&mut node, 0, template, to_doc));
-        let NodeKind::Text(mut t) = node.kind else { panic!("area type") };
-        assert_eq!(t.area.first_baseline, vectorcraft_doc::FirstBaseline::Fixed);
-        let lines = |t: &TextObject| -> Vec<(usize, i64)> {
-            let laid = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
-            laid.lines.iter().map(|l| (l.end, (l.baseline * 10.0).round() as i64)).collect()
-        };
-        assert_eq!(lines(&t), [(4, -907), (19, -751)]);
-        // Its lines aren't the file's any more once it is edited, and the first one stays there.
-        t.runs[0].text.push_str(" nnn");
-        assert!(t.source_lines_in_use().is_none());
-        assert_eq!(lines(&t).first(), Some(&(4, -907)));
+        for by_font in [false, true] {
+            let mut s = story("nnn nnn nnn nnn nnn\r", &[-90.7, -75.1], &Para::default());
+            s.frames = vec![FrameKind::Area(circle(), AreaFrame { by_font, ..AreaFrame::default() }, NO_MATRIX)];
+            s.laid_out = vec![(4, false), (20, false)];
+            let mut node = s.node(NodeId(0), 0, template, to_doc).unwrap();
+            assert_eq!(s.place_first_line(&mut node, 0, template, to_doc), by_font);
+            let NodeKind::Text(mut t) = node.kind else { panic!("area type") };
+            assert_eq!((t.area.first_baseline, t.area.line_shift.is_some()), (vectorcraft_doc::FirstBaseline::Ascent, by_font));
+            let lines = |t: &TextObject| -> Vec<(usize, i64)> {
+                let laid = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
+                laid.lines.iter().map(|l| (l.end, (l.baseline * 10.0).round() as i64)).collect()
+            };
+            assert_eq!(lines(&t), [(4, -907), (19, -751)], "by the font: {by_font}");
+            // Its lines aren't the file's any more once it is edited, and the first one stays there.
+            t.runs[0].text.push_str(" nnn");
+            assert!(t.source_lines_in_use().is_none());
+            assert_eq!(lines(&t).first(), Some(&(4, -907)), "by the font: {by_font}");
+        }
     }
 
     #[test]
@@ -8216,7 +8495,7 @@ mod tests {
         assert_eq!(first(&s), (false, Some(own), vectorcraft_doc::FirstBaseline::Ascent));
         s.lines = vec![(10.0, own - 3.0)];
         let (placed, at, fb) = first(&s);
-        assert!(placed && fb == vectorcraft_doc::FirstBaseline::Fixed, "{fb:?}");
+        assert!(placed && fb == vectorcraft_doc::FirstBaseline::Ascent, "{fb:?}");
         assert!(at.is_some_and(|y| (y - (own - 3.0)).abs() < 1e-6), "{at:?} for {}", own - 3.0);
     }
 
@@ -8503,39 +8782,358 @@ mod tests {
         assert_eq!((a.first_baseline, a.first_baseline_min), (F::Leading, 0.0));
     }
 
-    /// A first baseline the frame keeps stays as it is: the first line isn't moved to where the
-    /// file lays it out.
-    #[test]
-    fn a_first_baseline_the_frame_keeps_is_not_moved() {
+    /// The first text object of a story of `text` in the area frames [`area_frame`] makes with
+    /// `frames`, its lines at the heights `ys` of the canvas in the file, and whether any was moved.
+    fn placed_area(text: &str, frames: &[&str], ys: &[f64]) -> (bool, TextObject) {
+        placed_area_at(text, frames, ys.iter().map(|y| (10.0, *y)).collect())
+    }
+
+    /// [`placed_area`] with the places `lines` of the canvas where the file's lines start.
+    fn placed_area_at(text: &str, frames: &[&str], lines: Vec<(f64, f64)>) -> (bool, TextObject) {
+        placed_paragraphs(text, &Para::default(), frames, lines)
+    }
+
+    /// [`placed_area_at`] with paragraphs of the attributes `para`.
+    fn placed_paragraphs(text: &str, para: &Para, frames: &[&str], lines: Vec<(f64, f64)>) -> (bool, TextObject) {
+        placed_in(text, para, frames.iter().map(|o| area_frame(o)).collect(), lines)
+    }
+
+    /// [`placed_paragraphs`] in the frames `frames`.
+    fn placed_in(text: &str, para: &Para, frames: Vec<FrameKind>, lines: Vec<(f64, f64)>) -> (bool, TextObject) {
         let (template, to_doc) = ((CANVAS_CENTRE, -CANVAS_CENTRE), Affine::new([1.0, 0.0, 0.0, -1.0, 0.0, 0.0]));
-        // Where this lays the first line out on its own.
-        let mut s = story("Heading\r", &[], &Para::default());
-        s.frames = vec![area_frame("")];
-        let NodeKind::Text(t) = s.node(NodeId(0), 0, template, to_doc).unwrap().kind else { panic!("area type") };
-        let own = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t).lines.first().map(|l| l.baseline).unwrap();
-        let placed_in = |frames: &[&str]| {
-            let mut s = story("Heading\r", &[], &Para::default());
-            s.frames = frames.iter().map(|o| area_frame(o)).collect();
-            // Higher in the file.
-            s.lines = vec![(10.0, own - 3.0)];
+        let mut s = story(text, &[], para);
+        s.frames = frames;
+        s.lines = lines;
+        let mut node = s.node(NodeId(0), 0, template, to_doc).unwrap();
+        let placed = s.place_first_line(&mut node, 0, template, to_doc);
+        let NodeKind::Text(t) = node.kind else { panic!("area type") };
+        (placed, *t)
+    }
+
+    /// The baselines `t` is laid out with.
+    fn laid_baselines(t: &TextObject) -> Vec<f64> {
+        vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t).lines.iter().map(|l| l.baseline).collect()
+    }
+
+    /// Centered type and type at the bottom in a frame too short for the last of the file's lines: the
+    /// frame is made taller and keeps its center or its bottom, and the lines are where the file has
+    /// them.
+    #[test]
+    fn aligned_area_type_keeps_its_baselines_and_edge_when_its_frame_grows() {
+        let (template, to_doc) = ((CANVAS_CENTRE, -CANVAS_CENTRE), Affine::new([1.0, 0.0, 0.0, -1.0, 0.0, 0.0]));
+        let db = vectorcraft_text::FontDb::global();
+        let text = "One\rTwo\rSix\r";
+        let (_, roomy) = placed_area(text, &[""], &[]);
+        let lines = vectorcraft_text::layout(db, &roomy).lines;
+        assert_eq!(lines.len(), 3);
+        let end = |i: usize| lines[i].baseline + lines[i].descent;
+        let top = roomy.area_frame().unwrap().bounds().unwrap().y0;
+        let height = (end(1) + end(2)) * 0.5 - top;
+
+        for (options, center) in [("/13 1", true), ("/13 2", false)] {
+            let mut frame = area_frame(options);
+            let FrameKind::Area(segments, ..) = &mut frame else { panic!("area frame") };
+            for segment in segments {
+                for y in segment.iter_mut().skip(1).step_by(2) {
+                    *y = top + (*y - top) * height / 100.0;
+                }
+            }
+            let mut s = story(text, &[0.0; 3], &Para::default());
+            s.frames = vec![frame];
+            let mut node = s.node(NodeId(0), 0, template, to_doc).unwrap();
+            let NodeKind::Text(short) = &node.kind else { panic!("area type") };
+            let bounds = |t: &TextObject| t.area_frame().unwrap().bounds().unwrap();
+            let before = bounds(short);
+            assert_eq!(laid_baselines(short).len(), 2, "{options}");
+            let mut grown = TextObject::clone(short);
+            assert!(s.fit_last_lines(&mut grown), "{options}");
+            let want: Vec<f64> = laid_baselines(&grown).into_iter().map(|y| y + 2.0).collect();
+            assert_eq!(want.len(), 3, "{options}");
+            s.lines = want.iter().map(|y| (10.0, *y)).collect();
+
+            assert!(s.place_first_line(&mut node, 0, template, to_doc), "{options}");
+            let NodeKind::Text(mut t) = node.kind else { panic!("area type") };
+            assert!(!s.fit_first_line(&mut t), "{options}");
+            assert!(s.fit_last_lines(&mut t), "{options}");
+            let at = laid_baselines(&t);
+            assert_eq!(at.len(), want.len(), "{options}");
+            assert!(at.iter().zip(&want).all(|(a, b)| (a - b).abs() < 1e-6), "{options}: {at:?} for {want:?}");
+            let after = bounds(&t);
+            let kept = |b: Rect| if center { b.center().y } else { b.y1 };
+            assert!(after.height() > before.height() && (kept(after) - kept(before)).abs() < 1e-6, "{options}: {before:?} to {after:?}");
+        }
+    }
+
+    /// The first line goes where the file has it and the First Baseline its frame keeps stays (Ascent
+    /// for one that isn't read). A line whose place its minimum sets stays there, as a fixed one does.
+    #[test]
+    fn a_first_baseline_the_frame_keeps_stays_with_its_line_where_the_file_has_it() {
+        use vectorcraft_doc::FirstBaseline as F;
+        for (options, kind) in [
+            ("", F::Ascent),
+            ("/10 << /0 6 /1 0 >>", F::Ascent),
+            ("/10 << /0 2 /1 0 >>", F::CapHeight),
+            ("/10 << /0 3 /1 0 >>", F::Leading),
+            ("/10 << /0 4 /1 0 >>", F::XHeight),
+            ("/10 << /0 5 /1 0 >>", F::EmBoxHeight),
+        ] {
+            let want = laid_baselines(&placed_area("Heading\r", &[options], &[]).1)[0] - 3.0;
+            let (placed, t) = placed_area("Heading\r", &[options], &[want]);
+            assert_eq!((placed, t.area.first_baseline, t.area.first_baseline_min), (true, kind, 0.0), "{options}");
+            let at = laid_baselines(&t)[0];
+            assert!((at - want).abs() < 1e-6, "{options}: {at} for {want}");
+        }
+        for options in ["/10 << /0 2 /1 30 >>", "/10 << /0 0 /1 30 >>"] {
+            let (placed, t) = placed_area("Heading\r", &[options], &[47.0]);
+            assert_eq!((placed, t.area.line_shift), (false, None), "{options}");
+            let at = laid_baselines(&t)[0];
+            assert!((at - 50.0).abs() < 1e-6, "{options}: {at}, 30 below the frame's top at 20");
+        }
+    }
+
+    /// A first line of stretched type goes where the file has it when it is farther than
+    /// [`SAME_LINE`] from there on the canvas, whatever the distance is in the type's own space.
+    #[test]
+    fn a_first_line_of_stretched_type_is_placed_by_its_distance_on_the_canvas() {
+        for (x, y) in [(0.5, 2.0), (2.0, 0.5)] {
+            let options = format!("/2 [ {x:?} 0 0 {y:?} 0 0 ]");
+            let (_, t) = placed_area("Heading\r", &[&options], &[]);
+            assert_eq!(t.xf.as_coeffs()[..4], [x, 0.0, 0.0, y]);
+            let on_canvas = |t: &TextObject| (t.xf * Point::new(0.0, laid_baselines(t)[0])).y;
+            let here = on_canvas(&t);
+            for (by, moves) in [(0.4, false), (0.6, true), (-0.4, false), (-0.6, true)] {
+                // The file has its lines in the frame's own space, before the stretch.
+                let (placed, t) = placed_area("Heading\r", &[&options], &[(here + by) / y]);
+                let want = if moves { here + by } else { here };
+                assert_eq!((placed, t.area.line_shift.is_some()), (moves, moves), "{options}, {by}");
+                assert!((on_canvas(&t) - want).abs() < 1e-6, "{options}, {by}: {} for {want}", on_canvas(&t));
+            }
+        }
+    }
+
+    /// A first line farther than its ascent from where First Baseline puts it gets a fixed first
+    /// baseline where the file has it, when its frame has none of its own; those of the frames after
+    /// it don't count. One of its own stays, with the line where it puts it.
+    #[test]
+    fn a_first_line_far_from_its_first_baseline_is_fixed_where_the_file_has_it() {
+        use vectorcraft_doc::FirstBaseline as F;
+        let cap = "/10 << /0 2 /1 0 >>";
+        for frames in [vec![""], vec!["", cap]] {
+            let (placed, t) = placed_area("Heading\r", &frames, &[80.0]);
+            assert_eq!((placed, t.area.first_baseline, t.area.line_shift), (true, F::Fixed, None), "{frames:?}");
+            let at = laid_baselines(&t)[0];
+            assert!((at - 80.0).abs() < 1e-6, "{frames:?}: {at}");
+        }
+        let (placed, t) = placed_area("Heading\r", &[cap], &[80.0]);
+        assert_eq!((placed, t.area.first_baseline, t.area.line_shift), (false, F::CapHeight, None));
+        assert_eq!(laid_baselines(&t), laid_baselines(&placed_area("Heading\r", &[cap], &[]).1));
+    }
+
+    #[test]
+    fn an_area_frame_s_vertical_alignment_is_read() {
+        use vectorcraft_doc::VerticalAlign as V;
+        for (options, align) in [
+            ("", V::Top),
+            ("/13 0", V::Top),
+            ("/13 1", V::Center),
+            ("/13 2", V::Bottom),
+            ("/13 3", V::Justify),
+            // No alignment that is known.
+            ("/13 4", V::Top),
+            ("/13 -1", V::Top),
+            ("/13 1.5", V::Top),
+            ("/13 (1)", V::Top),
+        ] {
+            assert_eq!(area_of(vec![area_frame(options)], 0, 1.0).vertical_align, align, "{options}");
+        }
+    }
+
+    /// The lines go where the file has them and the frame's alignment stays: with Center and Bottom all
+    /// by as much as the first, with Justify the first and the last each by its own distance. Each row
+    /// or column has its own first line. Lines stay where Center and Bottom put them when the file has
+    /// one less, or has one in another row or column.
+    #[test]
+    fn aligned_area_type_s_lines_go_where_the_file_has_them() {
+        use vectorcraft_doc::VerticalAlign as V;
+        let text = "One\rTwo\rSix\r";
+        let own = |options: &str| laid_baselines(&placed_area(text, &[options], &[]).1);
+        for (options, align, moves) in [
+            ("/13 0", V::Top, [-2.0, -2.0, -2.0]),
+            ("/13 1", V::Center, [-2.0, -2.0, -2.0]),
+            ("/13 2", V::Bottom, [3.0, 3.0, 3.0]),
+            ("/13 3", V::Justify, [-2.0, 0.5, 3.0]),
+            ("/13 3", V::Justify, [0.0, 1.5, 3.0]),
+            ("/13 3", V::Justify, [-2.0, -1.0, 0.0]),
+            ("/3 2 /7 6 /9 5 /13 1", V::Center, [-2.0, -2.0, -2.0]),
+            ("/3 2 /7 6 /9 5 /13 3", V::Justify, [-2.0, 0.0, -2.0]),
+        ] {
+            let want: Vec<f64> = own(options).iter().zip(moves).map(|(y, by)| y + by).collect();
+            let (placed, t) = placed_area(text, &[options], &want);
+            let kept = (t.area.first_baseline, t.area.vertical_align);
+            assert_eq!((placed, kept), (true, (vectorcraft_doc::FirstBaseline::Ascent, align)), "{options}");
+            let at = laid_baselines(&t);
+            assert_eq!((at.len(), want.len()), (3, 3), "{options}");
+            assert!(at.iter().zip(&want).all(|(a, b)| (a - b).abs() < 1e-6), "{options}: {at:?} for {want:?}");
+        }
+        for (options, below_second) in [("/13 1", None), ("/13 2", None), ("/3 2 /7 6 /9 5 /13 1", Some(7.0))] {
+            let own = own(options);
+            let mut file = vec![own[0] - 2.0, own[1] - 2.0];
+            file.extend(below_second.map(|by| own[1] + by));
+            let (placed, t) = placed_area(text, &[options], &file);
+            assert_eq!((placed, t.area.line_shift, laid_baselines(&t)), (false, None, own), "{options}");
+        }
+        // Eight lines in two columns: the file has those of the second there, or beside the first's.
+        let (text, options) = ("1\r2\r3\r4\r5\r6\r7\r8\r", "/4 2 /8 18 /13 1");
+        let (_, t) = placed_area(text, &[options], &[]);
+        let own = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t).lines;
+        assert_eq!((own.len(), own[0].region, own[7].region), (8, 0, 1));
+        for second in [true, false] {
+            let file = own.iter().map(|l| (if second { l.x0 } else { own[0].x0 }, l.baseline - 2.0)).collect();
+            assert_eq!(placed_area_at(text, &[options], file).0, second, "in the second column: {second}");
+        }
+        // Lines with a negative indent start before their column, in the gutter or the column before.
+        let hanging = Para { first_indent: -4.0, ..Para::default() };
+        for options in ["/4 2 /8 18 /13 1", "/4 2 /8 0 /13 1"] {
+            let (_, t) = placed_paragraphs(text, &hanging, &[options], vec![]);
+            let lay = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t);
+            let own = &lay.lines;
+            assert_eq!((own.len(), own[0].region, own[7].region), (8, 0, 1), "{options}");
+            assert!(own.iter().all(|l| (l.x0 - lay.frames[l.region].x0 + 4.0).abs() < 1e-6), "{options}: {own:?}");
+            for second in [true, false] {
+                let file = own.iter().map(|l| (if second { l.x0 } else { own[0].x0 }, l.baseline - 2.0)).collect();
+                assert_eq!(placed_paragraphs(text, &hanging, &[options], file).0, second, "{options}, in the second column: {second}");
+            }
+        }
+        // Lines that run on into the second column start in the first: one that starts in the second is
+        // another column's in the file.
+        let (text, long) = ("One two three four six\r".repeat(8), Para { right_indent: -80.0, ..Para::default() });
+        let options = "/4 2 /8 0 /13 1";
+        let (_, t) = placed_paragraphs(&text, &long, &[options], vec![]);
+        let lay = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t);
+        let (own, second) = (&lay.lines, lay.frames[1].x0);
+        let last = own.iter().filter(|l| l.region == 0).count() - 1;
+        assert!(own.len() == 8 && last < 7, "{own:?}");
+        assert!(own[last].x1 > second + 1.0, "the first column's last line runs on into the second: {:?}", own[last]);
+        for moved in [false, true] {
+            let file = own.iter().enumerate().map(|(k, l)| (if moved && k == last { second } else { l.x0 }, l.baseline - 2.0)).collect();
+            assert_eq!(placed_paragraphs(&text, &long, &[options], file).0, !moved, "that line in the second column: {moved}");
+        }
+        // An empty line of right-aligned type starts where its column ends, which is where the second starts.
+        let (text, right) = ("1\r2\r\r4\r5\r6\r7\r8\r", Para { justify: 1, ..Para::default() });
+        let (_, t) = placed_paragraphs(text, &right, &[options], vec![]);
+        let lay = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t);
+        let own = &lay.lines;
+        assert!(own.len() == 8 && own[2].region == 0 && (own[2].x0 - lay.frames[1].x0).abs() < 1e-6, "{own:?}");
+        let file = own.iter().map(|l| (l.x0, l.baseline - 2.0)).collect();
+        assert!(placed_paragraphs(text, &right, &[options], file).0, "each line in its column");
+    }
+
+    /// The lines of vertical type in two parts, one below the other, go where the file has them when each
+    /// starts in its part. Without a gutter between the parts, a line that the file starts where the second
+    /// part does isn't in the first.
+    #[test]
+    fn vertical_lines_go_where_the_file_has_them_in_their_parts() {
+        let (template, to_doc) = ((CANVAS_CENTRE, -CANVAS_CENTRE), Affine::new([1.0, 0.0, 0.0, -1.0, 0.0, 0.0]));
+        let laid = |lines: Vec<(f64, f64)>| {
+            let mut s = story(&"1\r".repeat(16), &[], &Para::default());
+            s.frames = vec![area_frame("/4 2 /8 0 /13 1")];
+            (s.vertical, s.lines) = (true, lines);
             let mut node = s.node(NodeId(0), 0, template, to_doc).unwrap();
             let placed = s.place_first_line(&mut node, 0, template, to_doc);
             let NodeKind::Text(t) = node.kind else { panic!("area type") };
-            (placed, t.area.first_baseline)
+            (placed, vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t))
         };
-        let placed = |options: &str| placed_in(&[options]);
-        assert_eq!(placed("/10 << /0 2 /1 0 >>"), (false, vectorcraft_doc::FirstBaseline::CapHeight));
-        assert_eq!(placed("/10 << /0 5 /1 0 >>"), (false, vectorcraft_doc::FirstBaseline::EmBoxHeight));
-        // Without one (Ascent), or with one that isn't read, the line goes where the file has it.
-        assert_eq!(placed(""), (true, vectorcraft_doc::FirstBaseline::Fixed));
-        assert_eq!(placed("/10 << /0 6 /1 0 >>"), (true, vectorcraft_doc::FirstBaseline::Fixed));
-        // Another frame of the thread keeping one doesn't count for the first.
-        assert_eq!(placed_in(&["", "/10 << /0 2 /1 0 >>"]), (true, vectorcraft_doc::FirstBaseline::Fixed));
+        let (_, own) = laid(vec![]);
+        let last = own.lines.iter().filter(|l| l.region == 0).count() - 1;
+        assert!(own.lines.len() == 16 && last < 15 && own.lines[15].region == 1, "{:?}", own.lines);
+        let columns: Vec<Point> = own.baselines().iter().map(|b| b.0).collect();
+        for moved in [false, true] {
+            // So far down from the anchor, and so far left of it, 2 points further right than here.
+            let start = |k: usize, at: Point| if moved && k == last { own.frames[1].y0 } else { at.y };
+            let file = columns.iter().enumerate().map(|(k, at)| (start(k, *at), -(at.x + 2.0))).collect();
+            let (placed, at) = laid(file);
+            assert_eq!(placed, !moved, "that line in the second part: {moved}");
+            let by = if moved { 0.0 } else { 2.0 };
+            assert!(at.baselines().iter().zip(&columns).all(|(a, b)| (a.0.x - b.x - by).abs() < 1e-6), "{moved}: {:?}", at.baselines());
+        }
+    }
+
+    /// The first line of justified type goes where the file has it, and the last one stays where Justify
+    /// puts it when the file has one line less, or has it farther away than the first one's ascent.
+    #[test]
+    fn justified_area_type_keeps_its_first_shift_when_the_last_cannot_be_used() {
+        let (text, options) = ("One\rTwo\rSix\r", ["/13 3"]);
+        let (_, plain) = placed_area(text, &options, &[]);
+        let lines = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &plain).lines;
+        let [first, middle, last] = lines.as_slice() else { panic!("three lines: {lines:?}") };
+        let first_at = first.baseline - 2.0;
+        for file in [vec![first_at, last.baseline + 2.0], vec![first_at, middle.baseline, last.baseline + 1.25 * first.ascent]] {
+            let (placed, t) = placed_area(text, &options, &file);
+            assert!(placed, "{file:?}");
+            let shift = t.area.line_shift.expect("the first line keeps its shift");
+            assert!((shift.first + 2.0 / first.ascent).abs() < 1e-6, "{file:?}: {shift:?}");
+            assert_eq!(shift.last, 0.0, "{file:?}");
+        }
+    }
+
+    /// Lines that the file has farther than the first one's ascent from where Center and Bottom put them
+    /// stay there, with the frame's First Baseline and alignment.
+    #[test]
+    fn centered_lines_farther_away_than_their_ascent_stay_centered() {
+        use vectorcraft_doc::{FirstBaseline, VerticalAlign};
+        let text = "One\rTwo\rSix\r";
+        for (options, align) in [("/13 1", VerticalAlign::Center), ("/13 2", VerticalAlign::Bottom)] {
+            let (_, plain) = placed_area(text, &[options], &[]);
+            let lines = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &plain).lines;
+            assert_eq!(lines.len(), 3, "{align:?}");
+            let file: Vec<f64> = lines.iter().map(|l| l.baseline - 1.25 * lines[0].ascent).collect();
+            let (placed, t) = placed_area(text, &[options], &file);
+            let kept = (t.area.first_baseline, t.area.vertical_align, t.area.line_shift);
+            assert_eq!((placed, kept), (false, (FirstBaseline::Ascent, align, None)));
+            assert_eq!(laid_baselines(&t), laid_baselines(&plain), "{align:?}");
+        }
+    }
+
+    /// Type that a file centers in its frame comes in centered, its line where the file has it, and
+    /// aligned to the top it has no gap above it. The file centers the em box, whose top is the type's
+    /// ascent above the baseline: 9.31 pt for 13 pt type. An Ascent measured by the letters has the line
+    /// there without a line shift. With one measured by the font the line is where the file would have it
+    /// at twice the size too.
+    #[test]
+    fn centered_area_type_has_no_gap_above_it_once_it_is_aligned_to_the_top() {
+        use vectorcraft_doc::VerticalAlign;
+        // The frame is 100 pt tall, its top at 20.
+        let centered = |size: f64| 20.0 + 50.0 + (2.0 * 9.31 / 13.0 - 1.0) * size / 2.0;
+        let mut frame = area_frame("/13 1");
+        let (placed, t) = placed_in("Heading\r", &Para::default(), vec![frame.clone()], vec![(10.0, centered(13.0))]);
+        assert_eq!((placed, t.area.vertical_align, t.area.line_shift), (false, VerticalAlign::Center, None));
+        assert!((laid_baselines(&t)[0] - centered(13.0)).abs() <= SAME_LINE, "{:?}", laid_baselines(&t));
+        let FrameKind::Area(_, options, _) = &mut frame else { panic!("area frame") };
+        options.by_font = true;
+        let (placed, t) = placed_in("Heading\r", &Para::default(), vec![frame], vec![(10.0, centered(13.0))]);
+        assert_eq!((placed, t.area.vertical_align, t.area.first_baseline_min), (true, VerticalAlign::Center, 0.0));
+        for size in [13.0, 26.0] {
+            let mut t = t.clone();
+            t.runs[0].style.size = size;
+            let at = laid_baselines(&t)[0];
+            assert!((at - centered(size)).abs() < 1e-6, "{size} pt: {at} for {}", centered(size));
+        }
+        for align in [VerticalAlign::Top, VerticalAlign::Bottom, VerticalAlign::Justify] {
+            let mut aligned = t.clone();
+            aligned.area.vertical_align = align;
+            let mut new = aligned.clone();
+            new.area.line_shift = None;
+            assert_eq!(laid_baselines(&aligned), laid_baselines(&new), "{align:?}: as in a new frame");
+        }
+        let mut top = t;
+        top.area.vertical_align = VerticalAlign::Top;
+        let first = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &top).lines.remove(0);
+        assert!((first.baseline - (20.0 + first.ascent)).abs() < 1e-6, "{first:?}");
     }
 
     #[test]
     fn area_frame_options_that_cannot_be_read_keep_their_defaults() {
-        let defaults = vectorcraft_doc::AreaOptions::default();
+        let defaults = vectorcraft_doc::AreaOptions { first_baseline_measure: FirstBaselineMeasure::Letters, ..Default::default() };
         let bad = [
             "/3 0 /4 2.5 /7 -1 /8 (x)",
             "/3 NaN /4 inf /7 NaN /8 -inf /10 [ 1 2 ]",
@@ -8604,7 +9202,8 @@ mod tests {
 
     #[test]
     fn area_frame_without_options_comes_in_as_before() {
-        assert_eq!(area_of(vec![area_frame("")], 0, 1.0), vectorcraft_doc::AreaOptions::default());
+        let defaults = vectorcraft_doc::AreaOptions { first_baseline_measure: FirstBaselineMeasure::Letters, ..Default::default() };
+        assert_eq!(area_of(vec![area_frame("")], 0, 1.0), defaults);
         assert_eq!(area_frame(""), FrameKind::Area(area_segments(), AreaFrame::default(), NO_MATRIX));
     }
 
@@ -8665,7 +9264,7 @@ mod tests {
         // Further right in the file: there.
         s.lines = vec![(0.0, 210.0 - own - 3.0)];
         let (placed, at, fb) = first(&s, true);
-        assert!(placed && fb == vectorcraft_doc::FirstBaseline::Fixed, "{fb:?}");
+        assert!(placed && fb == vectorcraft_doc::FirstBaseline::Ascent, "{fb:?}");
         assert!(at.is_some_and(|x| (x - (own + 3.0)).abs() < 1e-6), "{at:?} for {}", own + 3.0);
         // Scaled characters (a column of another width) go there too.
         s.runs[0].1.v_scale = 2.0;

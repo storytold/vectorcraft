@@ -29,6 +29,61 @@ impl VerticalAlign {
     }
 }
 
+/// How [`AreaOptions::first_baseline`] measures an Ascent and an Em Box Height. The other options
+/// are the same with either measure, and vertical type always has the font's.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum FirstBaselineMeasure {
+    /// By the font's vertical metrics. Ascent is the font's ascent. Em Box Height is the top of a
+    /// box one em tall at the center of an ideograph's cell in the font's vertical metrics, or 0.88 em
+    /// in a font without such a cell. Type that names no measure has
+    /// this one.
+    #[default]
+    Font,
+    /// By the font's letters. Ascent is the top of the letter d, whether or not the line has one, or
+    /// the font's ascent in a font without the letter. Em Box Height is the top of the same box
+    /// in an ideograph's cell. In a font without such a cell it is the top of the em box that the font's baseline table
+    /// or, in a Chinese, Japanese or Korean font, its metrics and ideographs give. In any other font it
+    /// is half the sum of one em and the cap height, or 0.88 em when the font gives none of these. New
+    /// area type has this one.
+    Letters,
+}
+
+/// How much lower the file that area type came from sets its lines than the First Baseline and the
+/// vertical alignment of its [`AreaOptions`] set them here (below 0: higher). Each distance is a
+/// share of the ascent of the first line in each row/column, so it grows and shrinks with the type.
+/// [`super::TextObject::lines_lower`] gives the shares in use.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct LineShift {
+    /// The First Baseline the distances were measured with.
+    pub first_baseline: FirstBaseline,
+    /// The measure that First Baseline had ([`AreaOptions::measure`]); the font's is left out when
+    /// saved.
+    #[serde(skip_serializing_if = "crate::skip::is_default")]
+    pub first_baseline_measure: FirstBaselineMeasure,
+    /// The vertical alignment the distances were measured with.
+    pub vertical_align: VerticalAlign,
+    /// The first line's distance. All lines move by it, except with Justify.
+    #[serde(deserialize_with = "de_share", skip_serializing_if = "crate::skip::is_default")]
+    pub first: f64,
+    /// With Justify, the last line's distance from where the alignment puts it. The lines between the
+    /// two move by their part of both. 0 with the other alignments.
+    #[serde(deserialize_with = "de_share", skip_serializing_if = "crate::skip::is_default")]
+    pub last: f64,
+}
+
+impl LineShift {
+    /// The largest share, up or down. One past it is read as 0.
+    pub const MAX: f64 = 1.0;
+}
+
+/// A share of [`LineShift`], 0 in place of one past [`LineShift::MAX`].
+fn de_share<'de, D: serde::Deserializer<'de>>(d: D) -> Result<f64, D::Error> {
+    let share = f64::deserialize(d)?;
+    Ok(if share.abs() <= LineShift::MAX { share } else { 0.0 })
+}
+
 /// Area Type Options › Text Flow: the order text fills the cells of area type with several rows
 /// and columns.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -190,10 +245,19 @@ pub struct AreaOptions {
     /// Inset from the frame edges in points.
     pub inset: f64,
     pub first_baseline: FirstBaseline,
+    /// How [`Self::first_baseline`] measures an Ascent and an Em Box Height. The font's metrics, the
+    /// default, are left out when saved.
+    #[serde(skip_serializing_if = "crate::skip::is_default")]
+    pub first_baseline_measure: FirstBaselineMeasure,
     /// Minimum first-baseline offset in points.
     pub first_baseline_min: f64,
     /// Vertical alignment of the lines in each row/column.
     pub vertical_align: VerticalAlign,
+    /// Where the `.ai` file this type came from sets its lines, when that isn't where
+    /// [`Self::first_baseline`] and [`Self::vertical_align`] set them here. `None` for other type
+    /// (left out when saved).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub line_shift: Option<LineShift>,
     /// Text Flow: by columns (the default, left out when saved) or by rows.
     #[serde(skip_serializing_if = "crate::skip::is_default")]
     pub flow: TextFlow,
@@ -220,8 +284,10 @@ impl Default for AreaOptions {
             row_gutter: None,
             inset: 0.0,
             first_baseline: FirstBaseline::Ascent,
+            first_baseline_measure: FirstBaselineMeasure::Font,
             first_baseline_min: 0.0,
             vertical_align: VerticalAlign::Top,
+            line_shift: None,
             flow: TextFlow::Columns,
             fit: AreaFit::None,
             word_gap: Self::DEFAULT_WORD_GAP,
@@ -239,6 +305,14 @@ impl AreaOptions {
     pub const DEFAULT_WORD_GAP: f64 = 100.0;
     /// Block's line gap range in points.
     pub const LINE_GAP: (f64, f64) = (-1296.0, 1296.0);
+    /// The measure that [`Self::first_baseline`] uses: [`Self::first_baseline_measure`] for an Ascent
+    /// and an Em Box Height, and the font's for the options that are the same with either.
+    pub fn measure(&self) -> FirstBaselineMeasure {
+        match self.first_baseline {
+            FirstBaseline::Ascent | FirstBaseline::EmBoxHeight => self.first_baseline_measure,
+            FirstBaseline::CapHeight | FirstBaseline::XHeight | FirstBaseline::Leading | FirstBaseline::Fixed => FirstBaselineMeasure::Font,
+        }
+    }
     /// Multiplies the lengths of the options by the scale of their type: the gutter between columns,
     /// which are apart along the lines, by `along`, and the one between rows and the first
     /// baseline's minimum by `between`. A frame of one cell keeps its unused gutters.
@@ -264,6 +338,23 @@ impl AreaOptions {
         }
         self.gutter = super::round_drawn_length(self.gutter * k);
         self.row_gutter = self.row_gutter.map(|rows| super::round_drawn_length(rows * k));
+    }
+    /// How much lower the first and the last line of each row/column are set than First Baseline and
+    /// the vertical alignment say, as shares of the first line's ascent ([`LineShift`]): 0 for each
+    /// once either option, or the measure of the first ([`Self::measure`]), is another than it was
+    /// measured with. Top and Justify both hang the first line from the top, so the first line's share
+    /// holds for both when it was measured with one. Only Justify has a share for the last line.
+    /// [`super::TextObject::lines_lower`] gives the shares of type, vertical type included.
+    pub(crate) fn lines_lower(&self) -> (f64, f64) {
+        use VerticalAlign::{Justify, Top};
+        let now = (self.first_baseline, self.measure());
+        let Some(shift) = self.line_shift.filter(|s| (s.first_baseline, s.first_baseline_measure) == now) else { return (0.0, 0.0) };
+        match (shift.vertical_align, self.vertical_align) {
+            (Justify, Justify) => (shift.first, shift.last),
+            (Top, Justify) | (Justify, Top) => (shift.first, 0.0),
+            (measured, now) if measured == now => (shift.first, 0.0),
+            _ => (0.0, 0.0),
+        }
     }
     fn is_default_word_gap(v: &f64) -> bool {
         *v == Self::DEFAULT_WORD_GAP

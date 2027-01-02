@@ -9,8 +9,8 @@ use craft_geom::{Affine, Rect, shapes};
 use serde_json::{Value, json};
 use vectorcraft_doc::text::TypeStyles;
 use vectorcraft_doc::{
-    AreaFit, CharStyle, Document, Justify, LockedArtboards, Node, NodeId, NodeKind, ParaStyle, QuoteContext, Quotes, TabAlign, TabStop, TextKind,
-    TextObject, TextRun,
+    AreaFit, AreaOptions, CharStyle, Document, FirstBaselineMeasure, Justify, LockedArtboards, Node, NodeId, NodeKind, ParaStyle, QuoteContext,
+    Quotes, TabAlign, TabStop, TextKind, TextObject, TextRun,
 };
 use vectorcraft_text::LineInfo;
 
@@ -19,7 +19,7 @@ use super::object::choice;
 use super::textedit::CharChange;
 use super::textstyles::PlainType;
 use super::threads::ThreadIndex;
-use super::typecmd::{area_text, block_gaps, needed_room, refresh_bounds};
+use super::typecmd::{area_text, block_gaps, first_baseline_measure, needed_room, note_first_baseline, refresh_bounds};
 use super::{
     CommandSpec, EngineError, Result, Session, bad, checked_ids_param, cmd, find_command, has_clipboard, has_doc, has_selection, in_range, index_opt,
     named_id, named_ids, number_in, object_param, switch_or, targets, text_param,
@@ -50,7 +50,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Convert To Area Type",
             ["Type"],
             None,
-            "{ids?|id? (point type that is hidden, locked or on a locked artboard is refused)} point type → area type in a frame around its lines, which stay where they are: the frame's top is as far above the first line as the default first baseline puts it, so letters can reach out of the frame, the frame holds the paragraphs' indents, which change where paragraphs are aligned to different sides, a line its alignment justifies stretches to the room between its indents, and the text gets the default text.areaOptions but its fit, wordGap and lineGap → {ids}",
+            "{ids?|id? (point type that is hidden, locked or on a locked artboard is refused), firstBaselineMeasure?: letters (as text.create)} point type → area type in a frame around its lines, which stay where they are: the frame's top is as far above the first line as the default first baseline puts it, so letters can reach out of the frame, the frame holds the paragraphs' indents, which change where paragraphs are aligned to different sides, a line its alignment justifies stretches to the room between its indents, and the text gets the default text.areaOptions but its fit, wordGap and lineGap → {ids}",
             |s| has_selected_text_kind(s, |kinds| kinds.point, "select point type"),
             to_area
         ),
@@ -95,7 +95,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Dynamic Text",
             ["Type"],
             None,
-            "{ids?|id?, on?: bool, wordGap?: % of a word space 0..1000 (100), lineGap?: pt -1296..1296 (0)} turn Dynamic Text on or off for the selected type on a path and area type, or turn it on for point type (on omitted: the opposite of the first object's setting, point type counting as off, or on when a gap is given). On type on a path, the layout scales the text by one factor (every character's size, leading and baseline shift; Type on a Path Options › Spacing stays) so that it fills the span between its start and end brackets, larger or smaller, and fits it again after every edit to the text, the path or the brackets; the first character's size moves in steps of 0.1 pt within 0.1 to 1,296 pt, and at 0.1 pt text that still runs past the end bracket overflows. The stored sizes keep their proportions. On area type it is Block: each line as typed (each paragraph, and each forced line break in one; lines are not broken again) is set to the frame's width, less the inset, the gutters and the paragraph's indents, by changing its font size only: its first character's size, in steps of 0.1 pt within 0.1 to 1,296 pt, the line's other characters keeping their proportions to it, with baseline shifts following. Every character's leading is its size plus lineGap (a leading change on the text, from text.setStyle, text.setRangeStyle, type.step, a character style or Text Tweaker, sets lineGap to the new leading less the size of the first character changed), and the layout sets every paragraph with wordGap as its Desired word spacing, its Minimum or Maximum moving out to wordGap when wordGap lies outside it (the paragraphs keep their own Justification… values, which apply again when Block is off; the gaps are area type's, and are kept while Block is off; a gap with no area type in the selection, and no point type it turns into area type, is an error). The sizes are written into the characters and fitted again after every edit to the text or the frame, in the same undo step; at a size limit a line can be narrower than the frame or wrap. An empty line keeps its size. Block replaces Auto Size and Shrink Text to Fit (Area Type Options › Block is the same setting). Off, the text keeps the sizes it was drawn at. Turning it on turns point type into area type with Block on, with the default Area Type Options but the gaps (options kept from an earlier frame do not carry over): the frame is as wide (along the lines) as the widest line as typed with its paragraph's indents, so that line keeps its size and sits where it was (by its own alignment), the other lines are set to that width (when negative indents take more than that line's width, the frame is as wide as the line, and Block makes it larger), and the frame then grows in depth (down, or to the left for vertical type) to hold every fitted line, around any Text Wrap objects above it; the gaps apply to it as to area type. Point type with no line to fit (empty, or only spaces and breaks) is left as it is, and so is point type when it is turned off; a selection holding type in a thread is refused (threading type turns Dynamic Text off, keeping its drawn sizes). When nothing changes, no undo step is recorded → {on, ids, fitScale (the first object's factor; 1 when off and for area type), wordGap?, lineGap? (the first area type's; left out without area type)}",
+            "{ids?|id?, on?: bool, wordGap?: % of a word space 0..1000 (100), lineGap?: pt -1296..1296 (0), firstBaselineMeasure?: letters (for point type it turns into area type, as text.create)} turn Dynamic Text on or off for the selected type on a path and area type, or turn it on for point type (on omitted: the opposite of the first object's setting, point type counting as off, or on when a gap is given). On type on a path, the layout scales the text by one factor (every character's size, leading and baseline shift; Type on a Path Options › Spacing stays) so that it fills the span between its start and end brackets, larger or smaller, and fits it again after every edit to the text, the path or the brackets; the first character's size moves in steps of 0.1 pt within 0.1 to 1,296 pt, and at 0.1 pt text that still runs past the end bracket overflows. The stored sizes keep their proportions. On area type it is Block: each line as typed (each paragraph, and each forced line break in one; lines are not broken again) is set to the frame's width, less the inset, the gutters and the paragraph's indents, by changing its font size only: its first character's size, in steps of 0.1 pt within 0.1 to 1,296 pt, the line's other characters keeping their proportions to it, with baseline shifts following. Every character's leading is its size plus lineGap (a leading change on the text, from text.setStyle, text.setRangeStyle, type.step, a character style or Text Tweaker, sets lineGap to the new leading less the size of the first character changed), and the layout sets every paragraph with wordGap as its Desired word spacing, its Minimum or Maximum moving out to wordGap when wordGap lies outside it (the paragraphs keep their own Justification… values, which apply again when Block is off; the gaps are area type's, and are kept while Block is off; a gap with no area type in the selection, and no point type it turns into area type, is an error). The sizes are written into the characters and fitted again after every edit to the text or the frame, in the same undo step; at a size limit a line can be narrower than the frame or wrap. An empty line keeps its size. Block replaces Auto Size and Shrink Text to Fit (Area Type Options › Block is the same setting). Off, the text keeps the sizes it was drawn at. Turning it on turns point type into area type with Block on, with the default Area Type Options but the gaps (options kept from an earlier frame do not carry over): the frame is as wide (along the lines) as the widest line as typed with its paragraph's indents, so that line keeps its size and sits where it was (by its own alignment), the other lines are set to that width (when negative indents take more than that line's width, the frame is as wide as the line, and Block makes it larger), and the frame then grows in depth (down, or to the left for vertical type) to hold every fitted line, around any Text Wrap objects above it; the gaps apply to it as to area type. Point type with no line to fit (empty, or only spaces and breaks) is left as it is, and so is point type when it is turned off; a selection holding type in a thread is refused (threading type turns Dynamic Text off, keeping its drawn sizes). When nothing changes, no undo step is recorded → {on, ids, fitScale (the first object's factor; 1 when off and for area type), wordGap?, lineGap? (the first area type's; left out without area type)}",
             has_dynamic_type,
             dynamic_text
         ),
@@ -891,17 +891,19 @@ fn smart_punctuation(s: &mut Session, p: &Value) -> Result<Value> {
 fn to_area(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "type.convertToAreaType";
     let ids = texts(s, p, C)?;
+    let measure = first_baseline_measure(s, p, C)?;
     // With no point type among the objects, the document and its undo history stay as they are.
     if !converts(s, p, &ids, |kind| matches!(kind, TextKind::Point), C)? {
         return Ok(ids_json(&ids));
     }
+    note_first_baseline(s, measure);
     s.edit("Convert To Area Type", |d, _| {
         for id in &ids {
             let Some(NodeKind::Text(t)) = d.node_mut(*id).map(|n| &mut n.kind) else { continue };
             if !matches!(t.kind, TextKind::Point) {
                 continue;
             }
-            point_to_area(t);
+            point_to_area(t, measure);
         }
         Ok(())
     })?;
@@ -913,13 +915,13 @@ fn to_area(s: &mut Session, p: &Value) -> Result<Value> {
 /// rewrap. The frame is wide enough for area type to set every line in it, and its top is
 /// where area type measures the first line from, so letters taller than that reach out of it. The
 /// Area Type Options are the defaults but for how the frame and its text fit each other and Dynamic
-/// Text's gaps.
-pub(super) fn point_to_area(t: &mut TextObject) {
+/// Text's gaps, with the first baseline measured by `measure`.
+pub(super) fn point_to_area(t: &mut TextObject, measure: FirstBaselineMeasure) {
     // Options point type kept from a frame it had before (columns, inset, alignment, first
     // baseline) do not carry over to the new frame, where they would move the lines or leave some
     // out. Auto Size and Shrink Text to Fit move no line that fits, and stay.
-    let vectorcraft_doc::AreaOptions { fit, word_gap, line_gap, .. } = t.area;
-    t.area = vectorcraft_doc::AreaOptions { fit, word_gap, line_gap, ..Default::default() };
+    let AreaOptions { fit, word_gap, line_gap, .. } = t.area;
+    t.area = AreaOptions { fit, word_gap, line_gap, first_baseline_measure: measure, ..Default::default() };
     let lay = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
     // The frame is worked out in line space, where the lines are; vertical type turns it
     // into text space with the lines.
@@ -950,22 +952,9 @@ pub(super) fn point_to_area(t: &mut TextObject) {
         let (before, after) = anchors.first.sides(slack);
         (b.x0, b.x1) = (b.x0 - before, b.x1 + after);
     }
-    let framed = |top: f64| {
-        let frame = lay.line_xf.transform_rect_bbox(Rect::new(b.x0, top, b.x1, b.y1.max(top + 1.0)));
-        shapes::rectangle(frame)
-    };
-    let first = lay.lines.first();
-    let top = first.map_or(b.y0, |l| l.baseline - l.first_baseline);
-    t.set_new_frame(framed(top));
-    // Area type moves its first line on to make room for its ruby, which point type does not: the
-    // frame's top moves back by as much.
-    if let Some(first) = first.filter(|_| !t.ruby.is_empty()) {
-        let laid = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &TextObject { wrap: vec![], ..t.clone() });
-        let moved = laid.lines.first().map(|l| (lay.line_xf.inverse() * laid.line_xf * craft_geom::Point::new(l.x0, l.baseline)).y - first.baseline);
-        if let Some(moved) = moved.filter(|m| m.is_finite()) {
-            t.set_new_frame(framed(top - moved));
-        }
-    }
+    let top = lay.lines.first().map_or(b.y0, |l| l.baseline - l.first_baseline);
+    let frame = lay.line_xf.transform_rect_bbox(Rect::new(b.x0, top, b.x1, b.y1.max(top + 1.0)));
+    t.set_measured_frame(shapes::rectangle(frame), measure);
     refresh_bounds(t);
 }
 
@@ -1236,22 +1225,23 @@ fn line_indents(para: &ParaStyle, line: &LineInfo, vertical: bool, starts: bool)
 }
 
 /// Point type `t` turned into area type with Dynamic Text's Block on, with the default Area Type
-/// Options but its gaps: the frame takes the room along the lines that keeps the widest line as
-/// typed at its size ([`needed_room`]), placed so that line stays where it is by its own
-/// alignment, and after the fit it takes the depth that holds every line, so nothing overflows.
+/// Options but its gaps and a first baseline measured by `measure`: the frame takes the room along
+/// the lines that keeps the widest line as typed at its size ([`needed_room`]), placed so that line
+/// stays where it is by its own alignment, and after the fit it takes the depth that holds every
+/// line, so nothing overflows.
 /// Lines run in line space (for vertical type, down the page), and the frame is mapped to the
 /// type's own space by the layout's `line_xf`. `wrap` is the Text Wrap shapes the new area type
 /// takes, in the type's own space, which the fit and the depth follow. When negative indents take
 /// more than the widest line's width, the frame is as wide as that line and placed so that the
 /// line keeps its aligned point. None when no line has a
 /// width (empty text, or only spaces and breaks), which Block leaves at its size.
-fn point_to_block(t: &TextObject, wrap: &[vectorcraft_doc::WrapShape]) -> Option<TextObject> {
+fn point_to_block(t: &TextObject, wrap: &[vectorcraft_doc::WrapShape], measure: FirstBaselineMeasure) -> Option<TextObject> {
     let db = vectorcraft_text::FontDb::global();
     // Options point type kept from a frame it had before (columns, inset, alignment, first
     // baseline) do not carry over to the new frame.
     let mut t = t.clone();
     let (word_gap, line_gap) = (t.area.word_gap, t.area.line_gap);
-    t.area = vectorcraft_doc::AreaOptions { word_gap, line_gap, ..Default::default() };
+    t.area = AreaOptions { word_gap, line_gap, first_baseline_measure: measure, ..Default::default() };
     t.wrap = wrap.to_vec();
     let t = &t;
     // The room is measured as Block sets the lines in a frame, with the word gap.
@@ -1273,7 +1263,8 @@ fn point_to_block(t: &TextObject, wrap: &[vectorcraft_doc::WrapShape]) -> Option
     let blanks = &ending[ending.trim_end_matches(|c: char| matches!(c, ' ' | '\t' | '\u{3000}' | '\u{2002}'..='\u{200B}')).len()..];
     let typed = !blanks.is_empty() && !blanks.contains('\t') && line.trailing < 0.0;
     let (lo, hi) = (line.x0 - left, line.x1 - if typed { 0.0 } else { line.trailing } + right);
-    let top = lay.lines.iter().map(|l| l.baseline - l.ascent).fold(first.baseline - first.ascent, f64::min);
+    // Where area type sets its first line from, so letters taller than that reach out of the frame.
+    let top = lay.lines.iter().map(|l| l.baseline - l.first_baseline).fold(first.baseline - first.first_baseline, f64::min);
     let bottom = lay.lines.iter().map(|l| l.baseline + l.descent).fold(top, f64::max);
     if ![lo, hi, top, bottom, room].iter().all(|v| v.is_finite()) {
         return None;
@@ -1286,7 +1277,7 @@ fn point_to_block(t: &TextObject, wrap: &[vectorcraft_doc::WrapShape]) -> Option
     let placed = |sl: f64, depth: f64| lay.line_xf.transform_rect_bbox(Rect::new(lo - sl, top, lo - sl + room, top + depth.max(1.0)));
     let block = |frame: Rect| {
         let mut out = t.clone();
-        out.set_new_frame(shapes::rectangle(frame));
+        out.set_measured_frame(shapes::rectangle(frame), measure);
         out.dynamic_text = true;
         refresh_bounds(&mut out);
         out
@@ -1330,7 +1321,7 @@ fn point_to_block(t: &TextObject, wrap: &[vectorcraft_doc::WrapShape]) -> Option
     }
     let mut grown = start;
     for l in &laid.lines {
-        for y in [l.baseline - l.ascent, l.baseline + l.descent] {
+        for y in [l.baseline - l.first_baseline, l.baseline + l.descent] {
             grown = grown.union_pt(laid.line_xf * craft_geom::Point::new(l.x0, y));
         }
     }
@@ -1815,6 +1806,7 @@ fn threaded_ids(threads: &ThreadIndex, ids: &[NodeId]) -> String {
 fn dynamic_text(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "type.dynamicText";
     let (word_gap, line_gap) = block_gaps(p, C)?;
+    let measure = first_baseline_measure(s, p, C)?;
     let (ids, on, planned, converted) = {
         let d = &s.doc()?.doc;
         let ids: Vec<NodeId> = texts(s, p, C)?.into_iter().filter(|i| dynamic_target(d.node(*i)).is_some()).collect();
@@ -1843,7 +1835,7 @@ fn dynamic_text(s: &mut Session, p: &Value) -> Result<Value> {
             if matches!(t.kind, TextKind::Point) {
                 // Point type has no Dynamic Text of its own: on, it becomes area type with Block
                 // on; off, or with no line to fit, it stays as it is.
-                if let Some(block) = on.then(|| point_to_block(&after, &[])).flatten() {
+                if let Some(block) = on.then(|| point_to_block(&after, &[], measure)).flatten() {
                     planned.push((*id, block));
                     converted.push((*id, after));
                 }
@@ -1870,6 +1862,9 @@ fn dynamic_text(s: &mut Session, p: &Value) -> Result<Value> {
         }
         (ids, on, planned, converted)
     };
+    if !converted.is_empty() {
+        note_first_baseline(s, measure);
+    }
     if !planned.is_empty() {
         let settled = s.edit("Dynamic Text", |d, _| {
             for (id, after) in &planned {
@@ -1885,7 +1880,7 @@ fn dynamic_text(s: &mut Session, p: &Value) -> Result<Value> {
             let changed = vectorcraft_doc::text::resolve_wrap(None, d);
             let mut work = super::textwrap::MAX_WRAP_WORK;
             let settled = super::textwrap::lay_out_wrapped(d, changed, &mut work, |id, t| {
-                let block = converted.iter().find(|(c, _)| *c == id).and_then(|(_, src)| point_to_block(src, &t.wrap));
+                let block = converted.iter().find(|(c, _)| *c == id).and_then(|(_, src)| point_to_block(src, &t.wrap, measure));
                 match block {
                     Some(block) => *t = block,
                     None => refresh_bounds(t),

@@ -191,6 +191,77 @@ fn auto_height_x_vertical_align() {
     assert_tight(&s, id, "longer, justified");
 }
 
+/// Type from a file whose lines are lower than its alignment puts them fills its frame once it has Auto
+/// Size: the first line hangs from the top and the last one ends at the bottom.
+#[test]
+fn auto_height_x_line_shift() {
+    for vertical_align in [VerticalAlign::Center, VerticalAlign::Bottom, VerticalAlign::Justify] {
+        let mut s = session();
+        let id = area(&mut s, 160.0, 100.0, STORY, json!({}));
+        let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        let NodeKind::Text(t) = &mut doc.node_mut(id).unwrap().kind else { panic!("area type") };
+        let first_baseline_measure = t.area.measure();
+        let shift = vectorcraft_doc::LineShift { first_baseline_measure, vertical_align, first: 0.5, last: 0.25, ..Default::default() };
+        (t.area.vertical_align, t.area.line_shift) = (vertical_align, Some(shift));
+        assert_ne!(t.lines_lower(), (0.0, 0.0), "{vertical_align:?}: the file's lines are lower");
+        s.execute("text.areaOptions", &json!({"fit": "autoHeight"})).unwrap();
+        let t = text(&s, id);
+        assert_eq!(t.area.line_shift, None, "{vertical_align:?}");
+        let (b, l) = (frame(&s, id), lay(&t));
+        let (Some(first), Some(last)) = (l.lines.first(), l.lines.last()) else { panic!("{vertical_align:?}: no lines") };
+        let (above, below) = (first.baseline - first.first_baseline - b.y0, b.y1 - last.baseline - last.descent);
+        assert!(above.abs() < 0.01 && below.abs() < 0.01, "{vertical_align:?}: {above} above the lines, {below} below");
+        assert_tight(&s, id, "with a line shift");
+    }
+}
+
+/// Type aligned to the top keeps its line shift with Auto Size, whose frame is as tall as its lines need
+/// with it.
+#[test]
+fn auto_height_keeps_every_line_of_shifted_top_aligned_type() {
+    let mut s = session();
+    let id = area(&mut s, 160.0, 100.0, "One\nTwo\nThree", json!({}));
+    let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let NodeKind::Text(t) = &mut doc.node_mut(id).unwrap().kind else { panic!("area type") };
+    let shift = vectorcraft_doc::LineShift { first_baseline_measure: t.area.measure(), first: 0.5, ..Default::default() };
+    t.area.line_shift = Some(shift);
+    assert_eq!(t.lines_lower(), (0.5, 0.0));
+    let before = lay(t);
+    assert_eq!((before.lines.len(), before.overflow), (3, false));
+
+    s.execute("text.areaOptions", &json!({"fit": "autoHeight"})).unwrap();
+    let t = text(&s, id);
+    assert_eq!(t.area.line_shift, Some(shift));
+    let after = lay(&t);
+    assert_eq!((after.lines.len(), after.overflow), (before.lines.len(), false));
+    assert_tight(&s, id, "with a top-aligned line shift");
+}
+
+/// Auto Size can't fit a frame of two rows, so its centered type stays where it was, with its line
+/// shift.
+#[test]
+fn auto_height_keeps_the_line_shift_in_a_frame_with_two_rows() {
+    let mut s = session();
+    let id = area(&mut s, 160.0, 160.0, "One\nTwo\nThree", json!({"fit": "none"}));
+    s.execute("text.areaOptions", &json!({"rows": 2, "verticalAlign": "center"})).unwrap();
+    let bounds = frame(&s, id);
+    let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let NodeKind::Text(t) = &mut doc.node_mut(id).unwrap().kind else { panic!("area type") };
+    assert_eq!((t.area.rows, t.area.vertical_align), (2, VerticalAlign::Center));
+    let (vertical_align, first_baseline_measure) = (VerticalAlign::Center, t.area.measure());
+    let shift = vectorcraft_doc::LineShift { first_baseline_measure, vertical_align, first: 0.5, ..Default::default() };
+    t.area.line_shift = Some(shift);
+    assert_eq!(t.lines_lower(), (0.5, 0.0));
+    let before = lay(t).baselines();
+    assert_eq!(before.len(), 3);
+
+    s.execute("text.areaOptions", &json!({"fit": "autoHeight"})).unwrap();
+    let t = text(&s, id);
+    assert_eq!((t.area.fit, t.area.line_shift), (AreaFit::AutoHeight, Some(shift)));
+    assert_eq!(frame(&s, id), bounds);
+    assert_eq!(lay(&t).baselines(), before);
+}
+
 #[test]
 fn shrink_text_x_inline_graphics_and_paragraphs() {
     let mut s = session();

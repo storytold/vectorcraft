@@ -185,8 +185,10 @@ pub(super) fn holds_as_text(t: &TextObject) -> bool {
         })
 }
 
-/// Has type `t` attributes a legacy `.ai` text object can't hold (lost when it's written as text)?
+/// Has type `t` attributes a legacy `.ai` text object can't hold (lost when it's written as text)? The
+/// measure of an Ascent isn't one: the comment [`crate::ai_editing::BASELINES_BY_LETTERS`] keeps it.
 pub(super) fn lost_attributes(t: &TextObject) -> bool {
+    let kept = AreaOptions { first_baseline_measure: t.area.first_baseline_measure, ..AreaOptions::default() };
     let run_lost = |s: &CharStyle| {
         s.underline
             || s.strikethrough
@@ -212,7 +214,7 @@ pub(super) fn lost_attributes(t: &TextObject) -> bool {
         || t.optical_margin
         || t.system_layout
         || !t.fractional_widths
-        || (matches!(t.kind, TextKind::Area { .. }) && t.area != AreaOptions::default())
+        || (matches!(t.kind, TextKind::Area { .. }) && t.area != kept)
         || (matches!(t.kind, TextKind::OnPath { .. })
             && (t.path_effect != PathEffect::default()
                 || t.path_align != PathAlign::default()

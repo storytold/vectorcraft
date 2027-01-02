@@ -1,4 +1,4 @@
-use super::area::{AreaOptions, PathAlign, PathEffect};
+use super::area::{AreaOptions, FirstBaselineMeasure, PathAlign, PathEffect};
 use super::char_style::CharStyle;
 use super::file_fonts::{FileFont, MAX_FILE_FONTS, text_hash};
 use super::fragment::round_drawn_length;
@@ -853,11 +853,34 @@ impl TextObject {
         }
         true
     }
-    /// Make this area type in the new frame `frame` (in text space), whose lines are measured as those
-    /// of new type are ([`Self::cap_height_lines`]). [`Self::reframe`] changes the frame of area type.
+    /// How much lower the first and the last line of each row/column of this area type are set than
+    /// First Baseline and the vertical alignment say, as shares of the first line's ascent
+    /// ([`super::LineShift`]): 0 for each once an option is another than it was measured with. Vertical
+    /// type always has the font's measure, so its stored [`AreaOptions::first_baseline_measure`]
+    /// doesn't count.
+    pub fn lines_lower(&self) -> (f64, f64) {
+        let measure = self.area.measure();
+        match self.area.line_shift {
+            Some(shift) if self.vertical && shift.first_baseline_measure != measure => {
+                let line_shift = Some(super::LineShift { first_baseline_measure: measure, ..shift });
+                AreaOptions { line_shift, ..self.area.clone() }.lines_lower()
+            }
+            _ => self.area.lines_lower(),
+        }
+    }
+
+    /// Make this area type in the new frame `frame` (in text space), whose lines and first baseline are
+    /// measured as those of new type are ([`Self::cap_height_lines`],
+    /// [`FirstBaselineMeasure::Letters`]). [`Self::reframe`] changes the frame of area type.
     pub fn set_new_frame(&mut self, frame: PathData) {
+        self.set_measured_frame(frame, FirstBaselineMeasure::Letters);
+    }
+
+    /// [`Self::set_new_frame`] with the first baseline measured by `measure`.
+    pub fn set_measured_frame(&mut self, frame: PathData, measure: FirstBaselineMeasure) {
         self.kind = TextKind::Area { frame };
         self.cap_height_lines = true;
+        self.area.first_baseline_measure = measure;
     }
     /// Area type's frame (the type area) in document space; None for other type.
     pub fn area_frame(&self) -> Option<PathData> {

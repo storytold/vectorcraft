@@ -302,29 +302,68 @@ pub(super) fn make_slots(
     notes: &mut TypeNotes,
     mut bind_fonts: impl FnMut(&mut vectorcraft_doc::TextObject) -> bool,
 ) -> Vec<Option<Made>> {
-    infos
+    // Which of them are set in fonts of the file.
+    let mut bound = vec![false; infos.len()];
+    let mut made: Vec<Option<Made>> = infos
         .iter()
+        .zip(&mut bound)
         .enumerate()
-        .map(|(k, info)| {
+        .map(|(k, (info, bound))| {
             let t = template?;
             let story = stories.get(k)?.as_ref()?;
             let mut node = story.node(NodeId(0), info.frame, t, to_doc)?;
-            let bound = match &mut node.kind {
-                NodeKind::Text(text) => bind_fonts(text),
-                _ => false,
-            };
-            notes.left_out_of(story);
-            let (mut node, region) = placed(info, story, node, t, to_doc);
             if let NodeKind::Text(text) = &mut node.kind {
-                notes.taller += usize::from(story.fit_first_line(text));
-                notes.deeper += usize::from(story.fit_last_lines(text));
-                if bound {
-                    crate::import::file_fonts::remeasure(text);
-                }
+                *bound = bind_fonts(text);
             }
+            notes.left_out_of(story);
+            let (node, region) = placed(info, story, node, t, to_doc);
             Some((Box::new(node), region))
         })
-        .collect()
+        .collect();
+    share_line_shift(infos, stories, &mut made);
+    // Each frame is fitted with its lines at their final height.
+    for ((story, made), bound) in stories.iter().zip(&mut made).zip(bound) {
+        let (Some(story), Some((node, _))) = (story, made) else { continue };
+        let NodeKind::Text(text) = &mut node.kind else { continue };
+        notes.taller += usize::from(story.fit_first_line(text));
+        notes.deeper += usize::from(story.fit_last_lines(text));
+        if bound {
+            crate::import::file_fonts::remeasure(text);
+        }
+    }
+    made
+}
+
+/// The file keeps where the lines of a story's first frame are, and those of no other. The frames after
+/// it in `made`, the type of the slots `infos` with their `stories`, set their lines as much lower as
+/// the first one does ([`Story::place_first_line`]) where they have its First Baseline with its measure
+/// and its vertical alignment, are area type and have no saved shift of their own.
+fn share_line_shift(infos: &[SlotInfo], stories: &[Option<Arc<Story>>], made: &mut [Option<Made>]) {
+    let mut shifts: BTreeMap<u32, vectorcraft_doc::LineShift> = BTreeMap::new();
+    for ((info, story), made) in infos.iter().zip(stories).zip(made.iter()) {
+        if info.frame == 0
+            && story.as_ref().is_some_and(|s| s.has_line_starts())
+            && let (Some(index), Some((node, _))) = (info.story, made)
+            && let NodeKind::Text(t) = &node.kind
+            && matches!(t.kind, TextKind::Area { .. })
+            && let Some(shift) = t.area.line_shift
+        {
+            shifts.insert(index, shift);
+        }
+    }
+    for (info, made) in infos.iter().zip(made) {
+        if info.frame > 0
+            && let Some(shift) = info.story.and_then(|index| shifts.get(&index))
+            && let Some((node, _)) = made
+            && let NodeKind::Text(t) = &mut node.kind
+            && matches!(t.kind, TextKind::Area { .. })
+            && t.area.line_shift.is_none()
+            && (t.area.first_baseline, t.area.measure()) == (shift.first_baseline, shift.first_baseline_measure)
+            && t.area.vertical_align == shift.vertical_align
+        {
+            t.area.line_shift = Some(*shift);
+        }
+    }
 }
 
 /// The empty text object that a slot of a story that draws nothing in an area frame or on a path comes in

@@ -3023,6 +3023,179 @@ fn area_options_set_the_em_box_height_first_baseline() {
     assert_eq!(s.execute("text.areaOptions", &json!({})).unwrap()["firstBaseline"], "ascent");
 }
 
+/// `ascent` starts the first line at the top of the font's letter d and `emBoxHeight` centers the em box
+/// on the capitals, while `fontAscent` and `fontEmBoxHeight` go by the font's own metrics. The reply
+/// gives the value that was set, and setting a reply again adds no undo step. A wrong value or measure
+/// is refused and changes nothing.
+#[test]
+fn first_baselines_go_by_the_letters_or_by_the_font() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 600, "height": 400})).unwrap();
+    let made = json!({"x": 10, "y": 10, "text": "Top", "font": "Source Serif 4", "size": 100, "area": {"width": 300, "height": 200}});
+    let id = s.execute("text.create", &made).unwrap()["id"].as_u64().unwrap();
+    s.execute("select.set", &json!({"ids": [id]})).unwrap();
+    assert_eq!(s.execute("text.areaOptions", &json!({})).unwrap()["firstBaseline"], "ascent", "new area type");
+    let steps = |s: &Session| s.doc().unwrap().history.undo.len();
+    // The font's ascent is 1.036 of its size, its letter d 0.74 and its capitals 0.67. It gives no em box.
+    for (value, distance) in [("fontAscent", 103.6), ("ascent", 74.0), ("fontEmBoxHeight", 88.0), ("emBoxHeight", 83.5)] {
+        let before = steps(&s);
+        let reply = s.execute("text.areaOptions", &json!({"firstBaseline": value})).unwrap();
+        assert_eq!((&reply["firstBaseline"], reply.get("firstBaselineMeasure")), (&json!(value), None));
+        let NodeKind::Text(t) = &s.doc().unwrap().doc.node(NodeId(id)).unwrap().kind else { panic!("area type") };
+        let first = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t).lines[0].first_baseline;
+        assert!((first - distance).abs() < 1e-3, "{value}: {first}");
+        s.execute("text.areaOptions", &reply).unwrap();
+        assert_eq!(steps(&s), before + 1, "{value}");
+    }
+    let (doc, before) = (s.doc().unwrap().doc.clone(), steps(&s));
+    for wrong in [
+        json!({"firstBaseline": "fontascent"}),
+        json!({"firstBaseline": null}),
+        json!({"firstBaseline": "ascent", "firstBaselineMeasure": "font"}),
+        json!({"firstBaseline": "ascent", "firstBaselineMeasure": null}),
+    ] {
+        let e = s.execute("text.areaOptions", &wrong).unwrap_err();
+        assert!(matches!(&e, EngineError::BadParams { cmd, .. } if cmd == "text.areaOptions"), "{wrong}: {e}");
+        assert_eq!((&s.doc().unwrap().doc, steps(&s)), (&doc, before), "{wrong}");
+    }
+}
+
+/// Each command that makes area type measures its first baseline by the letters and records that in its
+/// step. A step without the record goes by the font's metrics, as does an `ascent` or an `emBoxHeight`
+/// that it sets. Point type and placed art that isn't text have no first baseline to record.
+#[test]
+fn a_saved_step_keeps_the_measure_of_the_first_baseline() {
+    use vectorcraft_doc::FirstBaselineMeasure::{self, Font, Letters};
+    let file = |name: &str, bytes: &[u8]| json!({"name": name, "dataBase64": vectorcraft_format::base64_encode(bytes)});
+    // A swatch, point type, a closed path and type on an open path. The last two are selected.
+    let start = || {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 600, "height": 400})).unwrap();
+        s.execute("swatch.new", &json!({"name": "Ink", "color": "#101010"})).unwrap();
+        let mut make = |command: &str, params: Value| s.execute(command, &params).unwrap()["id"].as_u64().unwrap();
+        let point = make("text.create", json!({"x": 20, "y": 40, "text": "Point"}));
+        let closed = make("shape.rectangle", json!({"x": 20, "y": 60, "width": 120, "height": 60}));
+        let line = make("path.create", json!({"d": "M20 200 L140 200"}));
+        let along = make("text.createInPath", json!({"path": line, "mode": "onPath", "text": "Words along a path"}));
+        s.execute("select.set", &json!({"ids": [closed, along]})).unwrap();
+        (s, [point, closed, along])
+    };
+    let measures = |s: &Session| -> Vec<FirstBaselineMeasure> {
+        let mut out = vec![];
+        s.doc().unwrap().doc.walk(|n| match &n.kind {
+            NodeKind::Text(t) if matches!(t.kind, vectorcraft_doc::TextKind::Area { .. }) => out.push(t.area.first_baseline_measure),
+            _ => {}
+        });
+        out
+    };
+    let (_, [point, closed, along]) = start();
+    for (command, params) in [
+        ("text.create", json!({"x": 300, "y": 20, "text": "Area", "area": {"width": 80, "height": 60}})),
+        ("text.createInPath", json!({"path": closed, "mode": "area", "text": "Area"})),
+        ("type.convertToAreaType", json!({"ids": [point]})),
+        ("type.dynamicText", json!({"ids": [point], "on": true})),
+        ("text.thread.create", json!({})),
+        ("text.thread.add", json!({"from": along, "to": closed})),
+        ("text.thread.add", json!({"from": along, "rect": [300, 10, 80, 60]})),
+        ("file.place", file("notes.txt", b"Notes")),
+        ("addon.color.swatchLegend", json!({"names": ["Ink"]})),
+    ] {
+        let (mut s, _) = start();
+        assert!(measures(&s).is_empty(), "{command}: no area type before it");
+        s.execute(command, &params).unwrap();
+        assert_eq!(measures(&s), [Letters], "{command} {params}");
+        let (step, recorded) = s.journal.last().unwrap().clone();
+        assert_eq!((step.as_str(), &recorded["firstBaselineMeasure"]), (command, &json!("letters")));
+        let mut without = recorded.clone();
+        without.as_object_mut().unwrap().remove("firstBaselineMeasure");
+        for (saved, measure) in [(recorded, Letters), (without, Font)] {
+            let (mut s, _) = start();
+            s.replay(command, &saved).unwrap();
+            assert_eq!(measures(&s), [measure], "{command} {saved}");
+        }
+    }
+
+    let (mut s, _) = start();
+    let drawing = br#"<svg xmlns="http://www.w3.org/2000/svg" width="9" height="9"><path d="M0 0H9V9Z"/></svg>"#;
+    for (command, params) in [("text.create", json!({"x": 300, "y": 40, "text": "Point"})), ("file.place", file("drawing.svg", drawing))] {
+        s.execute(command, &params).unwrap();
+        let (step, recorded) = s.journal.last().unwrap().clone();
+        assert_eq!((step.as_str(), recorded.get("firstBaselineMeasure")), (command, None));
+    }
+
+    let made = json!({"x": 300, "y": 60, "text": "Area", "area": {"width": 80, "height": 60}});
+    let id = s.execute("text.create", &made).unwrap()["id"].clone();
+    for (value, by_font) in [("emBoxHeight", "fontEmBoxHeight"), ("ascent", "fontAscent")] {
+        let given = json!({"ids": [id], "firstBaseline": value});
+        s.execute("text.areaOptions", &given).unwrap();
+        let (_, recorded) = s.journal.last().unwrap().clone();
+        for (saved, set) in [(recorded, value), (given, by_font)] {
+            let reply = s.replay("text.areaOptions", &saved).unwrap();
+            assert_eq!(reply["firstBaseline"], set, "{saved}");
+        }
+    }
+}
+
+/// A text file placed over the selected object with a measure that isn't one is refused: the object
+/// stays and there is no undo step.
+#[test]
+fn a_text_file_placed_with_a_wrong_measure_replaces_nothing() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 600, "height": 400})).unwrap();
+    let id = s.execute("shape.rectangle", &json!({"x": 20, "y": 60, "width": 120, "height": 60})).unwrap()["id"].clone();
+    s.execute("select.set", &json!({"ids": [id]})).unwrap();
+    let (doc, steps) = (s.doc().unwrap().doc.clone(), s.doc().unwrap().history.undo.len());
+    let mut params = json!({"name": "notes.txt", "dataBase64": vectorcraft_format::base64_encode(b"Notes"), "replace": true});
+    for wrong in [json!("font"), json!(1), json!(null)] {
+        params["firstBaselineMeasure"] = wrong.clone();
+        let e = s.execute("file.place", &params).unwrap_err();
+        assert!(matches!(&e, EngineError::BadParams { cmd, .. } if cmd == "file.place"), "{wrong}: {e}");
+        assert_eq!((&s.doc().unwrap().doc, s.doc().unwrap().history.undo.len()), (&doc, steps), "{wrong}");
+    }
+    params.as_object_mut().unwrap().remove("firstBaselineMeasure");
+    s.execute("file.place", &params).unwrap();
+    assert_eq!(s.doc().unwrap().history.undo.len(), steps + 1, "the same step without a measure places the file");
+}
+
+/// Threading frames that are area type already leaves each one's first baseline as it is, and the step
+/// records no measure.
+#[test]
+fn threading_area_type_keeps_the_first_baseline_of_each_frame() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 600, "height": 400})).unwrap();
+    let frames = [(10, "ascent"), (200, "fontAscent")].map(|(x, value)| {
+        let made = json!({"x": x, "y": 10, "text": "Words", "area": {"width": 120, "height": 60}});
+        let id = s.execute("text.create", &made).unwrap()["id"].clone();
+        s.execute("text.areaOptions", &json!({"ids": [id], "firstBaseline": value})).unwrap();
+        (id, value)
+    });
+    s.execute("select.set", &json!({"ids": [frames[0].0, frames[1].0]})).unwrap();
+    s.execute("text.thread.create", &json!({})).unwrap();
+    let (step, recorded) = s.journal.last().unwrap().clone();
+    assert_eq!((step.as_str(), recorded.get("firstBaselineMeasure")), ("text.thread.create", None));
+    for (id, value) in frames {
+        assert_eq!(s.execute("text.areaOptions", &json!({"ids": [id]})).unwrap()["firstBaseline"], value);
+    }
+}
+
+/// A frame added to a thread beside area type has the first baseline of that area type, by the letters
+/// or by the font, and its step records no measure of its own.
+#[test]
+fn a_frame_added_beside_area_type_has_its_first_baseline() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 600, "height": 400})).unwrap();
+    for (row, value) in (0_u32..).zip(["ascent", "fontAscent", "fontEmBoxHeight"]) {
+        let y = 10 + 100 * row;
+        let made = json!({"x": 10, "y": y, "text": "More words than fit. ".repeat(20), "area": {"width": 120, "height": 60}});
+        let from = s.execute("text.create", &made).unwrap()["id"].clone();
+        s.execute("text.areaOptions", &json!({"ids": [from], "firstBaseline": value})).unwrap();
+        let added = s.execute("text.thread.add", &json!({"from": from, "rect": [200, y, 120, 60]})).unwrap()["id"].clone();
+        let (step, recorded) = s.journal.last().unwrap().clone();
+        assert_eq!((step.as_str(), recorded.get("firstBaselineMeasure")), ("text.thread.add", None), "{value}");
+        assert_eq!(s.execute("text.areaOptions", &json!({"ids": [added]})).unwrap()["firstBaseline"], value);
+    }
+}
+
 /// `rowGutter` sets a gutter between rows of its own, the reply passes it back, and a gutter
 /// given alone is the rows' and the columns' again.
 #[test]
@@ -3120,6 +3293,30 @@ fn area_options_for_several_frames_change_only_what_is_given() {
     assert_eq!((oa.vertical_align, ob.vertical_align), (vectorcraft_doc::VerticalAlign::Bottom, vectorcraft_doc::VerticalAlign::Bottom));
     assert_eq!((oa.columns, oa.gutter, oa.inset), (3, 6.0, 0.0));
     assert_eq!((ob.columns, ob.inset), (1, 4.0), "b keeps its own options");
+}
+
+/// Area type keeps the way its first baseline is measured until it is given a First Baseline: one for
+/// all the frames, or the one in the options of another frame.
+#[test]
+fn area_options_for_several_frames_keep_each_ones_first_baseline() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+    let [a, b] = [10, 200].map(|x| {
+        let made = json!({"x": x, "y": 10, "text": "A", "area": {"width": 100, "height": 100}});
+        s.execute("text.create", &made).unwrap()["id"].clone()
+    });
+    s.execute("text.areaOptions", &json!({"ids": [a], "firstBaseline": "fontAscent"})).unwrap();
+    let mut from_a = s.execute("text.areaOptions", &json!({"ids": [a]})).unwrap();
+    from_a["ids"] = json!([b]);
+    for (given, want) in [
+        (json!({"ids": [a, b], "gutter": 8}), ["fontAscent", "ascent"]),
+        (from_a, ["fontAscent", "fontAscent"]),
+        (json!({"ids": [a, b], "firstBaseline": "ascent"}), ["ascent", "ascent"]),
+    ] {
+        s.execute("text.areaOptions", &given).unwrap();
+        let now = [&a, &b].map(|id| s.execute("text.areaOptions", &json!({"ids": [id]})).unwrap()["firstBaseline"].clone());
+        assert_eq!(now, want, "{given}");
+    }
 }
 
 /// `fitMinPercent` alone changes only the frames that shrink text to fit, each from its own

@@ -2432,7 +2432,7 @@ fn outlining_painted_clipping_type_keeps_its_paint() {
             let art = NodeId(run(&mut s, "shape.rectangle", json!({"x": 0, "y": 85, "width": 200, "height": 20}))["id"].as_u64().unwrap());
             run(&mut s, "paint.setFill", json!({"color": "#ff0000"}));
             let t = if frame {
-                let area = json!({"x": 10, "y": 30, "area": {"width": 180, "height": 160}, "text": "HI", "size": 72});
+                let area = json!({"x": 10, "y": 50, "area": {"width": 180, "height": 140}, "text": "HI", "size": 72});
                 NodeId(run(&mut s, "text.create", area)["id"].as_u64().unwrap())
             } else {
                 type_at(&mut s, 120.0, "HI")

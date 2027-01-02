@@ -39,6 +39,8 @@ fn synthetic_glyphs(specs: &[(usize, usize, f64, char)]) -> Vec<SGlyph> {
             leading: 0.0,
             cap: 6.0,
             xh: 4.0,
+            d_top: 7.0,
+            box_top: 0.8,
             ch,
             tcy: None,
             wari: None,
@@ -1474,9 +1476,9 @@ fn a_further_span_is_measured_across_the_height_of_its_line() {
         path: PathData::from_bezpath(&r.to_path(0.1)),
         wrap: vectorcraft_doc::TextWrap { offset: 0.0, invert: false },
     };
-    let small = breaking::Metrics { asc: 10.0, desc: 3.0, lead: 14.0, cap: 7.0, xh: 5.0, top: 10.0, art: (0.0, 0.0) };
+    let small = breaking::Metrics { asc: 10.0, desc: 3.0, lead: 14.0, cap: 7.0, xh: 5.0, top: 10.0, d_top: 0.0, box_top: 0.0, art: (0.0, 0.0) };
     // The tall line is set at the small line's leading, so it may share the small line's baseline.
-    let tall = breaking::Metrics { asc: 30.0, desc: 9.0, lead: 14.0, cap: 21.0, xh: 15.0, top: 30.0, art: (0.0, 0.0) };
+    let tall = breaking::Metrics { asc: 30.0, desc: 9.0, lead: 14.0, cap: 21.0, xh: 15.0, top: 30.0, d_top: 0.0, box_top: 0.0, art: (0.0, 0.0) };
     // An object down the middle of the frame splits every line in two, and `above` lies right of
     // it over y 20 to 40. A small line after a baseline of 50 is set at 64, over y 54 to 67, clear
     // of `above`; a tall line in the span right of it on that baseline covers y 34 to 73.
@@ -1489,7 +1491,9 @@ fn a_further_span_is_measured_across_the_height_of_its_line() {
             prev: Some(50.0),
             pending: 0.0,
             fb: FirstBaseline::Ascent,
+            fb_measure: FirstBaselineMeasure::Font,
             fb_min: 0.0,
+            lower: 0.0,
             queued: vec![],
             above: Default::default(),
             model: LeadingModel::RomanBaseline,
@@ -1539,8 +1543,8 @@ fn a_further_span_is_left_to_a_line_its_leading_sets_there() {
         wrap: vectorcraft_doc::TextWrap { offset: 0.0, invert: false },
     }];
     let regions = region::Region::cells(&frame, &LayoutOptions::default(), &wraps);
-    let small = breaking::Metrics { asc: 10.0, desc: 3.0, lead: 14.0, cap: 7.0, xh: 5.0, top: 10.0, art: (0.0, 0.0) };
-    let tall = breaking::Metrics { asc: 30.0, desc: 9.0, lead: 42.0, cap: 21.0, xh: 15.0, top: 30.0, art: (0.0, 0.0) };
+    let small = breaking::Metrics { asc: 10.0, desc: 3.0, lead: 14.0, cap: 7.0, xh: 5.0, top: 10.0, d_top: 0.0, box_top: 0.0, art: (0.0, 0.0) };
+    let tall = breaking::Metrics { asc: 30.0, desc: 9.0, lead: 42.0, cap: 21.0, xh: 15.0, top: 30.0, d_top: 0.0, box_top: 0.0, art: (0.0, 0.0) };
     let set = |prev: Option<f64>, model: LeadingModel, next: breaking::Metrics| {
         let mut pen = breaking::Pen {
             regions: Some(&regions),
@@ -1548,7 +1552,9 @@ fn a_further_span_is_left_to_a_line_its_leading_sets_there() {
             prev,
             pending: 0.0,
             fb: FirstBaseline::Ascent,
+            fb_measure: FirstBaselineMeasure::Font,
             fb_min: 0.0,
+            lower: 0.0,
             queued: vec![],
             above: Default::default(),
             model,
@@ -1612,7 +1618,9 @@ fn shaped_composition_searches_share_the_frame_budget() {
         prev: None,
         pending: 0.0,
         fb: FirstBaseline::Ascent,
+        fb_measure: FirstBaselineMeasure::Font,
         fb_min: 0.0,
+        lower: 0.0,
         queued: vec![],
         above: Default::default(),
         model: LeadingModel::default(),
@@ -1676,7 +1684,9 @@ fn source_pen(regions: &[region::Region]) -> breaking::Pen<'_> {
         prev: None,
         pending: 0.0,
         fb: FirstBaseline::Ascent,
+        fb_measure: FirstBaselineMeasure::Font,
         fb_min: 0.0,
+        lower: 0.0,
         queued: vec![],
         above: Default::default(),
         model: LeadingModel::default(),
@@ -1837,7 +1847,9 @@ fn shaped_first_word_uses_the_custom_kinsoku_set() {
         prev: None,
         pending: 0.0,
         fb: FirstBaseline::Ascent,
+        fb_measure: FirstBaselineMeasure::Font,
         fb_min: 0.0,
+        lower: 0.0,
         queued: vec![],
         above: Default::default(),
         model: LeadingModel::default(),
@@ -1930,6 +1942,7 @@ fn a_larger_character_with_a_lower_em_box_top_still_moves_a_graphic() {
     glyphs[1].inline = Some(crate::shape::InlineBox { art: None, xf: Affine::IDENTITY, reach: (30.0, 0.0), align: 1.0 });
     // An em of 40 pt whose top is 2 pt above the baseline. That of the others is 8.8 pt above it.
     glyphs[2].sy = 40.0 / low.units_per_em();
+    glyphs[2].box_top = 0.05;
     glyphs[2].face = low;
     let frame = BezPath::from_vec(vec![
         PathEl::MoveTo((0.0, 0.0).into()),

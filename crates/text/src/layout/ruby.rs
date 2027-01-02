@@ -1,5 +1,5 @@
 use super::driver::layout_with;
-use super::{Affine, CharStyle, Ctx, EPS, Point, PositionedGlyph, RubyAlign, RubyPosition, Shape, TextKind, TextObject};
+use super::{Affine, CharStyle, Ctx, EPS, FirstBaselineMeasure, Point, PositionedGlyph, RubyAlign, RubyPosition, Shape, TextKind, TextObject};
 
 /// Fixed work floor for one text object's ruby annotations. The budget charges the
 /// candidate glyph indices that would be copied per span and the persisted reading bytes that
@@ -460,14 +460,48 @@ fn ruby_ink_extents(glyphs: &[PositionedGlyph], baseline: f64) -> (f64, f64) {
     (ascent, descent)
 }
 
+/// For each line of type whose first baseline is measured by its letters, the first line on the same
+/// baseline right before it in its cell, or itself, and whether that is the cell's first baseline. Text
+/// that wraps around an object has a line on each side of it, on one baseline. A negative space between
+/// paragraphs can bring a later line back to the cell's first baseline.
+fn baseline_rows(out: &super::TextLayout) -> Vec<(usize, bool)> {
+    let mut rows: Vec<(usize, bool)> = Vec::with_capacity(out.lines.len());
+    let mut top = 0.0;
+    for (index, line) in out.lines.iter().enumerate() {
+        let on = |baseline: f64| (baseline - line.baseline).abs() < 1e-6;
+        let before = index.checked_sub(1).and_then(|at| out.lines.get(at)).filter(|before| before.region == line.region);
+        if before.is_none() {
+            top = line.baseline;
+        }
+        let row = rows.last().copied().filter(|_| before.is_some_and(|before| on(before.baseline)));
+        rows.push(row.unwrap_or((index, on(top))));
+    }
+    rows
+}
+
+/// The room that a line of ascent `asc` has above its baseline for ruby, with its entry `row` of
+/// [`baseline_rows`]. A line on the first baseline of a cell has the room from the cell's top, inside
+/// the inset, down, which can be less than its ascent.
+fn room_above(cx: &Ctx<'_>, row: Option<&(usize, bool)>, asc: f64) -> f64 {
+    let first = row.filter(|row| row.1).and_then(|row| cx.out.lines.get(row.0));
+    let room = first.and_then(|line| Some(line.baseline - cx.out.frames.get(line.region)?.y0 - cx.opts.inset.max(0.0)));
+    room.map_or(asc, |room| room.min(asc))
+}
+
 fn grow_ruby_lines(cx: &mut Ctx<'_>, t: &TextObject, placed: Vec<PlacedRuby>, old_ascent: &[f64], old_descent: &[f64]) {
     let line_count = cx.out.lines.len();
     // Phase B: grow each line's box to fit its ruby, then move the lines on after it by what they
     // need in the block direction (the first line too for area type, so the ruby stays inside the
     // frame; point type's first baseline is its anchor and stays).
+    let by_letters = cx.opts.first_baseline_measure == FirstBaselineMeasure::Letters;
+    let rows = if by_letters { baseline_rows(&cx.out) } else { vec![] };
     let mut growth = vec![0.0_f64; line_count];
     for ruby in &placed {
-        if let (Some(asc), Some(desc), Some(slot)) = (old_ascent.get(ruby.line), old_descent.get(ruby.line), growth.get_mut(ruby.line)) {
+        // Lines on one baseline grow together, by what the one with the highest ruby needs.
+        let row = rows.get(ruby.line);
+        let slot = growth.get_mut(row.map_or(ruby.line, |row| row.0));
+        if let (Some(asc), Some(desc), Some(slot)) = (old_ascent.get(ruby.line), old_descent.get(ruby.line), slot) {
+            let asc = room_above(cx, row, *asc);
             let grown = (asc.max(ruby.ascent) + desc.max(ruby.descent)) - (asc + desc);
             *slot = slot.max(grown.max(0.0));
         }
@@ -475,10 +509,18 @@ fn grow_ruby_lines(cx: &mut Ctx<'_>, t: &TextObject, placed: Vec<PlacedRuby>, ol
     // A line's ruby grows above it: the line moves on in the block direction by its own growth,
     // so the line before it keeps its room (for area type the first line moves too, keeping the
     // ruby inside the frame; point type's first baseline is its anchor and stays).
+    // Each cell of type whose first baseline is measured by its letters starts at its own top, so
+    // only the lines of the same cell move on.
     let area = matches!(t.kind, TextKind::Area { .. });
     let mut shift = vec![0.0_f64; line_count];
     let mut cumulative = 0.0;
+    let mut cell = None;
     for (index, amount) in growth.iter().copied().enumerate() {
+        let region = cx.out.lines.get(index).map(|line| line.region);
+        if by_letters && region != cell {
+            cumulative = 0.0;
+        }
+        cell = region;
         if area || index > 0 {
             cumulative += amount;
             shift[index] = cumulative;
@@ -492,21 +534,10 @@ fn grow_ruby_lines(cx: &mut Ctx<'_>, t: &TextObject, placed: Vec<PlacedRuby>, ol
         }
     }
     for (index, line) in cx.out.lines.iter_mut().enumerate() {
-        line.baseline += shift.get(index).copied().unwrap_or(0.0);
+        line.first_baseline += growth.get(rows.get(index).map_or(index, |row| row.0)).copied().unwrap_or(0.0);
     }
-    shift_base_glyphs(cx, &shift);
+    super::vertical::move_lines(&mut cx.out, &shift);
     append_ruby_glyphs(cx, placed, &shift);
-}
-
-fn shift_base_glyphs(cx: &mut Ctx<'_>, shift: &[f64]) {
-    for glyph in &mut cx.out.glyphs {
-        let amount = shift.get(glyph.line).copied().unwrap_or(0.0);
-        if amount != 0.0 {
-            glyph.origin.y += amount;
-            glyph.outline.apply_affine(Affine::translate((0.0, amount)));
-            glyph.xf = Affine::translate((0.0, amount)) * glyph.xf;
-        }
-    }
 }
 
 fn append_ruby_glyphs(cx: &mut Ctx<'_>, placed: Vec<PlacedRuby>, shift: &[f64]) {

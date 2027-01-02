@@ -1,8 +1,8 @@
 use super::region::Region;
 use super::vertical::em_along;
 use super::{
-    Affine, BezPath, Breakpoint, Burasagari, EPS, FirstBaseline, FontDb, HyphenationOptions, Kinsoku, KinsokuShoriType, LeadingModel, ParaStyle,
-    SGlyph, hyphen_glyph, is_cjk, no_line_end, no_line_start, points_for, soft_line_start,
+    Affine, BezPath, Breakpoint, Burasagari, EPS, FirstBaseline, FirstBaselineMeasure, FontDb, HyphenationOptions, Kinsoku, KinsokuShoriType,
+    LeadingModel, ParaStyle, SGlyph, hyphen_glyph, is_cjk, no_line_end, no_line_start, points_for, soft_line_start,
 };
 use crate::justify::is_format_control;
 
@@ -81,6 +81,12 @@ pub(super) struct Metrics {
     pub(super) xh: f64,
     /// Height of the top of the ideographic em box above the baseline.
     pub(super) top: f64,
+    /// Height of the top of the letter d above the baseline in points, in type whose first baseline is
+    /// measured by the letters ([`FirstBaselineMeasure::Letters`]); else 0.
+    pub(super) d_top: f64,
+    /// Height of the top of the font's em box above the baseline in points, in the same type; else 0.
+    /// The glyph's own `box_top` is in ems.
+    pub(super) box_top: f64,
     /// How far inline graphics go above and below the baseline (0 without one).
     pub(super) art: (f64, f64),
 }
@@ -90,7 +96,17 @@ impl Metrics {
         // A warichu glyph's em is the em of the line its block sits in.
         let em = super::vertical::glyph_em(g);
         let art = g.inline.map_or((0.0, 0.0), |i| i.reach);
-        Self { asc: g.ascent, desc: g.descent, lead: g.leading, cap: g.cap, xh: g.xh, top: (g.face.ideographic_centre() + 0.5) * em, art }
+        Self {
+            asc: g.ascent,
+            desc: g.descent,
+            lead: g.leading,
+            cap: g.cap,
+            xh: g.xh,
+            top: (g.face.ideographic_centre() + 0.5) * em,
+            d_top: g.d_top,
+            box_top: g.box_top * em,
+            art,
+        }
     }
     /// [`Self::of`], an inline graphic where Character Alignment moves it on a line whose largest em
     /// is `line_em`.
@@ -121,6 +137,8 @@ impl Metrics {
             cap: self.cap.max(o.cap),
             xh: self.xh.max(o.xh),
             top: self.top.max(o.top),
+            d_top: self.d_top.max(o.d_top),
+            box_top: self.box_top.max(o.box_top),
             art: (self.art.0.max(o.art.0), self.art.1.max(o.art.1)),
         }
     }
@@ -129,18 +147,32 @@ impl Metrics {
     fn cap_reach(self) -> (f64, f64) {
         ((CAP_LINE_HEIGHT * self.cap).max(self.art.0), self.art.1.max(0.0))
     }
-    /// Distance from the frame top to the first baseline.
-    pub(super) fn first_baseline(&self, fb: FirstBaseline, min: f64) -> f64 {
+    /// Distance from the frame top to the first baseline, `lower` of the ascent further down than the
+    /// height that `fb`, measured as `measure` says, takes from the font. Fixed takes none: its line is
+    /// `min` from the top.
+    fn first_baseline(&self, fb: FirstBaseline, measure: FirstBaselineMeasure, min: f64, lower: f64) -> f64 {
+        let letters = measure == FirstBaselineMeasure::Letters;
         let v = match fb {
+            // Where the reach of inline graphics counts, one that Character Alignment raises is as high as
+            // it is drawn.
+            FirstBaseline::Ascent if letters => self.d_top.max(self.art.0),
             FirstBaseline::Ascent => self.asc,
             FirstBaseline::CapHeight => self.cap,
             FirstBaseline::XHeight => self.xh,
             FirstBaseline::Leading => self.lead,
+            FirstBaseline::EmBoxHeight if letters => self.box_top,
             FirstBaseline::EmBoxHeight => self.top,
-            FirstBaseline::Fixed => 0.0,
+            FirstBaseline::Fixed => return min.max(0.0),
         };
-        v.max(min)
+        lowered(v, lower * self.asc, min)
     }
+}
+
+/// A first baseline `v` below the top of its cell, `by` further down and at least `min` from the top.
+/// One that `min` puts there stays.
+pub(super) fn lowered(v: f64, by: f64, min: f64) -> f64 {
+    let by = if v > min { by } else { 0.0 };
+    (v + by).max(min)
 }
 
 /// The largest em of the glyphs `g` (0 without any).
@@ -165,7 +197,13 @@ pub(super) struct Pen<'r> {
     pub(super) prev: Option<f64>,
     pub(super) pending: f64,
     pub(super) fb: FirstBaseline,
+    /// Whether an Ascent and an Em Box Height of `fb` take the font's metrics or those of its letters
+    /// for a cell's first line. Leading measured from em box top to top uses neither.
+    pub(super) fb_measure: FirstBaselineMeasure,
     pub(super) fb_min: f64,
+    /// How much lower than First Baseline puts it a cell's first line goes, as a share of its ascent
+    /// ([`LayoutOptions::lines_lower`](super::LayoutOptions::lines_lower)).
+    pub(super) lower: f64,
     /// Further spans at the current baseline (text wrapping on both sides of an object).
     pub(super) queued: Vec<(f64, f64, f64)>,
     /// What the line band at the current baseline was placed below (see [`Above`]).
@@ -211,6 +249,15 @@ impl Pen<'_> {
             // The widths it was found by have changed.
             self.no_room_for = f64::INFINITY;
         }
+    }
+
+    /// How far below a cell's top the first line there, of metrics `m`, has its baseline: as First
+    /// Baseline says, or the height of its em box with leading measured from em box top to top.
+    pub(super) fn first_line(&self, m: Metrics) -> f64 {
+        if self.model == LeadingModel::EmBoxTop {
+            return lowered(m.top, self.lower * m.asc, self.fb_min);
+        }
+        m.first_baseline(self.fb, self.fb_measure, self.fb_min, self.lower)
     }
 
     /// Baseline and horizontal span for a line with estimated metrics `est` and indents that starts
@@ -363,8 +410,7 @@ impl Pen<'_> {
     fn band_baseline(&self, r: &Region, est: Metrics) -> f64 {
         let Above { prev, next_top, pending } = self.above;
         match prev {
-            None if self.model == LeadingModel::EmBoxTop => r.top() + r.shift + est.top.max(self.fb_min),
-            None => r.top() + r.shift + est.first_baseline(self.fb, self.fb_min),
+            None => r.top() + r.shift + self.first_line(est),
             Some(b) => self.next_baseline(b, next_top, pending, est) + r.gap,
         }
     }
@@ -1401,14 +1447,16 @@ pub(super) fn candidates<'k>(
 fn a_pen_out_of_baseline_steps_finds_no_room() {
     let frame = kurbo::Shape::to_path(&kurbo::Rect::new(0.0, 0.0, 400.0, 400.0), 0.1);
     let regions = Region::cells(&frame, &super::LayoutOptions::default(), &[]);
-    let est = Metrics { asc: 10.0, desc: 3.0, lead: 14.0, cap: 7.0, xh: 5.0, top: 10.0, art: (0.0, 0.0) };
+    let est = Metrics { asc: 10.0, desc: 3.0, lead: 14.0, cap: 7.0, xh: 5.0, top: 10.0, d_top: 0.0, box_top: 0.0, art: (0.0, 0.0) };
     let pen = |steps| Pen {
         regions: Some(&regions),
         ri: 0,
         prev: None,
         pending: 0.0,
         fb: FirstBaseline::Ascent,
+        fb_measure: FirstBaselineMeasure::Font,
         fb_min: 0.0,
+        lower: 0.0,
         queued: vec![],
         above: Default::default(),
         model: LeadingModel::default(),

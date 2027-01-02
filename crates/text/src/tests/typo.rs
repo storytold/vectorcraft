@@ -1635,6 +1635,117 @@ fn inset_and_first_baseline_options() {
     assert!(cap.lines[0].baseline < base.lines[0].baseline && cap.lines[0].baseline > 5.0);
 }
 
+/// How far below the top of its frame `t`'s first line has its baseline, with `first_baseline`
+/// measured by `measure`.
+fn first_line_at(db: &FontDb, t: &TextObject, first_baseline: FirstBaseline, measure: FirstBaselineMeasure) -> f64 {
+    let mut t = t.clone();
+    (t.area.first_baseline, t.area.first_baseline_measure) = (first_baseline, measure);
+    layout(db, &t).lines[0].baseline
+}
+
+/// How high above its baseline the ink of `letter` reaches, set alone in `st`.
+fn ink_top(db: &FontDb, letter: &str, st: CharStyle) -> f64 {
+    let l = layout(db, &point(letter, st));
+    assert_eq!(l.glyphs.len(), 1, "{letter}");
+    -l.glyphs[0].outline.bounding_box().y0
+}
+
+/// First Baseline Ascent measured by the letters: the top of the letter d of the first line's font
+/// is at the top of the frame, whether or not the line has a d. The letter l and the font's ascent,
+/// which are higher in a font whose d is low, don't count. A font without a d has its ascent there,
+/// and measured by the font every font has.
+#[test]
+fn ascent_by_letters_starts_at_the_top_of_the_letter_d() {
+    use crate::test_fonts::remapped_source_sans;
+    const LOW_D: &str = "Lowdee Sans";
+    const NO_D: &str = "Deeless Sans";
+    let db = FontDb::with_font_dirs(vec![]);
+    let low = remapped_source_sans(LOW_D, "LowdeeSans-Regular", &[('d', 'x'), ('l', 'l'), ('H', 'H')]).unwrap();
+    let none = remapped_source_sans(NO_D, "DeelessSans-Regular", &[('l', 'l'), ('H', 'H')]).unwrap();
+    assert_eq!((db.add_font(low), db.add_font(none)), (1, 1));
+    let styled = |family: &str, v_scale: f64| CharStyle { font_family: family.into(), v_scale, ..style(20.0) };
+    let frame = Rect::new(0.0, 0.0, 300.0, 300.0);
+    for (family, text, v_scale) in [
+        ("Source Sans 3", "dog", 100.0),
+        ("Source Sans 3", "HOT", 100.0),
+        ("Source Sans 3", "HOT", 150.0),
+        ("Source Serif 4", "HOT", 100.0),
+        (LOW_D, "dl", 100.0),
+        (LOW_D, "Hl", 100.0),
+        (NO_D, "Hl", 100.0),
+    ] {
+        let what = format!("{family}, {text}, {v_scale}%");
+        let t = area(text, styled(family, v_scale), frame, Justify::Left);
+        let ascent = layout(&db, &t).lines[0].ascent;
+        let d = if family == NO_D { ascent } else { ink_top(&db, "d", styled(family, v_scale)) };
+        assert!(family == NO_D || d < ascent - 1.0, "{what}: {d} {ascent}");
+        let by_letters = first_line_at(&db, &t, FirstBaseline::Ascent, FirstBaselineMeasure::Letters);
+        assert!((by_letters - d).abs() < 1e-6, "{what}: {by_letters} for a d {d} high");
+        let by_font = first_line_at(&db, &t, FirstBaseline::Ascent, FirstBaselineMeasure::Font);
+        assert!((by_font - ascent).abs() < 1e-9, "{what}: {by_font} for an ascent of {ascent}");
+    }
+    let (d, l) = (ink_top(&db, "d", styled(LOW_D, 100.0)), ink_top(&db, "l", styled(LOW_D, 100.0)));
+    assert!(d < l - 1.0, "the d of the font is lower than its l: {d} {l}");
+}
+
+/// First Baseline Em Box Height measured by the letters: the middle of the capitals is half an em
+/// below the top of the frame. Measured by the font, the top of the frame is 0.88 em above the
+/// baseline. A font with an ideograph and vertical metrics has the top of the ideograph's cell there
+/// by either measure.
+#[test]
+fn em_box_height_by_letters_centers_the_em_box_on_the_capitals() {
+    use crate::test_fonts::{VERTICAL_TALL, remapped_source_sans, vertical_font, with_tables};
+    const IDEOGRAPHIC: &str = "Ideocell Sans";
+    let db = FontDb::with_font_dirs(vec![]);
+    let frame = Rect::new(0.0, 0.0, 300.0, 300.0);
+    let first = |family: &str, measure| {
+        let t = area("dog", CharStyle { font_family: family.into(), ..style(20.0) }, frame, Justify::Left);
+        first_line_at(&db, &t, FirstBaseline::EmBoxHeight, measure)
+    };
+    for family in ["Source Serif 4", "Inter", "JetBrains Mono"] {
+        let capital = ink_top(&db, "H", CharStyle { font_family: family.into(), ..style(20.0) });
+        assert!(capital > 10.0 && capital < 15.0, "{family}: {capital}");
+        let by_letters = first(family, FirstBaselineMeasure::Letters);
+        assert!((by_letters - capital / 2.0 - 10.0).abs() < 1e-6, "{family}: {by_letters} with capitals {capital} high");
+        let by_font = first(family, FirstBaselineMeasure::Font);
+        assert!((by_font - 17.6).abs() < 1e-9, "{family}: {by_font}");
+    }
+    // A cell of 1.4 em whose top is 1.1 em above the baseline: its em box is from -0.1 to 0.9 em.
+    let named = remapped_source_sans(IDEOGRAPHIC, "IdeocellSans-Regular", &[('国', VERTICAL_TALL), ('d', 'd'), ('o', 'o'), ('g', 'g')]).unwrap();
+    let tables = skrifa::FontRef::new(&named).unwrap();
+    let table = |tag: &[u8; 4]| tables.table_data(skrifa::Tag::new(tag)).map(|data| data.as_bytes().to_vec());
+    let ideographic = with_tables(&vertical_font(true).unwrap(), &[(b"cmap", table(b"cmap")), (b"name", table(b"name"))]).unwrap();
+    assert_eq!(db.add_font(ideographic), 1);
+    for measure in [FirstBaselineMeasure::Font, FirstBaselineMeasure::Letters] {
+        let at = first(IDEOGRAPHIC, measure);
+        assert!((at - 18.0).abs() < 1e-6, "{measure:?}: {at}");
+    }
+}
+
+/// The first line's own characters decide where it goes by the letters: the highest d of a line of
+/// several sizes or fonts, and not that of the line below. A line without characters has the font and
+/// the size of its place, and a Min further down sets the baseline.
+#[test]
+fn the_highest_letter_d_of_the_first_line_decides() {
+    let serif = |size: f64| CharStyle { font_family: "Source Serif 4".into(), ..style(size) };
+    let d = |st: CharStyle| ink_top(db(), "d", st);
+    assert!(d(serif(20.0)) > d(style(20.0)) + 0.1, "the serif's d is higher");
+    for (runs, want) in [
+        (vec![run("H", 10.0), run("O", 20.0), run("T", 15.0)], d(style(20.0))),
+        (vec![run("H", 20.0), TextRun::new("O", serif(20.0))], d(serif(20.0))),
+        (vec![run("H\n", 10.0), run("OT", 20.0)], d(style(10.0))),
+        (vec![TextRun::new("\n", serif(20.0)), run("HOT", 10.0)], d(serif(20.0))),
+    ] {
+        let mut t = area("", style(12.0), Rect::new(0.0, 0.0, 300.0, 300.0), Justify::Left);
+        t.runs = runs;
+        let at = first_line_at(db(), &t, FirstBaseline::Ascent, FirstBaselineMeasure::Letters);
+        assert!((at - want).abs() < 1e-6, "{:?}: {at} {want}", t.runs);
+        t.area.first_baseline_min = 30.0;
+        let at = first_line_at(db(), &t, FirstBaseline::Ascent, FirstBaselineMeasure::Letters);
+        assert!((at - 30.0).abs() < 1e-9, "{:?}: {at}", t.runs);
+    }
+}
+
 /// First Baseline Em Box Height: the top of the first line's ideographic em box (the one leading
 /// measured from em box top to top uses) touches the top of the type area inside the inset. On a
 /// line of several sizes the largest em box decides, and a Min further down sets the baseline.
@@ -1670,8 +1781,9 @@ fn em_box_height_puts_the_first_lines_em_box_top_at_the_type_area_top() {
 }
 
 /// `LineInfo::first_baseline`: each line that starts a column has its baseline that far below the
-/// column's top inside the inset, for every first baseline option, with and without a minimum and
-/// an inset, in both leading models, and for lines of several sizes (each line in one size).
+/// column's top inside the inset, for every first baseline option, with and without a minimum, an
+/// inset and lines set higher, in both leading models, and for lines of several sizes (each line in
+/// one size).
 #[test]
 fn lines_starting_a_column_sit_at_their_first_baseline() {
     let paras = [
@@ -1691,12 +1803,27 @@ fn lines_starting_a_column_sit_at_their_first_baseline() {
             FirstBaseline::EmBoxHeight,
             FirstBaseline::Fixed,
         ] {
-            for (first_baseline_min, inset) in [(0.0, 0.0), (18.0, 6.0)] {
+            for (first_baseline_measure, first_baseline_min, inset, lower) in [
+                (FirstBaselineMeasure::Font, 0.0, 0.0, 0.0),
+                (FirstBaselineMeasure::Font, 18.0, 6.0, 0.0),
+                (FirstBaselineMeasure::Font, 0.0, 6.0, -0.25),
+                (FirstBaselineMeasure::Letters, 0.0, 0.0, 0.0),
+                (FirstBaselineMeasure::Letters, 0.0, 6.0, -0.25),
+            ] {
                 for height in [100.0, 120.0, 140.0] {
                     let mut t = area(&text, style(12.0), Rect::new(0.0, 0.0, 420.0, height), Justify::Left);
                     t.runs = runs.clone();
                     t.para.leading_model = model;
-                    let opts = LayoutOptions { columns: 3, gutter: 10.0, first_baseline, first_baseline_min, inset, ..Default::default() };
+                    let opts = LayoutOptions {
+                        columns: 3,
+                        gutter: 10.0,
+                        first_baseline,
+                        first_baseline_measure,
+                        first_baseline_min,
+                        inset,
+                        lines_lower: (lower, 0.0),
+                        ..Default::default()
+                    };
                     let l = layout_with(db(), &t, &opts);
                     let starts: Vec<&LineInfo> =
                         l.lines.iter().enumerate().filter(|(i, li)| *i == 0 || l.lines[i - 1].region != li.region).map(|(_, li)| li).collect();
@@ -1705,7 +1832,7 @@ fn lines_starting_a_column_sit_at_their_first_baseline() {
                     for li in starts {
                         assert!(
                             (li.baseline - (inset + li.first_baseline)).abs() < 1e-9,
-                            "{model:?} {first_baseline:?} {first_baseline_min} {height}: {li:?}"
+                            "{model:?} {first_baseline:?} {first_baseline_min} {lower} {height}: {li:?}"
                         );
                     }
                 }
@@ -1713,6 +1840,176 @@ fn lines_starting_a_column_sit_at_their_first_baseline() {
         }
     }
     assert!(other_sizes >= 20, "lines of another size than the first start {other_sizes} columns");
+}
+
+/// `LineInfo::first_baseline` of a line in two sizes, whose first word has the smaller one, that goes
+/// on to the next column because the first has no room for that word below its last line.
+#[test]
+fn a_line_of_two_sizes_starts_the_next_column_at_its_first_baseline() {
+    use FirstBaselineMeasure::{Font, Letters};
+    let (small, large) = ("One\nTwo\nsmall ", "Large");
+    for model in [vectorcraft_doc::LeadingModel::RomanBaseline, vectorcraft_doc::LeadingModel::EmBoxTop] {
+        for (first_baseline, first_baseline_measure) in [
+            (FirstBaseline::Ascent, Font),
+            (FirstBaseline::Ascent, Letters),
+            (FirstBaseline::CapHeight, Font),
+            (FirstBaseline::XHeight, Font),
+            (FirstBaseline::Leading, Font),
+            (FirstBaseline::EmBoxHeight, Font),
+            (FirstBaseline::EmBoxHeight, Letters),
+        ] {
+            for lower in [0.0, 0.25] {
+                let what = format!("{model:?} {first_baseline:?} {first_baseline_measure:?} {lower}");
+                // Two lines of 12 pt fit in a column, and a third one doesn't.
+                let mut t = area("", style(12.0), Rect::new(0.0, 0.0, 420.0, 36.5), Justify::Left);
+                t.runs = vec![run(small, 12.0), run(large, 18.0)];
+                t.para.leading_model = model;
+                let lines_lower = (lower, 0.0);
+                let opts = LayoutOptions { columns: 2, gutter: 20.0, first_baseline, first_baseline_measure, lines_lower, ..Default::default() };
+                let l = layout_with(db(), &t, &opts);
+                let regions: Vec<usize> = l.lines.iter().map(|li| li.region).collect();
+                assert_eq!(regions, [0, 0, 1], "{what}");
+                let line = &l.lines[2];
+                assert!(line.ascent > 1.4 * l.lines[0].ascent, "{what}: {line:?}");
+                assert!((line.baseline - line.first_baseline).abs() < 1e-9, "{what}: {line:?}");
+            }
+        }
+    }
+}
+
+/// `LayoutOptions::lines_lower`: the lines go lower by a share of the first line's ascent, twice as
+/// far at twice the size, and their glyphs with them. With Justify the first and the last line have a
+/// share each, and the line halfway between them goes half of both.
+#[test]
+fn lines_go_lower_by_shares_of_the_first_line_s_ascent() {
+    use vectorcraft_doc::VerticalAlign::{Bottom, Center, Justify as Spread, Top};
+    let round = craft_geom::shapes::ellipse(Rect::new(0.0, 0.0, 300.0, 300.0));
+    let rect = craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 300.0, 300.0));
+    for (align, frame, vertical, want) in [
+        (Top, &rect, false, [0.25, 0.25, 0.25]),
+        (Center, &rect, false, [0.25, 0.25, 0.25]),
+        (Bottom, &rect, false, [0.25, 0.25, 0.25]),
+        (Spread, &rect, false, [0.25, -0.125, -0.5]),
+        (Center, &round, false, [0.25, 0.25, 0.25]),
+        (Top, &rect, true, [0.25, 0.25, 0.25]),
+        (Center, &rect, true, [0.25, 0.25, 0.25]),
+        (Spread, &rect, true, [0.25, -0.125, -0.5]),
+    ] {
+        for size in [12.0, 24.0] {
+            let what = format!("{align:?}, vertical {vertical}, {size} pt");
+            let mut t = area("One\nTwo\nSix", style(size), Rect::new(0.0, 0.0, 300.0, 300.0), Justify::Left);
+            (t.kind, t.vertical) = (TextKind::Area { frame: frame.clone() }, vertical);
+            if align == Spread {
+                // Both shares use the first line's ascent, even when the last line is larger.
+                edit::style_range(&mut t.runs, "One\nTwo\n".len(), "One\nTwo\nSix".len(), |s| s.size *= 2.0);
+            }
+            let at = |lines_lower| layout_with(db(), &t, &LayoutOptions { vertical_align: align, lines_lower, ..Default::default() });
+            let (plain, lower) = (at((0.0, 0.0)), at((0.25, -0.5)));
+            assert_eq!((plain.lines.len(), lower.lines.len()), (3, 3), "{what}");
+            let ascent = plain.lines[0].ascent;
+            assert!(ascent > size / 4.0, "{what}: {ascent}");
+            if align == Spread {
+                assert!(plain.lines[2].ascent > ascent, "{what}");
+            }
+            for ((before, after), share) in plain.lines.iter().zip(&lower.lines).zip(want) {
+                let by = after.baseline - before.baseline;
+                assert!((by - share * ascent).abs() < 1e-6, "{what}: {by} for {share} of {ascent}");
+            }
+            let centers = |l: &TextLayout| -> Vec<(usize, Point)> {
+                let drawn = l.glyphs.iter().filter(|g| !g.outline.elements().is_empty());
+                drawn.map(|g| (g.line, g.outline.bounding_box().center())).collect()
+            };
+            let (before, after) = (centers(&plain), centers(&lower));
+            assert_eq!((before.len(), after.len()), (9, 9), "{what}");
+            for ((line, from), (_, to)) in before.into_iter().zip(after) {
+                let by = lower.lines[line].baseline - plain.lines[line].baseline;
+                // A vertical line's height is how far left of the frame's right edge it is.
+                let down = if vertical { from.x - to.x } else { to.y - from.y };
+                assert!((down - by).abs() < 1e-6, "{what}: a glyph goes {down}, its line {by}");
+            }
+        }
+    }
+    // A first baseline that its minimum sets stays there.
+    let t = area("One", style(12.0), Rect::new(0.0, 0.0, 300.0, 300.0), Justify::Left);
+    for vertical_align in [Top, Spread] {
+        for first_baseline in [FirstBaseline::Fixed, FirstBaseline::Ascent] {
+            let opts = LayoutOptions { first_baseline, first_baseline_min: 40.0, vertical_align, lines_lower: (0.25, 0.0), ..Default::default() };
+            let at = layout_with(db(), &t, &opts).lines[0].baseline;
+            assert!((at - 40.0).abs() < 1e-9, "{vertical_align:?}, {first_baseline:?}: {at}");
+        }
+    }
+}
+
+/// Top and Justify put the first line at the same height: lower by its share, no higher than the First
+/// Baseline minimum, and at that minimum when the line is above it without the share.
+#[test]
+fn top_and_justify_put_the_first_line_at_the_same_height() {
+    let mut t = area("One\nTwo", style(12.0), Rect::new(0.0, 0.0, 300.0, 300.0), Justify::Left);
+    let ascent = layout(db(), &t).lines[0].ascent;
+    // The share, the minimum and the first baseline, each in ascents.
+    for (first, min, want) in [(0.25, 0.0, 1.25), (0.25, 1.125, 1.125), (-0.25, 0.0, 0.75), (-0.25, 0.875, 0.875)] {
+        t.area.first_baseline_min = min * ascent;
+        t.area.line_shift = Some(vectorcraft_doc::LineShift { first, ..Default::default() });
+        for align in [VerticalAlign::Top, VerticalAlign::Justify] {
+            t.area.vertical_align = align;
+            let at = layout(db(), &t).lines[0].baseline;
+            assert!((at - want * ascent).abs() < 1e-9, "{align:?}, {first} lower, at least {min}: {at}");
+        }
+    }
+}
+
+/// Aligned lines that just fit their frame are all there when they go lower
+/// (`LayoutOptions::lines_lower`). Justified ones are between the places of the first and the last, and
+/// at least their leading apart.
+#[test]
+fn lines_that_just_fit_are_all_there_when_they_go_lower() {
+    let text = "One\nTwo\nSix";
+    let free = layout(db(), &area(text, style(12.0), Rect::new(0.0, 0.0, 300.0, 300.0), Justify::Left)).lines;
+    let (ascent, height) = (free[0].ascent, free[2].baseline + free[2].descent);
+    let t = area(text, style(12.0), Rect::new(0.0, 0.0, 300.0, height), Justify::Left);
+    for (align, last, shares) in [
+        (VerticalAlign::Center, -0.5, [0.25, 0.25, 0.25]),
+        (VerticalAlign::Bottom, -0.5, [0.25, 0.25, 0.25]),
+        (VerticalAlign::Justify, -0.5, [0.25, 0.25, 0.25]),
+        (VerticalAlign::Justify, 0.5, [0.25, 0.375, 0.5]),
+    ] {
+        let lower = layout_with(db(), &t, &LayoutOptions { lines_lower: (0.25, last), ..valign(align) });
+        assert_eq!((lower.lines.len(), lower.overflow), (3, false), "{align:?}");
+        for ((before, after), share) in free.iter().zip(&lower.lines).zip(shares) {
+            let by = after.baseline - before.baseline;
+            assert!((by - share * ascent).abs() < 1e-6, "{align:?}: {by} for {share} of {ascent}");
+        }
+    }
+}
+
+/// Justified lines whose shares would take more space than a shortened frame has between them stay at
+/// least their leading apart, beside an object that text wraps around too.
+#[test]
+fn justified_lines_keep_their_leading_when_the_frame_is_shortened() {
+    let mut t = area("One\nTwo", style(12.0), Rect::new(0.0, 0.0, 300.0, 150.0), Justify::Left);
+    let top = layout(db(), &t);
+    assert_eq!(top.lines.len(), 2);
+    let (first, last) = (&top.lines[0], &top.lines[1]);
+    let leading = last.baseline - first.baseline;
+    let height = last.baseline + last.descent + 0.25 * first.ascent;
+    let frame = craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 300.0, height));
+    t.area.vertical_align = VerticalAlign::Justify;
+    t.area.line_shift = Some(vectorcraft_doc::LineShift { vertical_align: VerticalAlign::Justify, first: 0.5, last: -0.5, ..Default::default() });
+    let tall = layout(db(), &t);
+    assert!(tall.lines[1].baseline - tall.lines[0].baseline > leading);
+    t.reframe(frame);
+
+    let obstacle = craft_geom::shapes::rectangle(Rect::new(240.0, -20.0, 320.0, height + 20.0));
+    for wrap in [false, true] {
+        if wrap {
+            t.wrap.push(vectorcraft_doc::WrapShape { member_ends: vec![], path: obstacle.clone(), wrap: Default::default() });
+        }
+        let short = layout(db(), &t);
+        assert_eq!((short.lines.len(), short.overflow), (2, false), "wrap {wrap}");
+        assert!(short.lines[0].baseline > first.baseline + 0.25 * first.ascent, "wrap {wrap}");
+        let gap = short.lines[1].baseline - short.lines[0].baseline;
+        assert!(gap >= leading - 1e-6, "wrap {wrap}: {gap} is less than {leading}");
+    }
 }
 
 #[test]
@@ -1879,6 +2176,92 @@ fn vertical_align_with_text_wrap_flows_again_around_the_object() {
     for li in bottom.lines.iter().filter(|li| li.baseline + li.descent > 244.0 && li.baseline - li.ascent < 336.0) {
         assert!(li.x1 <= 94.0 + 1e-6 || li.x0 >= 206.0 - 1e-6, "{li:?}");
     }
+}
+
+/// Lines that go lower than Center puts them (`LayoutOptions::lines_lower`) are set again for the width
+/// that a round frame has there, and clear of an object that text wraps around. When they have no room
+/// there they stay centered.
+#[test]
+fn lines_that_go_lower_keep_inside_a_round_frame_and_clear_of_an_object() {
+    let center = |t: &TextObject, lines_lower| layout_with(db(), t, &LayoutOptions { lines_lower, ..valign(VerticalAlign::Center) });
+    let both = |t: &TextObject| (center(t, (0.0, 0.0)), center(t, (1.0, 0.0)));
+    let round = area_path(COPY, style(12.0), &Circle::new((150.0, 150.0), 120.0).to_path(0.1), Justify::Left);
+    let (plain, lower) = both(&round);
+    assert_eq!((lower.overflow, lower.lines.last().unwrap().end), (false, plain.lines.last().unwrap().end));
+    let by = lower.lines[0].baseline - plain.lines[0].baseline;
+    assert!((by - plain.lines[0].ascent).abs() < 1e-6, "{by}");
+    for g in lower.glyphs.iter().filter(|g| !g.outline.elements().is_empty()) {
+        let b = g.outline.bounding_box();
+        for p in [Point::new(b.x0, b.y0), Point::new(b.x1, b.y0), Point::new(b.x0, b.y1), Point::new(b.x1, b.y1)] {
+            assert!((p - Point::new(150.0, 150.0)).hypot() <= 121.0, "{p:?}");
+        }
+    }
+
+    // An object 2 pt below the centered lines, past the 6 pt that keep text from it.
+    let mut t = area(COPY, style(12.0), Rect::new(0.0, 0.0, 300.0, 400.0), Justify::Left);
+    let last = center(&t, (0.0, 0.0)).lines.pop().unwrap();
+    let top = last.baseline + last.descent + 8.0;
+    let around = |x0: f64, x1: f64, y1: f64| {
+        let path = PathData::from_bezpath(&Rect::new(x0, top, x1, y1).to_path(0.1));
+        vec![vectorcraft_doc::WrapShape { member_ends: Vec::new(), path, wrap: Default::default() }]
+    };
+    t.wrap = around(100.0, 200.0, top + 60.0);
+    let (plain, lower) = both(&t);
+    assert_eq!((lower.overflow, lower.lines.last().unwrap().end), (false, plain.lines.last().unwrap().end));
+    let by = lower.lines[0].baseline - plain.lines[0].baseline;
+    assert!((by - plain.lines[0].ascent).abs() < 1e-6, "{by}");
+    let beside: Vec<_> = lower.lines.iter().filter(|l| l.baseline + l.descent > top - 6.0 && l.baseline - l.ascent < top + 66.0).collect();
+    assert!(!beside.is_empty(), "a line reaches the object");
+    for l in beside {
+        assert!(l.x1 <= 94.0 + 1e-6 || l.x0 >= 206.0 - 1e-6, "{l:?}");
+    }
+
+    // An object as wide as the frame, down to its bottom, leaves no room.
+    t.wrap = around(-10.0, 310.0, 410.0);
+    let (plain, lower) = both(&t);
+    let baselines = |l: &TextLayout| l.lines.iter().map(|l| l.baseline).collect::<Vec<_>>();
+    assert!(plain.lines.len() > 2, "{}", plain.lines.len());
+    assert_eq!(baselines(&lower), baselines(&plain));
+}
+
+/// With Justify, the two parts of a line on both sides of an object go lower by as much, and count once
+/// on the way to the last line (`LayoutOptions::lines_lower`).
+#[test]
+fn both_parts_of_a_justified_line_around_an_object_go_as_low() {
+    let mut t = area(COPY, style(12.0), Rect::new(0.0, 0.0, 300.0, 400.0), Justify::Left);
+    let object = Rect::new(120.0, -20.0, 180.0, 420.0).to_path(0.1);
+    t.wrap = vec![vectorcraft_doc::WrapShape { member_ends: Vec::new(), path: PathData::from_bezpath(&object), wrap: Default::default() }];
+    let at = |last| layout_with(db(), &t, &LayoutOptions { lines_lower: (0.0, last), ..valign(VerticalAlign::Justify) });
+    let (plain, lower) = (at(0.0), at(-0.5));
+    let mut baselines: Vec<f64> = plain.lines.iter().map(|l| l.baseline).collect();
+    baselines.dedup_by(|a, b| (*a - *b).abs() < 1e-6);
+    assert!(baselines.len() > 2 && baselines.len() < plain.lines.len(), "{} of {}", baselines.len(), plain.lines.len());
+    assert_eq!(lower.lines.len(), plain.lines.len());
+    let last = -0.5 * plain.lines[0].ascent;
+    for (before, after) in plain.lines.iter().zip(&lower.lines) {
+        let step = baselines.iter().position(|b| (b - before.baseline).abs() < 1e-6).unwrap();
+        let want = last * step as f64 / (baselines.len() - 1) as f64;
+        assert!((after.baseline - before.baseline - want).abs() < 1e-6, "{step}: {} to {}", before.baseline, after.baseline);
+    }
+}
+
+/// A centered line is at the same height in a round frame as in a rectangle, whichever way its first
+/// baseline is measured.
+#[test]
+fn a_centered_line_is_as_high_in_a_round_frame_as_in_a_rectangle() {
+    let round = Circle::new((150.0, 150.0), 150.0).to_path(0.01);
+    let rect = Rect::new(0.0, 0.0, 300.0, 300.0).to_path(0.1);
+    let centered = |frame: &kurbo::BezPath, measure: FirstBaselineMeasure| {
+        let mut t = area_path("One", style(40.0), frame, Justify::Left);
+        (t.area.vertical_align, t.area.first_baseline_measure) = (VerticalAlign::Center, measure);
+        layout(db(), &t).lines[0].baseline
+    };
+    for measure in [FirstBaselineMeasure::Font, FirstBaselineMeasure::Letters] {
+        let (round, rect) = (centered(&round, measure), centered(&rect, measure));
+        assert!((round - rect).abs() < 0.3, "{measure:?}: {round} in the circle, {rect} in the rectangle");
+    }
+    let [font, letters] = [FirstBaselineMeasure::Font, FirstBaselineMeasure::Letters].map(|measure| centered(&rect, measure));
+    assert!(letters < font - 1.0, "the measures differ: {letters} {font}");
 }
 
 #[test]

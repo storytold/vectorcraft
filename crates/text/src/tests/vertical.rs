@@ -225,6 +225,46 @@ fn fit_first_line_makes_room_for_the_inset() {
     assert_eq!(layout(FontDb::global(), &t).lines.len(), 1);
 }
 
+/// A frame made taller for its first line, or for its source's lines, keeps the edge that its lines
+/// are aligned to, or its middle when they are centered, in horizontal and in vertical type.
+#[test]
+fn a_frame_made_taller_keeps_the_edge_its_lines_are_aligned_to() {
+    use vectorcraft_doc::VerticalAlign::{Bottom, Center, Justify as Spread, Top};
+    let bounds = |t: &TextObject| {
+        let TextKind::Area { frame } = &t.kind else { panic!("area") };
+        frame.bounds().unwrap()
+    };
+    for (align, kept) in [(Top, 0.0), (Center, 0.5), (Bottom, 1.0), (Spread, 0.0)] {
+        for (upright, lines) in [(false, 1), (true, 1), (false, 3)] {
+            let what = format!("{align:?}, vertical {upright}, {lines} lines");
+            let mut t = vertical(if lines == 1 { "§§" } else { "§\n§\n§" });
+            (t.vertical, t.area.vertical_align) = (upright, align);
+            // Too short for one line, or for the third one.
+            let pitch = if lines == 1 { 5.0 } else { line_pitch_of(&t) * 2.2 };
+            let frame = if upright { Rect::new(100.0 - pitch, 0.0, 100.0, 200.0) } else { Rect::new(0.0, 100.0 - pitch, 200.0, 100.0) };
+            t.kind = TextKind::Area { frame: PathData::from_bezpath(&frame.to_path(0.1)) };
+            let grown = if lines == 1 { fit_first_line(FontDb::global(), &mut t) } else { fit_lines(FontDb::global(), &mut t, lines) };
+            assert!(grown, "{what}");
+            assert_eq!(layout(FontDb::global(), &t).lines.len(), lines, "{what}");
+            // The frame down its lines, from where they start.
+            let down = |b: Rect| if upright { (b.x1, b.x0) } else { (b.y0, b.y1) };
+            let at = |(top, bottom): (f64, f64)| top + (bottom - top) * kept;
+            let (before, after) = (down(frame), down(bounds(&t)));
+            assert!((after.1 - after.0).abs() > (before.1 - before.0).abs() + 1.0, "{what}: {before:?} {after:?}");
+            assert!((at(after) - at(before)).abs() < 1e-6, "{what}: {before:?} {after:?}");
+        }
+    }
+}
+
+/// The distance between two lines of `t`'s type in a frame with room for them.
+fn line_pitch_of(t: &TextObject) -> f64 {
+    let mut t = t.clone();
+    t.area.vertical_align = Default::default();
+    t.kind = TextKind::Area { frame: PathData::from_bezpath(&Rect::new(0.0, 0.0, 500.0, 500.0).to_path(0.1)) };
+    let laid = layout(FontDb::global(), &t);
+    laid.lines[1].baseline - laid.lines[0].baseline
+}
+
 /// A frame whose inset leaves no room along the line, or less than a letter takes, stays as it is.
 #[test]
 fn fit_first_line_leaves_a_frame_with_no_room_along_the_line() {
@@ -241,19 +281,20 @@ fn fit_first_line_leaves_a_frame_with_no_room_along_the_line() {
 
 /// First Baseline Em Box Height in vertical area type: the first column's em box edge touches the
 /// frame's right edge inside the inset, as far in as leading measured from em box top to top sets
-/// it.
+/// it. Vertical type measures it and an Ascent by the font's metrics in new type too.
 #[test]
 fn em_box_height_sets_a_vertical_frames_first_column_at_its_em_box() {
-    use vectorcraft_doc::{FirstBaseline, LeadingModel};
-    let first = |fb: FirstBaseline, model: LeadingModel| {
+    use vectorcraft_doc::{FirstBaseline, FirstBaselineMeasure, LeadingModel};
+    let measured = |fb: FirstBaseline, model: LeadingModel, measure: FirstBaselineMeasure| {
         let mut t = vertical("§§");
-        t.kind = TextKind::Area { frame: PathData::from_bezpath(&Rect::new(0.0, 0.0, 100.0, 105.0).to_path(0.1)) };
+        t.set_measured_frame(PathData::from_bezpath(&Rect::new(0.0, 0.0, 100.0, 105.0).to_path(0.1)), measure);
         t.area.first_baseline = fb;
         t.area.inset = 5.0;
         t.para.leading_model = model;
         let l = layout(FontDb::global(), &t);
         (l.lines[0].baseline, l.lines[0].first_baseline)
     };
+    let first = |fb: FirstBaseline, model: LeadingModel| measured(fb, model, FirstBaselineMeasure::Font);
     let (baseline, distance) = first(FirstBaseline::EmBoxHeight, LeadingModel::RomanBaseline);
     let (em_top, _) = first(FirstBaseline::Ascent, LeadingModel::EmBoxTop);
     let (ascent, ascent_distance) = first(FirstBaseline::Ascent, LeadingModel::RomanBaseline);
@@ -263,6 +304,9 @@ fn em_box_height_sets_a_vertical_frames_first_column_at_its_em_box() {
     assert!((baseline - distance - edge).abs() < 1e-9, "{baseline} {distance} {edge}");
     assert!((ascent - ascent_distance - edge).abs() < 1e-9, "{ascent} {ascent_distance} {edge}");
     assert!((baseline - ascent).abs() > 0.1, "not the ascent: {baseline} {ascent}");
+    for (fb, want) in [(FirstBaseline::EmBoxHeight, (baseline, distance)), (FirstBaseline::Ascent, (ascent, ascent_distance))] {
+        assert_eq!(measured(fb, LeadingModel::RomanBaseline, FirstBaselineMeasure::Letters), want, "{fb:?} of new type");
+    }
 }
 
 /// `baselines`: one per line that holds characters, along it for horizontal type and down the

@@ -332,6 +332,8 @@ pub struct FontFace {
     pub(super) icf_margins: std::sync::OnceLock<IcfMargins>,
     /// [`Self::path_align_heights`], read once.
     pub(super) path_align: std::sync::OnceLock<PathAlignHeights>,
+    /// [`Self::letter_heights`], read once: layout asks for them per glyph.
+    pub(super) letter_heights: std::sync::OnceLock<LetterHeights>,
     /// Has `sbix` or `CBDT` strikes: colour bitmap glyphs ([`FontDb::glyph_image`]).
     pub(super) colour_bitmaps: bool,
     /// Has `COLR` colour glyphs ([`FontDb::glyph_colour`]).
@@ -394,6 +396,19 @@ pub(crate) struct PathAlignHeights {
     /// Center: half the height of the top of the H above the baseline in whole thousandths of an
     /// em, else half the OS/2 cap height, else the middle of the em box.
     pub(crate) center: f64,
+}
+
+/// The heights above the baseline, in ems, that Area Type Options › First Baseline takes from a face
+/// for type measured by its letters ([`vectorcraft_doc::FirstBaselineMeasure::Letters`],
+/// [`FontFace::letter_heights`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct LetterHeights {
+    /// Ascent: the top of the letter d, else the face's ascent.
+    pub(crate) d_top: f64,
+    /// Em Box Height: half an em above the center of an ideograph's cell in the face's vertical
+    /// metrics, else the top of
+    /// its em box ([`FontFace::em_box_top`]), else 0.88 em.
+    pub(crate) box_top: f64,
 }
 
 /// The characters whose ink an ideographic face's em box is centered on, the first the face has.
@@ -793,10 +808,13 @@ impl FontFace {
     /// vertical metrics (an ideograph's cell), else the usual 0.38 (the box running from 0.12 em
     /// below the baseline to 0.88 em above it).
     pub fn ideographic_centre(&self) -> f64 {
-        *self.ideographic_centre.get_or_init(|| {
-            let gid = ['国', 'あ', '一'].into_iter().map(|c| self.glyph_for(c)).find(|g| *g != 0);
-            gid.and_then(|g| self.vertical_glyph(g)).map_or(0.38, |(advance, origin)| (origin - advance * 0.5) / self.upem)
-        })
+        *self.ideographic_centre.get_or_init(|| self.ideograph_cell_centre().unwrap_or(0.38))
+    }
+    /// The centre of an ideograph's cell in the face's vertical metrics, in ems above the baseline.
+    /// `None` for a face without an ideograph or without vertical metrics.
+    fn ideograph_cell_centre(&self) -> Option<f64> {
+        let gid = ['国', 'あ', '一'].into_iter().map(|c| self.glyph_for(c)).find(|g| *g != 0)?;
+        self.vertical_glyph(gid).map(|(advance, origin)| (origin - advance * 0.5) / self.upem)
     }
     /// Give the face `centre` as its [`Self::ideographic_centre`], which nothing has read yet.
     #[cfg(test)]
@@ -828,6 +846,18 @@ impl FontFace {
                 top,
                 bottom: bottom.unwrap_or(-self.descent / em),
                 center: cap.map_or(top - 0.5, |cap| (cap * 1000.0).round() / 2000.0),
+            }
+        })
+    }
+
+    /// What First Baseline takes from the face for type measured by its letters ([`LetterHeights`]).
+    /// A letter d whose top is not within four ems above the baseline doesn't count.
+    pub(crate) fn letter_heights(&self) -> LetterHeights {
+        *self.letter_heights.get_or_init(|| {
+            let d = self.glyph_ink('d').map(|(_, top)| top / self.upem).filter(|top| *top > 0.0 && *top < 4.0);
+            LetterHeights {
+                d_top: d.unwrap_or(self.ascent / self.upem),
+                box_top: self.ideograph_cell_centre().map(|centre| centre + 0.5).or_else(|| self.em_box_top()).unwrap_or(0.88),
             }
         })
     }

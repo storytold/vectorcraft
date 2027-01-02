@@ -303,6 +303,27 @@ fn cap_height_lines_are_on_in_a_new_frame_and_off_in_older_type() {
     assert!(!old.cap_height_lines);
 }
 
+/// Area type made in a new frame has its first baseline measured by its font's letters, and saves
+/// that. Type saved without a measure has the font's metrics, also when its frame changes, and saves
+/// without one again. A measure that isn't one doesn't read.
+#[test]
+fn a_first_baseline_is_measured_by_letters_in_a_new_frame_and_by_the_font_in_older_type() {
+    let frame = |w: f64| craft_geom::shapes::ellipse(Rect::new(0.0, 0.0, w, 50.0));
+    let mut t = TextObject::point(Point::ZERO, "Hi", CharStyle::default());
+    t.area.first_baseline = FirstBaseline::EmBoxHeight;
+    t.set_new_frame(frame(100.0));
+    let mut saved = serde_json::to_value(&t).unwrap();
+    assert_eq!(saved["area"]["firstBaselineMeasure"], "letters");
+    assert_eq!(serde_json::from_value::<TextObject>(saved.clone()).unwrap().area.measure(), FirstBaselineMeasure::Letters);
+    saved["area"].as_object_mut().unwrap().remove("firstBaselineMeasure");
+    let mut old = serde_json::from_value::<TextObject>(saved.clone()).unwrap();
+    assert!(old.reframe(frame(80.0)).is_some());
+    assert_eq!(old.area.measure(), FirstBaselineMeasure::Font);
+    assert_eq!(serde_json::to_value(&old).unwrap()["area"], saved["area"]);
+    saved["area"]["firstBaselineMeasure"] = "ink".into();
+    assert!(serde_json::from_value::<TextObject>(saved).is_err());
+}
+
 /// A frame is an upright box when its outline runs along the box's sides, drawn with lines or with
 /// straight curves. A curve or a closing line across the box makes it a shaped frame, even with all
 /// its points at the box's corners.
@@ -1109,6 +1130,99 @@ fn text_flow_is_saved_only_when_by_rows() {
     assert_eq!(by_rows["flow"], "rows");
     assert_eq!(serde_json::from_value::<AreaOptions>(by_rows).unwrap().flow, TextFlow::Rows);
     assert!(serde_json::from_value::<AreaOptions>(serde_json::json!({"flow": "diagonal"})).is_err());
+}
+
+/// A line shift counts with the First Baseline, its measure and the vertical alignment it was measured
+/// with. Top and Justify share the first line's, and only Justify has one for the last line. A First
+/// Baseline that is the same by either measure keeps its shift with the other one, and so does vertical
+/// type with any First Baseline.
+#[test]
+fn a_line_shift_counts_with_the_options_it_was_measured_with() {
+    use FirstBaselineMeasure::{Font, Letters};
+    use VerticalAlign::{Bottom, Center, Justify, Top};
+    let with = |measured: VerticalAlign, now: VerticalAlign, (first, last): (f64, f64)| AreaOptions {
+        first_baseline: FirstBaseline::CapHeight,
+        vertical_align: now,
+        line_shift: Some(LineShift { first_baseline: FirstBaseline::CapHeight, first_baseline_measure: Font, vertical_align: measured, first, last }),
+        ..AreaOptions::default()
+    };
+    for (measured, now, shares, want) in [
+        (Top, Top, (0.25, 0.5), (0.25, 0.0)),
+        (Center, Center, (-0.25, 0.5), (-0.25, 0.0)),
+        (Bottom, Bottom, (0.25, 0.5), (0.25, 0.0)),
+        (Justify, Justify, (0.25, -0.5), (0.25, -0.5)),
+        (Justify, Top, (0.25, -0.5), (0.25, 0.0)),
+        (Top, Justify, (0.25, 0.0), (0.25, 0.0)),
+        (Top, Center, (0.25, 0.0), (0.0, 0.0)),
+        (Center, Top, (0.25, 0.0), (0.0, 0.0)),
+        (Center, Bottom, (0.25, 0.0), (0.0, 0.0)),
+        (Bottom, Justify, (0.25, 0.0), (0.0, 0.0)),
+    ] {
+        assert_eq!(with(measured, now, shares).lines_lower(), want, "{shares:?} of {measured:?} with {now:?}");
+    }
+    let other = AreaOptions { first_baseline: FirstBaseline::XHeight, ..with(Top, Top, (0.25, 0.0)) };
+    assert_eq!(other.lines_lower(), (0.0, 0.0), "another First Baseline");
+    assert_eq!(AreaOptions::default().lines_lower(), (0.0, 0.0), "type without a shift");
+    for (first_baseline, measured, now, want) in [
+        (FirstBaseline::Ascent, Font, Font, 0.25),
+        (FirstBaseline::Ascent, Letters, Letters, 0.25),
+        (FirstBaseline::Ascent, Font, Letters, 0.0),
+        (FirstBaseline::Ascent, Letters, Font, 0.0),
+        (FirstBaseline::EmBoxHeight, Letters, Letters, 0.25),
+        (FirstBaseline::EmBoxHeight, Font, Letters, 0.0),
+        (FirstBaseline::CapHeight, Font, Letters, 0.25),
+        (FirstBaseline::XHeight, Font, Letters, 0.25),
+        (FirstBaseline::Leading, Font, Letters, 0.25),
+        (FirstBaseline::Fixed, Font, Letters, 0.25),
+    ] {
+        let shift = LineShift { first_baseline, first_baseline_measure: measured, vertical_align: Top, first: 0.25, last: 0.0 };
+        let area = AreaOptions { first_baseline, first_baseline_measure: now, line_shift: Some(shift), ..AreaOptions::default() };
+        assert_eq!(area.lines_lower(), (want, 0.0), "{first_baseline:?} measured by {measured:?}, now by {now:?}");
+        let mut t = TextObject::point(Point::ZERO, "Area", CharStyle::default());
+        t.area = area;
+        assert_eq!(t.lines_lower(), (want, 0.0), "{first_baseline:?} measured by {measured:?}, now by {now:?}");
+        t.vertical = true;
+        assert_eq!(t.lines_lower(), (0.25, 0.0), "vertical {first_baseline:?} measured by {measured:?}, now by {now:?}");
+        t.area.first_baseline = if first_baseline == FirstBaseline::XHeight { FirstBaseline::CapHeight } else { FirstBaseline::XHeight };
+        assert_eq!(t.lines_lower(), (0.0, 0.0), "vertical type with another First Baseline than {first_baseline:?}");
+    }
+}
+
+/// Area type is saved with its line shift only when it has one, and comes back with it. The font's
+/// measure is left out, as in the options. A share past the limit is read as 0.
+#[test]
+fn a_line_shift_is_saved_only_when_set() {
+    use serde_json::json;
+    assert_eq!(serde_json::to_value(AreaOptions::default()).unwrap().get("lineShift"), None);
+    let mut shift = LineShift {
+        first_baseline: FirstBaseline::CapHeight,
+        first_baseline_measure: FirstBaselineMeasure::Font,
+        vertical_align: VerticalAlign::Justify,
+        first: 0.25,
+        last: -0.5,
+    };
+    for (first_baseline_measure, last, saved) in [
+        (FirstBaselineMeasure::Font, -0.5, json!({"firstBaseline": "capHeight", "verticalAlign": "justify", "first": 0.25, "last": -0.5})),
+        (FirstBaselineMeasure::Font, 0.0, json!({"firstBaseline": "capHeight", "verticalAlign": "justify", "first": 0.25})),
+        (
+            FirstBaselineMeasure::Letters,
+            0.0,
+            json!({"firstBaseline": "capHeight", "firstBaselineMeasure": "letters", "verticalAlign": "justify", "first": 0.25}),
+        ),
+    ] {
+        (shift.first_baseline_measure, shift.last) = (first_baseline_measure, last);
+        let value = serde_json::to_value(AreaOptions { line_shift: Some(shift), ..AreaOptions::default() }).unwrap();
+        assert_eq!(value["lineShift"], saved);
+        assert_eq!(serde_json::from_value::<AreaOptions>(value).unwrap().line_shift, Some(shift));
+    }
+    for (first, last, read) in [(1.0, -1.0, (1.0, -1.0)), (1.001, 0.5, (0.0, 0.5)), (0.5, -2.0, (0.5, 0.0))] {
+        let area: AreaOptions = serde_json::from_value(json!({
+            "verticalAlign": "justify",
+            "lineShift": {"verticalAlign": "justify", "first": first, "last": last}
+        }))
+        .unwrap();
+        assert_eq!(area.lines_lower(), read, "{first}, {last}");
+    }
 }
 
 /// First Baseline Em Box Height saves as `emBoxHeight` with its minimum and reads back; files from

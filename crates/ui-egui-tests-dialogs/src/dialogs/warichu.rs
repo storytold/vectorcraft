@@ -549,7 +549,7 @@ mod tests {
         driver::pump(&mut app);
         assert!(settings(&app, b).iter().any(|r| r.1 == 4), "the preview shows");
 
-        app.run("text.areaOptions", json!({"ids": [a], "height": 56})).unwrap();
+        app.run("text.areaOptions", json!({"ids": [a], "height": 50})).unwrap();
         driver::pump(&mut app);
         assert_ne!(plain(&app, b), opened_b, "the resize moves characters out of the second frame");
         assert!(plain(&app, b).len() >= 4, "the range's offsets still fit the second frame");
@@ -563,7 +563,7 @@ mod tests {
         ));
         driver::cancel(&mut app);
         let resized = app.run("text.areaOptions", json!({"ids": [a]})).unwrap();
-        assert_eq!(resized["height"].as_f64(), Some(56.0), "the resize stays: {resized}");
+        assert_eq!(resized["height"].as_f64(), Some(50.0), "the resize stays: {resized}");
     }
 
     /// A selected type object's characters can change while the dialog is open: the change sets all of its

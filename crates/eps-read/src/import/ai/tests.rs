@@ -14273,6 +14273,27 @@ fn legacy_area_type_with_linked_areas_is_threaded_frames() {
     assert_eq!(second.plain_text(), "");
 }
 
+/// The comment [`crate::ai_editing::BASELINES_BY_LETTERS`] before a text object measures its first
+/// baseline by the letters, in each of its linked areas. The next text object, and one without the
+/// comment, go by the font's metrics.
+#[test]
+fn a_comment_before_legacy_area_type_measures_its_first_baseline_by_the_letters() {
+    use vectorcraft_doc::FirstBaselineMeasure::{Font, Letters};
+    let area = |x: f64| format!("1 0 0 1 {x} 40 0 Tp\n{}n\nTP\n", rect_path(x, 0.0, x + 50.0, 40.0));
+    let style = "0 Tr\n0 0 0 1 k\n/_Helvetica 12 Tf\n";
+    let linked = format!("1 To\n{}{}{style}(Linked) Tx\nTO\n", area(0.0), area(60.0));
+    let alone = format!("1 To\n{}{style}(Alone) Tx\nTO\n", area(120.0));
+    let mark = format!("%{}\n", crate::ai_editing::BASELINES_BY_LETTERS);
+    for (art, want) in [
+        (format!("{mark}{linked}{alone}"), [Letters, Letters, Font]),
+        (format!("{linked}{mark}{alone}"), [Font, Font, Letters]),
+        (format!("{linked}{alone}"), [Font, Font, Font]),
+    ] {
+        let measures: Vec<_> = legacy_texts(&art).iter().map(|t| t.area.first_baseline_measure).collect();
+        assert_eq!(measures, want, "{art}");
+    }
+}
+
 /// A linked area without a path is left out; a single area with a path is area type in no thread.
 #[test]
 fn legacy_area_type_leaves_out_a_linked_area_without_a_path() {

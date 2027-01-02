@@ -14,11 +14,12 @@ use super::{
     CONIC, CONIC_WEDGES, DEEP_ART, DEEP_DISTORTED, DIAMOND, GRAPHS, HUE_STOPS, IMAGE_INK, MIDPOINTS, MIXES_PAST_LIMIT, PERCEPTUAL_STOPS, RASTER_FX,
     SERIES_PAINT, SERIES_PATTERNS, SPREAD, SPREAD_CAPPED, STOP_MIXES, TILES_KNOCK_OUT, TYPE_STROKES,
 };
+use crate::ai_editing::BASELINES_BY_LETTERS;
 use crate::gradient_key::gradient_key;
 use crate::gradient_midpoints::{rounds_midpoints, written_midpoints, written_run_colors};
 use crate::scene::{PATTERN_TILES, SYMBOLS_LEFT_OUT, TYPE_GRAPHICS, colorized_coverage, joined_page_pieces};
-use vectorcraft_doc::PatternDef;
 use vectorcraft_doc::open_fills::fills_only_closed;
+use vectorcraft_doc::{FirstBaselineMeasure, PatternDef};
 use vectorcraft_effects::{DashPen, TILES_TOO_DETAILED, TileWork, TileWriter, TypePieces, TypeStrokes, type_as_outlines};
 
 #[cfg(test)]
@@ -1678,7 +1679,8 @@ impl<'a> Writer<'a> {
     /// the sizes the Character panel shows; then a run whose font size measures a height other
     /// than the em box is written at the em size it is drawn at
     /// ([`vectorcraft_text::FontDb::font_heights_resolved`]). Area type with Block on is written with
-    /// the word spacing it is drawn with ([`ai_ops::block_spaced`]).
+    /// the word spacing it is drawn with ([`ai_ops::block_spaced`]). The comment [`BASELINES_BY_LETTERS`]
+    /// before area type keeps the measure of its first baseline.
     /// `paint_path` permits inline frame paint only when the node has a drawable type path.
     fn text_object(&mut self, t: &TextObject, paint_path: bool) {
         let t = &*ai_ops::block_spaced(t);
@@ -1704,6 +1706,9 @@ impl<'a> Writer<'a> {
                 (2, sp, start)
             }
         };
+        if kind == 1 && t.area.first_baseline_measure == FirstBaselineMeasure::Letters {
+            let _ = writeln!(self.body, "%{BASELINES_BY_LETTERS}");
+        }
         let _ = writeln!(self.body, "{kind} To");
         let [a, b, c, d, e, f] = m.as_coeffs();
         ps::push_nums(&mut self.body, &[a, b, c, d, e, f, start]);

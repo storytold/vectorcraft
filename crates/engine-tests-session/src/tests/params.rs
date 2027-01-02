@@ -2579,7 +2579,7 @@ fn a_saved_param_of_another_type_plays_as_an_omitted_one() {
         ("text.create", json!({"x": 0, "y": 0, "text": "Hi"}), "size", json!("9 pt")),
         ("perspective.plane.move", json!({"plane": "left", "by": 5}), "objects", json!(5)),
         ("brush.addFromLibrary", json!({"library": "arrows", "name": "Double Arrow"}), "names", json!(5)),
-        ("text.createInPath", json!({"mode": "area", "text": "Hi"}), "size", json!("9 pt")),
+        ("text.createInPath", json!({"mode": "area", "text": "Hi", "firstBaselineMeasure": "letters"}), "size", json!("9 pt")),
         ("command.batch", json!({ "commands": lock }), "label", json!(5)),
         ("prefs.set", json!({"key": "keyboardIncrement", "value": 3}), "values", json!(5)),
     ] {

@@ -23,7 +23,8 @@ use crate::shape::{
     soft_line_start, style_metrics, upright_spacing_scale,
 };
 use crate::{
-    BendEdges, FirstBaseline, GlyphBend, InlineGlyph, LayoutOptions, LineInfo, ListMarker, OtFeatures, PositionedGlyph, TextLayout, VerticalAlign,
+    BendEdges, FirstBaseline, FirstBaselineMeasure, GlyphBend, InlineGlyph, LayoutOptions, LineInfo, ListMarker, OtFeatures, PositionedGlyph,
+    TextLayout, VerticalAlign,
 };
 
 mod bidi;
@@ -937,6 +938,8 @@ mod emit_kashida_mark_last {
             leading: 0.0,
             cap: 30.0,
             xh: 20.0,
+            d_top: 30.0,
+            box_top: 0.88,
             ch: 'ب',
             tcy: None,
             wari: None,
@@ -1015,6 +1018,8 @@ mod emit_kashida_mark_last {
             leading: 0.0,
             cap: 30.0,
             xh: 20.0,
+            d_top: 30.0,
+            box_top: 0.88,
             ch: '\u{064E}',
             tcy: None,
             wari: None,

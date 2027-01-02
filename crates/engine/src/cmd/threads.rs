@@ -9,11 +9,13 @@ use std::borrow::Cow;
 
 use serde_json::{Value, json};
 use vectorcraft_doc::text::{TypeChanges, TypeStyles};
-use vectorcraft_doc::{Document, Node, NodeId, NodeKind, ParaStyle, PolytonicEnds, TextKind, TextObject, TextRun, TypeFragment};
+use vectorcraft_doc::{
+    Document, FirstBaselineMeasure, Node, NodeId, NodeKind, ParaStyle, PolytonicEnds, TextKind, TextObject, TextRun, TypeFragment,
+};
 pub(super) use vectorcraft_text::thread::holds_frame_state;
 
 use super::edit::selected_roots;
-use super::typecmd::refresh_bounds;
+use super::typecmd::{first_baseline_measure, note_first_baseline, refresh_bounds};
 use super::{CommandSpec, EngineError, Result, Session, bad, checked_id, cmd, finite_numbers, has_doc, has_multi, has_selection, ok, switch_or};
 use crate::session::has_text_where;
 
@@ -24,7 +26,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Create",
             ["Type", "Threaded Text"],
             None,
-            "{} thread the selected area type and type on a path (and closed paths, which become area frames) in stacking order; a frame with Dynamic Text has it turned off and keeps the sizes it was drawn at → {ids, dynamicTextOff?: [id…] (the frames it was turned off on; left out when none)}",
+            "{firstBaselineMeasure?: letters (as text.create, for the closed paths)} thread the selected area type and type on a path (and closed paths, which become area frames) in stacking order; a frame with Dynamic Text has it turned off and keeps the sizes it was drawn at → {ids, dynamicTextOff?: [id…] (the frames it was turned off on; left out when none)}",
             has_threadable_selection,
             create
         ),
@@ -33,7 +35,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Thread Text",
             [],
             None,
-            "{from, to?, rect?: [x, y, width, height], at?: [x, y], before?} thread area type or type on a path `from` (a click on its out port) into one more frame, put after it in its thread, or before it with `before: true` (a click on its in port: the story starts there and flows on into `from`): closed path, area type or type on a path `to`, a new rectangle `rect`, or a new frame of `from`'s kind, shape and size with its top-left at `at` (give one of the three); a frame with Dynamic Text has it turned off and keeps the sizes it was drawn at → {id, dynamicTextOff?: [id…] (the frames it was turned off on; left out when none)}; the two frames are selected",
+            "{from, to?, rect?: [x, y, width, height], at?: [x, y], before?, firstBaselineMeasure?: letters (as text.create, for a closed path `to` and a `rect` beside type on a path; another new frame has the text.areaOptions of `from`)} thread area type or type on a path `from` (a click on its out port) into one more frame, put after it in its thread, or before it with `before: true` (a click on its in port: the story starts there and flows on into `from`): closed path, area type or type on a path `to`, a new rectangle `rect`, or a new frame of `from`'s kind, shape and size with its top-left at `at` (give one of the three); a frame with Dynamic Text has it turned off and keeps the sizes it was drawn at → {id, dynamicTextOff?: [id…] (the frames it was turned off on; left out when none)}; the two frames are selected",
             has_doc,
             add
         ),
@@ -97,6 +99,11 @@ pub(crate) fn text_of(d: &Document, id: NodeId) -> Option<&TextObject> {
 /// Whether the object `id` can be a frame of a thread.
 pub(crate) fn is_frame(d: &Document, id: NodeId) -> bool {
     text_of(d, id).is_some()
+}
+
+/// Whether `t` is area type.
+fn is_area(t: &TextObject) -> bool {
+    matches!(t.kind, TextKind::Area { .. })
 }
 
 #[cfg(test)]
@@ -1251,11 +1258,12 @@ fn closed_path(n: &Node) -> Option<&craft_geom::PathData> {
     }
 }
 
-/// A closed path converted to an empty area-type frame with `style`.
-fn frame_from_path(n: &Node, style: vectorcraft_doc::CharStyle, system_layout: bool) -> Option<Node> {
+/// A closed path converted to an empty area-type frame with `style` and a first baseline measured
+/// by `measure`.
+fn frame_from_path(n: &Node, style: vectorcraft_doc::CharStyle, system_layout: bool, measure: FirstBaselineMeasure) -> Option<Node> {
     let path = closed_path(n)?;
     let mut t = TextObject::point(craft_geom::Point::ZERO, "", style);
-    t.set_new_frame(path.clone());
+    t.set_measured_frame(path.clone(), measure);
     t.xf = craft_geom::Affine::IDENTITY;
     t.system_layout = system_layout;
     refresh_bounds(&mut t);
@@ -1280,22 +1288,27 @@ fn has_threadable_selection(s: &Session) -> std::result::Result<(), String> {
     if can_thread(&st.doc, &ids) { Ok(()) } else { Err(NOT_THREADABLE.into()) }
 }
 
-fn create(s: &mut Session, _: &Value) -> Result<Value> {
+fn create(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "text.thread.create";
+    let measure = first_baseline_measure(s, p, C)?;
     let ids = selected_roots(s)?;
     let d = &s.doc()?.doc;
     if !can_thread(d, &ids) {
         return Err(bad(C, NOT_THREADABLE));
     }
+    let makes_frames = ids.iter().any(|i| !is_frame(d, *i));
     let style = ids.iter().find_map(|i| text_of(d, *i)).map(|t| t.first_style()).unwrap_or_default();
     let out = ids.clone();
     // The frames that lose Dynamic Text: those of the new thread and the threads it takes in.
     let off: Vec<u64> = with_threads(d, &ids).into_iter().filter(|i| text_of(d, *i).is_some_and(|t| t.dynamic_text)).map(|i| i.0).collect();
+    if makes_frames {
+        note_first_baseline(s, measure);
+    }
     s.edit("Thread Text", |d, _| {
         for id in &ids {
             if text_of(d, *id).is_none() {
                 let n = d.node(*id).cloned().ok_or(EngineError::NoNode(*id))?;
-                let f = frame_from_path(&n, style.clone(), d.setup.system_layout).ok_or_else(|| bad(C, "not a closed path"))?;
+                let f = frame_from_path(&n, style.clone(), d.setup.system_layout, measure).ok_or_else(|| bad(C, "not a closed path"))?;
                 *d.node_mut(*id).ok_or(EngineError::NoNode(*id))? = f;
             }
         }
@@ -1346,6 +1359,7 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
     let given = |k: &str| p.get(k).filter(|v| !v.is_null());
     let from = checked_id(s, given("from").unwrap_or(&Value::Null), C)?;
     let before = switch_or(p, "before", false, C)?;
+    let measure = first_baseline_measure(s, p, C)?;
     let d = &s.doc()?.doc;
     let src = text_of(d, from).ok_or_else(|| bad(C, "`from` must be area type or type on a path"))?;
     // A new frame takes the style `from` is drawn in: threading turns its Dynamic Text off.
@@ -1355,8 +1369,7 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
         (Some(v), None, None) => {
             let to = checked_id(s, v, C)?;
             let parent = d.parent_of(to).and_then(|i| d.node(i));
-            let system = d.setup.system_layout;
-            let frame = text_of(d, to).is_some() || d.node(to).is_some_and(|n| frame_from_path(n, style.clone(), system).is_some());
+            let frame = is_frame(d, to) || d.node(to).is_some_and(|n| closed_path(n).is_some());
             if to == from || !frame || parent.is_some_and(|n| matches!(n.kind, NodeKind::Compound { .. })) {
                 return Err(bad(C, "`to` must be a closed path, area type or type on a path other than `from`"));
             }
@@ -1370,7 +1383,7 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
                 .filter(|[_, _, w, h]| *w > 0.0 && *h > 0.0)
                 .ok_or_else(|| bad(C, "`rect` must be [x, y, width, height] with a positive size"))?;
             let frame = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, w, h));
-            (NodeId(0), Some(empty_frame(src, style.clone(), TextKind::Area { frame }, craft_geom::Affine::translate((x, y)))))
+            (NodeId(0), Some(empty_frame(src, style.clone(), TextKind::Area { frame }, craft_geom::Affine::translate((x, y)), measure)))
         }
         (None, None, Some(v)) => {
             let [x, y] = finite_numbers(v).ok_or_else(|| bad(C, "`at` must be [x, y]"))?;
@@ -1381,13 +1394,17 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
             };
             let b = shape.bounds().map(|b| src.xf.transform_rect_bbox(b)).ok_or_else(|| bad(C, "`from` has an empty frame"))?;
             let xf = craft_geom::Affine::translate((x - b.x0, y - b.y0)) * src.xf;
-            (NodeId(0), Some(empty_frame(src, style.clone(), src.kind.clone(), xf)))
+            (NodeId(0), Some(empty_frame(src, style.clone(), src.kind.clone(), xf, measure)))
         }
         _ => return Err(bad(C, "give one of `to`, `rect` or `at`")),
     };
     let appearance = d.node(from).map(|n| n.appearance.clone());
     // The frames that lose Dynamic Text: those of `from`'s thread and `to`.
     let off: Vec<u64> = with_threads(d, &[from, to]).into_iter().filter(|i| text_of(d, *i).is_some_and(|t| t.dynamic_text)).map(|i| i.0).collect();
+    // A frame made of a path has a first baseline of its own, as new area type beside type on a path has.
+    if new.as_ref().map_or(!is_frame(d, to), |t| is_area(t) && !is_area(src)) {
+        note_first_baseline(s, measure);
+    }
     let id = s.edit("Thread Text", |d, sel| {
         let to = match new {
             Some(t) => {
@@ -1404,7 +1421,7 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
                 if text_of(d, to).is_none() {
                     let n = d.node(to).cloned().ok_or(EngineError::NoNode(to))?;
                     *d.node_mut(to).ok_or(EngineError::NoNode(to))? =
-                        frame_from_path(&n, style, d.setup.system_layout).ok_or_else(|| bad(C, "not a closed path"))?;
+                        frame_from_path(&n, style, d.setup.system_layout, measure).ok_or_else(|| bad(C, "not a closed path"))?;
                 }
                 to
             }
@@ -1431,8 +1448,14 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 /// An empty frame of `kind` (area type or type on a path) placed by `xf`, with the type options of
-/// `src`.
-fn empty_frame(src: &TextObject, style: vectorcraft_doc::CharStyle, kind: TextKind, xf: craft_geom::Affine) -> TextObject {
+/// `src`. Area type beside `src` on a path has its first baseline measured by `measure`.
+fn empty_frame(
+    src: &TextObject,
+    style: vectorcraft_doc::CharStyle,
+    kind: TextKind,
+    xf: craft_geom::Affine,
+    measure: FirstBaselineMeasure,
+) -> TextObject {
     let mut t = src.clone();
     t.runs = vec![TextRun { text: String::new(), style, inline: None }];
     t.ruby.clear();
@@ -1451,7 +1474,10 @@ fn empty_frame(src: &TextObject, style: vectorcraft_doc::CharStyle, kind: TextKi
     }
     t.kind = kind;
     // The frame is new, whichever way the lines of `src` are measured.
-    t.cap_height_lines = matches!(t.kind, TextKind::Area { .. });
+    t.cap_height_lines = is_area(&t);
+    if is_area(&t) && !is_area(src) {
+        t.area.first_baseline_measure = measure;
+    }
     t.xf = xf;
     refresh_bounds(&mut t);
     t

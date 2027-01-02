@@ -23,7 +23,7 @@ mod style_layers;
 mod tabs_lists;
 mod wrap;
 
-pub use area::{AreaFit, AreaOptions, PathAlign, PathEffect, TextFlow, TextWrap, VerticalAlign, WrapShape};
+pub use area::{AreaFit, AreaOptions, FirstBaselineMeasure, LineShift, PathAlign, PathEffect, TextFlow, TextWrap, VerticalAlign, WrapShape};
 pub use attr_ranges::{
     AttrRangeError, CHAR_MITER_LIMIT, CHAR_ROTATION, CHAR_SCALE, CHAR_SPACING, FONT_SIZE, LEADING, MAX_BASELINE_SHIFT, MAX_PARA_DISTANCE,
 };
