@@ -4047,6 +4047,7 @@ fn bake_generated_art(
     {
         return ControlFlow::Break(Some(bake_pieces(d, dots)));
     }
+    let recolors = recolors || crate::addons::halftone::recolors_without_dots(d, n);
     // The object inside crop marks keeps its adjustments for the dots that are made of it.
     let marked_dots = crate::addons::halftone::has_halftone(n) && crate::has_outer_crop_marks(n);
     if has_adjustment(n) && !recolors && !marked_dots {

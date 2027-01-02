@@ -158,6 +158,41 @@ fn the_dots_of_a_group_cover_the_outside_bevel_of_a_member() {
     }
 }
 
+/// Clip to Art keeps the dots of a group in the outside bevel of a member also when the group moves it with a
+/// Transform effect or has a fill of its own, and when such a group is in the group with the halftone.
+#[test]
+fn the_dots_of_a_group_that_moves_or_paints_its_members_cover_their_outside_bevel() {
+    for (moves, fills, nested) in [(true, false, false), (false, true, false), (true, true, false), (true, false, true), (false, true, true)] {
+        let what = format!("Transform {moves}, fill {fills}, nested {nested}");
+        let (mut s, id) = square("path");
+        apply(&mut s, id, &(effects::VECTOR_BEVEL, json!({"direction": "outside", "join": "round", "size": 20})));
+        let inner = run(&mut s, "object.group", json!({"ids": [id]}))["id"].as_u64().unwrap();
+        if moves {
+            apply(&mut s, inner, &("distort.transform", json!({"moveH": 6})));
+        }
+        if fills {
+            s.edit("Fill", |d, _| {
+                let fill = vectorcraft_doc::FillLayer::new(Paint::solid(Color::BLACK));
+                d.node_mut(NodeId(inner)).unwrap().appearance.items.push(vectorcraft_doc::AppearanceItem::Fill(fill));
+                Ok(())
+            })
+            .unwrap();
+        }
+        let group = if nested { run(&mut s, "object.group", json!({"ids": [inner]}))["id"].as_u64().unwrap() } else { inner };
+        // The bevel goes from 10 to 30, and the Transform effect moves it by 6.
+        let x = if moves { 18 } else { 12 };
+        let beveled = render(&s);
+        let painted = (x..x + 12).filter(|&x| beveled.pixel(x, 100) != [255, 255, 255, 255]).count();
+        assert_eq!(painted, 12, "{what}: the bevel without the halftone");
+        apply(&mut s, group, &(HALFTONE, json!({"frequency": 10})));
+        let canvas = render(&s);
+        let (black, white) = black_and_white(&canvas, x, x + 12);
+        assert!(black > 200 && white > 200, "{what}: {black} black and {white} white pixels beside the square");
+        let exported = differing(&canvas, &baked(&s), 24);
+        assert!(exported < EDGES, "{what}: {exported} pixels of the exported art differ");
+    }
+}
+
 /// The dots of a layer leave out the art of a template sublayer, whether the bevel is on the object in the
 /// sublayer, on the sublayer or on the whole layer. The art of an ordinary sublayer makes dots.
 #[test]
@@ -206,7 +241,10 @@ fn a_transform_after_the_solid_of_a_bevel_scales_the_solid() {
     let (mut s, id) = square("path");
     run(&mut s, "object.setBounds", json!({"x": 80, "y": 80, "width": 40, "height": 40}));
     apply(&mut s, id, &(effects::VECTOR_BEVEL, json!({})));
+    let flat = render(&s);
     apply(&mut s, id, &("threeD.extrude", json!({"depth": 40})));
+    let turned = differing(&flat, &render(&s), 24);
+    assert!(turned > 200, "{turned} pixels differ between the solid and the flat bevel");
     let drawn = |s: &Session| vectorcraft_render::drawn_bounds(&s.doc().unwrap().doc, &node(s, NodeId(id))).unwrap();
     let solid = drawn(&s);
     apply(&mut s, id, &("distort.transform", json!({"scaleH": 150, "scaleV": 150})));
@@ -291,6 +329,72 @@ fn a_halftone_too_fine_for_dots_leaves_the_bevel() {
     // The halftone that makes no dots can stay on the exported facets.
     let exported = differing(&alone, &render_document(&effects::bake_document(&s.doc().unwrap().doc).expect("effects to bake")), 24);
     assert!(exported < EDGES, "{exported} pixels of the exported art differ");
+}
+
+/// A color adjustment beside a halftone that is too fine to make dots recolors the shaded faces of a bevel or a
+/// solid on the canvas, in the exports and after Expand Appearance.
+#[test]
+fn an_adjustment_beside_a_halftone_without_dots_recolors_the_shaded_faces_everywhere() {
+    let bevel = (effects::VECTOR_BEVEL, json!({}));
+    let extrude = ("threeD.extrude", json!({"depth": 20}));
+    for others in [vec![&bevel], vec![&extrude], vec![&bevel, &extrude]] {
+        let (mut s, id) = square("path");
+        for other in &others {
+            apply(&mut s, id, other);
+        }
+        let plain = render(&s);
+        apply(&mut s, id, &("adjust.curves", json!({"points": "0,255 255,0"})));
+        let inverted = render(&s);
+        assert!(differing(&plain, &inverted, 24) > 2000, "{others:?}: the adjustment shows");
+        apply(&mut s, id, &(HALFTONE, json!({"frequency": 300})));
+        assert_eq!(differing(&inverted, &render(&s), 8), 0, "{others:?}: on the canvas");
+        let exported = render_document(&effects::bake_document(&s.doc().unwrap().doc).expect("effects to bake"));
+        let exported = differing(&inverted, &exported, 24);
+        assert!(exported < EDGES, "{others:?}: {exported} pixels of the exported art differ");
+        run(&mut s, "effect.expandAppearance", json!({"ids": [id]}));
+        let expanded = differing(&inverted, &render(&s), 24);
+        assert!(expanded < EDGES, "{others:?}: {expanded} pixels differ after Expand Appearance");
+    }
+}
+
+/// Object > Vector Halftone makes the dots that the effect draws, also in a bevel to the outside of the selected
+/// object or of a member of the selected group.
+#[test]
+fn the_halftone_command_makes_dots_in_an_outside_bevel() {
+    for grouped in [false, true] {
+        let (mut s, mut id) = square("path");
+        apply(&mut s, id, &(effects::VECTOR_BEVEL, json!({"direction": "outside", "join": "round", "size": 20})));
+        if grouped {
+            id = run(&mut s, "object.group", json!({"ids": [id]}))["id"].as_u64().unwrap();
+        }
+        apply(&mut s, id, &(HALFTONE, json!({"frequency": 10})));
+        let live = render(&s);
+        run(&mut s, "edit.undo", json!({}));
+        run(&mut s, "select.set", json!({"ids": [id]}));
+        run(&mut s, "object.vectorHalftone", json!({"frequency": 10}));
+        let made = render(&s);
+        let (black, _) = black_and_white(&made, 12, 24);
+        assert!(black > 200, "grouped {grouped}: {black} black pixels beside the square");
+        let other = differing(&live, &made, 24);
+        assert!(other < EDGES, "grouped {grouped}: {other} pixels differ from the effect");
+    }
+}
+
+/// The shadow of a beveled object, which Clip to Art cuts off, does not count toward the most dots that Object >
+/// Vector Halftone makes.
+#[test]
+fn a_far_shadow_leaves_the_halftone_command_its_dots() {
+    let (mut s, id) = square("path");
+    run(&mut s, "object.setBounds", json!({"x": 30, "y": 30, "width": 40, "height": 40}));
+    apply(&mut s, id, &(effects::VECTOR_BEVEL, json!({"direction": "outside", "join": "round", "size": 2})));
+    let params = json!({"frequency": 100});
+    let plain = run(&mut s, "object.vectorHalftone", params.clone())["dots"].as_u64().unwrap();
+    assert!(plain > 0);
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "select.set", json!({"ids": [id]}));
+    apply(&mut s, id, &("stylize.dropShadow", json!({"x": 300, "y": 300})));
+    let shadowed = run(&mut s, "object.vectorHalftone", params)["dots"].as_u64().unwrap();
+    assert_eq!(shadowed, plain);
 }
 
 /// The box of what an object draws holds the facets of a bevel to the outside, and the dots made of them that

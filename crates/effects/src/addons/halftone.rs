@@ -1852,6 +1852,14 @@ pub fn most_reach(n: &Node) -> f64 {
     Halftone::of(n).filter(|h| !h.clip || !holds_area(n)).map_or(0.0, |h| h.unclipped_dot_reach())
 }
 
+/// Do the color adjustments of `n`, an object whose Vector Halftone makes no dots, recolor the shaded faces of its
+/// Vector Bevel or 3D effect, as they do without the halftone ([`crate::adjusts_evaluated_art`])? False for an
+/// object without a halftone, and for one with crop marks around it, whose dots are made inside them.
+pub fn recolors_without_dots(doc: &Document, n: &Node) -> bool {
+    let shaded = crate::has_vector_bevel(n) || crate::has_solid(n) || crate::has_revolve(n);
+    shaded && has_halftone(n) && !crate::has_outer_crop_marks(n) && crate::adjusts_evaluated_art(Some(doc), &split(n).0)
+}
+
 /// Does `h`, the halftone of `n`, make dots that nothing clips: those without Clip to Art, and those of
 /// art that has no outline, such as a symbol instance? The white strokes, which are drawn beside the dots,
 /// do not count, except brushed ones.

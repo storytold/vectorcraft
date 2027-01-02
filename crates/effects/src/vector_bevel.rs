@@ -208,8 +208,8 @@ pub fn vector_bevel_art(d: &Document, n: &Node) -> Option<Node> {
 
 /// What `n` draws with its visible Vector Bevel, as an object of its own: the facets, with the raster effects
 /// and the color adjustments of `n` around them, and without its Vector Halftone. A group or layer without a
-/// bevel that draws its members as they are, with raster effects and color adjustments at most, has its
-/// beveled members replaced ([`with_beveled_members`]). `None` when no bevel makes facets, when a 3D effect listed after the bevel
+/// bevel has its beveled members replaced, after its geometry effects reshaped them, beside the art of its own
+/// fills and strokes ([`with_beveled_members`]). `None` when no bevel makes facets, when a 3D effect listed after the bevel
 /// builds a solid from them, and for an object with crop marks around it.
 pub fn beveled_object(d: &Document, n: &Node) -> Option<Node> {
     if crate::has_outer_crop_marks(n) {
@@ -254,13 +254,19 @@ pub fn solid_facets_for_measurement(d: &Document, n: &Node, mut facets: Node) ->
 
 /// Group or layer `n` with the facets of its beveled members in their place ([`beveled_object`]), at any
 /// depth. The color adjustments of `n` stay on it and recolor the facets. A member with a Vector Halftone
-/// stays, and so do the clipping path, hidden members, guides and template layers. `None` when nothing is
-/// replaced, and when `n` combines, reshapes or paints its members.
+/// stays, and so do the clipping path, hidden members, guides and template layers. When `n` has geometry effects
+/// or fills and strokes of its own, the members are those of the art that these make of it
+/// ([`art_around_bevels`]). `None` when nothing is replaced, and when `n` combines its members.
 fn with_beveled_members(d: &Document, n: &Node) -> Option<Node> {
     let keeps_shapes = |e: &Effect| !e.visible || crate::is_raster(&e.id) || crate::is_adjustment(&e.id);
-    if !crate::holds_or_clips_members(n) || !n.appearance.effects.iter().all(keeps_shapes) {
-        return None;
-    }
+    let holds_members = |n: &Node| crate::holds_or_clips_members(n) && n.appearance.effects.iter().all(keeps_shapes);
+    let art;
+    let n = if holds_members(n) {
+        n
+    } else {
+        art = art_around_bevels(d, n).filter(holds_members)?;
+        &art
+    };
     let clip = n.clipping_path_index();
     let mut out: Option<Node> = None;
     for (i, c) in n.children()?.iter().enumerate() {
@@ -274,6 +280,22 @@ fn with_beveled_members(d: &Document, n: &Node) -> Option<Node> {
         }
     }
     out
+}
+
+/// The art that the geometry effects and the own fills and strokes of group or layer `n` make of it, as the
+/// canvas draws it ([`crate::drawn_container`]): its members are reshaped and keep their Vector Bevel. The raster
+/// effects and the color adjustments of `n` are on the art. `None` when no member has a bevel, and when `n` has
+/// another effect that makes art of it, or is a compound shape or a Shaper group.
+fn art_around_bevels(d: &Document, n: &Node) -> Option<Node> {
+    fn holds_bevel(n: &Node) -> bool {
+        n.children().into_iter().flatten().any(|c| c.visible && (has_vector_bevel(c) || holds_bevel(c)))
+    }
+    let reshapes = |e: &Effect| !e.visible || crate::is_raster(&e.id) || crate::is_adjustment(&e.id) || crate::is_geometry(&e.id);
+    let combines = n.is_compound_shape() || n.extras().shaper.is_some();
+    if combines || !n.appearance.effects.iter().all(reshapes) || !holds_bevel(n) {
+        return None;
+    }
+    crate::drawn_container(Some(d), n).map(|art| crate::adjust::with_adjustments_of(n, art))
 }
 
 /// [`vector_bevel_art`] of `n` without its 3D effects: what it draws when the 3D effect listed after the

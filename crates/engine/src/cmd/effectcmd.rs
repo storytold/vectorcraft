@@ -4095,6 +4095,7 @@ fn expanded_effects(
             out.push((id, 0));
             return Some(dots);
         }
+        recolors |= effects::addons::halftone::recolors_without_dots(d, &n);
     }
     // The object inside crop marks keeps its adjustments for the dots that are made of it.
     if effects::has_adjustment(&n) && !recolors && !(halftoned && marked) {

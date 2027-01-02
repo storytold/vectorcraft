@@ -178,12 +178,11 @@ fn glows_by_alpha(content: &Content) -> bool {
 }
 
 /// The effects of `a` whose color adjustments its built art still takes, with `recolored_source` set
-/// when the 3D build applied them.
+/// when the art was made with them.
 /// Vector Halftone samples the object with its adjustments, and an image of a solid is rendered with
-/// them: the dots and the solid keep their colors.
+/// them: the dots and the solid keep their colors. The art of a halftone that makes no dots still takes them.
 fn adjustments_of_art(a: &Node, recolored_source: bool) -> &[vectorcraft_doc::Effect] {
-    let made_with = effects::addons::halftone::has_halftone(a) || recolored_source;
-    if made_with { &[] } else { &a.appearance.effects }
+    if recolored_source { &[] } else { &a.appearance.effects }
 }
 
 /// Blend object `a` as the group of its steps, the live objects in them kept as the canvas draws
@@ -2057,7 +2056,11 @@ impl Renderer {
         let marks_around = marked.is_some();
         let art = match marked
             // The dots are those of the object with its Vector Bevel or 3D effect.
-            .or_else(|| crate::addons::halftone::drafted_art(doc, a, self.three_d_draft))
+            .or_else(|| {
+                let dots = crate::addons::halftone::drafted_art(doc, a, self.three_d_draft)?;
+                recolored_source = true;
+                Some(dots)
+            })
             .or_else(|| {
                 let facets = effects::vector_bevel_art(doc, a)?;
                 if !effects::exports_three_d(&facets) {
