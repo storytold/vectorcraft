@@ -240,6 +240,28 @@ fn a_picture_does_not_tell_of_an_incomplete_brush_that_draws_nothing() {
     }
 }
 
+/// An object at 0% opacity in the art of a symbol counts when an instance in the art of a brush shows it.
+#[test]
+fn a_picture_tells_of_an_incomplete_effect_that_an_instance_in_a_brush_shows() {
+    use vectorcraft_brush::{ArtBrush, Brush, BrushKind};
+
+    for (changed, want) in [(None, 0), (Some(0.5), 1)] {
+        let mut s = new_document(200.0);
+        let [square, other, shown] = [20.0, 50.0, 100.0].map(|x| super::rect(&mut s, x, 20.0, 20.0, 20.0));
+        s.edit("Set Up", |d, _| {
+            add_pair(d, square, other, 0.0);
+            let art = pair(d.alloc_id(), changed);
+            vectorcraft_brush::store(d, &[Brush { name: "Mark".into(), kind: BrushKind::Art(ArtBrush { art, ..Default::default() }) }]);
+            let mut look = Appearance::basic(Paint::solid(Color::BLACK), Paint::solid(Color::BLACK), 1.0);
+            look.stroke_mut().unwrap().brush = Some("Mark".into());
+            d.node_mut(shown).unwrap().appearance = look.into();
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(warnings(&mut s), want, "opacity {changed:?} from the instance in the brush");
+    }
+}
+
 /// An instance that paints a stroke without paint or weight gives it a weight of 1 pt, so the art of its brush counts.
 #[test]
 fn a_picture_tells_of_an_incomplete_brush_on_a_stroke_that_an_instance_paints() {

@@ -1213,7 +1213,8 @@ pub(super) fn with_placed_as_groups(doc: &Document, hidden: HiddenArtwork) -> Co
 /// `doc`, its placed documents groups already, without the brushes of strokes at weight 0. Strokes in a blend keep
 /// theirs, because its steps can have a weight between those of its members, and so do the strokes in symbols when a
 /// blend holds an instance of any. A stroke without paint keeps its brush too: an instance that paints it gives it a
-/// weight.
+/// weight. For the same reason all strokes in symbols keep theirs when an instance takes the paint off a stroke, which a
+/// later change of that instance can paint.
 fn without_weightless_brushes(doc: Cow<'_, Document>) -> Cow<'_, Document> {
     fn weightless(stroke: &vectorcraft_doc::StrokeLayer) -> bool {
         stroke.brush.is_some() && stroke.width <= 0.0 && !stroke.paint.is_none()
@@ -1279,7 +1280,8 @@ fn without_weightless_brushes(doc: Cow<'_, Document>) -> Cow<'_, Document> {
         });
         found
     };
-    let in_symbols = !doc.any_node(|n| matches!(n.kind, NodeKind::Blend { .. }) && places_symbol(n));
+    let clears_stroke = |n: &Node| n.extras().symbol_overrides.iter().any(|o| o.stroke.as_ref().is_some_and(|paint| paint.is_none()));
+    let in_symbols = !doc.any_node(|n| clears_stroke(n) || matches!(n.kind, NodeKind::Blend { .. }) && places_symbol(n));
     let mut out = doc.into_owned();
     let mut masks = ChangedMasks::default();
     let symbols = out.symbols.iter_mut().filter(|_| in_symbols).map(|s| &mut s.art);
@@ -1784,10 +1786,13 @@ pub(crate) fn note_incomplete_effects(doc: &Document, areas: Option<&[craft_geom
         }
         let shows_in = |regions: &[craft_geom::Rect]| {
             let mut shown = held_art_over(&scoped, regions, held, MembersElsewhere::EffectsOff);
+            let whole = shown.clone();
             if !held.clear {
                 leave_out_clear_art(&mut shown);
             }
-            let mut stored = with_stored_art(&shown, held);
+            // An instance in the art of a brush can show an object that is clear in the symbol, so this looks for clear
+            // art with that instance in the document.
+            let mut stored = with_stored_art(whole, &shown, held);
             if !held.clear {
                 stored.iter_mut().for_each(leave_out_clear_art);
             }
@@ -2143,10 +2148,11 @@ fn without_covered_patterns(doc: &mut Document) {
     });
 }
 
-/// `doc` with the [`stored_art`] that its layers draw with, in a file that holds `held`. `None` when there is none.
-fn with_stored_art(doc: &Document, held: HeldArt) -> Option<Document> {
-    let stored = stored_art(doc, held);
-    (!stored.is_empty()).then(|| with_art_as_symbols(doc.clone(), stored))
+/// `whole` with the [`stored_art`] that the layers of `shown`, the part of it that a picture shows, draw with, in a file
+/// that holds `held`. `None` when there is none.
+fn with_stored_art(whole: Document, shown: &Document, held: HeldArt) -> Option<Document> {
+    let stored = stored_art(shown, held);
+    (!stored.is_empty()).then(|| with_art_as_symbols(whole, stored))
 }
 
 /// Whether baking the `written` art of `doc` for a vector file leaves an effect incomplete ([`probing_bake`]).
