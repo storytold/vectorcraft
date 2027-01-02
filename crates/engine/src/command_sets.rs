@@ -132,6 +132,23 @@ pub(crate) fn svg_source_unchanged(id: &str, result: &Value) -> bool {
     id == "document.editSvgSource" && result.get("changed").and_then(Value::as_u64) == Some(0)
 }
 
+/// Whether the undo group command `id`, which named an owner or asked about an open step, neither began nor ended a group nor
+/// added a document to one, as its `result` says. Such a command is not journaled, also not as a step of a batch.
+pub(crate) fn undo_group_unchanged(id: &str, result: &Value) -> bool {
+    let reply = match id {
+        "edit.undoGroup.begin" => "began",
+        "edit.undoGroup.end" => "ended",
+        _ => return false,
+    };
+    result.get(reply) == Some(&Value::Bool(false)) && result.get("added").is_none()
+}
+
+/// Whether command `id` ends the group that `edit.undoGroup.begin` began. Its journal entry, or its step in a batch, belongs
+/// to no undo group: one that is still open afterwards was opened by something else, and a cancel of it keeps the end.
+pub(crate) fn ends_undo_group(id: &str) -> bool {
+    id == "edit.undoGroup.end"
+}
+
 /// `p`, the params of command `id` and those of a `command.batch`'s steps, without their [`REPLAY_ONLY`] values or batch step flags for files already written,
 /// and those of an `action.batch`'s New Swatch steps without their library.
 /// A `select.all` `editing` id becomes true: the action does not name the frame of this document.

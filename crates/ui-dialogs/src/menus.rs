@@ -7,7 +7,7 @@ pub mod snapping_presets;
 pub mod state;
 
 pub use crate::menus::entries::{plays_from_window_menu, plays_in_app};
-pub use crate::menus::run::opt_bool;
+pub use crate::menus::run::{opt_bool, opt_text};
 pub(crate) use crate::menus::state::enabled;
 pub(crate) use craft::menu::Node;
 

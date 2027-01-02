@@ -634,7 +634,7 @@ pub(crate) fn pick_library_file(
 /// The User Defined library a Window menu slot (`prefix` and a number from 1) stands for, of
 /// `libraries`.
 pub(crate) fn user_slot(id: &str, prefix: &str, libraries: Vec<LibraryInfo>) -> Option<LibraryInfo> {
-    let n: usize = id.strip_prefix(prefix)?.parse().ok()?;
+    let n = crate::menus::slot_number(id.strip_prefix(prefix)?)?;
     libraries.into_iter().filter(|l| l.category == "user").nth(n.checked_sub(1)?)
 }
 

@@ -249,13 +249,7 @@ pub(crate) fn show_command(app: &mut VectorcraftApp, id: &str, params: &Value) -
 }
 
 pub(crate) fn command(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<Value, String>> {
-    let spec = menus::UI_COMMANDS.iter().find(|spec| spec.0 == id && id.starts_with("help.discover"))?;
-    if !(p.is_object() || p.is_null()) {
-        return Some(Err("`params` must be an object".into()));
-    }
-    if let Err(e) = vectorcraft_engine::cmd::params::check_keys(id, spec.3, p) {
-        return Some(Err(e.to_string()));
-    }
+    menus::UI_COMMANDS.iter().find(|spec| spec.0 == id && id.starts_with("help.discover"))?;
     refresh(app);
     Some(match id {
         "help.discover" | "help.discover.search" => {

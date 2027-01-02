@@ -566,9 +566,9 @@ fn named_rows(id: &str, rows: &[Value]) -> std::ops::Range<usize> {
 /// `docInfo.save {path?, selectionOnly?, category?}`: write the text report (only `category` when given,
 /// else every category) to `path`, else a picked file (the web downloads it) → `{path}`.
 pub(crate) fn save_report(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
-    let sel_only = p.get("selectionOnly").and_then(Value::as_bool).unwrap_or(false);
+    let sel_only = crate::menus::opt_bool(p, "selectionOnly")?.unwrap_or(false);
     let mut q = json!({ "format": "text", "selectionOnly": sel_only });
-    if let Some(c) = p.get("category").and_then(Value::as_str).filter(|c| !c.is_empty()) {
+    if let Some(c) = crate::menus::opt_text(p, "category")?.filter(|c| !c.is_empty()) {
         q["category"] = c.into();
     }
     let r = app.session.with_layout_now(|s| s.execute("document.info", &q)).map_err(|e| e.to_string())?;
@@ -611,8 +611,7 @@ pub(crate) fn menu_states(app: &VectorcraftApp, states: &mut CommandStates) {
     states.set(save_row(view), CommandState::new().title(tl!("Save…")).enabled(app.session.active().is_some()));
 }
 
-/// Runs the panel menu's own rows; `None` for an id that is not one of them. An unknown category
-/// is refused with the ones that exist.
+/// Runs the panel menu's own rows; `None` for an id that is not one of them.
 pub(crate) fn run(app: &mut VectorcraftApp, id: &str, params: &Value) -> Option<Result<Value, String>> {
     match id {
         "ui.docInfo.selectionOnly" => {
@@ -620,7 +619,10 @@ pub(crate) fn run(app: &mut VectorcraftApp, id: &str, params: &Value) -> Option<
             Some(Ok(Value::Null))
         }
         "ui.docInfo.category" => {
-            let category = params.get("category").and_then(Value::as_str).unwrap_or_default();
+            let category = match crate::menus::opt_text(params, "category") {
+                Ok(category) => category.unwrap_or_default(),
+                Err(e) => return Some(Err(e)),
+            };
             if !category.is_empty() && !CATEGORIES.iter().any(|(id, _)| *id == category) {
                 let ids: Vec<&str> = CATEGORIES.iter().map(|(id, _)| *id).collect();
                 return Some(Err(format!("unknown category `{category}`; one of {}", ids.join(", "))));

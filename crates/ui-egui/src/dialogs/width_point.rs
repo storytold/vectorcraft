@@ -845,7 +845,7 @@ fn open_with(app: &mut VectorcraftApp, p: &Value, select_on_change: bool) -> Res
     if ["index", "indices", "t"].iter().filter(|key| given(key)).count() > 1 {
         return Err("give only one of `index`, `indices` and `t`".into());
     }
-    let adjust = p.get("adjustAdjoining").and_then(Value::as_bool).unwrap_or(false);
+    let adjust = crate::menus::opt_bool(p, "adjustAdjoining")?.unwrap_or(false);
     let mut several = None;
     if let Some(indices) = p.get("indices").filter(|v| !v.is_null()) {
         match target(app, id, indices)? {

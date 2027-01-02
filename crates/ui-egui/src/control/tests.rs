@@ -1050,6 +1050,83 @@ fn a_held_confirm_answers_when_its_dialog_closes_first() {
     assert!(app.held_confirms.is_empty(), "no confirm waits");
 }
 
+/// A request that closes a dialog of a hidden window asks for the pass that pumps the dialogs, also once the control channel
+/// has closed. An undo group with an owner stays open until that pass and ends a minute later. A window on show is not
+/// asked to paint while hidden.
+#[test]
+fn a_dialog_closed_in_a_hidden_window_does_not_keep_an_undo_group_open() {
+    for (hidden, closed) in [(true, false), (true, true), (false, false)] {
+        let case = format!("hidden: {hidden}, channel closed: {closed}");
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Services::default()).with_control(rx));
+        let ctx = app.ui_ctx.clone().unwrap();
+        app.now_override = Some(0.0);
+        app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+        app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 50, "height": 50})).unwrap();
+        app.run("paint.setFill", json!({"color": "#808080"})).unwrap();
+        app.run("edit.undoGroup.begin", json!({"owner": "client"})).unwrap();
+        crate::dialogs::color_balance::open(&mut app);
+        let raw = || {
+            let mut raw = egui::RawInput::default();
+            raw.viewports.insert(egui::ViewportId::ROOT, egui::ViewportInfo { minimized: Some(hidden), ..Default::default() });
+            raw
+        };
+        // A hidden window runs only the app's logic until it is asked to paint.
+        let asks_to_paint = |app: &mut VectorcraftApp, now: f64| {
+            app.now_override = Some(now);
+            let out = crate::testing::part_frame(app, &ctx, raw(), |app, ui| app.tick(ui.ctx()));
+            let commands = out.viewport_output.get(&egui::ViewportId::ROOT).map_or(&[][..], |v| v.commands.as_slice());
+            commands.contains(&egui::ViewportCommand::RequestPaintWhileHidden)
+        };
+        assert!(!asks_to_paint(&mut app, 0.0), "{case}: nothing waits for a pass");
+        let (req, reply) = ControlRequest::new("ui.dialog.cancel", json!({}));
+        tx.send(req).unwrap();
+        assert_eq!(asks_to_paint(&mut app, 1.0), hidden, "{case}: the request closed the dialog");
+        assert_eq!(reply.try_recv().unwrap()["ok"], true, "{case}");
+        if closed {
+            app.channel = None;
+        }
+        assert_eq!(asks_to_paint(&mut app, 100.0), hidden, "{case}: no pass has pumped the dialogs");
+        assert_eq!(app.session.undo_group_owner(), Some("client"), "{case}: the request's work is not done");
+
+        crate::testing::app_frame(&mut app, &ctx, raw());
+        assert!(!asks_to_paint(&mut app, 159.0), "{case}: the dialogs are pumped");
+        assert_eq!(app.session.undo_group_owner(), Some("client"), "{case}: 59 seconds later");
+        asks_to_paint(&mut app, 160.0);
+        assert_eq!(app.session.undo_group_owner(), None, "{case}: a minute later");
+    }
+}
+
+/// A confirm that waits for the app's answer keeps an undo group with an owner open. Once the control channel that would
+/// answer it has closed, the confirm is dropped without a pass of the window, and the group ends a minute later.
+#[test]
+fn a_held_confirm_of_a_closed_channel_does_not_keep_an_undo_group_open() {
+    let (_tx, rx) = std::sync::mpsc::channel();
+    let mut app = VectorcraftApp::new(Session::new(), Services::default()).with_control(rx);
+    let ctx = crate::testing::ui_context();
+    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    app.run("edit.undoGroup.begin", json!({"owner": "client"})).unwrap();
+    // The channel holds the request, and with it the sender of the answer.
+    let (mut req, reply) = ControlRequest::new("ui.dialog.confirm", json!({}));
+    let target = (craft::ui::dialog::dialog_id("colorBalance"), 1);
+    app.held_confirms.push(super::HeldConfirm::hold(&mut req, target, None, super::Hiding::default()));
+    for now in [0.0, 100.0] {
+        app.now_override = Some(now);
+        app.run_control(&ctx);
+        assert_eq!((app.held_confirms.len(), app.session.undo_group_owner()), (1, Some("client")), "{now}: the confirm waits");
+    }
+    app.channel = None;
+    drop(req);
+    app.now_override = Some(159.0);
+    app.run_control(&ctx);
+    assert!(app.held_confirms.is_empty(), "no confirm waits");
+    assert_eq!(reply.try_recv(), Err(std::sync::mpsc::TryRecvError::Disconnected), "nothing answers the confirm any more");
+    assert_eq!(app.session.undo_group_owner(), Some("client"), "59 seconds after the confirm last waited");
+    app.now_override = Some(160.0);
+    app.run_control(&ctx);
+    assert_eq!(app.session.undo_group_owner(), None);
+}
+
 /// Under a read root, a confirm's reply held on a dialog's OK shows a library the request could not read by the id
 /// `ui.inspect` shows for it, even when the library is no longer in use once the app answers.
 #[test]

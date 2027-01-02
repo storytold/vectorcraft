@@ -494,6 +494,7 @@ impl ThumbSource<StyleKey> for LibThumbs<'_> {
         thumb_revision(self.style.look, self.look)
     }
 
+    // test-lint: allow ignored-key a `LibThumbs` holds the one style that its key names
     fn render(&self, _: &StyleKey, request: &ThumbRequest) -> ThumbRender {
         let paints = Paints::library(&self.style.lib);
         render(paints, self.style.style(), self.look, request.side).map_or(ThumbRender::Blank, ThumbRender::Ready)
@@ -1088,10 +1089,10 @@ fn delete(app: &mut VectorcraftApp, names: &[String], now: bool) {
 // ---------- the panel menu ----------
 
 /// The id prefix of the panel menu's rows that are not catalog commands; [`run`] runs them.
-const ROW: &str = "ui.graphicStyles";
+const ROW: &str = "ui.graphicStyles.";
 
 fn id(row: &str) -> String {
-    format!("{ROW}.{row}")
+    format!("{ROW}{row}")
 }
 
 fn cmd(row: &str) -> PanelRow {
@@ -1206,7 +1207,7 @@ pub(crate) fn run(app: &mut VectorcraftApp, id: &str, params: &Value) -> Result<
 /// [`run`] for the settings in place, the panel's or the pop-up's.
 fn run_row(app: &mut VectorcraftApp, id: &str) -> Result<Value, String> {
     let sel = selected(app);
-    match id.strip_prefix(ROW).and_then(|row| row.strip_prefix('.')) {
+    match id.strip_prefix(ROW) {
         Some("new") => new_style(app, true)?,
         Some("duplicate") => duplicate(app, &sel),
         // Merged in panel order, which `selected` keeps.

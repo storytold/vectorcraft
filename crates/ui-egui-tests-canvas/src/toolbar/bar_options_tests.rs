@@ -70,7 +70,7 @@ fn a_canvas_press_uses_the_width_typed_in_the_bar() {
     app.run("tool.select", json!({"tool": "bloat"})).unwrap();
     app.run("window.control", json!({})).unwrap();
     app.run("window.control.dock", json!({"edge": "bottom"})).unwrap();
-    app.run("window.panel", json!({"panel": "properties", "open": false})).unwrap();
+    app.run("window.panel", json!({"panel": "properties"})).unwrap();
     let mut panel = Panel::new(app, |app, ui| {
         app.tick(ui.ctx());
         app.ui(ui);

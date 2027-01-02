@@ -680,6 +680,29 @@ fn placing_a_pdf_page_asks_for_the_page_and_crop_box() {
     assert_eq!(placed(&app).1.width(), 80.0);
 }
 
+/// A crop box given as `crop` or as `cropTo` stands when the dialog asks only for the password. The full dialog places with
+/// the box that the user chooses in it.
+#[test]
+fn a_place_keeps_a_given_crop_box_only_when_the_dialog_does_not_ask_for_one() {
+    for key in ["crop", "cropTo"] {
+        let mut app = app();
+        let locked = pdf(&[PdfPage::new(120.0, 60.0, "1 0 0 rg 0 0 20 20 re f")], Some("pw"));
+        place(&mut app, &locked, json!({key: "bounding", "showImportOptions": false})).unwrap();
+        assert_eq!(field(&app, "__passwordOnly"), json!(true), "{key}");
+        set(&mut app, "password", json!("pw"));
+        confirm(&mut app).unwrap();
+        let (clip, b) = placed(&app);
+        assert_eq!((clip, b.width(), b.height()), (false, 20.0, 20.0), "{key}: the art's bounds");
+
+        place(&mut app, &three_pages(), json!({key: "bounding", "link": false})).unwrap();
+        set(&mut app, "page", json!(2));
+        set(&mut app, "cropTo", json!("art"));
+        confirm(&mut app).unwrap();
+        let (clip, b) = placed(&app);
+        assert_eq!((clip, b.width(), b.height()), (true, 50.0, 60.0), "{key}: the art box that was chosen");
+    }
+}
+
 /// Two pages, the second `width` pt wide.
 fn pages_to_width(width: f64) -> Vec<u8> {
     pdf(&[PdfPage::new(100.0, 100.0, ""), PdfPage::new(width, 100.0, "0 g 0 0 10 10 re f")], None)

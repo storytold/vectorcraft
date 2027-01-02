@@ -309,12 +309,31 @@ impl Open {
     }
 }
 
+/// The error of `ui.recolorDialog` for a list of colours and a colour group.
+pub(crate) const LIST_WITH_GROUP: &str = "`colors` cannot be a list with `group`: the colors of the group are the new ones";
+
+/// The `colors` of `ui.recolorDialog`: how many colours the job has, or the new colours to assign. Null is none.
+fn colors_param(p: &Value) -> Result<(Option<u64>, Vec<Color>), String> {
+    match p.get("colors") {
+        None | Some(Value::Null) => Ok((None, vec![])),
+        Some(Value::Array(colors)) => {
+            let color = |c: &Value| color_value(c).ok_or_else(|| format!("bad color {c}"));
+            Ok((None, colors.iter().map(color).collect::<Result<_, _>>()?))
+        }
+        Some(count) => match count.as_u64() {
+            Some(n) if n > 0 => Ok((Some(n), vec![])),
+            _ => Err("`colors` must be a count of at least 1 or a list of colors".into()),
+        },
+    }
+}
+
 /// Open Recolor Artwork (`ui.recolorDialog {colors?, library?, group?, preset?}`) on the selected
 /// art and, with `group`, on that colour group: art is reduced to as many rows as the group has
 /// colours, which become their new colours; without art the rows are the group's colours. `colors`
-/// is a count (an n-colour job) or the new colours to assign (without art or a group they are the
-/// rows, which OK saves as a new colour group); `library` limits to a library or "document" (""
-/// picks the first library). With `preset: true` the Recolor with Preset dialog opens first.
+/// is a count (an n-colour job) or the new colours to assign (without art they are the rows, which
+/// OK saves as a new colour group), and any other value of it is an error, as a list of colours
+/// with `group` is; `library` limits to a library or "document" ("" picks the first library). With `preset: true`
+/// the Recolor with Preset dialog opens first.
 pub fn open(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
     match p.get("preset") {
         None | Some(Value::Bool(false)) => {}
@@ -328,6 +347,10 @@ pub fn open(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
         Some(Value::String(g)) => Some(g.as_str()),
         Some(_) => return Err("`group` must be a colour group name".into()),
     };
+    let (count, given) = colors_param(p)?;
+    if group.is_some() && p.get("colors").is_some_and(Value::is_array) {
+        return Err(LIST_WITH_GROUP.into());
+    }
     // The group is looked for in the document without the preview of a Recolor Artwork this one
     // replaces (which can rename the group), as that dialog's rollback below leaves it.
     let unpreviewed = match &st.interaction {
@@ -341,7 +364,7 @@ pub fn open(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
     }
     // Colours alone (no art, no group) become a new colour group.
     let new_group = !art && group.is_none();
-    if new_group && !matches!(p.get("colors"), Some(Value::Array(cs)) if cs.iter().any(|c| color_value(c).is_some())) {
+    if new_group && given.is_empty() {
         return Err("select artwork (or a colour group) to recolor".into());
     }
     let limit = library_param(app, p)?;
@@ -356,13 +379,9 @@ pub fn open(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
         }
         None => None,
     };
-    let assign: Vec<Value> = match (&group_colors, p.get("colors")) {
-        (Some(cs), _) => cs.iter().map(key).collect(),
-        (None, Some(Value::Array(cs))) => cs.iter().filter_map(color_value).map(|c| key(&c)).collect(),
-        _ => vec![],
-    };
-    let count = match p.get("colors").and_then(Value::as_u64) {
-        Some(n) => json!(n.max(1)),
+    let assign: Vec<Value> = group_colors.as_ref().unwrap_or(&given).iter().map(key).collect();
+    let count = match count {
+        Some(n) => json!(n),
         None if !assign.is_empty() => json!(assign.len()),
         None => Value::Null,
     };

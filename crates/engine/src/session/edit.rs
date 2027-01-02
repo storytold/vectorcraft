@@ -1655,9 +1655,11 @@ impl Session {
     /// applies beneath the drag itself, keeping what the drag changed ([`Session::patch_beneath`]): set
     /// aside, the drag would move again what a patch wrote back as the drag had moved it. A command that settles,
     /// commits or cancels the interaction, or that hands the active tool actions to apply, gets it
-    /// back first ([`Session::put_back_interaction`]), as it found it.
+    /// back first ([`Session::put_back_interaction`]), as it found it. An `edit.undoGroup.begin` that only asks whether a
+    /// step is open (`joined`) leaves the interaction where it is.
     pub(crate) fn outside_interaction(&mut self, id: &str, params: &Value, f: impl FnOnce(&mut Self) -> Result<Value>) -> Result<Value> {
-        if cmd::typing_in_progress(self) {
+        let asks_about_a_step = id == "edit.undoGroup.begin" && !params["joined"].is_null();
+        if asks_about_a_step || cmd::typing_in_progress(self) {
             return f(self);
         }
         if id == cmd::patch::CMD {
@@ -2374,9 +2376,8 @@ impl Session {
         if st.interaction.is_some() {
             return Ok(());
         }
-        static NEXT_INTERACTION_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         st.interaction = Some(Interaction {
-            id: NEXT_INTERACTION_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            id: crate::interaction::new_step_id(),
             label: label.to_string(),
             swatch_edits: vec![],
             delivered_swatch_edits: vec![],

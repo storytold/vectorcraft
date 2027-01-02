@@ -918,7 +918,7 @@ fn run_steps(
         let restores = restores_selection(&id);
         let selection_group = s.active().filter(|st| st.undo_group.is_some()).map(|st| st.uid);
         let held: Vec<(u64, Arc<Document>)> = s.docs.iter().filter(|st| st.undo_group.is_some()).map(|st| (st.uid, st.doc.clone())).collect();
-        let ending_groups: Vec<_> = if id == "edit.undoGroup.end" {
+        let ending_groups: Vec<_> = if crate::command_sets::ends_undo_group(&id) {
             s.docs.iter().filter(|st| st.undo_group.is_some()).map(|st| (st.uid, st.history_restores)).collect()
         } else {
             Vec::new()
@@ -1019,12 +1019,15 @@ fn run_steps(
         if s.previewing && s.active().map(|d| d.uid) != start {
             return Err(bad("command.batch", "a batch preview cannot switch documents"));
         }
-        if !ending_groups.is_empty() {
+        // The documents whose undo group the step closed.
+        let closed = |uid: u64| s.docs.iter().any(|st| st.uid == uid && st.undo_group.is_none());
+        let closed_groups: Vec<_> = ending_groups.into_iter().filter(|&(uid, _)| closed(uid)).collect();
+        if !closed_groups.is_empty() {
             // Closing a group can undo its selection before the batch has journaled it. A
             // selection that survived the close must also lose its old undo-group ownership.
             resolved.retain_mut(|(_, step, _)| {
                 let BatchStepGroups::Selection(group @ Some(_)) = step else { return true };
-                let Some(&(uid, restores)) = ending_groups.iter().find(|&&(uid, _)| Some(uid) == *group) else { return true };
+                let Some(&(uid, restores)) = closed_groups.iter().find(|&&(uid, _)| Some(uid) == *group) else { return true };
                 *group = None;
                 s.docs.iter().any(|st| st.uid == uid && st.history_restores == restores)
             });
@@ -1037,7 +1040,7 @@ fn run_steps(
             }
             resolved.push((step, groups, None));
         }
-        if crate::command_sets::svg_source_unchanged(&id, &v) {
+        if crate::command_sets::undo_group_unchanged(&id, &v) || crate::command_sets::svg_source_unchanged(&id, &v) {
             results.push(v);
             continue;
         }
@@ -1138,8 +1141,12 @@ pub(crate) fn save_without_file(id: &str, reply: &Value) -> Option<&'static str>
 /// changed, each group it opened and edited, and the group of the document with [`DocState::uid`]
 /// `start` when it started there and ended there. With the index of the document it left active
 /// when it changed the active document. An Undo or Redo of a step outside the active document's
-/// group belongs to no group, and names that document instead.
+/// group belongs to no group, and names that document instead. The end of an undo group belongs to
+/// no group ([`crate::command_sets::ends_undo_group`]).
 fn step_groups(s: &Session, id: &str, start: Option<u64>, held: &[(u64, Arc<Document>)]) -> BatchStepGroups {
+    if crate::command_sets::ends_undo_group(id) {
+        return BatchStepGroups::Command { documents: vec![], switched: None, history_move: None };
+    }
     let end = s.active().map(|d| d.uid);
     let history_move = s
         .active()
