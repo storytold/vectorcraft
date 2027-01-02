@@ -697,10 +697,11 @@ impl GroupPaints {
         }
     }
 
-    /// Makes the paints of the groups that `closed` accepts stay after a cancel of other groups.
+    /// Makes the paints of the groups that `closed` accepts stay after a cancel of other groups. They are added again, so a
+    /// color that was also applied outside the groups is kept once.
     fn leave_groups(&mut self, closed: impl Fn(u64) -> bool) {
-        for (group, _) in &mut self.changes {
-            *group = group.filter(|uid| !closed(*uid));
+        for (group, change) in std::mem::take(&mut self.changes) {
+            self.add(group.filter(|uid| !closed(*uid)), change);
         }
     }
 

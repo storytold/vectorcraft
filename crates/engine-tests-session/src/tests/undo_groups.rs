@@ -465,6 +465,29 @@ fn a_cancel_keeps_a_full_list_of_recent_colors_from_the_group_of_another_documen
     assert_eq!((s.last_solid, s.recent_colors), before);
 }
 
+/// A color that a kept group applied, and that was also applied outside the groups, counts once. A cancel of the group
+/// that is still open then gives a full list of recent colors.
+#[test]
+fn a_cancel_keeps_a_full_list_of_recent_colors_when_a_kept_group_applied_one_of_them_too() {
+    let new = step("file.new", json!({"width": 200, "height": 100}));
+    let [blue, red, green] = ["#0000ff", "#ff0000", "#00ff00"];
+    let mut s = played(&[rect_step(10)]);
+    let first = s.begin_undo_scope().unwrap();
+    s.begin_undo_group();
+    play(&mut s, &[fill(blue), fill(red), new.clone(), rect_step(20), fill(red), new.clone(), rect_step(30)]);
+    let second = s.begin_undo_scope().unwrap();
+    s.begin_undo_group();
+    play(&mut s, &[fill(green), new, rect_step(40)]);
+    s.end_undo_scope(first, false);
+    let grays: Vec<String> = (1..Session::RECENT_MAX - 1).map(|at| format!("#{at:02x}{at:02x}{at:02x}")).collect();
+    let fills: Vec<Value> = grays.iter().map(|gray| fill(gray)).collect();
+    play(&mut s, &fills);
+    s.end_undo_scope(second, true);
+    let recent: Vec<String> = s.recent_colors.iter().map(|color| color.to_hex()).collect();
+    let applied: Vec<String> = [blue, red].map(String::from).into_iter().chain(grays).rev().collect();
+    assert_eq!(recent, applied);
+}
+
 /// A cancel also takes back the color that an `action.batch` step of the group remembered as it ended.
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
