@@ -1105,10 +1105,11 @@ impl<'a> Scene<'a> {
         }
     }
 
-    /// Can the type in `n`, whose visual box `b` is off the region, paint past that box onto the
-    /// region ([`vectorcraft_effects::type_reach_within`])? The pieces of outlined type are tested
-    /// again one by one. Type written as text entities counts its glyphs alone: a text entity has no
-    /// stroke, and the ruby and the inline graphics in the type are not written.
+    /// Can the type in `n`, whose visual box `b` is off the region, or the art of a file placed in it
+    /// paint past that box onto the region ([`vectorcraft_effects::type_reach_within`])? The pieces of
+    /// outlined type and of the file are tested again one by one. Type written as text entities counts
+    /// its glyphs alone: a text entity has no stroke, and the ruby and the inline graphics in the type are
+    /// not written.
     fn type_reaches_region(&self, n: &Node, b: Rect) -> bool {
         if let NodeKind::Text(t) = &n.kind
             && !self.outlines_type(t)

@@ -80,8 +80,10 @@ pub struct TileGrid {
     pub edges: [f64; 4],
 }
 
-/// Most objects and anchors made to measure the brush art of one job. The objects past it are measured
-/// with the room for that art.
+/// Most objects and anchors made to measure the brush art of one job, most made to measure the letters in its
+/// symbols and live objects, and most made for the art that placed files paint past their boxes
+/// ([`measured_document`]). The objects past it are measured with the room for that art. As many more are made to
+/// measure the brush art of the files among them.
 const MAX_BRUSH_ART: usize = 20 * vectorcraft_effects::MAX_LOOKED_AT;
 
 /// The warning for a page sized to its art, with Ignore Artboards, that holds brush art whose live effects can't
@@ -102,9 +104,16 @@ struct Measure<'a> {
     /// The brush art measured, by the object's address: each object is measured once for all the
     /// artboards.
     measured: RefCell<HashMap<*const Node, Option<Option<Rect>>>>,
+    /// The box of the brush art in a placed file, in the coordinates of the file, by its key
+    /// ([`Self::file_brush_art`]).
+    in_files: RefCell<HashMap<String, Option<Rect>>>,
     /// How far live effects in brush art paint, by the object's address and the place of the fill or stroke that
     /// it is measured with alone (`None`: with all of them).
     reaches: RefCell<HashMap<(*const Node, Option<usize>), f64>>,
+    /// The boxes of the letters measured, by the object's address ([`Self::glyphs`]).
+    letters: RefCell<HashMap<*const Node, Option<Rect>>>,
+    /// What is left of [`MAX_BRUSH_ART`] for the letters.
+    letters_left: Cell<usize>,
     /// The document holds a placed file.
     has_placed: bool,
 }
@@ -119,7 +128,10 @@ impl<'a> Measure<'a> {
             brush_effects: Default::default(),
             left: Cell::new(MAX_BRUSH_ART),
             measured: Default::default(),
+            in_files: Default::default(),
             reaches: Default::default(),
+            letters: Default::default(),
+            letters_left: Cell::new(MAX_BRUSH_ART),
             has_placed: doc.has_placed(),
         }
     }
@@ -130,19 +142,41 @@ impl<'a> Measure<'a> {
         if let Some(art) = self.measured.borrow().get(&std::ptr::from_ref(n)) {
             return *art;
         }
-        let most = self.left.get().min(vectorcraft_effects::MAX_LOOKED_AT);
-        let mut left = most;
-        let mut brush =
-            |path: &kurbo::BezPath, st: &StrokeLayer, left: &mut usize| self.brush_effects.box_along(&self.symbols, &self.brushes, path, st, left);
-        let art = vectorcraft_effects::brush_art_box(self.doc, n, &mut left, &mut brush);
-        self.left.set(self.left.get().saturating_sub(most - left));
+        let art = self.measured_brush_art(n);
         self.measured.borrow_mut().insert(n, art);
         art
     }
 
+    /// [`Self::brush_art`], measured each time, so `n` can be an object that the document does not hold.
+    fn measured_brush_art(&self, n: &Node) -> Option<Option<Rect>> {
+        let mut brush =
+            |path: &kurbo::BezPath, st: &StrokeLayer, left: &mut usize| self.brush_effects.box_along(&self.symbols, &self.brushes, path, st, left);
+        taking_from(&self.left, |left| vectorcraft_effects::brush_art_box(self.doc, n, left, &mut brush))
+    }
+
+    /// The box of the brush art in `n`, a placed file that the document has mounted, without the effects on `n`.
+    /// The art of a file is measured once for all its places. Brush art that can't be measured counts in the box of
+    /// the file's art with the room that it can take on each side ([`brush_room`]). Live effects in it count up to
+    /// `unmeasured` pt past that room when they can't be measured either. `None` without brush art.
+    fn file_brush_art(&self, n: &Node, unmeasured: f64) -> Option<Rect> {
+        let NodeKind::PlacedDocument(p) = &n.kind else { return None };
+        let xf = p.art_xf(self.doc.mounted_placement(p)?.frame)?;
+        let in_file = || {
+            let art = self.doc.placed_art_of(&p.key)?;
+            if let Some(drawn) = self.measured_brush_art(&art) {
+                return drawn;
+            }
+            let b = art.visual_bounds_with(&self.symbols)?;
+            let effects = Some(self.measured_reach(&art)).filter(|reach| *reach < vectorcraft_doc::MAX_COORD);
+            Some(brush_room(&art, b, effects.unwrap_or(unmeasured), self)).filter(|room| *room != b)
+        };
+        let art = *self.in_files.borrow_mut().entry(p.key.clone()).or_insert_with(in_file);
+        art.map(|b| xf.transform_rect_bbox(b))
+    }
+
     /// The box of the brush art of `n` when `n` shows a placed file, itself, in an object in it or through a
-    /// symbol. The room that [`printed`] gives has none for the brushes of such a file. `None` without brush art
-    /// and where it can't be measured.
+    /// symbol. That art counts where it is, also past the room that [`printed`] gives. `None` without brush art,
+    /// and where it can't be measured: it then counts in that room.
     fn placed_brush_art(&self, n: &Node) -> Option<Rect> {
         if !self.has_placed {
             return None;
@@ -153,7 +187,8 @@ impl<'a> Measure<'a> {
     }
 
     /// How far the live effects in the brush art of `n` and of the objects in it paint past its box:
-    /// [`vectorcraft_doc::MAX_COORD`] when that can't be measured. `n` is held in the document.
+    /// [`vectorcraft_doc::MAX_COORD`] when that can't be measured, and 0 when no stroke in it has a brush. `n` is
+    /// held in the document.
     fn effects_reach(&self, n: &Node) -> f64 {
         self.kept_reach((n, None), n)
     }
@@ -163,25 +198,50 @@ impl<'a> Measure<'a> {
         if let Some(reach) = self.reaches.borrow().get(&key) {
             return *reach;
         }
-        let reach = self.brush_effects.reach(&self.roomy, &self.brushes, styled);
+        let reach = self.measured_reach(styled);
         self.reaches.borrow_mut().insert(key, reach);
         reach
     }
 
-    /// The glyphs of unprojected text can draw past the box of its frame or path.
+    /// [`Self::effects_reach`], measured each time, so `n` can be an object that the document does not hold.
+    fn measured_reach(&self, n: &Node) -> f64 {
+        let reach = self.brush_effects.reach(&self.roomy, &self.brushes, n);
+        // `reach` takes a placed file to draw with the brushes that it holds, also when no stroke in it has one.
+        let unused = reach >= vectorcraft_doc::MAX_COORD && !vectorcraft_effects::draws_brush_art(&self.roomy, n);
+        if unused { 0.0 } else { reach }
+    }
+
+    /// The box of the letters of `n`, which can draw past the box of their frame or path, and past that of the
+    /// symbol, live object or placed file they are in ([`vectorcraft_effects::letters_box`]). It is measured once
+    /// for all the artboards. `n` is held in the document.
     fn glyphs(&self, n: &Node) -> Option<Rect> {
-        let NodeKind::Text(t) = &n.kind else { return None };
-        if n.projection().is_some() {
-            return None;
+        if let Some(letters) = self.letters.borrow().get(&std::ptr::from_ref(n)) {
+            return *letters;
         }
-        vectorcraft_effects::glyphs_box(&self.symbols, t, n.appearance.outset())
+        let letters = self.measured_glyphs(n);
+        self.letters.borrow_mut().insert(n, letters);
+        letters
+    }
+
+    /// [`Self::glyphs`], measured each time, so `n` can be an object that the document does not hold.
+    fn measured_glyphs(&self, n: &Node) -> Option<Rect> {
+        taking_from(&self.letters_left, |left| vectorcraft_effects::letters_box(&self.symbols, n, left))
     }
 }
 
-/// Calls `f` with each object of `n` that prints, its box and that box with the room brush art can
-/// paint past its brushed strokes and those of the objects in it ([`vectorcraft_brush::reach_within`]),
-/// the live effects in that art included: visible, not on a template layer and not a guide (layers are already picked by the Print
-/// Layers option). Symbol instances are measured by their art.
+/// What `measure` gives for one object, with at most [`vectorcraft_effects::MAX_LOOKED_AT`] of the objects and
+/// anchors in `left` to make. Those that it makes come off `left`.
+fn taking_from<T>(left: &Cell<usize>, measure: impl FnOnce(&mut usize) -> T) -> T {
+    let most = left.get().min(vectorcraft_effects::MAX_LOOKED_AT);
+    let mut rest = most;
+    let measured = measure(&mut rest);
+    left.set(left.get().saturating_sub(most - rest));
+    measured
+}
+
+/// Calls `f` with each object of `n` that prints, its box and that box with the room for brush art
+/// ([`brush_room`]), the live effects in that art included: visible, not on a template layer and not a guide
+/// (layers are already picked by the Print Layers option). Symbol instances are measured by their art.
 fn printed(n: &Node, measure: &Measure, f: &mut impl FnMut(&Node, Rect, Rect)) {
     if !n.visible {
         return;
@@ -201,10 +261,13 @@ fn printed(n: &Node, measure: &Measure, f: &mut impl FnMut(&Node, Rect, Rect)) {
     }
 }
 
-/// `b`, the box of `n`, with the room that brush art can paint past it, and `effects` more.
+/// `b`, the box of `n`, with the room that brush art can paint past it, and `effects` more. That is the art of the
+/// brushed strokes of `n`, of the objects in it ([`vectorcraft_brush::reach_within`]) and of the placed files that
+/// it shows ([`vectorcraft_effects::file_brush_reach`]).
 fn brush_room(n: &Node, b: Rect, effects: f64, measure: &Measure) -> Rect {
+    let in_files = if measure.has_placed { vectorcraft_effects::file_brush_reach(&measure.roomy, n) } else { 0.0 };
     // test-lint: allow brush-reach `effects` holds the live effects in the brush art
-    let reach = vectorcraft_brush::reach_within(&measure.roomy, n) + effects;
+    let reach = vectorcraft_brush::reach_within(&measure.roomy, n) + in_files + effects;
     let room = n.visual_bounds_with(&measure.roomy).unwrap_or(b);
     if reach > 0.0 { room.inflate(reach, reach) } else { room }
 }
@@ -236,9 +299,20 @@ fn has_own_effects_but(n: &Node, skipped: &dyn Fn(&Effect) -> bool) -> bool {
     counts(&n.appearance) || frame.is_some_and(counts)
 }
 
+/// `doc` for finding the art in a region. A placed file whose art can paint past the box that it is placed by
+/// counts where that art is, and not in the box. A file whose art is too large to make counts in the box of its
+/// art, and in the boxes of its letters and its brush art, which can reach past that one. Live effects in that
+/// brush art count up to `unmeasured` pt past it when they can't be measured.
+fn measured_document(doc: &Document, unmeasured: f64) -> Cow<'_, Document> {
+    let measure = Measure::new(doc);
+    let beside = |n: &Node| -> Vec<Rect> { [measure.measured_glyphs(n), measure.file_brush_art(n, unmeasured)].into_iter().flatten().collect() };
+    vectorcraft_effects::with_outlying_files_as_art(doc, MAX_BRUSH_ART, &beside)
+}
+
 /// Is there art that prints in `r`, the art brushes draw included?
 pub(crate) fn has_art(doc: &Document, r: Rect) -> bool {
-    let measure = Measure::new(doc);
+    let doc = measured_document(doc, vectorcraft_doc::MAX_COORD);
+    let measure = Measure::new(&doc);
     doc.layers.iter().any(|l| covers(&measure, l, r))
 }
 
@@ -247,10 +321,13 @@ pub(crate) fn has_art(doc: &Document, r: Rect) -> bool {
 pub(super) fn any_prints(doc: &Document, set: &PrintSettings, nodes: &[&Node]) -> bool {
     let Ok(areas) = regions(doc, set) else { return true };
     let [top, bottom, left, right] = crate::page_bleed(&set.bleed, doc);
+    let mut picked = doc.clone();
+    picked.layers = nodes.iter().map(|&n| Arc::new(n.clone())).collect();
+    let picked = measured_document(&picked, vectorcraft_doc::MAX_COORD);
     let measure = Measure::new(doc);
     areas.iter().any(|(_, r)| {
         let r = Rect::new(r.x0 - left, r.y0 - top, r.x1 + right, r.y1 + bottom);
-        nodes.iter().any(|n| covers(&measure, n, r))
+        picked.layers.iter().any(|n| covers(&measure, n, r))
     })
 }
 
@@ -538,11 +615,13 @@ impl<'a> Blanks<'a> {
     fn apart<T>(&mut self, look: impl FnOnce(&mut Self) -> T) -> T {
         let measured = self.measure.measured.take();
         let reaches = self.measure.reaches.take();
+        let letters = self.measure.letters.take();
         let marked = std::mem::take(&mut self.marked);
         let extents = std::mem::take(&mut self.extents);
         let found = look(self);
         self.measure.measured.replace(measured);
         self.measure.reaches.replace(reaches);
+        self.measure.letters.replace(letters);
         self.marked = marked;
         self.extents = extents;
         found
@@ -734,6 +813,17 @@ fn art_bounds(measure: &Measure) -> Option<(Rect, bool)> {
     all.map(|all| (all, cut))
 }
 
+/// [`art_bounds`] of `doc`, with the boxes that files are placed by and the art that they paint past those boxes.
+fn all_art_bounds(doc: &Document) -> Option<(Rect, bool)> {
+    let boxes = art_bounds(&Measure::new(doc));
+    // The first bounds tell of live effects that can't be measured, so they add no room to the second.
+    let Cow::Owned(shown) = measured_document(doc, 0.0) else { return boxes };
+    match (boxes, art_bounds(&Measure::new(&shown))) {
+        (Some((a, cut)), Some((b, also))) => Some((a.union(b), cut || also)),
+        (boxes, art) => boxes.or(art),
+    }
+}
+
 /// The regions that print: `(artboard, rect)`.
 pub(crate) fn regions(doc: &Document, set: &PrintSettings) -> Result<Vec<(Option<usize>, Rect)>, PdfError> {
     regions_warning(doc, set, &mut vec![])
@@ -744,8 +834,7 @@ fn regions_warning(doc: &Document, set: &PrintSettings, warnings: &mut Vec<Strin
     let count = doc.artboards.len();
     let picked: Vec<usize> = match set.artboards {
         PrintArtboards::Ignore => {
-            let (r, cut) =
-                art_bounds(&Measure::new(doc)).ok_or_else(|| PdfError::BadSetting("nothing to print: the document has no art that prints".into()))?;
+            let (r, cut) = all_art_bounds(doc).ok_or_else(|| PdfError::BadSetting("nothing to print: the document has no art that prints".into()))?;
             if cut {
                 warnings.push(BRUSH_EFFECTS_CUT.into());
             }
@@ -757,7 +846,8 @@ fn regions_warning(doc: &Document, set: &PrintSettings, warnings: &mut Vec<Strin
     };
     let mut out: Vec<(Option<usize>, Rect)> = picked.into_iter().filter_map(|i| Some((Some(i), doc.artboards.get(i)?.rect))).collect();
     if set.skip_blank {
-        let mut blanks = Blanks::new(doc);
+        let shown = measured_document(doc, vectorcraft_doc::MAX_COORD);
+        let mut blanks = Blanks::new(&shown);
         out.retain(|(_, r)| !blanks.is_blank(*r));
         if out.is_empty() {
             return Err(PdfError::BadSetting("nothing to print: every artboard picked is blank".into()));
@@ -1175,6 +1265,112 @@ mod tests {
         let extrude = Effect { id: vectorcraft_effects::EXTRUDE.into(), params: serde_json::json!({}), visible: true };
         solid.node_mut(line).unwrap().appearance.effects = vec![extrude];
         assert_eq!(warned(&solid), [BRUSH_EFFECTS_CUT]);
+    }
+
+    /// The brush art of a placed file that holds too much art to make counts with its live effects. Where those can't be
+    /// measured, Skip Blank Artboards prints every artboard, and the page of Ignore Artboards warns of them and does
+    /// not grow by them. A brush that no stroke of the file uses does neither.
+    #[test]
+    fn live_effects_in_the_brush_art_of_a_large_file_count() {
+        use vectorcraft_color::{Color, Paint};
+
+        let file = moved_stamps();
+        let line = file.layers[0].children().unwrap()[0].children().unwrap()[0].clone();
+        let black = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+        let star = craft_geom::shapes::star(craft_geom::Point::new(25.0, 25.0), 20.0, 10.0, 1000, 0.0);
+        let star = Arc::new(Node::path(NodeId(901), star, black));
+        let stars = Arc::new(Node::group(NodeId(900), vec![star; 60]));
+        assert!(vectorcraft_doc::pattern::art_size(&stars) > vectorcraft_effects::MAX_LOOKED_AT);
+        let extrude = Effect { id: vectorcraft_effects::EXTRUDE.into(), params: serde_json::json!({}), visible: true };
+        // The line in the file is right of the first box that the file is placed by, and in the second one.
+        let (beside, around) = (Rect::new(0.0, 0.0, 50.0, 50.0), Rect::new(0.0, 0.0, 200.0, 250.0));
+        for (what, brushed, solid, frame) in [
+            ("stamps", true, false, beside),
+            ("stamps in 3D", true, true, beside),
+            ("stamps in 3D of a line in the box", true, true, around),
+            ("a plain line in 3D", false, true, beside),
+            ("a plain line in 3D in the box", false, true, around),
+        ] {
+            let mut line = (*line).clone();
+            line.appearance.effects.extend(solid.then(|| extrude.clone()));
+            if !brushed {
+                line.appearance.stroke_mut().unwrap().brush = None;
+            }
+            let art = Node::group(NodeId(902), vec![stars.clone(), Arc::new(line)]);
+            let mut doc = Document::new(100.0, 100.0);
+            let key = format!("print-live-brush-{what}");
+            let placed = crate::tests::placed_file_of(&mut doc, &key, (file.clone(), art), frame, Affine::IDENTITY);
+            doc.insert(doc.default_layer(), 0, placed).unwrap();
+            vectorcraft_brush::scope_placed_brushes(&mut doc);
+            let doc = doc.with_placed_art();
+
+            let shown = measured_document(&doc, vectorcraft_doc::MAX_COORD);
+            let mut blanks = Blanks::new(&shown);
+            let anywhere = brushed && solid;
+            assert_eq!(!blanks.is_blank(Rect::new(590.0, 100.0, 610.0, 200.0)), brushed, "{what}, where the brush moves them");
+            assert_eq!(!blanks.is_blank(Rect::new(3000.0, 100.0, 3100.0, 200.0)), anywhere, "{what}, far from there");
+            let (page, cut) = all_art_bounds(&doc).unwrap();
+            assert_eq!((page.x1 >= 600.0, cut), (!solid, anywhere), "{what}, {page:?}");
+            assert!(page.x1 < 2000.0, "{what}, {page:?}");
+        }
+    }
+
+    /// The steps of a blend draw the brushes of its hidden keys. Where the live effects in that brush art can't be
+    /// measured, as those of 3D objects or of more steps than are measured, Skip Blank Artboards prints every artboard.
+    #[test]
+    fn live_effects_in_the_brush_art_of_hidden_blend_keys_count() {
+        use vectorcraft_doc::{BlendSpacing, BlendSpec};
+
+        let extrude = Effect { id: vectorcraft_effects::EXTRUDE.into(), params: serde_json::json!({}), visible: true };
+        let many = vectorcraft_effects::MAX_LOOKED_AT / 1000 + 1;
+        for (what, members, steps, solid) in [("3D lines", 1, 2, true), ("more lines than are measured", many, 1000, false)] {
+            for brushed in [true, false] {
+                let mut doc = moved_stamps();
+                let group = doc.layers[0].children().unwrap()[0].id;
+                let mut line = (*doc.layers[0].children().unwrap()[0].children().unwrap()[0]).clone();
+                line.appearance.effects.extend(solid.then(|| extrude.clone()));
+                if !brushed {
+                    line.appearance.stroke_mut().unwrap().brush = None;
+                }
+                let line = Arc::new(line);
+                let mut key = Node::group(NodeId(910), vec![line; members]);
+                key.visible = false;
+                let key = Arc::new(key);
+                let spec = Box::new(BlendSpec { spacing: BlendSpacing::Steps(steps), ..Default::default() });
+                doc.node_mut(group).unwrap().kind = NodeKind::Blend { children: vec![key.clone(), key], spec };
+
+                let mut blanks = Blanks::new(&doc);
+                assert_eq!(blanks.is_blank(Rect::new(3000.0, 100.0, 3100.0, 200.0)), !brushed, "{what}, brushed: {brushed}");
+            }
+        }
+    }
+
+    /// The letters in an object are measured once for all the artboards, and those in an object that the document doesn't
+    /// hold each time. Past the measuring limit of the job they count in the room round the object.
+    #[test]
+    fn letters_are_measured_once_within_the_limit_of_the_job() {
+        use vectorcraft_doc::{CharStyle, TextKind, TextObject};
+
+        let frame = Rect::new(20.0, 20.0, 60.0, 60.0);
+        let mut text = TextObject::point(craft_geom::Point::ZERO, "j", CharStyle::default());
+        text.kind = TextKind::Area { frame: craft_geom::shapes::rectangle(frame) };
+        text.cached_bounds = Some(Rect::new(10.0, 30.0, 50.0, 50.0));
+        let mut doc = Document::new(100.0, 100.0);
+        let art = Arc::new(Node::new(NodeId(1), NodeKind::Text(Box::new(text))));
+        doc.symbols.push(Symbol { name: "Letters".into(), art, dynamic: false });
+        let instance = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Letters".into(), xf: Affine::IDENTITY });
+        doc.insert(doc.default_layer(), 0, instance).unwrap();
+        let instance = &*doc.layers[0].children().unwrap()[0];
+
+        let mut blanks = Blanks::new(&doc);
+        let exact = Some(Rect::new(10.0, 30.0, 50.0, 50.0));
+        assert_eq!(blanks.measure.glyphs(instance), exact);
+        let left = blanks.measure.letters_left.replace(0);
+        assert!(left < MAX_BRUSH_ART, "the art made for the letters comes off the limit");
+        assert_eq!(blanks.measure.glyphs(instance), exact, "kept");
+        let room = blanks.apart(|blanks| blanks.measure.glyphs(instance));
+        assert_eq!(room, Some(frame.inflate(10.0, 10.0)), "measured again, with no room left to make the art");
+        assert_eq!(blanks.measure.glyphs(instance), exact, "kept");
     }
 
     /// The stroke of a clip group draws along its clipping path, below or above the art, and not along the art.

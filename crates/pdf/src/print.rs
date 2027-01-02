@@ -505,12 +505,14 @@ struct Placing {
     /// The objects left to place. A document can already be over this limit until staged
     /// artwork removes a pattern's last use.
     budget: i128,
-    /// Objects that can still be generated across all passes, including discarded art.
+    /// Objects that can still be generated across all passes, including discarded art. Art that gives way
+    /// to less baked art of placed files is not counted
+    /// ([`vectorcraft_effects::painted_live_group_charged`]).
     generation_left: usize,
     /// Whether a limit left any required art live.
     limited: bool,
-    /// Whether an arrangement was expanded with a distorted Repeater that baking left live
-    /// ([`vectorcraft_effects::REPEATER_UNDISTORTED`]).
+    /// Whether an arrangement was expanded with a distorted Repeater that baking left live, or with one of
+    /// a placed file whose baked art did not fit ([`vectorcraft_effects::REPEATER_UNDISTORTED`]).
     undistorted: bool,
 }
 
@@ -753,25 +755,27 @@ impl Placing {
         let mut generation_left = limit;
         // The group that replaces the live object is no longer drawn as live art, whose groups the PDF
         // writer paints, so the groups in it are painted here. The object stays live when that does
-        // not fit.
-        let expanded = vectorcraft_doc::with_mesh_sources(|| {
-            vectorcraft_doc::symbol_overrides::with_source_inks(|| {
-                let (mut g, _) = vectorcraft_effects::expanded_live_group_charged(Some(doc), n, &mut generation_left)?;
-                vectorcraft_effects::paint_groups_charged(doc, &mut g, &mut generation_left).then_some(g)
+        // not fit or draws too deep, also with the art of placed files as the files have it.
+        let takes = |g: &Node| {
+            let drawn = |at| self.heights.deepest(doc, g, at) <= vectorcraft_doc::depth::MAX_DRAWN_DEPTH;
+            g.count_with_masks() as i128 <= self.budget && level.is_none_or(drawn)
+        };
+        let (expanded, undistorted) = vectorcraft_effects::expand_finding_undistorted(doc, n, Default::default(), || {
+            vectorcraft_doc::with_mesh_sources(|| {
+                vectorcraft_doc::symbol_overrides::with_source_inks(|| {
+                    vectorcraft_effects::painted_live_group_charged(doc, n, &mut generation_left, takes)
+                })
             })
         });
         self.generation_left -= limit - generation_left;
         let mut g = self.check_limit(expanded)?;
-        let left = self.budget - g.count_with_masks() as i128;
-        self.check_limit((left >= 0).then_some(()))?;
-        self.check_limit((level.is_none_or(|at| self.heights.deepest(doc, &g, at) <= vectorcraft_doc::depth::MAX_DRAWN_DEPTH)).then_some(()))?;
-        self.undistorted |= vectorcraft_effects::holds_distorted_repeater(doc, n, Default::default());
+        self.budget -= g.count_with_masks() as i128;
+        self.undistorted |= undistorted;
         g.take_effects_as_group(n);
         if vectorcraft_doc::live::draws_as_one_element(n) || vectorcraft_effects::draws_without_knockout(doc, n, &g) {
             g.knockout = vectorcraft_doc::Knockout::Off;
         }
         g.extras_mut().attrs = n.extras().attrs.clone();
-        self.budget = left;
         Some(g)
     }
 
@@ -2167,6 +2171,66 @@ mod repeater_review_tests {
         assert!(placed.is_some() && !limited, "the blend and the paint of its steps fit exactly");
         let (placed, _, limited) = place(spent - 1);
         assert!(placed.is_none() && limited);
+    }
+
+    /// Separations place an envelope around a stained symbol as a plain group. A placed file in it shows its
+    /// baked art where that fits, and the art that the file holds with room for one object less, and where only
+    /// the baked art draws too deep. Only where neither will do does the envelope stay live and flag the limit.
+    #[test]
+    fn a_placed_envelope_shows_the_baked_art_of_a_file_where_it_fits() {
+        use craft_geom::{Affine, Rect, shapes};
+        use vectorcraft_color::{Color, Paint};
+        use vectorcraft_doc::depth::MAX_DRAWN_DEPTH;
+        use vectorcraft_doc::live::{EnvelopeKind, EnvelopeOptions};
+        use vectorcraft_doc::{Appearance, NodeId, Symbol};
+        const KEY: &str = "print-envelope-in-room";
+        let square = |id: u64, x: f64| {
+            let fill = Appearance::basic(Paint::solid(Color::gray(0.5)), Paint::None, 0.0);
+            Arc::new(Node::path(NodeId(id), shapes::rectangle(Rect::new(x, 10.0, x + 10.0, 20.0)), fill))
+        };
+        let squares = |n: usize| Node::group(NodeId(901), vec![square(902, 10.0); n]);
+        let mut doc = Document::new(100.0, 100.0);
+        doc.symbols.push(Symbol { name: "Square".into(), dynamic: false, art: square(903, 60.0) });
+        let mut stained = Node::new(NodeId(904), NodeKind::SymbolInstance { symbol: "Square".into(), xf: Affine::IDENTITY });
+        stained.appearance = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0).into();
+        let file = crate::tests::placed_file(&mut doc, KEY, squares(1), Rect::new(0.0, 0.0, 50.0, 50.0), Affine::IDENTITY);
+        let envelope = NodeKind::Envelope {
+            content: vec![Arc::new(file), Arc::new(stained)],
+            kind: Box::new(EnvelopeKind::Warp { style: "arc".into(), bend: 20.0, h: 0.0, v: 0.0, horizontal: true, version: 1 }),
+            frame: Box::new(Affine::IDENTITY),
+            options: EnvelopeOptions { distort_appearance: true, ..Default::default() },
+            fidelity: 50.0,
+            editing: false,
+        };
+        doc.insert(doc.default_layer(), 0, Node::new(NodeId(905), envelope)).unwrap();
+        let mut doc = doc.with_placed_art().into_owned();
+        // Inside 20 groups, one in another.
+        doc.bake_placed_art(KEY, (0..20).fold(squares(40), |art, at| Node::group(NodeId(910 + at), vec![Arc::new(art)])));
+        let envelope = doc.layers[0].children().unwrap()[0].clone();
+        // The objects placed, if any, what they cost, and whether the limit is flagged.
+        let place = |level: usize, room: usize| {
+            let mut placing = Placing {
+                holders: HashSet::new(),
+                overprint_black: true,
+                heights: PlacementDepth::of(&doc),
+                budget: i128::from(vectorcraft_doc::MAX_SYMBOL_NODES),
+                generation_left: room,
+                limited: false,
+                undistorted: false,
+            };
+            let placed = placing.subtree(&doc, &envelope, Some(level)).map(|n| n.count());
+            (placed, room - placing.generation_left, placing.limited)
+        };
+        let (baked, cost, limited) = place(1, 10_000);
+        assert!(baked > Some(40) && !limited, "{baked:?}");
+        assert_eq!(place(1, cost), (baked, cost, false));
+        let (own, own_cost, limited) = place(1, cost - 1);
+        assert!(own.is_some() && own < baked && own_cost < cost && !limited, "{own:?} of {baked:?}");
+        let (none, _, limited) = place(1, own_cost - 1);
+        assert_eq!((none, limited), (None, true));
+        assert_eq!(place(MAX_DRAWN_DEPTH - 10, 10_000), (own, own_cost, false), "the baked art draws too deep");
+        let (none, _, limited) = place(MAX_DRAWN_DEPTH, 10_000);
+        assert_eq!((none, limited), (None, true), "all the art draws too deep");
     }
 
     #[test]
