@@ -102,3 +102,7 @@ default = ["bundled-fonts"]
 bundled-fonts = []
 # `vectorcraft_text::test_fonts` for other crates' tests (dev-dependencies only).
 test-fonts = []
+
+# The file of another crate that the tests of this crate compile, for CI's test selection.
+[package.metadata.craft]
+reads = ["crates/testkit-core/src/own_process.rs"]

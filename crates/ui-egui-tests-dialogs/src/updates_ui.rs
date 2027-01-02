@@ -1,3 +1,5 @@
+mod flatpak_updates;
+
 mod tests {
     include!("../../ui-egui/src/tests/support/updates_ui/tests.rs");
 

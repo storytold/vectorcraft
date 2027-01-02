@@ -407,7 +407,7 @@ fn export_for_screens_refuses_a_key_no_format_reads() {
         assert!(refusal(asset, json!({"settings": {"pdf": {"marks": {"x": 1}}}})).starts_with("unknown parameter `settings.pdf.marks.x`;"));
         check_params(asset, &json!({"formats": [{"format": "jpg", "scale": "2x", "quality": 80}]})).unwrap();
     }
-    // An exporter plug-in's `params` in a row (its format is a plug-in's: tests/plugin_export.rs).
+    // An exporter plug-in's `params` in a row (its format is a plug-in's: tests/it/plugin_export.rs).
     check_params(id, &json!({"formats": [{"format": "png", "params": {}}]})).unwrap();
     // Keys the preset leaves out are still Export for Screens params.
     check_params(save, &json!({"name": "a", "settings": {"zip": true, "formats": [{"format": "jpg", "quality": 80}]}})).unwrap();

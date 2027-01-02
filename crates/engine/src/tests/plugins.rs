@@ -4718,7 +4718,7 @@ fn replace_storing(s: &mut Session, id: &str, first: &str) -> Value {
 /// each call is charged follow ([`plugin_storage_is_capped_and_survives_a_damaged_settings_file`],
 /// [`plugin_storage_calls_are_charged_the_files_they_read_and_write`]) in the same test.
 /// `plugin.clearCache` without an id empties the cache of every plug-in installed in the process,
-/// so it is tested in a binary of its own (`tests/plugin_clear_cache.rs`).
+/// so it is tested in a process of its own (`tests/it/plugin_clear_cache.rs`).
 #[test]
 fn plugins_keep_settings_and_a_cache_of_their_own_in_the_store() {
     let folder = crate::tests_links::Folder::new("plugin-storage");

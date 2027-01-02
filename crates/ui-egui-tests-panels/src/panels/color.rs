@@ -6,4 +6,5 @@ use vectorcraft_ui_egui::VectorcraftApp;
 
 pub(crate) use vectorcraft_ui_egui::panels::color::*;
 
+mod color_working_components;
 mod tests;

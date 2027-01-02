@@ -31,8 +31,12 @@ const LINTS: [&[&str]; 2] = [DEAD_CODE, TYPE_COMPLEXITY];
 
 /// The kinds of targets that Cargo finds by their place: the table of the kind in a manifest, the folder, and the
 /// key that turns the search off.
-const KINDS: [(&str, &str, &str); 4] =
-    [("bin", "src/bin", "autobins"), ("test", "tests", "autotests"), ("example", "examples", "autoexamples"), ("bench", "benches", "autobenches")];
+const KINDS: [Kind; 4] = [("bin", "src/bin", "autobins"), TESTS, ("example", "examples", "autoexamples"), ("bench", "benches", "autobenches")];
+
+/// The row of [`KINDS`] for the test programs.
+const TESTS: Kind = ("test", "tests", "autotests");
+
+type Kind = (&'static str, &'static str, &'static str);
 
 type Lints = BTreeSet<&'static [&'static str]>;
 
@@ -84,8 +88,7 @@ struct Load {
 impl Modules {
     /// The modules of the work tree. `repo` are all its files, and `files` the source files.
     pub(super) fn read(root: &Path, repo: &[String], files: &[String]) -> Result<Modules, String> {
-        let manifests: Vec<String> = repo.iter().filter(|path| path.rsplit('/').next() == Some("Cargo.toml")).cloned().collect();
-        Ok(Modules::of(files, &read_all(root, &manifests)?, &|path| read_small(root, path)))
+        Ok(Modules::of(files, &manifests(root, repo)?, &|path| read_small(root, path)))
     }
 
     /// The modules of `files`, read through `read`. `manifests` are the paths and the texts of each `Cargo.toml`.
@@ -156,6 +159,12 @@ impl Modules {
     }
 }
 
+/// The path and the text of each `Cargo.toml` of `repo`, the files of the work tree.
+pub(super) fn manifests(root: &Path, repo: &[String]) -> Result<Vec<(String, String)>, String> {
+    let paths: Vec<String> = repo.iter().filter(|path| path.rsplit('/').next() == Some("Cargo.toml")).cloned().collect();
+    read_all(root, &paths)
+}
+
 /// A table of a manifest, such as `[package]` or one `[[bin]]`, with its `key = value` lines.
 struct Table<'a> {
     name: &'a str,
@@ -192,12 +201,6 @@ fn roots(package: &str, manifest: &str, files: &[String]) -> Option<BTreeSet<Str
     let tables = tables(manifest);
     let about = tables.iter().find(|table| table.name == "package")?;
     let in_package = |file: &str| join_path(package, file);
-    // Whether a target without a path in the manifest is at the default place for its name. A target that the
-    // manifest does not list is there when Cargo searches for the kind.
-    let is_default = |kind: &str, auto: &str, name: &str| {
-        let listed = tables.iter().find(|table| table.name == kind && table.get("name").is_some_and(|own| quoted(own) == [name]));
-        listed.map_or(about.get(auto) != Some("false"), |table| table.get("path").is_none())
-    };
     let mut found: BTreeSet<String> = about.get("build").map_or_else(|| vec!["build.rs"], quoted).into_iter().map(in_package).collect();
     match tables.iter().find(|table| table.name == "lib") {
         Some(lib) => found.extend(lib.get("path").map_or_else(|| vec!["src/lib.rs"], quoted).into_iter().map(in_package)),
@@ -205,16 +208,36 @@ fn roots(package: &str, manifest: &str, files: &[String]) -> Option<BTreeSet<Str
         None => {}
     }
     let name = about.get("name").map(quoted).and_then(|names| names.first().copied()).unwrap_or_default();
-    if is_default("bin", "autobins", name) {
+    if is_default(&tables, about, "bin", "autobins", name) {
         found.insert(in_package("src/main.rs"));
     }
-    for (kind, folder, auto) in KINDS {
-        found.extend(tables.iter().filter(|table| table.name == kind).filter_map(|table| table.get("path")).flat_map(quoted).map(in_package));
-        let folder = format!("{}/", in_package(folder));
-        let is_root = |file: &str| file.strip_prefix(&folder).and_then(target_name).is_some_and(|name| is_default(kind, auto, name));
-        found.extend(files.iter().filter(|file| is_root(file)).cloned());
+    for kind in KINDS {
+        found.extend(targets(package, &tables, about, kind, files));
     }
     Some(found)
+}
+
+/// The first files of the test programs that the package in the folder `package` has.
+pub(super) fn test_programs(package: &str, manifest: &str, files: &[String]) -> BTreeSet<String> {
+    let tables = tables(manifest);
+    let about = tables.iter().find(|table| table.name == "package");
+    about.map(|about| targets(package, &tables, about, TESTS, files)).unwrap_or_default()
+}
+
+/// The first files of the targets of one kind: those at a path that the manifest gives, and those in the folder of
+/// the kind.
+fn targets(package: &str, tables: &[Table<'_>], about: &Table<'_>, (kind, folder, auto): Kind, files: &[String]) -> BTreeSet<String> {
+    let given = tables.iter().filter(|table| table.name == kind).filter_map(|table| table.get("path")).flat_map(quoted);
+    let folder = format!("{}/", join_path(package, folder));
+    let is_root = |file: &str| file.strip_prefix(&folder).and_then(target_name).is_some_and(|name| is_default(tables, about, kind, auto, name));
+    given.map(|file| join_path(package, file)).chain(files.iter().filter(|file| is_root(file)).cloned()).collect()
+}
+
+/// Whether the target `name` of a kind is at the default place for its name. A target that the manifest does not list
+/// is there when Cargo searches for the kind.
+fn is_default(tables: &[Table<'_>], about: &Table<'_>, kind: &str, auto: &str, name: &str) -> bool {
+    let listed = tables.iter().find(|table| table.name == kind && table.get("name").is_some_and(|own| quoted(own) == [name]));
+    listed.map_or(about.get(auto) != Some("false"), |table| table.get("path").is_none())
 }
 
 /// The name of the target that `file`, a path in a folder such as `tests`, is the first file of.

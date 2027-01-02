@@ -8,5 +8,6 @@ mod native_depth;
 mod native_guides;
 mod native_v3;
 mod native_v4;
+mod prop_format;
 mod save_options;
 mod streaming;

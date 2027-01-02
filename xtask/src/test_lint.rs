@@ -470,7 +470,8 @@
 //!
 //! Every run also compares the files that the engine, the text crate and the interface read and write
 //! directly with a list, whichever lines a change has ([`direct_files`]). It does the same with the engine
-//! functions that write a file without looking at the open drawings ([`drawing_write`]).
+//! functions that write a file without looking at the open drawings ([`drawing_write`]), and with the test
+//! files that are programs of their own ([`test_program`]).
 //!
 //! Test code is a test file (`tests.rs`, `tests_*.rs`, `*_tests.rs`, a file in a `tests` or
 //! `benches` folder, `crates/testkit` or `crates/testkit-core`), an item under `#[cfg(test)]` or
@@ -625,6 +626,7 @@ mod subset;
 mod symbol_size;
 mod tag_count;
 mod test_only_fn;
+mod test_program;
 mod thread_limit;
 mod thread_spawn;
 mod timed_gate;
@@ -1863,6 +1865,7 @@ fn tree_problems(root: &Path, repo: &[String], files: &[String]) -> Vec<String> 
         direct_files::check(root, repo),
         drawing_write::check(root, repo),
         shared_method::check(root, files),
+        test_program::check(root, repo),
     ];
     checks.into_iter().filter_map(Result::err).collect()
 }

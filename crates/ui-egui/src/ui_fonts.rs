@@ -119,6 +119,8 @@ pub(crate) fn stack_without_craft_fonts() -> craft::ui::fonts::Stack {
 }
 
 #[cfg(test)]
+mod install_fonts;
+#[cfg(test)]
 mod tests {
     use craft::ui::fonts::{FontRef, Sample, UiFonts, assert_covers, missing_glyphs};
     use vectorcraft_text::craft_fonts::with_bytes;

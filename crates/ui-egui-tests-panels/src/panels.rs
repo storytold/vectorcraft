@@ -33,6 +33,7 @@ pub(crate) mod library_panel;
 pub(crate) mod magic_wand;
 mod mockup;
 pub(crate) mod navigator;
+mod panel_readout_copy;
 pub(crate) mod paragraph;
 pub(crate) mod path_length;
 pub(crate) mod pathfinder;

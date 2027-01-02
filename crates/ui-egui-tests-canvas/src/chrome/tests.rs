@@ -128,7 +128,8 @@ fn hint_strings_leave_out_keys_that_stay_as_they_are() {
 
 /// As the window narrows, the app bar gives up its right-hand controls one at a time, each before the one after it:
 /// Discord, What's New, the search and last the workspace switcher; each keeps its whole width until it goes. Whatever
-/// shows lies inside the window. Safe Mode's rows are in `tests/safe_mode.rs`, whose process owns the Safe Mode switch.
+/// shows lies inside the window. Safe Mode's rows are in
+/// `crates/ui-egui-tests-dialogs/src/dialogs/safe_mode.rs`, whose tests each have a process of their own.
 #[test]
 fn the_app_bar_gives_up_its_right_hand_controls_in_order() {
     crate::i18n::set_current(crate::i18n::Lang::EN);

@@ -2940,6 +2940,9 @@ fn assigning_a_profile_resamples_cmyk_backdrop_under_the_new_profile() {
     use vectorcraft_doc::Appearance;
     use vectorcraft_doc::color::{Color, Paint, cms};
 
+    if !vectorcraft_testkit::in_own_process("repeater::assigning_a_profile_resamples_cmyk_backdrop_under_the_new_profile") {
+        return;
+    }
     let mut s = session();
     let (boundary, _) = shapes(&mut s);
     let ink = Color::cmyk(0.8, 0.15, 0.4, 0.1);

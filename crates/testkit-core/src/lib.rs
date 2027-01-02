@@ -31,12 +31,15 @@ pub mod fixtures;
 pub mod fonts;
 pub mod geom;
 pub mod invariants;
+mod own_process;
 pub mod pdf;
 pub mod postscript;
 pub mod raster;
 pub mod strategies;
 pub mod tiff;
 pub mod type1;
+
+pub use own_process::in_own_process;
 
 pub use serde_json::{Value, json};
 pub use vectorcraft_doc::NodeId;
@@ -287,6 +290,58 @@ mod tests {
     fn a_wait_past_its_limit_panics_with_what_it_waited_for() {
         let r = super::catch_quiet(|| super::wait_within(std::time::Duration::ZERO, "the export to be written", || false));
         assert_eq!(r.err().as_deref(), Some("waited 0 s for the export to be written"));
+    }
+
+    /// The process of one test is not that of another: a guard with the other's name starts a child there too.
+    #[test]
+    fn a_test_goes_on_only_in_its_own_process() {
+        const NAME: &str = "tests::a_test_goes_on_only_in_its_own_process";
+        if !super::in_own_process(NAME) {
+            return;
+        }
+        assert!(super::in_own_process(NAME), "the process is still this test's");
+        assert!(!super::in_own_process("tests::a_wait_ends_when_its_condition_holds"), "the other test ran in a child");
+    }
+
+    /// A child that nextest's process for `tests::a` started for `tests::b` has both names.
+    #[test]
+    fn a_child_process_is_that_of_the_test_it_was_started_for() {
+        for (child, nextest, name, is_own) in [
+            (None, None, "tests::a", false),
+            (None, Some("tests::a"), "tests::a", true),
+            (None, Some("tests::a"), "tests::b", false),
+            (Some("tests::b"), None, "tests::b", true),
+            (Some("tests::b"), Some("tests::a"), "tests::b", true),
+            (Some("tests::b"), Some("tests::a"), "tests::a", false),
+        ] {
+            let found = super::own_process::is_process_of(name, child.map(Into::into), nextest.map(Into::into));
+            assert_eq!(found, is_own, "{name} where the child is {child:?} and nextest's test {nextest:?}");
+        }
+    }
+
+    /// The test starts itself as `cargo test` does, and that process starts the one that prints.
+    #[test]
+    fn what_a_test_prints_in_its_own_process_is_shown() {
+        const NAME: &str = "tests::what_a_test_prints_in_its_own_process_is_shown";
+        const PRINTS: &str = "VECTORCRAFT_TEST_PRINTS";
+        const TEXT: &str = "SKIPPED: no font to check";
+        if std::env::var_os(PRINTS).is_some() {
+            if super::in_own_process(NAME) {
+                eprintln!("{TEXT}");
+            }
+            return;
+        }
+        let mut run = std::process::Command::new(std::env::current_exe().unwrap());
+        let output = run.args(["--exact", NAME, "--nocapture"]).env(PRINTS, "1").env_remove("NEXTEST_TEST_NAME").output().unwrap();
+        let shown = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success() && shown.contains(TEXT), "{shown}");
+    }
+
+    #[test]
+    fn a_name_without_a_test_fails_in_its_own_process() {
+        let name = "tests::no_test_has_this_name";
+        let error = super::catch_quiet(|| super::in_own_process(name)).unwrap_err();
+        assert!(error.starts_with(&format!("{name} failed in its own process:\n")) && error.contains("0 passed"), "{error}");
     }
 
     #[test]
