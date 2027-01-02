@@ -13,8 +13,9 @@
 //! count when the code after it in its block fails the test: an assertion, a `panic!` or an `Err` that leaves the
 //! code. Such an `Err` is returned, is the value of the function or the closure, goes through a `?` or an `unwrap`,
 //! or is in a local that the code uses later. An `Err` in a pattern, as in `if let Err(e) = tidy()`, only reads a
-//! result, and one that the code drops, as in `let _ = Err(…)`, fails nothing. The rule also leaves out a test that
-//! is ignored with a reason, because a person or a command starts it.
+//! result, and one that the code drops, as in `let _ = Err(…)` or `Err(…).ok();`, fails nothing. An `unwrap` or an
+//! `expect` after the `ok()` fails the test. The rule also leaves out a test that is ignored with a reason, because a
+//! person or a command starts it.
 //!
 //! `cargo xtask test-lint` reads all tests and all workflows on every run ([`all`]), so a change that takes
 //! the command out of a workflow is reported at the test that needs it. The commands in a shell function count
@@ -111,11 +112,11 @@ fn is_skip(file: &File, all: &[Callable], at: usize, close: usize) -> bool {
         && skips_checks(file, all, at, close, end)
 }
 
-/// Methods that fail the test for an `Err`.
+/// Methods that fail the test for an `Err` and for the `None` that `ok()` makes of it.
 const FAILS: &[&[u8]] = &[b"expect", b"unwrap"];
 
-/// Methods that drop the error of an `Err`.
-const DROPS: &[&[u8]] = &[b"ok", b"unwrap_or", b"unwrap_or_default", b"unwrap_or_else"];
+/// Methods that give another value for an `Err` or a `None`.
+const DROPS: &[&[u8]] = &[b"unwrap_or", b"unwrap_or_default", b"unwrap_or_else"];
 
 /// Whether the code after the message in `at..=close` gives an `Err(…)` in its block, which ends at `end`, alone or in
 /// another value, and the error leaves the code ([`leaves_code`]). One in another closure goes to what calls that
@@ -137,8 +138,9 @@ fn gives_err(m: &[u8], all: &[Callable], (at, close): (usize, usize), end: usize
 }
 
 /// Where the methods end that are called on the result before `next`, or whether its error fails the test or goes to
-/// the caller there (`true`), or is dropped (`false`).
-fn after_methods(m: &[u8], mut next: usize) -> ControlFlow<bool, usize> {
+/// the caller there (`true`), or is dropped (`false`). `is_none` says that the value before `next` is the `None` that
+/// `ok()` makes of an `Err`. The answer says it of the value after the methods.
+fn after_methods(m: &[u8], mut next: usize, mut is_none: bool) -> ControlFlow<bool, (usize, bool)> {
     while m.get(next) == Some(&b'.') {
         let at = skip_ws(m, next + 1);
         let name = &m[at..at + m[at..].iter().take_while(|&&c| is_ident(c)).count()];
@@ -146,35 +148,43 @@ fn after_methods(m: &[u8], mut next: usize) -> ControlFlow<bool, usize> {
             return ControlFlow::Break(true);
         }
         let Some(end) = after(m, at).filter(|_| !DROPS.contains(&name)) else { return ControlFlow::Break(false) };
+        is_none = match name {
+            b"ok" => true,
+            b"ok_or" | b"ok_or_else" => false,
+            _ => is_none,
+        };
         next = end;
     }
-    if m.get(next) == Some(&b'?') { ControlFlow::Break(true) } else { ControlFlow::Continue(next) }
+    // A `?` after a `None` leaves without an error.
+    if m.get(next) == Some(&b'?') { ControlFlow::Break(!is_none) } else { ControlFlow::Continue((next, is_none)) }
 }
 
 /// Whether the error of the expression from `from`, with the code after it from `next`, leaves the code around it: with
 /// a `return`, a `break`, a `?` or an `unwrap`, as the value of the function or the closure, or in a local that the
-/// code after it uses. The expression can be the value of an `if`, a `match` or a block.
+/// code after it uses. The expression can be the value of an `if`, a `match` or a block. The `None` that `ok()` makes of
+/// the error has to go through an `unwrap` or get an error again.
 fn leaves_code(m: &[u8], all: &[Callable], mut from: usize, mut next: usize) -> bool {
+    let mut is_none = false;
     loop {
-        next = match after_methods(m, next) {
+        (next, is_none) = match after_methods(m, next, is_none) {
             ControlFlow::Break(given) => return given,
-            ControlFlow::Continue(next) => next,
+            ControlFlow::Continue(value) => value,
         };
         let head = m[..from].trim_ascii_end();
         let follows = |word: &[u8]| head.strip_suffix(word).is_some_and(|head| !head.last().copied().is_some_and(is_ident));
         // After a `|` it is the whole body of a closure.
         if follows(b"return") || follows(b"break") || head.ends_with(b"|") && matches!(m.get(next), Some(b')' | b',' | b';' | b'}')) {
-            return true;
+            return !is_none;
         }
         if let Some(name) = local_of(m, from) {
-            return m.get(next) == Some(&b';') && is_used(m, all, &name, next);
+            return m.get(next) == Some(&b';') && is_used(m, all, &name, next, is_none);
         }
         // The value of a `match` arm, or the last one of a block.
         let is_arm = head.ends_with(b"=>") && (matches!(m.get(next), Some(b',' | b'}')) || m[from] == b'{');
         let is_last = m.get(next) == Some(&b'}') && matches!(head.last(), Some(b'{' | b';' | b'}'));
         let Some(open) = enclosing_open(m, from).filter(|&open| m[open] == b'{' && (is_arm || is_last)) else { return false };
         if opens_closure_or_fn(m, 0, open) || all.iter().any(|own| own.scope.is_none() && own.body.0 == open) {
-            return true;
+            return !is_none;
         }
         let Some(around) = with_value_at(m, from) else { return false };
         (from, next) = around;
@@ -191,15 +201,19 @@ fn local_of(m: &[u8], from: usize) -> Option<String> {
     name.strip_suffix('=').filter(|name| !name.is_empty() && name.bytes().all(is_ident)).map(str::to_owned)
 }
 
-/// Whether the function around `from` uses the local `name` after it, other than to drop it.
-fn is_used(m: &[u8], all: &[Callable], name: &str, from: usize) -> bool {
+/// Whether the function around `from` uses the local `name` after it, other than to drop it. A local with the `None` of
+/// an error (`is_none`) counts only where a method fails the test for it or gives it an error again.
+fn is_used(m: &[u8], all: &[Callable], name: &str, from: usize, is_none: bool) -> bool {
     let functions = all.iter().filter(|own| own.scope.is_none() && own.body.0 < from && from < own.body.1);
     let to = functions.map(|own| own.body.1).min().unwrap_or(m.len());
-    let drops = |at: usize| {
+    let uses = |at: usize| {
         let end = at + name.len();
-        is_dropped(m, all, (at, end)) || after_methods(m, skip_ws(m, end)) == ControlFlow::Break(false) || local_of(m, at).as_deref() == Some("_")
+        match after_methods(m, skip_ws(m, end), is_none) {
+            ControlFlow::Break(given) => given,
+            ControlFlow::Continue((_, is_none)) => !is_none && !is_dropped(m, all, (at, end)) && local_of(m, at).as_deref() != Some("_"),
+        }
     };
-    name != "_" && words(m, name.as_bytes(), from, to).into_iter().any(|at| !drops(at))
+    name != "_" && words(m, name.as_bytes(), from, to).into_iter().any(uses)
 }
 
 /// Whether the code passes over checks where it prints the message in `at..=close`, whose block ends at `end`: the
@@ -796,6 +810,14 @@ mod tests {
     const SKIP: &str = "let Some(root) = suite_root() else {\n    println!(\"SKIPPED (no suite; run cargo xtask test262)\");\n    return;\n};\n\
         assert_eq!(failures(&root), [\"\"; 0]);";
 
+    /// A body that runs `code` between its message and its `return`.
+    fn before_return(code: &str) -> String {
+        format!(
+            "let Some(root) = suite_root() else {{\n    println!(\"run cargo xtask test262\");\n    {code}\n    return;\n}};\n\
+             assert_eq!(failures(&root), 0);"
+        )
+    }
+
     #[test]
     fn a_skip_without_a_workflow_that_fetches_the_files_is_reported() {
         for body in [
@@ -849,12 +871,24 @@ mod tests {
             "let _ = if strict() { Err(\"no suite\") } else { Ok(()) };",
             "let missing = Err::<(), _>(\"no suite\");\n    missing.ok();",
             "let missing = Err::<(), _>(\"no suite\");\n    let _ = missing;",
+            "let missing = Err::<(), _>(\"no suite\").ok();\n    println!(\"{}\", missing.is_none());",
+            "Err::<(), _>(\"no suite\").ok()?;",
+            "Err::<(), _>(\"no suite\").ok().unwrap_or_default();",
         ] {
-            let body = format!(
-                "let Some(root) = suite_root() else {{\n    println!(\"run cargo xtask test262\");\n    {dropped}\n    return;\n}};\n\
-                 assert_eq!(failures(&root), 0);"
-            );
-            assert_eq!(in_test(&body, &[]), ["cargo xtask test262"], "{body}");
+            assert_eq!(in_test(&before_return(dropped), &[]), ["cargo xtask test262"], "{dropped}");
+        }
+        // The error, or the `None` that `ok()` makes of it, fails the test.
+        for failing in [
+            "Err::<(), _>(\"no suite\").unwrap();",
+            "Err::<(), _>(\"no suite\").ok().unwrap();",
+            "Err::<(), _>(\"no suite\").ok().expect(\"a suite\");",
+            "Err::<(), _>(\"no suite\").ok().ok_or(\"no suite\")?;",
+            "if strict() { Err(\"no suite\") } else { Ok(()) }.ok().unwrap();",
+            "let missing = Err::<(), _>(\"no suite\");\n    missing.ok().unwrap();",
+            "let missing = Err::<(), _>(\"no suite\");\n    let _ = missing.ok().unwrap();",
+            "let missing = Err::<(), _>(\"no suite\").ok();\n    missing.unwrap();",
+        ] {
+            assert_eq!(in_test(&before_return(failing), &[]), [""; 0], "{failing}");
         }
         let bare = format!("#[test]\n#[ignore]\nfn suite() {{\n{SKIP}\n}}\n");
         assert_eq!(missing("crates/js/tests/test262.rs", &bare, &[]), ["cargo xtask test262"], "ignored without a reason");
