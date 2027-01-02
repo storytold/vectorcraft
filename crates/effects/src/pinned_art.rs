@@ -115,14 +115,15 @@ fn probes_match(drawn: &[Row], probes: &[Row], sources: &[Fitted], first_angle: 
 }
 
 /// Is the gradient of `drawn` the one of `source`, as the effects draw it? `probe` is what they draw with the probe of
-/// `source`: they change the colors of both in the same way. The stops of a freeform gradient follow its points.
+/// `source`: they change the colors of both in the same way, and make a fill of the same strokes. The stops of a freeform
+/// gradient follow its points.
 fn shows_source(drawn: &AppearanceItem, probe: &AppearanceItem, source: &AppearanceItem) -> bool {
     let (Some(shown), Some(colors), Some(own)) = (gradient(drawn), gradient(probe), gradient(source)) else { return false };
     let mut expected = colors.gradient.clone();
     expected.kind = own.gradient.kind;
     let same_stops = if expected.kind == GradientKind::Freeform { shown.gradient.kind == expected.kind } else { shown.gradient == expected };
     let same_shape = shown.geom.is_some() || shown.shape == own.shape;
-    drawn.is_fill() == source.is_fill() && shown.angle == own.angle && shown.swatch == colors.swatch && same_shape && same_stops
+    drawn.is_fill() == probe.is_fill() && shown.angle == own.angle && shown.swatch == colors.swatch && same_shape && same_stops
 }
 
 /// [`pinned_by_probes`] for an `n` in which Merge joins the shapes of equal fills, or draws them in another order than

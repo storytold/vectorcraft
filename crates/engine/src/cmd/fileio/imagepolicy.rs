@@ -89,7 +89,8 @@ pub(crate) enum ImageProfile {
     /// BMP or PCX one whose palette holds only grays, has no gray working space to compare with, and
     /// an image that was, or may have been, read into other colors than its file stores, or without
     /// the profile its file has, says nothing about that file. An image whose file says without a
-    /// profile that its numbers are sRGB lacks none.
+    /// profile that its numbers are sRGB lacks none, and neither do layers whose colors all became
+    /// sRGB as they were read ([`takes_rgb_profile`]).
     Unasked,
     /// The image has colors of this model and no profile that can be used for them.
     Missing(ColorMode),
@@ -135,7 +136,8 @@ impl ImageProfile {
             return Ok(embedded);
         }
         // Numbers in another space that the file names show as sRGB, so the image can be given its profile.
-        let missing = named_color_space(source)? != Some(NamedSpace::Srgb) && stores_untagged_rgb(format, source, stores_rgb)?;
+        let missing =
+            takes_rgb_profile(d, shapes) && named_color_space(source)? != Some(NamedSpace::Srgb) && stores_untagged_rgb(format, source, stores_rgb)?;
         Ok(Some(if missing { Self::Missing(ColorMode::Rgb) } else { Self::Unasked }))
     }
 
@@ -154,6 +156,21 @@ impl ImageProfile {
             }
         }
     }
+}
+
+/// Whether `d` has an image, other than those of opacity masks, or one of the solid color `shapes` a
+/// color, that an RGB profile can be assigned to: an image that names sRGB as its space and a shape
+/// without numbers of the file's take none.
+fn takes_rgb_profile(d: &Document, shapes: &ShapeColors) -> bool {
+    let mut takes = shapes.fills.values().any(|color| matches!(color, ShapeColor::Rgb { numbers: Some(_), .. }));
+    for layer in &d.layers {
+        layer.walk(&mut |n| {
+            if !takes && let NodeKind::Image(im) = &n.kind {
+                takes = d.images.get(&im.key).is_some_and(|blob| named_rgb_space(&blob.bytes) != Some(NamedSpace::Srgb));
+            }
+        });
+    }
+    takes
 }
 
 /// Whether an image without a profile that was read from `source`, a file of format `format`, has the

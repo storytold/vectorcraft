@@ -25352,7 +25352,8 @@ every object in the layers each time the list is read. A `dcsTransparency` that 
 `links.goTo {id}` selects an image (`onCanvas: true`); for an object outside the layer tree it clears the selection and
 returns `{id, onCanvas: false, owner}`, and the panel says the link has no place on the canvas. `links.embed {ids?}` keeps linked files' pixels in the document (an image whose
 file is missing stays linked: relink it first). When it reads the file of an image that shows its saved preview, the
-`warnings` say what the image leaves out of that file, as those of `file.place` do.
+`warnings` say what the image leaves out of that file, as those of `file.place` do. An embed that is canceled changes
+nothing: every object stays linked, also those whose files were read already.
 `links.unembed {id, path}` writes an embedded image to a file
 (another extension converts it) and links to it, and without `path` returns `{name, dataBase64}`. An image from a PSD
 or PSB file written as stored (PNG, or TIFF for a CMYK file), with `path` or `folder`, keeps the clip group of the
@@ -27668,7 +27669,8 @@ does. These are VectorCraft's own rules:
   Grayscale color is in the file's own numbers, a gray one in another model is converted into the profile, and any other
   color keeps its sRGB numbers without a profile. In an RGB file without a profile that has 8 or 16 bits per channel, a
   CMYK, Lab or Grayscale color keeps its sRGB numbers too, and the fill's image names sRGB as its space: neither a place
-  in a document with another RGB profile nor an assigned profile changes the color. Layer masks carry no profile.
+  in a document with another RGB profile nor an assigned profile changes the color, and a file with only such colors
+  asks nothing about its profile. Layer masks carry no profile.
 - Merged layers, blend modes and adjustments work on the file's color numbers. When a fill whose color
   can't be converted into the profile is merged with other layers, their colors are converted to sRGB first, and the
   image of that merge carries no profile. In an RGB file without a profile, a merge with a fill in a CMYK, Lab or

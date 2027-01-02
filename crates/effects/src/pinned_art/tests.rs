@@ -119,6 +119,10 @@ fn reshaped() -> Vec<(&'static str, Node, Vectors)> {
     let mut frame = AppearanceItem::Stroke(StrokeLayer::new(ramp(GradientKind::Linear), 14.0));
     frame.effects_mut().push(fx("convertToShape.rectangle", json!({"extraW": 30, "extraH": 30})));
     image.appearance.items = vec![frame];
+    let mut line = AppearanceItem::Stroke(StrokeLayer::new(ramp(GradientKind::Linear), 14.0));
+    line.effects_mut().push(offset(15.0));
+    let mut outlined = filled(1, LEFT, Paint::None);
+    outlined.appearance.items = vec![line];
     let ramped = |id: u64, r: Rect| filled(id, r, ramp(GradientKind::Linear));
     let inside = ramped(3, Rect::new(60.0, 70.0, 100.0, 90.0));
     let paler = Node { opacity: 0.5, ..ramped(3, Rect::new(60.0, 30.0, 100.0, 80.0)) };
@@ -137,6 +141,12 @@ fn reshaped() -> Vec<(&'static str, Node, Vectors)> {
         ("an effect on an object", with(left(), vec![offset(15.0)]), vec![GROWN]),
         ("an effect on a fill", on_the_fill, vec![GROWN]),
         ("a stroke", with(stroked, vec![offset(15.0)]), vec![Some([18.0, 80.0, 142.0, 80.0])]),
+        // The outline of the stroke is drawn as a fill.
+        (
+            "an outlined stroke",
+            with(outlined, vec![fx("path.outlineStroke", json!({"onArt": true})), transform(json!({"moveH": 30}))]),
+            vec![Some([18.0, 80.0, 142.0, 80.0])],
+        ),
         ("a compound path", with(compound, vec![offset(15.0)]), vec![GROWN]),
         ("an image's stroke", image, vec![Some([18.0, 80.0, 142.0, 80.0])]),
         ("a hidden object", Node { visible: false, ..with(left(), vec![offset(15.0)]) }, vec![GROWN]),

@@ -3847,7 +3847,10 @@ fn fills_in_other_colors_than_rgb_keep_them_in_a_file_without_a_profile() {
             check(&format!("placed, {rgb_policy:?}"), &s.doc().unwrap().doc, placed(&s, &r.unwrap()).children().unwrap());
         }
         cms::set_active(&cms::ColorSettings::default()).unwrap();
-        let (s, _) = open(f, json!({"profileChoice": "assign", "assignProfile": cms::WIDE_GAMUT_RGB}));
+        let (s, r) = open(f, json!({"profileChoice": "assign", "assignProfile": cms::WIDE_GAMUT_RGB}));
+        // A file whose images all name sRGB lacks no profile, so there is nothing to answer.
+        let asked = wanted.iter().any(|(_, _, tagged)| *tagged == Some(true));
+        assert_eq!(r.get("profileChoice").is_some(), asked, "{r}");
         let d = &s.doc().unwrap().doc;
         let opened: Vec<_> = d.layers.iter().map(|l| l.children().unwrap()[0].clone()).collect();
         check("opened", d, &opened);
