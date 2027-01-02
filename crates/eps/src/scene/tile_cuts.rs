@@ -573,7 +573,7 @@ impl Scene<'_> {
             let reach = vectorcraft_brush::reach_within(&self.symbols, n)
                 + self.brush_effects.reach(&self.symbols, &self.brushes, n)
                 + vectorcraft_effects::type_reach_within(&self.symbols, n);
-            let hairline = frame.as_ref().map_or(0.0, |shape| self.hairlines_reach(shape));
+            let hairline = frame.as_ref().map_or(0.0, |shape| self.hairlines_reach(shape)).max(self.type_hairlines_reach(n, t));
             area.inflate(reach + hairline, reach + hairline)
         });
         let (node, nest, clips) = (shown(n), depth.nest, clips.to_vec());
@@ -595,20 +595,35 @@ impl Scene<'_> {
         node.appearance.items.iter().filter(|i| draws(i)).map(reach).fold(0.0, f64::max)
     }
 
-    /// How far beyond its box stroke `st` of `node` can print: a [`HAIRLINE`] where the file holds it as a
-    /// line of one device pixel, else 0.
+    /// The largest [`Self::line_reach`] of the strokes of type object `n`: its own, and those of the characters
+    /// of `t`, which are as wide as the type's transform makes them in its narrowest direction.
+    fn type_hairlines_reach(&self, n: &Node, t: &TextObject) -> f64 {
+        let own =
+            n.appearance.items.iter().filter(|i| draws(i)).filter_map(|i| if let AppearanceItem::Stroke(st) = i { Some(st.width) } else { None });
+        let narrowest = t.xf.determinant().abs() / max_stretch(t.xf);
+        let characters = t.runs.iter().filter(|r| !r.text.is_empty() && r.style.has_stroke()).map(|r| r.style.stroke_width * narrowest);
+        own.chain(characters).map(|width| self.line_reach(width, || self.writes_hairline(width))).fold(0.0, f64::max)
+    }
+
+    /// [`Self::line_reach`] of stroke `st` of `node`.
     fn hairline_reach(&self, node: &Node, st: &StrokeLayer) -> f64 {
-        let thin = 2.0 * self.touching();
-        let stretch = max_stretch(self.placed);
-        if st.width > thin && st.width * stretch > HAIRLINE / 100.0 {
-            return 0.0;
-        }
-        let hairline = st.width <= thin
-            || written_path(node).is_some_and(|(path, rule)| {
+        self.line_reach(st.width, || {
+            written_path(node).is_some_and(|(path, rule)| {
                 let shape = stroke::for_writer_placed(&path, rule, st, self.placed).shape;
                 matches!(shape, WrittenShape::Stroke { width } if self.writes_hairline(width))
-            });
-        if !hairline {
+            })
+        })
+    }
+
+    /// How far beyond its box a stroke `width` wide can print: a [`HAIRLINE`] where the file holds it as a line
+    /// of one device pixel, else 0. `written_thin`: does the file hold it so? It is asked for a stroke that
+    /// isn't thin enough to be one in any case.
+    fn line_reach(&self, width: f64, written_thin: impl FnOnce() -> bool) -> f64 {
+        let thin = 2.0 * self.touching();
+        if width > thin && width * max_stretch(self.placed) > HAIRLINE / 100.0 {
+            return 0.0;
+        }
+        if width > thin && !written_thin() {
             return 0.0;
         }
         // The least that the placement scales any length by.

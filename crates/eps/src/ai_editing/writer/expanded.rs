@@ -120,9 +120,13 @@ pub(in crate::ai_editing) fn outlines_instance_type(doc: &Document, baked: &Docu
 
 /// Add to `out` the symbol instances that `n`, a shown object, shows inside a group or layer whose geometry
 /// effects reshape their art ([`vectorcraft_effects::reaches_instances`]). `inside`: `n` is in such a one.
+/// The art of an opacity mask is baked apart from its object, so only the effects in the mask reshape it.
 fn note_reshaped_instances(n: &Node, inside: bool, out: &mut HashSet<NodeId>) {
     if inside && matches!(n.kind, NodeKind::SymbolInstance { .. }) {
         out.insert(n.id);
+    }
+    if let Some(mask) = &n.extras().mask {
+        note_reshaped_instances(&mask.art, false, out);
     }
     let inside = inside || vectorcraft_effects::reaches_instances(&n.appearance.effects);
     let members = n.children_over_clipping_path().skip(usize::from(n.clips())).filter(|c| c.visible);
@@ -134,7 +138,7 @@ struct ShownType<'a> {
     /// The art of the document's symbols, by name.
     art: HashMap<&'a str, &'a Node>,
     /// How many each symbol looked at so far shows, by its name and how many symbols deep it was.
-    known: HashMap<(&'a str, u32), usize>,
+    known: HashMap<(&'a str, usize), usize>,
 }
 
 impl<'a> ShownType<'a> {
@@ -146,9 +150,10 @@ impl<'a> ShownType<'a> {
         Self { art, known: HashMap::new() }
     }
 
-    /// How many an instance of symbol `name` shows, `nest` symbols deep: 0 from [`MAX_NEST`] on.
-    fn in_symbol(&mut self, name: &str, nest: u32) -> usize {
-        let Some((&name, &art)) = self.art.get_key_value(name).filter(|_| nest < MAX_NEST) else { return 0 };
+    /// How many an instance of symbol `name` shows, `nest` symbols deep: 0 from
+    /// [`vectorcraft_doc::MAX_DEPTH`] on, as deep as baking makes art of symbols in one another.
+    fn in_symbol(&mut self, name: &str, nest: usize) -> usize {
+        let Some((&name, &art)) = self.art.get_key_value(name).filter(|_| nest < vectorcraft_doc::MAX_DEPTH) else { return 0 };
         if let Some(known) = self.known.get(&(name, nest)) {
             return *known;
         }
@@ -160,7 +165,7 @@ impl<'a> ShownType<'a> {
     /// How many `n`, taken as shown, holds in its groups and live objects and in the symbols that they
     /// show, clipping paths aside. An object of `put_back`, which baking may have made art of, counts as the
     /// type it is written as.
-    fn of(&mut self, n: &Node, put_back: Option<&StyledMap>, nest: u32, in_blend: bool) -> usize {
+    fn of(&mut self, n: &Node, put_back: Option<&StyledMap>, nest: usize, in_blend: bool) -> usize {
         if put_back.is_some_and(|types| types.contains_key(&n.id)) {
             return 1;
         }

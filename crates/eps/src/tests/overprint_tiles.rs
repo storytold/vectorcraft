@@ -180,6 +180,32 @@ fn a_device_hairline_next_to_the_fill_counts_as_shown() {
     assert_eq!([at(4.9, 1.0), at(5.5, 1.0), at(5.5, 0.5)], [true, false, true]);
 }
 
+/// So can one of a hairline around type, on the characters or on the object: the fill shows the type from a
+/// point farther away than it does with a stroke that prints at its width.
+#[test]
+fn a_device_hairline_around_type_next_to_the_fill_counts_as_shown() {
+    use vectorcraft_doc::{CharStyle, TextObject};
+
+    let text = |style: CharStyle| Node::new(NodeId(0), NodeKind::Text(Box::new(TextObject::point(Point::new(6.0, 7.0), "A", style))));
+    let plain = || CharStyle { size: 3.0, fill: magenta(), ..CharStyle::default() };
+    let left = text(plain()).visual_bounds().unwrap().x0;
+    // The fill ends `gap` to the left of the type without its stroke. Its tile starts at 20 pt.
+    let warns = |on_characters: bool, width: f64, gap: f64| {
+        let stroke = Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 1.0));
+        let n = if on_characters {
+            text(CharStyle { stroke, stroke_width: width, ..plain() })
+        } else {
+            Node { appearance: Appearance::basic(Paint::None, stroke, width).into(), ..text(plain()) }
+        };
+        warned(&page(&tiled(vec![square(0.0, 10.0, cyan()), n], Rect::new(20.0, 20.0, 20.0 + left - gap, 30.0), true)))
+    };
+    for on_characters in [true, false] {
+        let farthest = |width: f64| (-10..30).rev().map(|i| f64::from(i) * 0.1).find(|&gap| warns(on_characters, width, gap)).unwrap();
+        let (hairline, line) = (farthest(0.00001), farthest(0.02));
+        assert!((hairline - line - 1.0).abs() < 0.25, "a stroke on the characters: {on_characters}, {hairline} beside {line}");
+    }
+}
+
 /// What the fill leaves out of its tiles can't print in anything.
 #[test]
 fn an_object_without_an_outline_knocks_out_only_where_the_fill_shows_it() {

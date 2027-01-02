@@ -2450,6 +2450,8 @@ struct Around {
 #[derive(Clone, PartialEq, Eq, Hash)]
 enum ShownArt {
     Symbol(String),
+    /// A symbol as an instance with changes of its own shows it, and those changes.
+    Instance(String, String),
     Pattern(String),
     /// The file placed under this key.
     File(String),
@@ -2484,7 +2486,12 @@ impl WrittenObjects<'_> {
             let redrawn = around.redrawn || reshapes_art(&n) || matches!(n.kind, NodeKind::Blend { .. } | NodeKind::Repeat(_));
             let around = Around { redrawn, ..around };
             // The members of a compound path give it their outlines and are not painted themselves.
-            if !matches!(n.kind, NodeKind::Compound { .. }) {
+            if let Some(clip) = n.clipping_path().filter(|clip| vectorcraft_effects::clip_outline(clip).is_none()) {
+                // Nothing to clip by hides the clipped art. The path that the type is in still paints.
+                if clip.clip_paint().background.is_some() {
+                    self.left.push((clip.clone(), Around { only_clips: true, ..around }, false));
+                }
+            } else if !matches!(n.kind, NodeKind::Compound { .. }) {
                 let clip = n.unpainted_clip_index();
                 let children = n.children().into_iter().flatten().enumerate();
                 self.left.extend(children.map(|(i, c)| {
@@ -2501,7 +2508,15 @@ impl WrittenObjects<'_> {
     fn add_shown_by(&mut self, n: &Node, around: Around) {
         match &n.kind {
             NodeKind::SymbolInstance { symbol, xf } => {
-                self.add(ShownArt::Symbol(symbol.clone()), Around { redrawn: around.redrawn || !keeps_corners(*xf), ..around });
+                let around = Around { redrawn: around.redrawn || !keeps_corners(*xf), ..around };
+                let changes = &n.extras().symbol_overrides;
+                if changes.is_empty() {
+                    self.add(ShownArt::Symbol(symbol.clone()), around);
+                } else if let Some(art) = self.symbols.get(symbol.as_str())
+                    && self.seen.insert((ShownArt::Instance(symbol.clone(), format!("{changes:?}")), around))
+                {
+                    self.left.push((Arc::new(vectorcraft_doc::symbol_overrides::dynamic_art(art, n)), around, true));
+                }
             }
             NodeKind::PlacedDocument(p) => self.add(ShownArt::File(p.key.clone()), around),
             // Type with inline graphics is written as its outlines and the art of the graphics, which the type can
@@ -2521,7 +2536,7 @@ impl WrittenObjects<'_> {
                 self.add_pattern(row.paint(), around);
             }
         }
-        for paint in other_paints(n) {
+        for paint in character_paints(n) {
             self.add_pattern(paint, around);
         }
     }
@@ -2539,7 +2554,7 @@ impl WrittenObjects<'_> {
             return;
         }
         let art: Vec<Arc<Node>> = match &shown {
-            ShownArt::Symbol(name) => self.symbols.get(name.as_str()).map(|art| (*art).clone()).into_iter().collect(),
+            ShownArt::Symbol(name) | ShownArt::Instance(name, _) => self.symbols.get(name.as_str()).map(|art| (*art).clone()).into_iter().collect(),
             ShownArt::Pattern(name) => self.doc.pattern(name).map_or_else(Vec::new, |def| def.art.clone()),
             ShownArt::File(key) => self.doc.placed_file_art(key).map(Arc::new).into_iter().collect(),
         };
@@ -2619,12 +2634,11 @@ fn own_rows(n: &Node) -> impl Iterator<Item = &AppearanceItem> {
     rows.filter(|item| vectorcraft_effects::paints(item))
 }
 
-/// The paints of the characters of `n`, and those that an instance gives its symbol's art.
-fn other_paints(n: &Node) -> impl Iterator<Item = &Paint> {
+/// The paints of the characters of `n`.
+fn character_paints(n: &Node) -> impl Iterator<Item = &Paint> {
     let runs = if let NodeKind::Text(t) = &n.kind { t.runs.as_slice() } else { &[] };
     let characters = runs.iter().filter(|r| !r.text.is_empty()).map(|r| &r.style);
-    let characters = characters.flat_map(|style| [Some(&style.fill), style.has_stroke().then_some(&style.stroke)]).flatten();
-    characters.chain(vectorcraft_doc::swatches::override_paints(n))
+    characters.flat_map(|style| [Some(&style.fill), style.has_stroke().then_some(&style.stroke)]).flatten()
 }
 
 /// `doc` with the type that starts before its path at the path's start, where it is written, for the box
