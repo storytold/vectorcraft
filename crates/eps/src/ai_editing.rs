@@ -1895,6 +1895,10 @@ fn mask_arts(n: &Node, done: &HashSet<vectorcraft_doc::NodeId>, seen: &mut HashS
     }
 }
 
+/// Mask art by its address in the document of a round and in the result, with the art in the result and what
+/// [`BakedMasks::within`] made of it.
+type MasksWithin = HashMap<[*const Node; 2], (Arc<Node>, Option<Arc<Node>>)>;
+
 /// The masks' art that one round of [`baked_masks`] has baked. It serves while the document of the round
 /// is in memory and unchanged, as it finds art by its address.
 struct BakedMasks<'a> {
@@ -1902,9 +1906,8 @@ struct BakedMasks<'a> {
     done: &'a HashSet<NodeId>,
     /// The baked art by the address of the art it takes the place of; `None` for art that baking left out.
     baked: HashMap<*const Node, Option<Arc<Node>>>,
-    /// What [`Self::within`] made of the masks' art that isn't baked in this round, by its address in the
-    /// document of the round and in the result, with the art in the result.
-    known: HashMap<[*const Node; 2], (Arc<Node>, Option<Arc<Node>>)>,
+    /// The masks' art that isn't baked in this round.
+    known: MasksWithin,
 }
 
 impl BakedMasks<'_> {

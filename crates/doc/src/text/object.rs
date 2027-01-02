@@ -1087,10 +1087,15 @@ impl crate::Node {
     /// ([`TextObject::normalize_ruby`]: a range past the text, an inverted one or an empty reading
     /// would lay out nothing), and the superscript, subscript and small caps proportions of the
     /// type ([`CharStyle::keep_scripts_in_range`]). Graph label styles keep their dimensions and
-    /// proportions in range too. It recurses through
-    /// the art: call it on art no deeper than [`crate::depth::MAX_DEPTH`].
+    /// proportions in range too. Objects that share an opacity mask go on sharing it. It recurses
+    /// through the art: call it on art no deeper than [`crate::depth::MAX_DEPTH`].
     pub fn keep_values_in_range(&mut self) {
-        crate::placed_document::each_mut(self, &mut |n| {
+        self.keep_values_in_range_with(&mut crate::ChangedMasks::default());
+    }
+
+    /// [`Self::keep_values_in_range`] for one of several objects, with `masks` for all of them.
+    fn keep_values_in_range_with(&mut self, masks: &mut crate::ChangedMasks) {
+        crate::placed_document::each_mut_with(self, masks, &mut |n| {
             if let crate::NodeKind::Text(t) = &mut n.kind {
                 t.keep_type_values_in_range();
                 t.normalize_ruby();
@@ -1140,8 +1145,9 @@ impl crate::Document {
             .chain(self.graph_designs.iter_mut().map(|g| &mut g.art))
             .chain(self.patterns.iter_mut().flat_map(|p| p.art.iter_mut()))
             .chain(self.pattern_edit.iter_mut().filter_map(|pe| pe.original.as_mut()).flat_map(|p| p.art.iter_mut()));
+        let mut masks = crate::ChangedMasks::default();
         for root in roots {
-            std::sync::Arc::make_mut(root).keep_values_in_range();
+            std::sync::Arc::make_mut(root).keep_values_in_range_with(&mut masks);
         }
         self.keep_style_dimensions_in_range();
         self.keep_style_scripts_in_range();

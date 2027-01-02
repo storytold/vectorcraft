@@ -5,14 +5,16 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use craft_geom::{Affine, Point, Rect, shapes};
+use craft_geom::{Affine, Point, Rect, Vec2, shapes};
 use serde_json::json;
+use vectorcraft_color::{Color, Paint};
 
 use super::group_with_template;
+use crate::placed_document::{brushed_strokes, rebase_mounted_art, start_brush_spaces};
 use crate::shared_mask_art::{nested, pair, read_each, rows, shared_levels};
 use crate::swatches::{walk_with_mask_uses, walk_with_masks};
 use crate::{
-    Appearance, ChangedMasks, CharStyle, Document, Effect, ImageBlob, ImageObject, LinkInfo, Mojikumi, Node, NodeId, NodeKind, PageBox,
+    Appearance, ChangedMasks, CharStyle, Document, Effect, ImageBlob, ImageObject, LinkInfo, Mojikumi, Node, NodeId, NodeKind, ObjectTag, PageBox,
     PlacedDocument, PlacementOptions, Symbol, TextObject, edit_branches_where,
 };
 
@@ -257,6 +259,96 @@ fn a_save_for_an_earlier_version_converts_a_shared_mask_once() {
         assert_eq!(sets(&doc.layers[0]), vec![Mojikumi::LineEndHalf; row.copies], "{}", row.name);
         assert_eq!(shared_levels(&doc.layers[0]), row.shared, "{}", row.name);
         assert!(!doc.has_late_mojikumi(), "{}", row.name);
+    }
+}
+
+/// Two layers whose opacity masks share `art`.
+fn layers_with_mask(doc: &mut Document, art: Node) -> Vec<Arc<Node>> {
+    let art = Arc::new(art);
+    pair(doc, [art.clone(), art]).children().unwrap().clone()
+}
+
+/// The art of the mask that the two layers of `doc` still share.
+fn shared_by_layers(doc: &Document) -> &Node {
+    let [a, b] = [0, 1].map(|i| &doc.layers[i].extras().mask.as_deref().unwrap().art);
+    assert!(Arc::ptr_eq(a, b), "the layers share their mask");
+    a
+}
+
+/// A type size below zero becomes the size of new type, once in a mask that the layers share.
+#[test]
+fn values_in_a_shared_mask_are_kept_in_range_once() {
+    let text = TextObject::point(Point::new(10.0, 10.0), "a", CharStyle { size: -1.0, ..CharStyle::default() });
+    let sizes = |n: &Node| {
+        read_each(n, |n| match &n.kind {
+            NodeKind::Text(t) => Some(t.runs[0].style.size),
+            _ => None,
+        })
+    };
+    for row in rows(&mut Document::new(100.0, 100.0), &Node::new(NodeId(900), NodeKind::Text(Box::new(text)))) {
+        let kept = vec![CharStyle::default().size; row.copies];
+        let mut art = row.art.clone();
+        art.keep_values_in_range();
+        assert_eq!((sizes(&art), shared_levels(&art)), (kept.clone(), row.shared), "{}", row.name);
+
+        let mut doc = Document::new(100.0, 100.0);
+        doc.layers = layers_with_mask(&mut doc, row.art);
+        doc.keep_values_in_range();
+        let art = shared_by_layers(&doc);
+        assert_eq!((sizes(art), shared_levels(art)), (kept, row.shared), "{}", row.name);
+    }
+}
+
+/// A tag without an id gets one id in a mask that the layers share, and the next node id is the one after it.
+#[test]
+fn a_tag_in_a_shared_mask_gets_one_id() {
+    let mut tagged = square(1.0);
+    tagged.edit_attrs(|a| a.tags = vec![ObjectTag { id: 0, name: "Part".into(), value: "Lid".into() }]);
+    let ids = |n: &Node| read_each(n, |n| n.extras().attrs.as_deref().map(|a| a.tags[0].id));
+    for row in rows(&mut Document::new(100.0, 100.0), &tagged) {
+        let mut doc = Document::new(100.0, 100.0);
+        let first = doc.peek_next_id();
+        let after = first + row.copies as u64;
+        let mut art = row.art.clone();
+        doc.tidy_tags_of(&mut art);
+        assert_eq!((ids(&art), doc.peek_next_id()), ((first..after).collect::<Vec<_>>(), after), "{}", row.name);
+        assert_eq!(shared_levels(&art), row.shared, "{}", row.name);
+
+        doc.layers = layers_with_mask(&mut doc, row.art);
+        let first = doc.peek_next_id();
+        let after = first + row.copies as u64;
+        doc.tidy_tags();
+        let art = shared_by_layers(&doc);
+        assert_eq!((ids(art), doc.peek_next_id()), ((first..after).collect::<Vec<_>>(), after), "{}", row.name);
+        assert_eq!(shared_levels(art), row.shared, "{}", row.name);
+    }
+}
+
+/// The art of a placed file is moved and marked once in a shared mask: an instance keeps the transform it had, and a
+/// brushed stroke gets the space of its brush.
+#[test]
+fn placed_art_in_a_shared_mask_is_marked_once() {
+    let instance = Node::new(NodeId(900), NodeKind::SymbolInstance { symbol: "Art".into(), xf: Affine::IDENTITY });
+    let places = |n: &Node| {
+        read_each(n, |n| match &n.kind {
+            NodeKind::SymbolInstance { xf, .. } => Some((*xf, n.extras().mounted_source_xf)),
+            _ => None,
+        })
+    };
+    for mut row in rows(&mut Document::new(100.0, 100.0), &instance) {
+        rebase_mounted_art(&mut row.art, Vec2::new(1.0, 2.0));
+        let moved = (Affine::translate((-1.0, -2.0)), Some(Affine::IDENTITY));
+        assert_eq!((places(&row.art), shared_levels(&row.art)), (vec![moved; row.copies], row.shared), "{}", row.name);
+    }
+
+    let mut brushed = square(1.0);
+    brushed.appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0).into();
+    let stroke = brushed.appearance.stroke_mut().unwrap();
+    (stroke.brush, stroke.brush_placement) = (Some("Ink".into()), Some("file".into()));
+    let spaces = |n: &Node| read_each(n, |n| brushed_strokes(n).next().map(|s| s.brush_space.as_deref().copied()));
+    for mut row in rows(&mut Document::new(100.0, 100.0), &brushed) {
+        start_brush_spaces(&mut row.art);
+        assert_eq!((spaces(&row.art), shared_levels(&row.art)), (vec![Some(Affine::IDENTITY); row.copies], row.shared), "{}", row.name);
     }
 }
 

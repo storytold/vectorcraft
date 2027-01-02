@@ -3610,29 +3610,28 @@ fn art_id() -> crate::NodeId {
     crate::NodeId(0)
 }
 
-/// Visit `n` and every descendant (opacity-mask art included) mutably.
+/// Visit `n` and every descendant (opacity-mask art included) mutably. `f` runs once for each object in an
+/// opacity mask that objects share, and they go on sharing the mask.
 pub(crate) fn each_mut(n: &mut Node, f: &mut impl FnMut(&mut Node)) {
-    f(n);
-    if let Some(m) = n.extras_if_any().and_then(|e| e.mask.as_mut()) {
-        each_mut(Arc::make_mut(&mut m.art), f);
-    }
-    for c in n.children_mut().into_iter().flatten() {
-        each_mut(Arc::make_mut(c), f);
-    }
+    each_mut_with(n, &mut ChangedMasks::default(), f);
 }
 
-/// [`each_mut`] with `masks` for all the trees of one pass: `f` runs once for each object in an opacity mask that
-/// objects share, and they go on sharing the mask.
+/// [`each_mut`] for one tree of a pass over several, with `masks` for all of them.
 pub(crate) fn each_mut_with(n: &mut Node, masks: &mut ChangedMasks, f: &mut impl FnMut(&mut Node)) {
     f(n);
     if let Some(m) = n.extras_if_any().and_then(|e| e.mask.as_mut()) {
-        let art = masks.changed(&m.art, |art, masks| {
-            let mut art = (**art).clone();
-            each_mut_with(&mut art, masks, f);
-            Some(Arc::new(art))
-        });
-        if let Some(art) = art {
-            m.art = art;
+        if let Some(art) = Arc::get_mut(&mut m.art) {
+            // No other object has this art, so it is changed without a copy.
+            each_mut_with(art, masks, f);
+        } else {
+            let art = masks.changed(&m.art, |art, masks| {
+                let mut art = (**art).clone();
+                each_mut_with(&mut art, masks, f);
+                Some(Arc::new(art))
+            });
+            if let Some(art) = art {
+                m.art = art;
+            }
         }
     }
     for c in n.children_mut().into_iter().flatten() {
