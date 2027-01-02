@@ -2201,23 +2201,24 @@ pub fn check_paste(id: &str, p: &Value) -> Result<()> {
     super::clipboard::check_paste_answers(p, id)
 }
 
-/// For each object of `clip`: whether a paste into `doc` must not put it off the drawing area. Only an object that
-/// was copied from there in this document (`same_doc`) may be.
-fn placed_from_drawing_area(doc: &Document, clip: &Clipboard, same_doc: bool) -> Vec<bool> {
-    let symbols = (!doc.symbols.is_empty()).then(|| doc.symbol_boxes());
-    let area = doc.drawing_area();
-    let was_off = |n: &Node| !doc.canvas.is_infinite() && Document::node_falls_off_rect(n, area, symbols.as_ref());
-    clip.nodes.iter().map(|n| !same_doc || !was_off(n)).collect()
+/// For each object of `clip`: whether a paste must not put it off the drawing area. Only an object of the document it
+/// goes to (`same_doc`) that lay off the drawing area at Copy ([`Clipboard::off_area`]) may be.
+fn placed_from_drawing_area(clip: &Clipboard, same_doc: bool) -> Vec<bool> {
+    let was_off = |i: usize| same_doc && clip.off_area.get(i) == Some(&true);
+    (0..clip.nodes.len()).map(|i| !was_off(i)).collect()
 }
 
-/// An error when a paste into `doc` puts an artboard of `clip`, moved by `dv`, outside the drawing area. An artboard
-/// copied from there in this document (`same_doc`) can go anywhere, and so can those of a saved step.
+/// An error when a paste into `doc` puts an artboard of `clip`, moved by `dv`, outside the drawing area. An artboard of
+/// this document (`same_doc`) that lay outside its drawing area at Copy ([`Clipboard::source_area`]) can go anywhere, and
+/// so can those of a saved step.
 fn check_pasted_artboards(doc: &Document, clip: &Clipboard, dv: Vec2, same_doc: bool, mode: PasteMode) -> Result<()> {
     if super::is_reading_saved_step() {
         return Ok(());
     }
-    let fit_moved_by = |dv: Vec2| doc.new_artboards_fit_drawing_area(&clip.artboards.iter().map(|a| a.rect + dv).collect::<Vec<_>>());
-    let outside = fit_moved_by(Vec2::ZERO).into_iter().zip(fit_moved_by(dv)).any(|(fitted, fits)| !fits && (fitted || !same_doc));
+    let area = clip.source_area.filter(|_| same_doc);
+    let was_outside = |a: &vectorcraft_doc::Artboard| area.is_some_and(|area| !Document::artboard_fits_rect(a.rect, area));
+    let fit = doc.new_artboards_fit_drawing_area(&clip.artboards.iter().map(|a| a.rect + dv).collect::<Vec<_>>());
+    let outside = clip.artboards.iter().zip(fit).any(|(a, fits)| !fits && !was_outside(a));
     if outside { Err(bad(mode.label(), crate::ARTBOARD_OFF_DRAWING_AREA_ERR)) } else { Ok(()) }
 }
 
@@ -2247,7 +2248,7 @@ fn paste_clip(s: &mut Session, p: &Value, mode: PasteMode, clip: &Clipboard, cho
         (&clip.artboards, dv)
     });
     boards.map_or(Ok(()), |(_, dv)| check_pasted_artboards(&st.doc, clip, dv, same_doc, mode))?;
-    let checked = placed_from_drawing_area(&st.doc, clip, same_doc);
+    let checked = placed_from_drawing_area(clip, same_doc);
     // Drawing modes (#3705): Draw Inside puts what Paste, Paste in Place and Paste on All
     // Artboards bring inside the object it draws into; Draw Behind puts what Paste in Place and
     // Paste on All Artboards bring behind the selection, as Paste in Back does. Paste in Front and

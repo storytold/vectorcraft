@@ -2256,6 +2256,58 @@ fn objects_at_the_edge_and_from_off_the_drawing_area_keep_their_place() {
     assert_eq!(s.doc().unwrap().history.undo.len(), steps);
 }
 
+/// Whether an object or an artboard can go back off the drawing area goes by its place at Copy. On an infinite canvas it
+/// was on the drawing area, so Paste in Place refuses it there once the canvas is standard.
+#[test]
+fn what_was_copied_on_an_infinite_canvas_is_not_put_off_the_standard_one() {
+    for (boards, refusal) in [(false, crate::OFF_DRAWING_AREA_ERR), (true, crate::ARTBOARD_OFF_DRAWING_AREA_ERR)] {
+        let mut s = session();
+        s.execute("file.new", &json!({"width": 400, "height": 300, "canvas": "infinite"})).unwrap();
+        if boards {
+            s.execute("artboard.new", &json!({"x": 20_000, "y": 0, "width": 400, "height": 300})).unwrap();
+            s.execute("artboard.copy", &json!({"index": 1, "art": false})).unwrap();
+            s.execute("artboard.delete", &json!({"index": 1})).unwrap();
+        } else {
+            let far = rect(&mut s, 20_000.0, 0.0, 40.0, 20.0);
+            copy(&mut s, &[far]);
+        }
+        s.execute("edit.pasteInPlace", &json!({})).unwrap();
+        s.execute("edit.undo", &json!({})).unwrap();
+        s.execute("document.setup", &json!({"canvas": "standard"})).unwrap();
+        assert!(doc(&s).drawing_area().x1 < 20_000.0, "{:?}", doc(&s).drawing_area());
+        let (before, steps) = (s.doc().unwrap().doc.clone(), s.doc().unwrap().history.undo.len());
+        let refused = s.execute("edit.pasteInPlace", &json!({})).unwrap_err().to_string();
+        assert!(refused.contains(refusal), "artboard {boards}: {refused}");
+        assert_eq!((&s.doc().unwrap().doc, s.doc().unwrap().history.undo.len()), (&before, steps), "artboard {boards}");
+        s.replay("edit.pasteInPlace", &json!({})).unwrap();
+        assert_eq!(s.doc().unwrap().history.undo.len(), steps + 1, "artboard {boards}");
+    }
+}
+
+/// A symbol instance that reached onto the drawing area only with its stroke was on it at Copy, also when the symbol is
+/// deleted before the paste.
+#[test]
+fn an_instance_of_a_deleted_symbol_is_not_put_off_the_drawing_area() {
+    let mut s = session();
+    let r = rect(&mut s, 0.0, 0.0, 100.0, 100.0);
+    s.execute("stroke.set", &json!({"ids": [r.0], "weight": 40})).unwrap();
+    sel(&mut s, &[r]);
+    let ring = id_of(&s.execute("symbol.new", &json!({"name": "Ring"})).unwrap());
+    let edge = doc(&s).drawing_area().x1;
+    sel(&mut s, &[ring]);
+    s.execute("object.move", &json!({"dx": edge + 10.0, "dy": 0})).unwrap();
+    let left = |visual: bool| doc(&s).bounds_of(&[ring], visual).unwrap().x0;
+    assert!(left(true) < edge && edge < left(false), "{} {edge} {}", left(true), left(false));
+    copy(&mut s, &[ring]);
+    s.execute("edit.clear", &json!({})).unwrap();
+    s.execute("symbol.delete", &json!({"name": "Ring"})).unwrap();
+    let (before, steps) = (s.doc().unwrap().doc.clone(), s.doc().unwrap().history.undo.len());
+    let refused = s.execute("edit.paste", &json!({"center": [edge + 500.0, 50]})).unwrap_err().to_string();
+    assert!(refused.contains(crate::OFF_DRAWING_AREA_ERR), "{refused}");
+    assert_eq!((&s.doc().unwrap().doc, s.doc().unwrap().history.undo.len()), (&before, steps));
+    s.execute("edit.pasteInPlace", &json!({})).unwrap();
+}
+
 /// Objects wider than the canvas, copied from an infinite canvas, fit nowhere on it. Their paste is refused, and the
 /// document stays as it was.
 #[test]

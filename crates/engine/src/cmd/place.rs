@@ -3077,7 +3077,7 @@ fn apply(s: &mut Session, read: PlaceRead) -> Result<Value> {
         let id = d.insert(into, index, node)?;
         super::links::note_new_links(d, id);
         // Art that replaces an object, or goes on the first artboard, has its place from the document.
-        let placed_at = Some(id).filter(|_| old.is_none() && (at.is_some() || rect.is_some()));
+        let placed_at = (old.is_none() && (at.is_some() || rect.is_some())).then_some(id);
         super::object::ensure_placed_on_drawing_area(d, placed_at.as_slice())?;
         // `parent` is no tracing before the art goes in (`art_parent`); an image first in an
         // ordinary group named as one makes it one.

@@ -340,7 +340,8 @@ fn place_file_in(app: &mut VectorcraftApp, p: &Value, read: Read) -> Result<Valu
     };
     let ask = show.unwrap_or(true);
     let paths = given_paths(p)?;
-    if paths.is_some() && ["path", "dataBase64"].iter().any(|key| p.get(key).is_some_and(|v| !v.is_null())) {
+    // A saved step with both places the one file.
+    if paths.is_some() && !app.session.replaying() && ["path", "dataBase64"].iter().any(|key| p.get(key).is_some_and(|v| !v.is_null())) {
         return Err("give one file (`path` or `dataBase64`) or `paths`, not both".into());
     }
     let mut p = p.clone();

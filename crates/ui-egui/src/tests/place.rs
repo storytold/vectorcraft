@@ -374,6 +374,7 @@ fn the_place_dialog_lists_the_files_and_loads_the_cursor_with_several() {
 }
 
 /// `file.place` takes one file or a list of files: a list beside a file is refused, and a null list beside one is left out.
+/// A saved step with both places the one file when it is played.
 #[test]
 fn place_takes_a_file_or_a_list_of_files() {
     let mut app = app();
@@ -381,14 +382,18 @@ fn place_takes_a_file_or_a_list_of_files() {
     let bytes = png(30, 15, 72.0);
     let path = dir.file("a.png", &bytes);
     let given = [json!({"path": path}), json!({"name": "b.png", "dataBase64": vectorcraft_format::base64_encode(&bytes)})];
-    for (placed, file) in given.into_iter().enumerate() {
+    for file in given {
         for paths in [json!([path]), json!([])] {
+            let placed = images(&app, 0);
             let mut both = file.clone();
             both["paths"] = paths;
-            let error = app.run("file.place", both).unwrap_err();
+            let error = app.run("file.place", both.clone()).unwrap_err();
             assert_eq!(error, "give one file (`path` or `dataBase64`) or `paths`, not both", "{file}");
             assert!(dialog_kind(&app).is_none() && images(&app, 0) == placed, "{file}");
+            app.replay("file.place", both.clone()).unwrap_or_else(|e| panic!("{both}: {e}"));
+            assert!(dialog_kind(&app).is_none() && images(&app, 0) == placed + 1, "{both}");
         }
+        let placed = images(&app, 0);
         let mut one = file.clone();
         one["paths"] = json!(null);
         app.run("file.place", one).unwrap();

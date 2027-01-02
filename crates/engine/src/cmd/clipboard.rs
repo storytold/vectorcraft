@@ -308,6 +308,12 @@ pub struct Clipboard {
     /// The canvas of the document the objects came from: its coordinate limit bounds the Auto Size
     /// frames measured again here.
     pub source_canvas: vectorcraft_doc::CanvasKind,
+    /// The drawing area of the document the objects came from, at Copy: an artboard that was outside it can be pasted
+    /// outside it again in that document. `None` for an infinite canvas.
+    pub source_area: Option<Rect>,
+    /// For each of [`Self::nodes`], whether it lay completely off [`Self::source_area`] at Copy, with the symbols of
+    /// that document: it can be pasted off the drawing area again there. Empty when none did.
+    pub off_area: Vec<bool>,
     /// How many more objects one paste of a copy makes because its objects share opacity masks, as
     /// paths copied out of a compound path do ([`super::object::shared_mask_objects`]). Counted at
     /// Copy: converting the colors or measuring the type of [`Self::nodes`] gives each object a mask of
@@ -784,19 +790,24 @@ impl Clipboard {
             }
         }
         let shared_mask_objects = super::object::shared_mask_objects(&nodes);
-        // Art on no artboard has no source artboard: in-place pastes put it back where it was (#1924).
-        let artboard = |nodes: &[Node], art: &Document| {
+        // The visual box of each object, with its symbols in `art`.
+        let measured = |nodes: &[Node], art: &Document| -> Vec<Option<Rect>> {
             let symbols = art.symbol_boxes();
-            let bounds = nodes.iter().filter_map(|n| n.visual_bounds_with(&symbols)).reduce(|a, b| a.union(b));
-            bounds.and_then(|b| d.artboard_at(b.center())).and_then(|i| d.artboards.get(i)).map(|a| a.rect)
+            nodes.iter().map(|n| n.visual_bounds_with(&symbols)).collect()
         };
         let mut clip = Self { shared_mask_objects, ..Self::gather_resources(d, nodes) };
-        let source_artboard = if !d.unresolved_fonts.is_empty() && clip.check_document_masks().is_ok() {
+        let boxes = if !d.unresolved_fonts.is_empty() && clip.check_document_masks().is_ok() {
             clip = Session::resolve_clipboard_fonts(d, clip);
-            artboard(&clip.nodes, &clip.measuring_document())
+            measured(&clip.nodes, &clip.measuring_document())
         } else {
-            artboard(&clip.nodes, d)
+            measured(&clip.nodes, d)
         };
+        // Art on no artboard has no source artboard: in-place pastes put it back where it was (#1924).
+        let bounds = boxes.iter().flatten().copied().reduce(|a, b| a.union(b));
+        let source_artboard = bounds.and_then(|b| d.artboard_at(b.center())).and_then(|i| d.artboards.get(i)).map(|a| a.rect);
+        let source_area = (!d.canvas.is_infinite()).then(|| d.drawing_area());
+        let is_off = |b: &Option<Rect>| b.zip(source_area).is_some_and(|(b, area)| Document::falls_off_rect(b, area));
+        let off_area = if boxes.iter().any(is_off) { boxes.iter().map(is_off).collect() } else { vec![] };
         Self {
             source_artboard,
             source_layers,
@@ -805,6 +816,8 @@ impl Clipboard {
             source_profiles: Some(super::colormgmt::effective_profiles(d)),
             type_measured: d.type_measured.clone(),
             source_canvas: d.canvas,
+            source_area,
+            off_area,
             ..clip
         }
     }
@@ -1194,6 +1207,8 @@ impl Clipboard {
             read_warnings: self.read_warnings.clone(),
             type_measured: self.type_measured.clone(),
             source_canvas: self.source_canvas,
+            source_area: self.source_area,
+            off_area: self.off_area.clone(),
             shared_mask_objects: self.shared_mask_objects,
             shared_definition_masks: self.shared_definition_masks,
             import: self.import,

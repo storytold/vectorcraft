@@ -77,6 +77,12 @@ struct Side {
     /// Standard in a copy from a version that did not write it.
     #[serde(default)]
     source_canvas: CanvasKind,
+    /// `None` in a copy from a version that did not write it.
+    #[serde(default)]
+    source_area: Option<Rect>,
+    /// Empty in a copy from a version that did not write it.
+    #[serde(default)]
+    off_area: Vec<bool>,
     /// The document gives each object a mask of its own. 0 in a copy from a version that did not write
     /// it.
     #[serde(default)]
@@ -233,6 +239,8 @@ impl Clipboard {
             type_range: self.type_range.as_deref().cloned(),
             normal_type: self.normal_type.clone(),
             source_canvas: self.source_canvas,
+            source_area: self.source_area,
+            off_area: self.off_area.clone(),
             shared_mask_objects: self.shared_mask_objects,
             shared_definition_masks: self.shared_definition_masks,
             source_settings: self.source_settings.clone(),
@@ -323,6 +331,8 @@ impl Clipboard {
             type_measured: d.type_measured.clone(),
             rewrapped_designs,
             source_canvas: side.source_canvas,
+            source_area: side.source_area,
+            off_area: side.off_area,
             shared_mask_objects: side.shared_mask_objects,
             shared_definition_masks: side.shared_definition_masks,
             source_settings,
@@ -423,6 +433,8 @@ mod tests {
             source_profiles: Some(["sRGB".into(), "FOGRA39".into()]),
             units: Unit::Millimeters,
             source_canvas: CanvasKind::Infinite,
+            source_area: Some(Rect::new(-8.0, -6.0, 120.0, 140.0)),
+            off_area: vec![true],
             shared_mask_objects: 5,
             shared_definition_masks: 7,
             source_settings: SourceSettings {
