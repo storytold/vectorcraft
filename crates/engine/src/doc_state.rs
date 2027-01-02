@@ -1463,9 +1463,10 @@ impl DocState {
 
     /// Join the undo steps that a batch made in this document, those numbered after `since`
     /// ([`crate::history::next_serial`]), into one. The step of an undo group that the batch began and left open stays
-    /// apart from those before it. Several steps take the name `label`. They leave no step when they take each other back
-    /// and are not the group's ([`DocState::drop_unchanged_step`]), and the redo steps that they cleared come back. A view
-    /// option that an edit changed keeps the step ([`HistoryEntry::edited_unrecorded`]). A joined step that goes back to
+    /// apart from those before it. Several steps take the name `label`. Steps that are not the group's leave none when they
+    /// take each other back, or when a command that records no step takes back what a single one did
+    /// ([`DocState::drop_unchanged_step`]), and the redo steps that they cleared come back. A view option that an edit
+    /// changed keeps the step ([`HistoryEntry::edited_unrecorded`]). A joined step that goes back to
     /// the document the batch `began` with also puts back the selection, the gradient marks and the Appearance row of
     /// then. Changes that record no undo step, such as the choice of a brush or the dates of a save, can come before that
     /// step. `paint_docs` lists the documents whose last step gets the paints of new art after the command: this one is
@@ -1533,7 +1534,7 @@ impl DocState {
         if entered_later {
             self.history.symbol_edit_return.entry = None;
         }
-        if several && !in_group && only_document && self.drop_unchanged_step(from, &next) && group_step.is_none() {
+        if !in_group && only_document && self.drop_unchanged_step(from, &next) && group_step.is_none() {
             paint_docs.retain(|doc| *doc != uid);
             if let Some(redo) = cleared_redo {
                 self.history.put_back_redo(redo);

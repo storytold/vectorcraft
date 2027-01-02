@@ -3,6 +3,7 @@
 // PLAN: import paths of craft_ui / craft_draw items are assumed from the crates' own module layout (craft_draw is
 // not yet a dependency of ui-egui; its owner adds it to Cargo.toml).
 
+use std::collections::BTreeSet;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::LazyLock;
 
@@ -309,6 +310,88 @@ pub(crate) struct ControlGesture {
     template_moved: bool,
     /// What [`brush_keeps_size`] answered when the gesture began.
     brushed: Option<bool>,
+    /// The parts of the new-art stroke's option that the gesture changed.
+    edited: EditedParts,
+}
+
+impl ControlGesture {
+    /// Notes whether something else changed the new-art defaults since the gesture last did. `was` holds them just before
+    /// the gesture applies a value.
+    fn note_others(&mut self, was: &PaintDefaults) {
+        let left = self.applied.as_ref().unwrap_or(&self.before);
+        let moved = was != left;
+        self.template_moved |= moved && !same_template(was, left);
+        self.moved |= moved;
+    }
+
+    /// Notes that a value of the gesture turned the new-art defaults `was` into `now`.
+    fn note_own(&mut self, was: &PaintDefaults, now: &PaintDefaults) {
+        if was != now {
+            self.edited.note(&template_stroke(was), &template_stroke(now));
+            self.applied = Some(now.clone());
+        }
+    }
+}
+
+/// The parts of a stroke's arrowhead scale and dashes that a gesture changed. A command can change another part of the same
+/// option while the gesture runs.
+#[derive(Clone, Debug, Default)]
+struct EditedParts {
+    /// The scale of the start and the end arrowhead.
+    scales: (bool, bool),
+    /// The places of the changed, added and removed lengths in the dash pattern.
+    lengths: BTreeSet<usize>,
+    /// Where the gesture added lengths to the end of the pattern or removed them from there.
+    resized: Option<usize>,
+    offset: bool,
+    align_corners: bool,
+}
+
+impl EditedParts {
+    /// Adds the parts in which `was` and `now` differ.
+    fn note(&mut self, was: &StrokeLayer, now: &StrokeLayer) {
+        self.scales.0 |= was.arrow_scale.0 != now.arrow_scale.0;
+        self.scales.1 |= was.arrow_scale.1 != now.arrow_scale.1;
+        let (was, now) = (was.dash.clone().unwrap_or_default(), now.dash.clone().unwrap_or_default());
+        let (old, new) = (&was.pattern, &now.pattern);
+        self.lengths.extend((0..old.len().max(new.len())).filter(|&at| old.get(at) != new.get(at)));
+        if old.len() != new.len() {
+            let end = old.len().min(new.len());
+            self.resized = Some(self.resized.map_or(end, |at| at.min(end)));
+        }
+        self.offset |= was.offset != now.offset;
+        self.align_corners |= was.align_corners != now.align_corners;
+    }
+
+    /// Puts the changed parts of `dash` that are still as in `last`, the gesture's last dashes, back to those in `held`, the
+    /// dashes from before it. A length that the gesture added stays when another one was added after it.
+    fn restore_dash(&self, dash: &mut Dash, last: &Dash, held: &Dash) {
+        if let Some(at) = self.resized
+            && let Some(tail) = dash.pattern.get(at..)
+            && last.pattern.get(at..) == Some(tail)
+        {
+            dash.pattern.truncate(at);
+            dash.pattern.extend(held.pattern.iter().skip(at));
+        }
+        for &at in &self.lengths {
+            if let (Some(length), Some(last), Some(held)) = (dash.pattern.get_mut(at), last.pattern.get(at), held.pattern.get(at))
+                && *length == *last
+            {
+                *length = *held;
+            }
+        }
+        if self.offset && dash.offset == last.offset {
+            dash.offset = held.offset;
+        }
+        if self.align_corners && dash.align_corners == last.align_corners {
+            dash.align_corners = held.align_corners;
+        }
+    }
+}
+
+/// The top stroke of the new-art template `p` holds, in use or not, or a new stroke without one.
+fn template_stroke(p: &PaintDefaults) -> StrokeLayer {
+    p.appearance.as_ref().and_then(Appearance::stroke).cloned().unwrap_or_else(|| StrokeLayer::new(Paint::None, 1.0))
 }
 
 /// The top stroke of the new-art template `p` holds, in use or not.
@@ -329,8 +412,8 @@ fn same_template(a: &PaintDefaults, b: &PaintDefaults) -> bool {
 /// Puts back the new-art defaults that the canceled `gesture` changed: all of them while they are still as the gesture
 /// left them; all but the fill, stroke and weight while only those changed otherwise, so a look inherited from a
 /// selection comes back; else only the option of the new-art stroke that the control edits, and that only while it still
-/// holds the gesture's value. A template that replaced one inherited from a selection takes none of the inherited one's
-/// options.
+/// holds the gesture's value. Of the arrowhead scales and the dashes, each part that the gesture changed comes back on its
+/// own ([`EditedParts`]). A template that replaced one inherited from a selection takes none of the inherited one's options.
 fn restore_defaults(paint: &mut PaintDefaults, gesture: &ControlGesture) {
     let Some(applied) = &gesture.applied else { return };
     let before = &gesture.before;
@@ -355,19 +438,36 @@ fn restore_defaults(paint: &mut PaintDefaults, gesture: &ControlGesture) {
         }
         return;
     }
-    fn stroke(p: &PaintDefaults) -> Option<&StrokeLayer> {
-        p.appearance.as_ref().and_then(Appearance::stroke)
-    }
     // A template without a stroke from before gives a new stroke's option.
-    let old = stroke(before).filter(|_| !replaced).cloned().unwrap_or_else(|| StrokeLayer::new(Paint::None, 1.0));
-    let (Some(last), Some(st)) = (stroke(applied), template_stroke_mut(paint)) else { return };
+    let held = template_stroke(before);
+    let old = if replaced { StrokeLayer::new(Paint::None, 1.0) } else { held.clone() };
+    let (Some(last), Some(st)) = (applied.appearance.as_ref().and_then(Appearance::stroke), template_stroke_mut(paint)) else { return };
+    let edited = &gesture.edited;
+    // A scale that still is the one of a replaced template becomes that of a new stroke.
+    let scale = |now: &mut f64, edited: bool, last: f64, held: f64, old: f64| {
+        if (edited && *now == last) || *now == held {
+            *now = old;
+        }
+    };
     match gesture.control {
         "profile" if st.profile == last.profile => st.profile = old.profile,
         "startArrow" if st.start_arrow == last.start_arrow => st.start_arrow = old.start_arrow,
         "endArrow" if st.end_arrow == last.end_arrow => st.end_arrow = old.end_arrow,
-        "arrowScale" if st.arrow_scale == last.arrow_scale => st.arrow_scale = old.arrow_scale,
+        "arrowScale" => {
+            scale(&mut st.arrow_scale.0, edited.scales.0, last.arrow_scale.0, held.arrow_scale.0, old.arrow_scale.0);
+            scale(&mut st.arrow_scale.1, edited.scales.1, last.arrow_scale.1, held.arrow_scale.1, old.arrow_scale.1);
+        }
         "miterLimit" if st.miter_limit == last.miter_limit => st.miter_limit = old.miter_limit,
-        "dash" if st.dash == last.dash => st.dash = old.dash,
+        "dash" => {
+            if let (Some(dash), Some(last), Some(held)) = (&mut st.dash, &last.dash, &held.dash) {
+                edited.restore_dash(dash, last, held);
+            } else if st.dash == last.dash {
+                st.dash.clone_from(&held.dash);
+            }
+            if st.dash == held.dash {
+                st.dash = old.dash;
+            }
+        }
         _ => {}
     }
 }
@@ -397,8 +497,16 @@ fn apply_control_event<V: Clone>(
             let shown = current_stroke(app);
             let brushed = brush_keeps_size(app, shown.as_ref());
             let before = app.session.paint.clone();
-            app.ui.stroke_panel.control_gesture =
-                Some(ControlGesture { id: *id, control, before, applied: None, moved: false, template_moved: false, brushed });
+            app.ui.stroke_panel.control_gesture = Some(ControlGesture {
+                id: *id,
+                control,
+                before,
+                applied: None,
+                moved: false,
+                template_moved: false,
+                brushed,
+                edited: EditedParts::default(),
+            });
         }
         EditEvent::Commit { id, .. } if app.ui.stroke_panel.control_gesture.as_ref().is_some_and(|gesture| gesture.id == *id) => {
             app.ui.stroke_panel.control_gesture = None;
@@ -408,16 +516,11 @@ fn apply_control_event<V: Clone>(
     apply_event(app, event, &EditPath::Scope, &mut |app, value: &V, _| {
         let was = app.session.paint.clone();
         if let Some(gesture) = app.ui.stroke_panel.control_gesture.as_mut().filter(|gesture| Some(gesture.id) == id) {
-            let left = gesture.applied.as_ref().unwrap_or(&gesture.before);
-            let moved = was != *left;
-            gesture.template_moved |= moved && !same_template(&was, left);
-            gesture.moved |= moved;
+            gesture.note_others(&was);
         }
         apply(app, value);
-        if app.session.paint != was
-            && let Some(gesture) = app.ui.stroke_panel.control_gesture.as_mut().filter(|gesture| Some(gesture.id) == id)
-        {
-            gesture.applied = Some(app.session.paint.clone());
+        if let Some(gesture) = app.ui.stroke_panel.control_gesture.as_mut().filter(|gesture| Some(gesture.id) == id) {
+            gesture.note_own(&was, &app.session.paint);
         }
     });
     if let EditEvent::Cancel { id, reason, .. } = event
@@ -1728,6 +1831,61 @@ mod tests {
             measure::run(&ctx, || craft::ui::layout::measure_slot(ui, width, |unseen| show(app, unseen)));
         });
         assert_eq!(gestures(&panel.app()), before, "weight, editor and scale");
+    }
+
+    /// A canceled gesture puts back the arrowhead scales and the dash lengths that it changed, added or removed. The ones
+    /// that a command changed between or after the gesture's edits stay, and so does a length that the gesture added when a
+    /// command added another one after it.
+    #[test]
+    fn a_canceled_gesture_puts_back_the_scales_and_lengths_it_changed() {
+        let (own, other, scales) = (true, false, (100.0, 100.0));
+        for (control, start, edits, kept) in [
+            (
+                "arrowScale",
+                vec![12.0],
+                vec![(own, (2.0, 100.0), vec![12.0]), (other, (2.0, 70.0), vec![12.0]), (own, (25.0, 70.0), vec![12.0])],
+                ((100.0, 70.0), vec![12.0]),
+            ),
+            ("arrowScale", vec![12.0], vec![(own, (25.0, 25.0), vec![12.0]), (other, (25.0, 70.0), vec![12.0])], ((100.0, 70.0), vec![12.0])),
+            (
+                "dash",
+                vec![12.0, 12.0],
+                vec![(own, scales, vec![2.0, 12.0]), (other, scales, vec![2.0, 30.0]), (own, scales, vec![25.0, 30.0])],
+                (scales, vec![12.0, 30.0]),
+            ),
+            ("dash", vec![12.0, 12.0, 5.0, 5.0], vec![(own, scales, vec![12.0]), (other, scales, vec![20.0])], (scales, vec![20.0, 12.0, 5.0, 5.0])),
+            ("dash", vec![12.0], vec![(own, scales, vec![12.0, 3.0]), (other, scales, vec![20.0, 3.0])], (scales, vec![20.0])),
+            ("dash", vec![12.0], vec![(own, scales, vec![12.0, 3.0]), (other, scales, vec![12.0, 3.0, 9.0])], (scales, vec![12.0, 3.0, 9.0])),
+        ] {
+            let case = format!("{control} {start:?}, then {edits:?}");
+            let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+            app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+            app.run("stroke.set", json!({ "dash": start })).unwrap();
+            let mut paint = app.session.paint.clone();
+            let mut gesture = ControlGesture {
+                id: GestureId::new(1),
+                control,
+                before: paint.clone(),
+                applied: None,
+                moved: false,
+                template_moved: false,
+                brushed: None,
+                edited: EditedParts::default(),
+            };
+            for (by_gesture, scales, lengths) in edits {
+                let was = paint.clone();
+                let st = template_stroke_mut(&mut paint).unwrap();
+                st.arrow_scale = scales;
+                st.dash.as_mut().unwrap().pattern = lengths;
+                if by_gesture {
+                    gesture.note_others(&was);
+                    gesture.note_own(&was, &paint);
+                }
+            }
+            restore_defaults(&mut paint, &gesture);
+            let st = template_stroke(&paint);
+            assert_eq!((st.arrow_scale, st.dash.unwrap().pattern), kept, "{case}");
+        }
     }
 
     #[test]

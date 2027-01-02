@@ -1081,6 +1081,36 @@ fn edits_that_take_each_other_back_leave_no_step_beside_a_choice() {
     }
 }
 
+/// A batch hides the perspective grid as an edit and leaves isolation, which makes that edit an undo step. Showing the grid
+/// again records no step, so the batch leaves none and keeps the step to redo. A grid that stays hidden keeps the step.
+#[test]
+fn a_step_taken_back_by_a_command_that_records_none_is_dropped_from_a_batch() {
+    let hide = json!({"command": "perspective.grid.set", "params": {"visible": false}});
+    let leave = json!({"command": "object.exitIsolation", "params": {}});
+    let show = json!({"command": "perspective.grid.show", "params": {"visible": true}});
+    for (commands, shown) in [(json!([hide, leave, show]), true), (json!([hide, show, leave]), true), (json!([hide, leave]), false)] {
+        let (mut s, square) = isolated_square();
+        run(&mut s, "perspective.grid.preset", json!({"kind": 2}));
+        run(&mut s, "object.move", json!({"ids": [square.0], "dx": 1, "dy": 0}));
+        run(&mut s, "edit.undo", json!({}));
+        let (to_undo, to_redo) = steps(&s);
+        assert!(s.doc().unwrap().isolation.is_some() && to_redo == 1, "{commands}");
+        run(&mut s, "command.batch", json!({ "commands": commands }));
+        assert!(s.doc().unwrap().isolation.is_none(), "{commands}");
+        let visible = run(&mut s, "perspective.grid.get", json!({}))["grid"]["visible"].clone();
+        let left = if shown { (to_undo, 1) } else { (to_undo + 1, 0) };
+        assert_eq!((visible, steps(&s)), (json!(shown), left), "{commands}");
+        if shown {
+            run(&mut s, "edit.redo", json!({}));
+            assert_eq!(left_edge(&s, square), Some(11.0), "{commands}: Redo");
+        } else {
+            run(&mut s, "edit.undo", json!({}));
+            let visible = run(&mut s, "perspective.grid.get", json!({}))["grid"]["visible"].clone();
+            assert_eq!(visible, json!(true), "{commands}: Undo");
+        }
+    }
+}
+
 /// A batch that changes the cell size of the perspective grid and hides the grid: Undo brings back the cell size and leaves
 /// the grid hidden.
 #[test]
